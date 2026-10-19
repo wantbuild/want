@@ -24,7 +24,7 @@ const SingleFlight = @import("singleflight.zig").SingleFlight;
 /// program can address any nested field by name. The job envelope is the one
 /// exception: `sys.Task` and its `myccanon.SmallString` op name stay plain
 /// (DESIGN: a Task is `(Product SmallString AnyValue)`), matching the plain
-/// shape build.sp uncrafts before sending a task through the sys port.
+/// shape build.sp casts to before sending a task through the sys port.
 pub const task_marshaller: zigcelium.Marshaller = .{
     .do_not_annotate = &.{ sys.Task, myccanon.SmallString },
 };

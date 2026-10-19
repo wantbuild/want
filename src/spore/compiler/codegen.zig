@@ -346,9 +346,9 @@ pub fn bitWidthTy(io: std.Io, wo: stores.WO, width: u32) !myc.DynType {
     return .{ .array = .{ .elem = try anyTypeFor(io, wo, .{ .bit = .{} }), .len = width } };
 }
 
-/// uncraftListDynType is the canonical type UNCRAFT yields for a List[T]:
+/// canonicalListDynType is the canonical cell a List[T] casts to (and from):
 /// Product[Ref[Run[T]], Array[Bit, 32]].
-fn uncraftListDynType(io: std.Io, wo: stores.WO, elem: myc.AnyType) !myc.DynType {
+fn canonicalListDynType(io: std.Io, wo: stores.WO, elem: myc.AnyType) !myc.DynType {
     const run = try anyTypeFor(io, wo, .{ .run = .{ .elem = elem } });
     const ref = try myc.AnyType.init(myc.RefType, io, wo, .{ .elem = run });
     // The slice outlives the compile; allocate from the page allocator, as
@@ -570,7 +570,7 @@ pub fn typeFromAnyType(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, at: 
 
 /// flatParamType builds a flat Product descriptor of a lambda's declared
 /// parameter types, or null when any annotation is unresolvable. Call sites of
-/// 3+ parameter procs craft their concat-built input into this shape so the
+/// 3+ parameter procs cast their concat-built input into this shape so the
 /// callee's FIELD parameter bindings (flat indices) resolve correctly.
 pub fn flatParamType(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: astx.Tree, params: []const [2]ast_mod.Node) ?myc.AnyType {
     if (params.len < 2) return null;
@@ -690,7 +690,7 @@ pub const Gen = struct {
     /// resolve named type expressions (e.g. a def'd `CSpec`) in a type application.
     asts: *const AstIndex,
     /// ro reads type descriptors (posted to the store during compilation)
-    /// when sizing craft exemplars.
+    /// when sizing cast exemplars.
     ro: stores.RO,
     /// analyzer is the compilation's shared program-analysis cache; every
     /// emitted program is validated through it, so an identical program (e.g.
@@ -698,10 +698,10 @@ pub const Gen = struct {
     analyzer: *myc.Analyzer,
     /// ret_ty is the lambda's resolved return type, used to normalize a
     /// recursion's result (live and dead arms) into the declared return shape
-    /// by crafting. null when the declared return type does not resolve.
+    /// by casting. null when the declared return type does not resolve.
     ret_ty: ?myc.DynType = null,
     /// input_flat is a flat Product descriptor of the lambda's declared
-    /// parameter types. A recursion call site crafts its concat-built input
+    /// parameter types. A recursion call site casts its concat-built input
     /// into this flat product so the callee's FIELD parameter bindings (which
     /// index the input flat) resolve correctly for 3+ parameters.
     input_flat: ?myc.AnyType = null,
@@ -785,7 +785,7 @@ pub const Gen = struct {
     }
     /// typeNode builds a node whose value is a types.zig descriptor for the
     /// resolved type `at` (its static type is the descriptor kind, e.g.
-    /// `.type2 = Type2.Array`). It is the type operand for CRAFT, PROC, and
+    /// `.type2 = Type2.Array`). It is the type operand for CAST, PROC, and
     /// ANYVALUE_UNWRAP/ANYTYPE_UNWRAP. Encoding the type as a descriptor value
     /// keeps the program data free of target-typed values: descriptors carry
     /// only AnyType/Type2 bits, never a `Ref[Run]` or other value that cannot
@@ -795,6 +795,16 @@ pub const Gen = struct {
         const desc = try self.descriptorFor(io, wo, dt);
         defer self.alloc.free(desc.bytes);
         return self.addConst(desc.bytes, desc.ty);
+    }
+
+    /// listLenNode evaluates to the B32 length of the List `list` (whose
+    /// static type must be `list_ty.list`): it casts the list to its
+    /// canonical cell Product[Ref[Run[T]], B32] and reads the length field.
+    fn listLenNode(self: *Gen, io: std.Io, wo: stores.WO, list: myc.Builder.Node, list_ty: myc.DynType) !myc.Builder.Node {
+        const cell_ty = try canonicalListDynType(io, wo, list_ty.list.elem);
+        const exemplar = try self.typeNode(io, wo, try anyTypeFor(io, wo, cell_ty));
+        const cell = try self.pb.cast(exemplar, list);
+        return self.pb.field(cell, try self.pb.indexConst(1));
     }
 
     pub const Descriptor = struct { bytes: []u8, ty: myc.AnyType };
@@ -876,7 +886,7 @@ pub const Gen = struct {
 
     /// buildListValue assembles a mycelium List from concatenated element
     /// bits: post the bits as one blob (a Ref to the packed element array),
-    /// then craft a {ref, len} List value naming that blob.
+    /// then cast a {ref, len} List value naming that blob.
     pub fn buildListValue(self: *Gen, io: std.Io, wo: stores.WO, bits: myc.Builder.Node, len: usize, elem_at: myc.AnyType) anyerror!myc.Builder.Node {
         // An empty list is a compile-time constant over a genuinely empty data
         // blob: the POST of a zero-width immediate writes a byte-rounded
@@ -901,7 +911,7 @@ pub const Gen = struct {
         // type shares one storeKey.
         const arr_at = try anyTypeFor(io, wo, .{ .array = .{ .elem = elem_at, .len = @intCast(len) } });
         const arr_exemplar = try self.typeNode(io, wo, arr_at);
-        const arr_node = try self.pb.craft(arr_exemplar, bits);
+        const arr_node = try self.pb.cast(arr_exemplar, bits);
         const ref = try self.pb.postRun(arr_node);
         const len_node = try self.imm(io, wo, 32, @intCast(len));
         const run_at = try anyTypeFor(io, wo, .{ .run = .{ .elem = elem_at } });
@@ -911,7 +921,7 @@ pub const Gen = struct {
         const list_ty: myc.DynType = .{ .list = .{ .elem = elem_at } };
         const list_at = try anyTypeFor(io, wo, list_ty);
         const exemplar = try self.typeNode(io, wo, list_at);
-        return self.pb.craft(exemplar, list_bits);
+        return self.pb.cast(exemplar, list_bits);
     }
 };
 
@@ -1393,7 +1403,7 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
         }
     }
 
-    // The declared input/output descriptors. Callers craft their inputs
+    // The declared input/output descriptors. Callers cast their inputs
     // against `in_at`, and `ctx` types the program's SELF and recursion.
     const in_at = try declaredInputAt(io, wo, gen.ro, gen.file_scope, asts, ab.tree(), params, closure, captures);
     const out_at = try lambdaOutType(io, wo, ret_ty, expected);
@@ -1703,14 +1713,14 @@ pub fn compileNumber(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
                 }
                 const n = try gen.imm(io, wo, @intCast(w), v);
                 // A `#Bit` expected type is the leaf Bit: emit the immediate
-                // as the 1-bit constant it is, then CRAFT it to Bit (the bits
+                // as the 1-bit constant it is, then CAST it to Bit (the bits
                 // are identical, and codeFor gives both the same pool). The
                 // node's analyzed type is what UNITE and typed call sites see,
                 // so it must be the declared leaf, not Array[Bit, 1].
                 if (std.meta.activeTag(exp) == .bit) {
                     const bit_at = try anyTypeFor(io, wo, .{ .bit = .{} });
                     const ex = try gen.typeNode(io, wo, bit_at);
-                    return .{ .node = try gen.pb.craft(ex, n), .bits = 1, .ty = .{ .bit = .{} } };
+                    return .{ .node = try gen.pb.cast(ex, n), .bits = 1, .ty = .{ .bit = .{} } };
                 }
                 return .{ .node = n, .bits = w, .ty = try bitWidthTy(io, wo, w) };
             },
@@ -1772,7 +1782,7 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
             if (expected) |exp| {
                 if (ty) |got| {
                     if (!typesMatch(got, exp)) {
-                        if (try craftUnitWrap(io, wo, gen, .{ .node = try gen.refConst(io, v), .bits = null, .ty = ty }, got, exp)) |wrapped| return wrapped;
+                        if (try castUnitWrap(io, wo, gen, .{ .node = try gen.refConst(io, v), .bits = null, .ty = ty }, got, exp)) |wrapped| return wrapped;
                         if (classifyExpected(exp) != .any) return error.CannotInfer;
                     }
                 } else switch (classifyExpected(exp)) {
@@ -1795,7 +1805,7 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     if (expected) |exp| {
         if (b.ty) |got| {
             if (!typesMatch(got, exp)) {
-                if (try craftUnitWrap(io, wo, gen, b, got, exp)) |wrapped| return wrapped;
+                if (try castUnitWrap(io, wo, gen, b, got, exp)) |wrapped| return wrapped;
                 // An erased (any) expected type defers to conform, which
                 // erases a concrete value into an AnyValue cell; only a
                 // concrete mismatch is an error here.
@@ -1827,12 +1837,12 @@ pub fn compileEnumValue(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
         }
     }
     const n = try gen.imm(io, wo, info.width, value orelse return error.UnknownEnumValue);
-    // Craft the base bits into the Enum Distinct so the runtime value carries
+    // Cast the base bits into the Enum Distinct so the runtime value carries
     // the Distinct descriptor (the base bits are layout-identical).
     const at = try distinctAnyType(io, wo, d);
     const type_node = try gen.typeNode(io, wo, at);
-    const crafted = try gen.pb.craft(type_node, n);
-    const result: Code = .{ .node = crafted, .bits = @intCast(info.width), .ty = .{ .distinct = d } };
+    const cast = try gen.pb.cast(type_node, n);
+    const result: Code = .{ .node = cast, .bits = @intCast(info.width), .ty = .{ .distinct = d } };
     return conform(io, wo, gen, scope, diags, result, expected, node);
 }
 
@@ -1845,6 +1855,9 @@ pub fn compileEnumValue(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
 /// type: the context type, the user-visible input `In`, the output, and the
 /// inner proc's full input `Product[Ctx, In]`.
 pub const ClosurePartsAt = struct {
+    /// base_at is the closure Distinct's base:
+    /// Product[Ctx, Proc[Product[Ctx, In], Out]].
+    base_at: myc.AnyType,
     ctx_at: myc.AnyType,
     in_at: myc.AnyType,
     out_at: myc.AnyType,
@@ -1878,6 +1891,7 @@ pub fn closurePartsAt(io: std.Io, wo: stores.WO, gen: *Gen, d: myc.DistinctType)
     };
     if (pin_fs.len != 2) return null;
     return .{
+        .base_at = d.base,
         .ctx_at = ctx_at,
         .in_at = pin_fs[1],
         .out_at = p.out,
@@ -1904,17 +1918,17 @@ pub fn isClosureType(io: std.Io, gen: *Gen, ty: ?myc.DynType) bool {
 pub fn buildCtxNode(io: std.Io, wo: stores.WO, gen: *Gen, ctx_at: myc.AnyType, captures: []const Capture) anyerror!myc.Builder.Node {
     if (captures.len == 0) {
         const ex = try gen.typeNode(io, wo, ctx_at);
-        return gen.pb.craft(ex, try gen.imm(io, wo, 0, 0));
+        return gen.pb.cast(ex, try gen.imm(io, wo, 0, 0));
     }
     if (captures.len == 1) {
         const c = captures[0];
         const ct = c.code.ty orelse return error.CaptureTypeUnknown;
-        // A capture already typed as the context needs no re-type: the CRAFT
-        // would be an identity retype, which the checker rejects for Lists.
+        // A capture already typed as the context needs no re-type: the CAST
+        // would be an identity.
         const ctx_ty = try gen.loadDynType(io, wo, ctx_at);
         if (ct.eql(ctx_ty)) return c.code.node;
         const ex = try gen.typeNode(io, wo, ctx_at);
-        return gen.pb.craft(ex, c.code.node);
+        return gen.pb.cast(ex, c.code.node);
     }
     var acc: ?myc.Builder.Node = null;
     for (captures) |c| {
@@ -1923,7 +1937,7 @@ pub fn buildCtxNode(io: std.Io, wo: stores.WO, gen: *Gen, ctx_at: myc.AnyType, c
         acc = if (acc) |a| try gen.pb.concat(a, unit) else unit;
     }
     const ex = try gen.typeNode(io, wo, ctx_at);
-    return gen.pb.craft(ex, acc.?);
+    return gen.pb.cast(ex, acc.?);
 }
 
 /// buildClosureValue builds a closure value from a compiled (closure-shaped)
@@ -1952,7 +1966,7 @@ pub fn buildClosureValue(io: std.Io, wo: stores.WO, gen: *Gen, proc_value: myc.A
     );
     const built = try buildClosureType(io, wo, inner_in_at, out_at, ctx_at);
     const exemplar = try gen.typeNode(io, wo, built.at);
-    return .{ .node = try gen.pb.craft(exemplar, pair_bits), .ty = .{ .distinct = built.d } };
+    return .{ .node = try gen.pb.cast(exemplar, pair_bits), .ty = .{ .distinct = built.d } };
 }
 
 pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, expected: ?myc.DynType, kind: LambdaKind) anyerror!Code {
@@ -2019,7 +2033,7 @@ pub fn compileLazyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
 
 /// conform checks a compiled Code against an expected type, returning the
 /// Code unchanged when no expected type is given, the Code when its static
-/// type matches, a value crafted into a unit Product[T] or Array[T, 1]
+/// type matches, a value cast into a unit Product[T] or Array[T, 1]
 /// when the result's static type is T, or CannotInfer. A dynamically-typed
 /// result (an AnyValue-valued callee's output) is acceptable in any
 /// position: the caller vouches for the value's real type, and only bits
@@ -2048,17 +2062,17 @@ pub fn conform(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diag
     if (result.ty) |got| {
         if (classifyExpected(got) == .any) return result;
         if (typesMatch(got, exp)) return result;
-        if (try craftUnitWrap(io, wo, gen, result, got, exp)) |wrapped| return wrapped;
+        if (try castUnitWrap(io, wo, gen, result, got, exp)) |wrapped| return wrapped;
     }
     return error.CannotInfer;
 }
 
-/// craftUnitWrap crafts a value of static type T into a unit Product[T]
+/// castUnitWrap casts a value of static type T into a unit Product[T]
 /// or Array[T, 1] expected type, returning null when the expected type is
 /// not a unit wrapper or T does not match the wrapped element type. It
 /// also recognizes the bit-level equivalence of Bit and Array[Bit, 1]:
 /// both are a single bit, and slot assignment only checks bit counts.
-pub fn craftUnitWrap(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: myc.DynType, exp: myc.DynType) anyerror!?Code {
+pub fn castUnitWrap(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: myc.DynType, exp: myc.DynType) anyerror!?Code {
     // Bit <-> Array[Bit, 1] equivalence: a width-1 bit string and a Bit
     // hold the same bit, so they check against each other unchanged.
     const got_is_one_bit = std.meta.activeTag(got) == .bit or
@@ -2080,8 +2094,8 @@ pub fn craftUnitWrap(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: my
 
     const unit_at = try anyTypeFor(io, wo, exp);
     const exemplar = try gen.typeNode(io, wo, unit_at);
-    const crafted = try gen.pb.craft(exemplar, result.node);
-    return Code{ .node = crafted, .bits = result.bits, .ty = exp };
+    const cast = try gen.pb.cast(exemplar, result.node);
+    return Code{ .node = cast, .bits = result.bits, .ty = exp };
 }
 
 /// compileArgSoft compiles an AST node with a *preferred* expected type:
@@ -2176,9 +2190,9 @@ fn literalItems(alloc: std.mem.Allocator, items: []const ast_mod.Node) !LiteralI
 
 /// compileListLiteral compiles an array literal `[a, b, ...]` against an
 /// expected Array[T, n] type: each element is compiled against T, the
-/// element nodes are concatenated, and the bits are crafted with the
+/// element nodes are concatenated, and the bits are cast with the
 /// array's type. Against an expected List[T] it instead posts the
-/// concatenated element bits as one blob and crafts a {ref, len} List — the
+/// concatenated element bits as one blob and casts a {ref, len} List — the
 /// same lowering products use.
 pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, raw_items: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
     // Newline and Comment nodes are layout between elements.
@@ -2209,8 +2223,8 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
             }
             const arr_at = try anyTypeFor(io, wo, exp);
             const type_node = try gen.typeNode(io, wo, arr_at);
-            const crafted = try gen.pb.craft(type_node, bits.?);
-            return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = exp }, expected, node);
+            const cast = try gen.pb.cast(type_node, bits.?);
+            return conform(io, wo, gen, scope, diags, .{ .node = cast, .ty = exp }, expected, node);
         },
         .list => |l| {
             _ = try wo.post(io, 0, &.{}); // Bit's empty descriptor blob
@@ -2232,8 +2246,8 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
                 bits = if (bits) |b| try gen.pb.concat(b, elem_node) else elem_node;
             }
             if (items.len == 0) bits = try gen.imm(io, wo, 0, 0);
-            const crafted = try gen.buildListValue(io, wo, bits.?, items.len, l.elem);
-            return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = exp }, expected, node);
+            const cast = try gen.buildListValue(io, wo, bits.?, items.len, l.elem);
+            return conform(io, wo, gen, scope, diags, .{ .node = cast, .ty = exp }, expected, node);
         },
         else => return error.CannotInfer,
     }
@@ -2265,8 +2279,8 @@ fn compileNaturalList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
         const elem_node = try wrapCellAsUnit(io, wo, gen, c.node, elem_ht.x);
         bits = if (bits) |b| try gen.pb.concat(b, elem_node) else elem_node;
     }
-    const crafted = try gen.buildListValue(io, wo, bits.?, items.len, elem_at);
-    return .{ .node = crafted, .ty = .{ .list = .{ .elem = elem_at } } };
+    const cast = try gen.buildListValue(io, wo, bits.?, items.len, elem_at);
+    return .{ .node = cast, .ty = .{ .list = .{ .elem = elem_at } } };
 }
 
 /// anyTypesEqual reports whether two type descriptors name the same type:
@@ -2278,28 +2292,28 @@ fn anyTypesEqual(a: myc.AnyType, b: myc.AnyType) bool {
 }
 
 /// concatCellNeedsWrap reports whether a cell whose declared type is `declared`
-/// must be CRAFTed into a unit Product[T] before being CONCAT'd into a
+/// must be CASTed into a unit Product[T] before being CONCAT'd into a
 /// composite. CONCAT is a strict bit-join of statically-known cells; an
 /// erased cell (an AnyValue, an opaque) has no statically-known layout the
 /// analyzer certifies, so it is wrapped (size unchanged — a one-field
 /// product is exactly the cell's own size) and the enclosing product's
-/// CRAFT re-types the packed bits.
+/// CAST re-types the packed bits.
 fn concatCellNeedsWrap(declared: myc.DynType) bool {
     // CONCAT operates on products (flattening) and same-element arrays
-    // (widening) only, so packing operands are always CRAFTed into unit
+    // (widening) only, so packing operands are always CASTed into unit
     // products first; a unit Product[T] flattens back into its field,
     // preserving the operand's bits and identity.
     _ = declared;
     return true;
 }
 
-/// wrapCellAsUnit CRAFTs a value into a unit Product[declared], making it a
+/// wrapCellAsUnit CASTs a value into a unit Product[declared], making it a
 /// strict CONCAT cell. The wrapper is flattened away by the enclosing
-/// product's CRAFT.
+/// product's CAST.
 pub fn wrapCellAsUnit(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.Builder.Node, declared: myc.DynType) anyerror!myc.Builder.Node {
     const unit_at = try anyTypeFor(io, wo, .{ .product = &.{try anyTypeFor(io, wo, declared)} });
     const exemplar = try gen.typeNode(io, wo, unit_at);
-    return gen.pb.craft(exemplar, node);
+    return gen.pb.cast(exemplar, node);
 }
 
 /// sequenceStatements makes `result` depend on every statement in `stmts`,
@@ -2450,8 +2464,8 @@ fn compileNaturalProduct(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
     }
     const prod_at = try structAnyType(io, wo, .product, fields);
     const type_node = try gen.typeNode(io, wo, prod_at);
-    const crafted = try gen.pb.craft(type_node, bits.?);
-    return .{ .node = crafted, .ty = .{ .product = fields } };
+    const cast = try gen.pb.cast(type_node, bits.?);
+    return .{ .node = cast, .ty = .{ .product = fields } };
 }
 
 /// compileColonPair compiles a `left: right` pair. Its natural type is the
@@ -2495,7 +2509,7 @@ fn structLayoutFromMark(io: std.Io, wo: stores.WO, gen: *Gen, dt: myc.DistinctTy
 }
 
 /// compileProductVals builds a Product value from `fields` types and `exprs`
-/// field values: concat the fields, then craft with the product type. Each
+/// field values: concat the fields, then cast with the product type. Each
 /// field expression is compiled with its declared field type as the
 /// preferred type, widening literals to match.
 pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, fields: []align(1) const myc.AnyType, exprs: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
@@ -2519,8 +2533,8 @@ pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
     }
     const prod_type = try structAnyType(io, wo, .product, fields);
     const type_node = try gen.typeNode(io, wo, prod_type);
-    const crafted = try gen.pb.craft(type_node, field_bits.?);
-    return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .product = fields } }, expected, node);
+    const cast = try gen.pb.cast(type_node, field_bits.?);
+    return conform(io, wo, gen, scope, diags, .{ .node = cast, .ty = .{ .product = fields } }, expected, node);
 }
 
 /// compileStructLiteral compiles a Struct typed value: `((#Struct
@@ -2528,7 +2542,7 @@ pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
 /// symbols name the fields, matched order-independently against the struct's
 /// layout; each export's value is compiled against its field's declared
 /// type. The body's locals are ordinary temporaries the exports may use.
-/// The fields are concat'd in declaration order and crafted with the
+/// The fields are concat'd in declaration order and cast with the
 /// Distinct descriptor whose mark records the name->index mapping.
 pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.Node, layout: StructLayout, expected: ?myc.DynType, top: bool) anyerror!Code {
     const body = switch (gen.ab.tree().asUnion(value)) {
@@ -2624,9 +2638,9 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
 
     const built = try buildStructType(io, wo, layout);
     const type_node = try gen.typeNode(io, wo, built.at);
-    const crafted = try gen.pb.craft(type_node, bits.?);
+    const cast = try gen.pb.cast(type_node, bits.?);
     try reportUnusedLocals(&body_scope, diags, gen.alloc);
-    var result: Code = .{ .node = crafted, .ty = .{ .distinct = built.d } };
+    var result: Code = .{ .node = cast, .ty = .{ .distinct = built.d } };
     if (stmts.items.len > 0) result = try sequenceStatements(io, wo, gen, stmts.items, result);
     return conform(io, wo, gen, scope, diags, result, expected, value);
 }
@@ -2636,7 +2650,7 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
 /// exactly one export naming the active case; the payload is compiled
 /// against that case's declared type (the body's locals may feed it). The
 /// sum is assembled as [payload zero-padded to the widest case][tag] and
-/// crafted with the Distinct descriptor. Cases whose type has no
+/// cast with the Distinct descriptor. Cases whose type has no
 /// statically-known width (and thus no static alignment) are rejected,
 /// since struct/union alignment is out of scope for now.
 pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.Node, layout: UnionLayout, expected: ?myc.DynType, top: bool) anyerror!Code {
@@ -2739,14 +2753,14 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     try reportUnusedLocals(&body_scope, diags, gen.alloc);
 
     // MAKE_SUM assembles the sum's payload+tag; the result is typed as the
-    // union's base Sum, then crafted into the Distinct so the value carries
+    // union's base Sum, then cast into the Distinct so the value carries
     // the union's descriptor.
     const built = try buildUnionType(io, wo, layout);
     const sum_exemplar = try gen.typeNode(io, wo, built.d.base);
     const sum_node = try gen.pb.makeSum(sum_exemplar, try gen.pb.indexConst(@intCast(sel_u)), payload);
     const type_node = try gen.typeNode(io, wo, built.at);
-    const crafted = try gen.pb.craft(type_node, sum_node);
-    var result: Code = .{ .node = crafted, .ty = .{ .distinct = built.d } };
+    const cast = try gen.pb.cast(type_node, sum_node);
+    var result: Code = .{ .node = cast, .ty = .{ .distinct = built.d } };
     if (stmts.items.len > 0) result = try sequenceStatements(io, wo, gen, stmts.items, result);
     return conform(io, wo, gen, scope, diags, result, expected, value);
 }
@@ -2891,7 +2905,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 // would nest the cells instead of flattening the bytes.
                 if (listCatType(a.ty, b.ty)) |list_ty| {
                     // Pack the two list cells as a Product[String, String]
-                    // (CONCAT operates on products), then craft that payload
+                    // (CONCAT operates on products), then cast that payload
                     // into the Array[List, 2] LIST_CONCAT consumes.
                     const a_unit = try wrapCellAsUnit(io, wo, gen, a.node, list_ty);
                     const b_unit = try wrapCellAsUnit(io, wo, gen, b.node, list_ty);
@@ -2899,7 +2913,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                     const list_at = try anyTypeFor(io, wo, list_ty);
                     const arr_at = try myc.AnyType.init(myc.ArrayType, io, wo, .{ .elem = list_at, .len = 2 });
                     const type_node = try gen.typeNode(io, wo, arr_at);
-                    const cells = try gen.pb.craft(type_node, packed_cells);
+                    const cells = try gen.pb.cast(type_node, packed_cells);
                     const result: Code = .{ .node = try gen.pb.listConcat(cells), .ty = list_ty };
                     return conform(io, wo, gen, scope, diags, result, expected, node);
                 }
@@ -3008,47 +3022,49 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                     const e = try compileArgSoft(io, wo, gen, scope, diags, items[i], elem_ty);
                     bits = try gen.pb.concat(bits, try wrapCellAsUnit(io, wo, gen, e.node, elem_ty));
                 }
-                const crafted = try gen.buildListValue(io, wo, bits, items.len, elem_at);
-                return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .list = .{ .elem = elem_at } } }, expected, node);
+                const cast = try gen.buildListValue(io, wo, bits, items.len, elem_at);
+                return conform(io, wo, gen, scope, diags, .{ .node = cast, .ty = .{ .list = .{ .elem = elem_at } } }, expected, node);
             },
-            // uncraft(x) deconstructs a crafted value: a Distinct drops
-            // its mark, a List becomes Product[Ref[Run[T]], B32].
-            // When the operand's static type is a Distinct the result carries
-            // the base's static type, so the value can be erased into an
-            // AnyValue slot tagged with the base Product descriptor (the
-            // shape host ops' unwrapAnyValue expects at port boundaries).
-            .uncraft => {
+            // cast(T, x) => T: retype x as T without changing its bits. T is
+            // a type expression resolved at compile time; the mycelium checker
+            // enforces the same-width and ref-compatibility rules.
+            .cast => {
+                if (kids.len != 3) return error.UnsupportedBody;
+                const expanded: ?ast_mod.Node = try expandMacroSyntax(gen.ab, gen.macros, kids[1]);
+                const ty_node = expanded orelse kids[1];
+                const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), ty_node);
+                const type_node = try gen.typeNode(io, wo, try anyTypeFor(io, wo, ty));
+                const x = try compileAST(io, wo, gen, scope, diags, kids[2], null);
+                const result: Code = .{ .node = try gen.pb.cast(type_node, x.node), .bits = dynTypeBits(ty), .ty = ty };
+                return conform(io, wo, gen, scope, diags, result, expected, node);
+            },
+            // listlen(x) => B32: the number of elements in a List[T]. It
+            // lowers to a cast to the canonical List cell
+            // Product[Ref[Run[T]], B32] and a read of its length field.
+            .listlen => {
                 if (kids.len != 2) return error.UnsupportedBody;
                 const x = try compileAST(io, wo, gen, scope, diags, kids[1], null);
-                var result: Code = .{ .node = try gen.pb.uncraft(x.node) };
-                if (x.ty) |t| {
-                    switch (t) {
-                        .distinct => {
-                            const base = try gen.loadDynType(io, wo, t.distinct.base);
-                            result = .{ .node = result.node, .bits = dynTypeBits(base), .ty = base };
-                        },
-                        // LIST UNCRAFT yields the canonical
-                        // Product[Ref[Run[T]], B32].
-                        .list => result = .{ .node = result.node, .bits = null, .ty = try uncraftListDynType(io, wo, t.list.elem) },
-                        // Every other type UNCRAFTs to itself.
-                        else => result = .{ .node = result.node, .bits = x.bits, .ty = t },
-                    }
-                }
+                const t = x.ty orelse return error.CannotInfer;
+                if (t != .list) return error.ListLenNonList;
+                const result: Code = .{
+                    .node = try gen.listLenNode(io, wo, x.node, t),
+                    .bits = 32,
+                    .ty = try bitWidthTy(io, wo, 32),
+                };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // base(x) => B: the base value of a Distinct x. The result
             // carries the base's static type, so a #Struct value becomes its
             // base Product and a #TaggedUnion value its base Sum. A value
-            // whose type is not statically known to be a Distinct has no base
-            // (unlike #uncraft, which also deconstructs lists and is the
-            // identity elsewhere).
+            // whose type is not statically known to be a Distinct has no base.
             .base => {
                 if (kids.len != 2) return error.UnsupportedBody;
                 const x = try compileAST(io, wo, gen, scope, diags, kids[1], null);
                 const t = x.ty orelse return error.ExpectedDistinct;
                 if (t != .distinct) return error.ExpectedDistinct;
                 const base = try gen.loadDynType(io, wo, t.distinct.base);
-                const result: Code = .{ .node = try gen.pb.uncraft(x.node), .bits = dynTypeBits(base), .ty = base };
+                const exemplar = try gen.typeNode(io, wo, t.distinct.base);
+                const result: Code = .{ .node = try gen.pb.cast(exemplar, x.node), .bits = dynTypeBits(base), .ty = base };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // Base(D) => AnyType: the base type of the Distinct type D, boxed
@@ -3071,9 +3087,15 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             .which => {
                 if (kids.len != 2) return error.UnsupportedBody;
                 const x = try compileAST(io, wo, gen, scope, diags, kids[1], null);
-                // A Distinct operand (a TaggedUnion) is UNCRAFTed to its base
-                // Sum first, so WHICH sees a statically-known Sum.
-                const x_node = if (x.ty) |t| (if (t == .distinct) try gen.pb.uncraft(x.node) else x.node) else x.node;
+                // A Distinct operand (a TaggedUnion) is cast to its base Sum
+                // first, so WHICH sees a statically-known Sum.
+                const x_node = if (x.ty) |t| switch (t) {
+                    .distinct => blk: {
+                        const exemplar = try gen.typeNode(io, wo, t.distinct.base);
+                        break :blk try gen.pb.cast(exemplar, x.node);
+                    },
+                    else => x.node,
+                } else x.node;
                 const result: Code = .{ .node = try gen.pb.which(x_node), .bits = @as(?u16, 32), .ty = try bitWidthTy(io, wo, 32) };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
@@ -3158,12 +3180,12 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             .unwrapAnyValue => {
                 if (kids.len != 3) return error.UnsupportedBody;
                 const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), kids[1]);
-                // The type node is self-describing, exactly like CRAFT's
+                // The type node is self-describing, exactly like CAST's
                 // exemplar: a zero-valued constant whose static type is T.
                 // Its value bits are never read; only its type matters.
                 const type_node = try gen.typeNode(io, wo, try anyTypeFor(io, wo, ty));
                 const av = try compileAST(io, wo, gen, scope, diags, kids[2], null);
-                // Compile-time type node first (arg0), matching CRAFT.
+                // Compile-time type node first (arg0), matching CAST.
                 const unwrapped = try gen.pb.anyValueUnwrap(type_node, av.node);
                 const result: Code = .{ .node = try gen.pb.loadRef(unwrapped), .bits = dynTypeBits(ty), .ty = ty };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
@@ -3222,22 +3244,22 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 var input_node = input.node;
                 if (!is_self and input.bits == 0) {
                     // A zero-width input (the empty tuple) is an Array[Bit,0]
-                    // cell at the analysis level; craft it into the callee's
+                    // cell at the analysis level; cast it into the callee's
                     // declared empty Product so APPLY's shape check passes.
                     if (proc.ty) |pt| {
                         if (pt == .proc) {
                             const exemplar = try gen.typeNode(io, wo, pt.proc.in);
-                            input_node = try gen.pb.craft(exemplar, input_node);
+                            input_node = try gen.pb.cast(exemplar, input_node);
                         }
                     }
                 }
                 if (is_self) {
                     if (gen.input_flat) |flat| {
                         // A 3+ parameter recursion's concat-built input is
-                        // nested; craft it into the lambda's flat parameter
+                        // nested; cast it into the lambda's flat parameter
                         // product so its FIELD bindings resolve.
                         const exemplar = try gen.typeNode(io, wo, flat);
-                        input_node = try gen.pb.craft(exemplar, input_node);
+                        input_node = try gen.pb.cast(exemplar, input_node);
                     }
                 }
                 var result: Code = .{ .node = try gen.pb.apply(proc.node, input_node) };
@@ -3266,12 +3288,12 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                             }
                             // Normalize the SELF apply's analyzed shape to the
                             // declared return shape. A List return needs no
-                            // re-craft (the apply already analyzes as the
-                            // list type, and a List->List CRAFT is rejected).
+                            // re-cast (the apply already analyzes as the
+                            // list type).
                             if (std.meta.activeTag(rt) != .list) {
                                 const out_at = try anyTypeFor(io, wo, rt);
                                 const exemplar = try gen.typeNode(io, wo, out_at);
-                                result.node = try gen.pb.craft(exemplar, result.node);
+                                result.node = try gen.pb.cast(exemplar, result.node);
                             }
                         }
                     }
@@ -3380,12 +3402,12 @@ pub fn compileCheck(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     const payload = try anyValueCell(io, wo, gen, loc_code);
     const panic_node = try gen.pb.panicOp(payload);
 
-    // The passing value is Unit. The panic arm is crafted to the same Unit
+    // The passing value is Unit. The panic arm is cast to the same Unit
     // shape so the UNITE operands agree.
     const unit_at = try anyTypeFor(io, wo, .{ .product = &.{} });
     const unit_ex = try gen.typeNode(io, wo, unit_at);
-    const unit_node = try gen.pb.craft(unit_ex, try gen.imm(io, wo, 0, 0));
-    const panic_unit = try gen.pb.craft(unit_ex, panic_node);
+    const unit_node = try gen.pb.cast(unit_ex, try gen.imm(io, wo, 0, 0));
+    const panic_unit = try gen.pb.cast(unit_ex, panic_node);
     const on_true = try gen.pb.cond(gate.node, unit_node);
     const on_false = try gen.pb.condNot(gate.node, panic_unit);
     const result: Code = .{ .node = try gen.pb.unite(on_true, on_false), .bits = 0, .ty = .{ .product = &.{} } };
@@ -3585,12 +3607,12 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     // UNITE requires its operands to share one analyzed type. A one-bit
     // result can be represented as the leaf Bit or Array[Bit, 1] depending
     // on how each arm compiled (a literal is an array, an EQ or self-apply
-    // is the leaf), so craft every arm to the result's one-bit descriptor.
+    // is the leaf), so cast every arm to the result's one-bit descriptor.
     if (result_ty) |rty| {
         if (isOneBit(rty)) {
             const ex = try gen.typeNode(io, wo, try anyTypeFor(io, wo, rty));
-            for (arms[0..n_arms]) |*a| a.node = try gen.pb.craft(ex, a.node);
-            if (default_arm) |*d| d.node = try gen.pb.craft(ex, d.node);
+            for (arms[0..n_arms]) |*a| a.node = try gen.pb.cast(ex, a.node);
+            if (default_arm) |*d| d.node = try gen.pb.cast(ex, d.node);
         }
     }
     for (0..n_arms) |i| arm_nodes[i] = arms[i].node;
@@ -3699,12 +3721,12 @@ pub fn compileLut(
     const input = try pb.input();
     var gates: [MaxParams]myc.Builder.Node = undefined;
     // UNITE requires its operands to share one analyzed type; a one-bit
-    // result can be the leaf Bit or Array[Bit, 1] per arm, so craft every
+    // result can be the leaf Bit or Array[Bit, 1] per arm, so cast every
     // arm to the output's one-bit descriptor before lowering.
     if (isOneBit(out_ty.?)) {
         const out_ex = try gen.typeNode(io, wo, out_final);
-        for (arm_codes[0..n_cases]) |*c| c.node = try pb.craft(out_ex, c.node);
-        if (default_code) |*d| d.node = try pb.craft(out_ex, d.node);
+        for (arm_codes[0..n_cases]) |*c| c.node = try pb.cast(out_ex, c.node);
+        if (default_code) |*d| d.node = try pb.cast(out_ex, d.node);
     }
     var arm_nodes: [MaxParams]myc.Builder.Node = undefined;
     for (0..n_cases) |i| {
@@ -3714,12 +3736,12 @@ pub fn compileLut(
     var result = try lowerMatchArms(&gen, gates[0..n_cases], arm_nodes[0..n_cases], if (default_code) |d| d.node else null);
     // Normalize the result to the declared output descriptor. A one-bit
     // literal's analyzer type is Array[Bit, 1], which must be retyped to the
-    // leaf Bit when the output is Bit; for an array output the craft pins the
+    // leaf Bit when the output is Bit; for an array output the cast pins the
     // exact element descriptor.
     switch (out_ty.?) {
         .bit, .array => {
             const out_ex = try gen.typeNode(io, wo, out_final);
-            result = try pb.craft(out_ex, result);
+            result = try pb.cast(out_ex, result);
         },
         else => {},
     }
@@ -3902,8 +3924,8 @@ pub fn compileXor(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
                 // index it: an operand's node may be a bit string whose static
                 // type is an array but whose shape is a product.
                 const in_ex = try gen.typeNode(io, wo, out_at);
-                const a_arr = try gen.pb.craft(in_ex, a.node);
-                const b_arr = try gen.pb.craft(in_ex, b.node);
+                const a_arr = try gen.pb.cast(in_ex, a.node);
+                const b_arr = try gen.pb.cast(in_ex, b.node);
                 const nodes = try std.heap.page_allocator.alloc(myc.Builder.Node, n);
                 defer std.heap.page_allocator.free(nodes);
                 var k: u32 = 0;
@@ -3911,13 +3933,13 @@ pub fn compileXor(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
                     const ai = try gen.pb.slot(a_arr, try gen.pb.indexConst(k));
                     const bi = try gen.pb.slot(b_arr, try gen.pb.indexConst(k));
                     // Wrap each element's xor in a unit Product so CONCAT
-                    // joins Products, and the final CRAFT flattens the tree
+                    // joins Products, and the final CAST flattens the tree
                     // back into Array[Bit, n].
                     nodes[k] = try wrapCellAsUnit(io, wo, gen, try bitXorNode(io, wo, gen, ai, bi), bit_ty);
                 }
                 bits = try concatTree(gen, nodes);
             }
-            const code = Code{ .node = try gen.pb.craft(out_ex, bits), .bits = @intCast(n), .ty = out_ty };
+            const code = Code{ .node = try gen.pb.cast(out_ex, bits), .bits = @intCast(n), .ty = out_ty };
             return conform(io, wo, gen, scope, diags, code, expected, node);
         },
     }
@@ -3932,7 +3954,7 @@ fn bitXorNode(io: std.Io, wo: stores.WO, gen: *Gen, a: myc.Builder.Node, b: myc.
     const b_unit = try wrapCellAsUnit(io, wo, gen, b, bit_ty);
     const sel_bits = try gen.pb.concat(a_unit, b_unit);
     const sel_ex = try gen.typeNode(io, wo, try anyTypeFor(io, wo, try bitWidthTy(io, wo, 2)));
-    const sel = try gen.pb.craft(sel_ex, sel_bits);
+    const sel = try gen.pb.cast(sel_ex, sel_bits);
     const table = try gen.imm(io, wo, 4, 0b0110);
     return gen.pb.mux(table, sel);
 }
@@ -4106,15 +4128,17 @@ pub fn applyOperand(ng: *Gen, io: std.Io, wo: stores.WO, fn_node: myc.Builder.No
     if (std.meta.activeTag(dyn) == .proc) return ng.pb.apply(fn_node, arg);
     if (std.meta.activeTag(dyn) != .distinct or !try myccanon.isClosure(dyn.distinct)) return error.ExpectedProcType;
     const parts = (try closurePartsAt(io, wo, ng, dyn.distinct)) orelse return error.ExpectedProcType;
-    // Unpack the closure value: field 0 is the bound context, field 1 the proc.
-    const base = try ng.pb.uncraft(fn_node);
+    // Unpack the closure value: cast it to its Distinct base Product, then
+    // field 0 is the bound context and field 1 the proc.
+    const base_exemplar = try ng.typeNode(io, wo, dyn.distinct.base);
+    const base = try ng.pb.cast(base_exemplar, fn_node);
     const ctx_cell = try ng.pb.field(base, try ng.pb.indexConst(0));
     const proc_cell = try ng.pb.field(base, try ng.pb.indexConst(1));
     const ctx_unit = try wrapCellAsUnit(io, wo, ng, ctx_cell, parts.ctx_ty);
     const arg_unit = try wrapCellAsUnit(io, wo, ng, arg, parts.in_ty);
     const joined = try ng.pb.concat(ctx_unit, arg_unit);
     const exemplar = try ng.typeNode(io, wo, parts.proc_in_at);
-    const input = try ng.pb.craft(exemplar, joined);
+    const input = try ng.pb.cast(exemplar, joined);
     return ng.pb.apply(proc_cell, input);
 }
 
@@ -4144,7 +4168,7 @@ fn concatTree(gen: *Gen, nodes: []const myc.Builder.Node) anyerror!myc.Builder.N
 /// wrapUnitAt wraps a node in a unit Product[declared], loading the declared
 /// type from `at`. mycelium's CONCAT only joins Products (or same-element
 /// Arrays), so every non-Product cell packed into an engine's input product is
-/// wrapped here; a later CRAFT to the enclosing product flattens it away.
+/// wrapped here; a later CAST to the enclosing product flattens it away.
 fn wrapUnitAt(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.Builder.Node, at: myc.AnyType) anyerror!myc.Builder.Node {
     const ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, at);
     return wrapCellAsUnit(io, wo, gen, node, ty);
@@ -4168,9 +4192,9 @@ fn add32Node(gen: *Gen, io: std.Io, wo: stores.WO, a: myc.Builder.Node, b: myc.B
 
 /// RecurBodyFn emits a recursion engine's body from its INPUT node, returning
 /// the result node. `in_at` is the engine input's type descriptor, needed to
-/// CRAFT the next iteration's input; `out_at` is the engine output's type
-/// descriptor, needed to CRAFT the recursion's result back to the output
-/// shape. The craft matters for the VM typechecker: in a dead COND arm a SELF
+/// CAST the next iteration's input; `out_at` is the engine output's type
+/// descriptor, needed to CAST the recursion's result back to the output
+/// shape. The cast matters for the VM typechecker: in a dead COND arm a SELF
 /// apply is shaped by its *input* type, which the engine's packed input
 /// product would otherwise leak into the result.
 const RecurBodyFn = fn (*Gen, std.Io, stores.WO, myc.Builder.Node, myc.AnyType, myc.AnyType) anyerror!myc.Builder.Node;
@@ -4224,16 +4248,16 @@ fn loopRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node, i
     // partial transition fault) once shouldRun is false.
     const next = try ng.pb.cond(gate, try applyOperand(ng, io, wo, transition, in_dyn.product[1], state));
     // A proc descriptor's out may be AnyValue (e.g. a bare B32 return), so
-    // re-craft the transition result to T before it is CONCAT'd.
+    // re-cast the transition result to T before it is CONCAT'd.
     const t_ex = try ng.typeNode(io, wo, out_at);
-    const next_t = try ng.pb.craft(t_ex, next);
+    const next_t = try ng.pb.cast(t_ex, next);
     const sr_unit = try wrapUnitAt(io, wo, ng, should_run, in_dyn.product[0]);
     const tr_unit = try wrapUnitAt(io, wo, ng, transition, in_dyn.product[1]);
     const pair = try ng.pb.concat(sr_unit, tr_unit);
     const next_unit = try wrapUnitAt(io, wo, ng, next_t, out_at);
     const joined = try ng.pb.concat(pair, next_unit);
     const exemplar = try ng.typeNode(io, wo, in_at);
-    const rec_in = try ng.pb.craft(exemplar, joined);
+    const rec_in = try ng.pb.cast(exemplar, joined);
     const rec = try ng.pb.apply(try ng.pb.selfNode(), rec_in);
     const on_true = try ng.pb.cond(gate, rec);
     const on_false = try ng.pb.condNot(gate, state);
@@ -4249,7 +4273,9 @@ fn listMapRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node
     const src = try ng.pb.field(input, try ng.pb.indexConst(1));
     const out = try ng.pb.field(input, try ng.pb.indexConst(2));
     const i = try ng.pb.field(input, try ng.pb.indexConst(3));
-    const len = try ng.pb.field(try ng.pb.uncraft(src), try ng.pb.indexConst(1));
+    const src_ty = try ng.loadDynType(io, wo, in_dyn.product[1]);
+    if (src_ty != .list) return error.MapUnsupportedContainer;
+    const len = try ng.listLenNode(io, wo, src, src_ty);
     const done = try ng.pb.eq(i, len);
     const elem = try ng.pb.listSlot(src, i);
     // Guard the mapping apply on !done: on the final iteration `elem` is the
@@ -4257,7 +4283,7 @@ fn listMapRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node
     // string concat dereferencing a null ref).
     const mapped = try ng.pb.condNot(done, try applyOperand(ng, io, wo, map_fn, in_dyn.product[0], elem));
     // The map proc's declared out is corrected to the element type F (see
-    // procWithOut), so `mapped` is already typed F; no re-craft is needed.
+    // procWithOut), so `mapped` is already typed F; no re-cast is needed.
     const list_dyn = try ng.loadDynType(io, wo, out_at);
     if (std.meta.activeTag(list_dyn) != .list) return error.ExpectedProcType;
     const out2 = try ng.pb.listAppend(out, mapped);
@@ -4270,7 +4296,7 @@ fn listMapRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node
     const c1 = try ng.pb.concat(c0, out_unit);
     const c2 = try ng.pb.concat(c1, i_unit);
     const exemplar = try ng.typeNode(io, wo, in_at);
-    const rec_in = try ng.pb.craft(exemplar, c2);
+    const rec_in = try ng.pb.cast(exemplar, c2);
     const rec = try ng.pb.apply(try ng.pb.selfNode(), rec_in);
     const on_recurse = try ng.pb.condNot(done, rec);
     const on_base = try ng.pb.cond(done, out);
@@ -4286,14 +4312,16 @@ fn listFilterRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.N
     const src = try ng.pb.field(input, try ng.pb.indexConst(1));
     const out = try ng.pb.field(input, try ng.pb.indexConst(2));
     const i = try ng.pb.field(input, try ng.pb.indexConst(3));
-    const len = try ng.pb.field(try ng.pb.uncraft(src), try ng.pb.indexConst(1));
+    const src_ty = try ng.loadDynType(io, wo, in_dyn.product[1]);
+    if (src_ty != .list) return error.FilterUnsupportedContainer;
+    const len = try ng.listLenNode(io, wo, src, src_ty);
     const done = try ng.pb.eq(i, len);
     const elem = try ng.pb.listSlot(src, i);
     // Guard the predicate apply on !done: on the final iteration `elem` is the
     // out-of-range zero cell, and applying the predicate to it could fault.
     const keep = try ng.pb.condNot(done, try applyOperand(ng, io, wo, pred_fn, in_dyn.product[0], elem));
     // The list's element descriptor is the source list's (filter preserves the
-    // element type), so `elem` is already typed E; no re-craft is needed.
+    // element type), so `elem` is already typed E; no re-cast is needed.
     const list_dyn = try ng.loadDynType(io, wo, out_at);
     if (std.meta.activeTag(list_dyn) != .list) return error.FilterUnsupportedContainer;
     const appended = try ng.pb.condNot(done, try ng.pb.listAppend(out, elem));
@@ -4308,7 +4336,7 @@ fn listFilterRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.N
     const c1 = try ng.pb.concat(c0, out_unit);
     const c2 = try ng.pb.concat(c1, i_unit);
     const exemplar = try ng.typeNode(io, wo, in_at);
-    const rec_in = try ng.pb.craft(exemplar, c2);
+    const rec_in = try ng.pb.cast(exemplar, c2);
     const rec = try ng.pb.apply(try ng.pb.selfNode(), rec_in);
     const on_recurse = try ng.pb.condNot(done, rec);
     const on_base = try ng.pb.cond(done, out);
@@ -4324,7 +4352,7 @@ fn concatListNodes(io: std.Io, wo: stores.WO, gen: *Gen, list_ty: myc.DynType, l
     const joined = try gen.pb.concat(a_unit, b_unit);
     const arr_at = try myc.AnyType.init(myc.ArrayType, io, wo, .{ .elem = list_at, .len = 2 });
     const type_node = try gen.typeNode(io, wo, arr_at);
-    const cells = try gen.pb.craft(type_node, joined);
+    const cells = try gen.pb.cast(type_node, joined);
     return gen.pb.listConcat(cells);
 }
 
@@ -4336,7 +4364,9 @@ fn listFlattenRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.
     const src = try ng.pb.field(input, try ng.pb.indexConst(0));
     const out = try ng.pb.field(input, try ng.pb.indexConst(1));
     const i = try ng.pb.field(input, try ng.pb.indexConst(2));
-    const len = try ng.pb.field(try ng.pb.uncraft(src), try ng.pb.indexConst(1));
+    const src_ty = try ng.loadDynType(io, wo, in_dyn.product[0]);
+    if (src_ty != .list) return error.FlattenUnsupported;
+    const len = try ng.listLenNode(io, wo, src, src_ty);
     const done = try ng.pb.eq(i, len);
     const list_dyn = try ng.loadDynType(io, wo, out_at);
     if (std.meta.activeTag(list_dyn) != .list) return error.FlattenUnsupported;
@@ -4355,7 +4385,7 @@ fn listFlattenRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.
     const c0 = try ng.pb.concat(src_unit, out_unit);
     const c1 = try ng.pb.concat(c0, i_unit);
     const exemplar = try ng.typeNode(io, wo, in_at);
-    const rec_in = try ng.pb.craft(exemplar, c1);
+    const rec_in = try ng.pb.cast(exemplar, c1);
     const rec = try ng.pb.apply(try ng.pb.selfNode(), rec_in);
     const on_recurse = try ng.pb.condNot(done, rec);
     const on_base = try ng.pb.cond(done, out);
@@ -4402,7 +4432,7 @@ pub fn compileLoop(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
     const init_unit = try wrapUnitAt(io, wo, gen, init.node, T_at);
     const joined = try gen.pb.concat(pair, init_unit);
     const exemplar = try gen.typeNode(io, wo, in_at);
-    const engine_in = try gen.pb.craft(exemplar, joined);
+    const engine_in = try gen.pb.cast(exemplar, joined);
     const result: Code = .{
         .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
         .bits = dynTypeBits(T_ty),
@@ -4421,7 +4451,7 @@ pub fn compileMap(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     const raw = try compileAST(io, wo, gen, scope, diags, children[1], null);
     const cont_ty = raw.ty orelse return error.MapUnsupportedContainer;
     // Materialize the container through an identity proc so its node carries
-    // its Array/List type at the MVM level: a literal container is a CRAFT,
+    // its Array/List type at the MVM level: a literal container is a CAST,
     // which the bytecode compiler aliases to its raw (product-typed) bit value.
     const container = try materialize(io, wo, gen, raw);
     switch (cont_ty) {
@@ -4441,7 +4471,7 @@ pub fn compileFilter(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags:
     const cont_ty = raw.ty orelse return error.FilterUnsupportedContainer;
     if (cont_ty != .list) return error.FilterUnsupportedContainer;
     // Materialize the container through an identity proc so its node carries
-    // its List type at the MVM level (a literal container is a CRAFT, which the
+    // its List type at the MVM level (a literal container is a CAST, which the
     // bytecode compiler aliases to its raw bit value).
     const container = try materialize(io, wo, gen, raw);
     return compileFilterList(io, wo, gen, scope, diags, node, container, try anyTypeFor(io, wo, cont_ty), cont_ty.list.elem, children, expected);
@@ -4476,7 +4506,7 @@ pub fn compileFlatten(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
 /// compileFlattenArray lowers `#flatten` over an Array[Array[T, m], n] to an
 /// Array[T, n*m]. Every inner array has the same static element type and
 /// length, so the result is a balanced concat tree of the inner slots,
-/// re-crafted to the wider array.
+/// re-cast to the wider array.
 fn compileFlattenArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, container: Code, n: u32, elem_at: myc.AnyType, m: u32, expected: ?myc.DynType) anyerror!Code {
     const total = std.math.mul(u32, n, m) catch return error.FlattenUnsupported;
     const out_ty: myc.DynType = .{ .array = .{ .elem = elem_at, .len = total } };
@@ -4497,7 +4527,7 @@ fn compileFlattenArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
         bits = try concatTree(gen, nodes);
     }
     const exemplar = try gen.typeNode(io, wo, out_at);
-    const result: Code = .{ .node = try gen.pb.craft(exemplar, bits), .ty = out_ty };
+    const result: Code = .{ .node = try gen.pb.cast(exemplar, bits), .ty = out_ty };
     return conform(io, wo, gen, scope, diags, result, expected, node);
 }
 
@@ -4529,7 +4559,7 @@ fn compileFlattenList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
     const c0 = try gen.pb.concat(src_unit, out_unit);
     const c1 = try gen.pb.concat(c0, zero_unit);
     const exemplar = try gen.typeNode(io, wo, in_at);
-    const engine_in = try gen.pb.craft(exemplar, c1);
+    const engine_in = try gen.pb.cast(exemplar, c1);
     const result: Code = .{
         .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
         .ty = out_ty,
@@ -4582,10 +4612,10 @@ pub fn compileZip(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
                 try wrapUnitAt(io, wo, gen, sa, a_ty.array.elem),
                 try wrapUnitAt(io, wo, gen, sb, b_ty.array.elem),
             );
-            const pair_node = try gen.pb.craft(pair_ex, pair);
+            const pair_node = try gen.pb.cast(pair_ex, pair);
             const mapped = try applyOperand(gen, io, wo, zip_fn.node, zip_fn.at, pair_node);
             // CONCAT joins Products or same-element Arrays, so each result is
-            // packed as a unit Product[R] (flattened away by the array craft).
+            // packed as a unit Product[R] (flattened away by the array cast).
             nodes[i] = try wrapUnitAt(io, wo, gen, mapped, fp.out_at);
         }
         bits = try concatTree(gen, nodes);
@@ -4593,14 +4623,14 @@ pub fn compileZip(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
 
     const out_ty: myc.DynType = .{ .array = .{ .elem = fp.out_at, .len = n } };
     const out_arr_ex = try gen.typeNode(io, wo, try anyTypeFor(io, wo, out_ty));
-    const result: Code = .{ .node = try gen.pb.craft(out_arr_ex, bits), .ty = out_ty };
+    const result: Code = .{ .node = try gen.pb.cast(out_arr_ex, bits), .ty = out_ty };
     return conform(io, wo, gen, scope, diags, result, expected, node);
 }
 
 /// materialize wraps `code` in an application of an identity Proc of the same
 /// type. It returns `code` unchanged when its type is not statically known.
-/// The wrapper is needed because a CRAFT node is an alias for its raw bit
-/// value in the MVM bytecode, so a crafted Array/List loses its type; the
+/// The wrapper is needed because a CAST node is an alias for its raw bit
+/// value in the MVM bytecode, so a cast Array/List loses its type; the
 /// APPLY result carries the identity proc's declared type instead.
 fn materialize(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerror!Code {
     const ty = code.ty orelse return code;
@@ -4638,10 +4668,10 @@ fn compileMapArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
 
     const elem = try gen.pb.mapEnter(container.node);
     const res = try applyOperand(gen, io, wo, map_fn.node, map_fn.at, elem);
-    // Re-craft the result to F: the proc descriptor's out may be AnyValue,
+    // Re-cast the result to F: the proc descriptor's out may be AnyValue,
     // while MAP_EXIT's element type is the scope body's static type.
     const f_ex = try gen.typeNode(io, wo, fp.out_at);
-    const mapped = try gen.pb.mapExit(try gen.pb.craft(f_ex, res));
+    const mapped = try gen.pb.mapExit(try gen.pb.cast(f_ex, res));
 
     const out_ty: myc.DynType = .{ .array = .{ .elem = fp.out_at, .len = n } };
     const result: Code = .{ .node = mapped, .ty = out_ty };
@@ -4681,7 +4711,7 @@ fn compileMapList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     const c1 = try gen.pb.concat(c0, out_unit);
     const c2 = try gen.pb.concat(c1, zero_unit);
     const exemplar = try gen.typeNode(io, wo, in_at);
-    const engine_in = try gen.pb.craft(exemplar, c2);
+    const engine_in = try gen.pb.cast(exemplar, c2);
     const result: Code = .{
         .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
         .ty = out_ty,
@@ -4724,7 +4754,7 @@ fn compileFilterList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags:
     const c1 = try gen.pb.concat(c0, out_unit);
     const c2 = try gen.pb.concat(c1, zero_unit);
     const exemplar = try gen.typeNode(io, wo, in_at);
-    const engine_in = try gen.pb.craft(exemplar, c2);
+    const engine_in = try gen.pb.cast(exemplar, c2);
     const result: Code = .{
         .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
         .ty = out_ty,
@@ -4745,7 +4775,7 @@ fn erasureParam(ty: myc.DynType) bool {
 }
 
 /// compileApply lowers `(f a b)` into an APPLY of the referenced Proc to
-/// an input crafted as Product[Ctx, In] with Ctx implicitly empty. When
+/// an input cast as Product[Ctx, In] with Ctx implicitly empty. When
 /// the head resolves to an Array or List binding, the call is a container
 /// access/assignment instead (see compileContainerCall). The result of a
 /// Proc apply is dynamic, so only an `any` expected type is provable.
@@ -4797,15 +4827,17 @@ pub fn compileClosureApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     // Build the flat In value.
     const in_node = if (nargs == 1) nodes[0] else if (nargs == 0) blk: {
         const ex = try gen.typeNode(io, wo, parts.in_at);
-        break :blk try gen.pb.craft(ex, try gen.imm(io, wo, 0, 0));
+        break :blk try gen.pb.cast(ex, try gen.imm(io, wo, 0, 0));
     } else blk: {
         var acc = try gen.pb.concat(try wrapCellAsUnit(io, wo, gen, nodes[0], try gen.loadDynType(io, wo, arg_types[0])), try wrapCellAsUnit(io, wo, gen, nodes[1], try gen.loadDynType(io, wo, arg_types[1])));
         for (2..nargs) |i| acc = try gen.pb.concat(acc, try wrapCellAsUnit(io, wo, gen, nodes[i], try gen.loadDynType(io, wo, arg_types[i])));
         break :blk acc;
     };
 
-    // Extract the bound context and the inner proc from the closure value.
-    const base = try gen.pb.uncraft(closure_node);
+    // Extract the bound context and the inner proc from the closure value by
+    // casting it to its Distinct base Product.
+    const base_exemplar = try gen.typeNode(io, wo, parts.base_at);
+    const base = try gen.pb.cast(base_exemplar, closure_node);
     const ctx_cell = try gen.pb.field(base, try gen.pb.indexConst(0));
     const proc_cell = try gen.pb.field(base, try gen.pb.indexConst(1));
 
@@ -4814,7 +4846,7 @@ pub fn compileClosureApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     const in_unit = try wrapCellAsUnit(io, wo, gen, in_node, parts.in_ty);
     const joined = try gen.pb.concat(ctx_unit, in_unit);
     const exemplar = try gen.typeNode(io, wo, parts.proc_in_at);
-    const input = try gen.pb.craft(exemplar, joined);
+    const input = try gen.pb.cast(exemplar, joined);
 
     const result = try emitApply(io, wo, gen, kind, proc_cell, input, dynTypeBits(parts.out_ty), parts.out_ty);
     return conform(io, wo, gen, scope, diags, result, expected, node);
@@ -4839,7 +4871,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     if (children.len < 1) return error.UnsupportedBody;
     // A head that is not a plain/qualified symbol is an arbitrary expression
     // whose value is called: a Product/Sum/Array/List in head position reads a
-    // field/case/slot (e.g. `((#uncraft ns) 0)`), replacing the old `#field`.
+    // field/case/slot (e.g. `((#base st) 0)`), replacing the old `#field`.
     switch (children[0].tag) {
         .Symbol, .DotPair => {},
         else => {
@@ -4946,15 +4978,15 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     };
     const ctx_wrap_at = try structAnyType(io, wo, .product, &.{decl.ctx});
     const ctx_ex = try gen.typeNode(io, wo, ctx_wrap_at);
-    const ctx_unit = try gen.pb.craft(ctx_ex, try gen.imm(io, wo, 0, 0));
+    const ctx_unit = try gen.pb.cast(ctx_ex, try gen.imm(io, wo, 0, 0));
     const in_node = if (nargs == 1)
         (try wrapCellAsUnit(io, wo, gen, args[0], arg_codes[0].ty orelse return error.CannotInfer))
     else if (nargs == 0) blk: {
-        // Zero arguments: the callee's In is the empty product; craft an
+        // Zero arguments: the callee's In is the empty product; cast an
         // empty cell typed as that declared In so it forms a single field.
         const in_wrap_at = try structAnyType(io, wo, .product, &.{decl.in});
         const in_ex = try gen.typeNode(io, wo, in_wrap_at);
-        break :blk try gen.pb.craft(in_ex, try gen.imm(io, wo, 0, 0));
+        break :blk try gen.pb.cast(in_ex, try gen.imm(io, wo, 0, 0));
     } else blk: {
         var acc = try gen.pb.concat(try wrapCellAsUnit(io, wo, gen, args[0], arg_codes[0].ty orelse return error.CannotInfer), try wrapCellAsUnit(io, wo, gen, args[1], arg_codes[1].ty orelse return error.CannotInfer));
         for (2..nargs) |i| acc = try gen.pb.concat(acc, try wrapCellAsUnit(io, wo, gen, args[i], arg_codes[i].ty orelse return error.CannotInfer));
@@ -4967,19 +4999,19 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     };
     const input_node = try gen.pb.concat(ctx_unit, in_node);
     // 3+ arguments: the concat chain nests, but the callee FIELD-binds its
-    // parameters flat. Craft the bits into a flat product of the callee's
+    // parameters flat. Cast the bits into a flat product of the callee's
     // declared parameter types so the binding resolves.
     if (nargs >= 3) {
         if (calleeFlatInput(io, wo, gen, head)) |flat| {
             const exemplar = try gen.typeNode(io, wo, flat);
-            return conform(io, wo, gen, scope, diags, try emitApply(io, wo, gen, kind, try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node), out_bits, out_ty), expected, node);
+            return conform(io, wo, gen, scope, diags, try emitApply(io, wo, gen, kind, try gen.refConst(io, callee_v), try gen.pb.cast(exemplar, input_node), out_bits, out_ty), expected, node);
         }
         // The callee's declaration (an imported closure: no parameter table
         // in this file) is unavailable, so shape the flat product from the
         // compiled arguments' static types.
         if (argsFlatType(io, wo, arg_codes[0..nargs])) |flat| {
             const exemplar = try gen.typeNode(io, wo, flat);
-            return conform(io, wo, gen, scope, diags, try emitApply(io, wo, gen, kind, try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node), out_bits, out_ty), expected, node);
+            return conform(io, wo, gen, scope, diags, try emitApply(io, wo, gen, kind, try gen.refConst(io, callee_v), try gen.pb.cast(exemplar, input_node), out_bits, out_ty), expected, node);
         }
     }
 
@@ -5025,7 +5057,7 @@ fn braceResultType(io: std.Io, wo: stores.WO, out_ty: ?myc.DynType) !?myc.DynTyp
 /// a concrete value passed into an AnyValue (or opaque) slot is erased into
 /// a real 544-bit AnyValue cell so the callee's input packing keeps the
 /// declared width. The nested concat-built input of a 3+ argument call is
-/// crafted into the callee's flat `in` product, matching how the callee
+/// cast into the callee's flat `in` product, matching how the callee
 /// FIELD-binds its parameters. The callee's declared lambda (when it is a
 /// def in this file) is authoritative for its parameter count and
 /// disambiguates a one-parameter proc whose single parameter is itself a
@@ -5101,7 +5133,7 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     else if (nargs == 0) blk: {
         // An empty input is the declared (empty) product value.
         const exemplar = try gen.typeNode(io, wo, in_descriptor);
-        break :blk try gen.pb.craft(exemplar, try gen.imm(io, wo, 0, 0));
+        break :blk try gen.pb.cast(exemplar, try gen.imm(io, wo, 0, 0));
     } else blk: {
         var acc = try gen.pb.concat(try wrapCellAsUnit(io, wo, gen, nodes[0], try gen.loadDynType(io, wo, arg_types[0])), try wrapCellAsUnit(io, wo, gen, nodes[1], try gen.loadDynType(io, wo, arg_types[1])));
         for (2..nargs) |i| acc = try gen.pb.concat(acc, try wrapCellAsUnit(io, wo, gen, nodes[i], try gen.loadDynType(io, wo, arg_types[i])));
@@ -5109,7 +5141,7 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     };
     if (nargs >= 3) {
         const exemplar = try gen.typeNode(io, wo, in_descriptor);
-        const input_node = try gen.pb.craft(exemplar, in_node);
+        const input_node = try gen.pb.cast(exemplar, in_node);
         return emitApply(io, wo, gen, kind, try gen.refConst(io, callee_v), input_node, out_bits, out_ty);
     }
     return emitApply(io, wo, gen, kind, try gen.refConst(io, callee_v), in_node, out_bits, out_ty);
@@ -5128,7 +5160,7 @@ pub fn calleeFlatInput(io: std.Io, wo: stores.WO, gen: *Gen, head: []const u8) ?
 /// static type is unknown (the concat input then stays nested). It is the
 /// fallback for an imported callee whose declaration is not in this file:
 /// the arguments' natural widths match the callee's declared parameter
-/// types, so crafting the input to this shape lets the callee's FIELD
+/// types, so casting the input to this shape lets the callee's FIELD
 /// bindings slice the right cells.
 pub fn argsFlatType(io: std.Io, wo: stores.WO, codes: []const Code) ?myc.AnyType {
     if (codes.len < 3) return null;
@@ -5209,10 +5241,11 @@ pub fn compileContainerCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
                 else => return error.StaticIndexRequired,
             };
             if (si >= fields.len) return error.FieldOutOfRange;
-            // The operand's static type is the Distinct; UNCRAFT it to its
-            // base Product/Sum first (mirroring opField), so FIELD sees a
+            // The operand's static type is the Distinct; cast it to its base
+            // Product/Sum first (mirroring opField), so FIELD sees a
             // statically-known container.
-            const base_node = try gen.pb.uncraft(callee.node);
+            const base_exemplar = try gen.typeNode(io, wo, cont.distinct.base);
+            const base_node = try gen.pb.cast(base_exemplar, callee.node);
             const base_callee = Code{ .node = base_node, .ty = base };
             return fieldAccessCode(io, wo, gen, scope, diags, node, base_callee, fields[si], si, expected);
         },
@@ -5368,8 +5401,9 @@ pub fn compileDotAccess(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
         const name = gen.ab.tree().symbolText(seg) orelse return error.NoFieldNames;
         const si = try resolveMemberIndex(io, gen, t.distinct, name, unknown);
         if (si >= fields.len) return unknown;
-        // FIELD sees a statically-known Product/Sum: UNCRAFT the Distinct.
-        const base_code = Code{ .node = try gen.pb.uncraft(cur.node), .ty = base_ty };
+        // FIELD sees a statically-known Product/Sum: cast the Distinct to it.
+        const base_exemplar = try gen.typeNode(io, wo, t.distinct.base);
+        const base_code = Code{ .node = try gen.pb.cast(base_exemplar, cur.node), .ty = base_ty };
         cur = (try fieldAccessCode(io, wo, gen, scope, diags, node, base_code, fields[si], si, null)) orelse return error.NoFieldNames;
     }
     return conform(io, wo, gen, scope, diags, cur, expected, node);
@@ -5381,11 +5415,14 @@ pub fn compileDotAccess(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
 pub fn compileWhichCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, callee: Code, expected: ?myc.DynType) anyerror!?Code {
     _ = children;
     // WHICH extracts the active case index of a Sum. A Distinct (a tagged
-    // union) is UNCRAFTed to its base Sum first; an erased operand has no
+    // union) is cast to its base Sum first; an erased operand has no
     // statically-known Sum to inspect, so it is rejected here rather than in
     // the checker.
     const x_node = if (callee.ty) |t| switch (t) {
-        .distinct => try gen.pb.uncraft(callee.node),
+        .distinct => blk: {
+            const exemplar = try gen.typeNode(io, wo, t.distinct.base);
+            break :blk try gen.pb.cast(exemplar, callee.node);
+        },
         .sum => callee.node,
         else => return error.WhichNonSum,
     } else return error.WhichNonSum;

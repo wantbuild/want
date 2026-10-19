@@ -86,8 +86,7 @@ pub const I1 = packed struct(u30) {
     op: enum(u6) {
         /// IDENTITY evaluates to the argument unchanged
         IDENTITY = 0,
-        /// UNCRAFT returns a product or array, deconstructing a crafted value into a canonical form.
-        UNCRAFT = 1,
+        // 1 is retired: it was UNCRAFT, replaced by CAST.
         /// EVAL (l: Lazy[T]) => T
         EVAL = 2,
         /// POST_RUN(x: Array[T, n]) => Ref[Run[T]]
@@ -134,11 +133,19 @@ pub const I1 = packed struct(u30) {
 
 pub const I2 = packed struct(u30) {
     op: enum(u14) {
-        /// CRAFT (t: T, value) => T
-        /// craft takes a node of the target type T itself (typically a
-        /// compile-time constant) and a value. The type is known statically
-        /// from arg0's type; value must be the right number of bits for T.
-        CRAFT = 0,
+        /// CAST (t: T, value) => T
+        /// CAST retypes `value` as T without changing its bits. The target
+        /// type is resolved statically from arg0's descriptor; arg0 must name
+        /// a type of the same bit width as the value.
+        ///
+        /// Types with no Refs may be repacked arbitrarily at equal width
+        /// (Array[Bit,8] <-> Product[u4, u4]). A Ref cannot be retyped: it
+        /// must stay at the same bit offset, and its element type must itself
+        /// be cast-compatible, recursively, with one exception: an element
+        /// may become Opaque (never the reverse). Opaque only ever exists
+        /// behind a Ref, so a cast can never put an Opaque value on the
+        /// stack.
+        CAST = 0,
         /// EQ(a: T, b: T) => Bit
         /// evaluates to 1 if a and b are equal, else 0.
         EQ,
@@ -147,7 +154,7 @@ pub const I2 = packed struct(u30) {
         MUX,
         /// CONCAT merges two values, the result is always the bitwise concatenation.
         /// CONCAT only operates on Products, and Arrays of the same type.
-        /// to get a unit product or array, use CRAFT.
+        /// to get a unit product or array, use CAST.
         CONCAT,
         /// SLOT (array: Array[T, n], idx: Size) => T
         /// SLOT does not work on lists, see LIST_SLOT

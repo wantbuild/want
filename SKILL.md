@@ -542,6 +542,7 @@ Built-in / prelude:
 | `(#Distinct T)` | Newtype over a representation. |
 | `(#Port Req Resp)` | Capability port (used with `#interact`). |
 | `(#Proc In Out)`, `(#Closure In Out Ctx)`, `(#Lazy T)`, `(#Ref T)` | Procedures, closures, delayed values, references. |
+| `(#Run T)` | A list's backing run of `T`; only meaningful as `(#Ref (#Run T))`, e.g. in the canonical List cell `(#Product (#Ref (#Run T)) B32)`. |
 | `AnyValue`, `AnyType` | Boxed value / boxed type descriptor. |
 | `#AST` | The type of a quoted AST node (`'expr`). |
 
@@ -626,7 +627,8 @@ All intrinsics start with `#`. Common ones:
 | `(#panic x)` | Fault the machine, carrying `x` (boxed as an `AnyValue`) as the job's error. |
 | `(#anyValue x)` / `(#unwrapAnyValue T av)` | Explicitly box/unbox a value. |
 | `(#anyType T)` / `(#unwrapAnyType)` | Box/unbox a type descriptor. |
-| `(#uncraft x)` | Drop a `Distinct`'s mark / deconstruct a list to `Product[Ref,B32]`. |
+| `(#cast T x)` | Retype `x` as `T` without changing its bits. `T` must be the same width; Refs keep their position and element type (an element may become `Opaque`). |
+| `(#listlen xs)` | Number of elements of a `List` as `B32`. |
 | `(#base x)` | Base value of a `Distinct` value: a `#Struct` value becomes its base `#Product`, a `#TaggedUnion` value its base `#Sum`. |
 | `(#Base T)` | Base type of a `Distinct` type: `(#Base (#Struct {...}))` is its `#Product`, `(#Base (#TaggedUnion {...}))` its `#Sum`. |
 | `(#post x)` / `(#load ref)` | Create a `Ref` / load through one. |

@@ -2685,7 +2685,7 @@ const ns_source =
     \\/// is returned. Otherwise the entry at i is checked: a match yields Just, and
     \\/// a miss recurses on i+1.
     \\.getIdx = \(ns: NS, i: B32, name: String) (Maybe AnyValue) {
-    \\    len = ((#uncraft ns) 1)
+    \\    len = (#listlen ns)
     \\    (#match (#eq i len) {
     \\        0 => (#match (#eq name ((#listslot ns i) 0)) {
     \\                0 => (#apply self ((#Product NS B32 String) {ns, (#add i 1), name})),
@@ -3249,16 +3249,38 @@ test "a one-parameter proc with a product-typed parameter is callable" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
-test "uncraft of a struct yields the base product" {
+test "listlen returns the number of list elements" {
     var r = Runner.init();
     defer r.deinit();
 
-    // The uncraft result carries the base Product's static type, so the
-    // value can cross a port boundary: the VM returns the base product and
-    // its fields read positionally.
+    // A String is a List[Byte], so listlen reads its length through the
+    // canonical cell cast.
+    const proc_value = try r.compileSymbol(".f = \\(s: String) B32 {(#listlen s)}\n", "f");
+    const s = try myc.String.init(r.io(), r.wo(), "hello");
+    const args = try myc.AnyValue.init(myc.String, r.io(), r.wo(), s);
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u32, 5);
+}
+
+test "#listlen of a non-list records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() B32 {(#listlen 7)}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("listlen requires a statically-known List", d.diags.items.items[0].msg);
+}
+
+test "cast of a struct to its base product yields the base product" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The cast result carries the target Product's static type, so the value
+    // can cross a port boundary: the VM returns the base product and its
+    // fields read positionally.
     const proc_value = try r.compileSymbol(".S = (#Struct {.a = B8 .b = B16})\n" ++
         ".mk = \\() S { {.a = 7 .b = 300} }\n" ++
-        ".f = \\() (#Product B8 B16) {(#uncraft (mk))}\n", "f");
+        ".f = \\() (#Product B8 B16) {(#cast (#Product B8 B16) (mk))}\n", "f");
 
     const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
     const result = try r.runProcSync(proc_value, args);
@@ -3371,16 +3393,16 @@ test "base of a non-Distinct value records a diag" {
     try std.testing.expectEqualStrings("base requires a statically-known Distinct value", d.diags.items.items[0].msg);
 }
 
-test "a typed task wrapper uncraffts its struct task" {
+test "a typed task wrapper casts its struct task to the base product" {
     var r = Runner.init();
     defer r.deinit();
 
     // The build.spawn wrapper shape: a typed task flows into an AnyValue
-    // slot, uncrafted so the erased cell carries the base Product descriptor
-    // (the shape the host's unwrapAnyValue expects).
+    // slot, cast to its base Product so the erased cell carries the plain
+    // Product descriptor (the shape the host's unwrapAnyValue expects).
     const proc_value = try r.compileSymbol(".FileTask = (#Struct {.urls  = (#List String) .hash  = B256 .algo  = String})\n" ++
         ".mkTask = \\(op : String, input : AnyValue) (#Struct {.op_name  = String .input  = AnyValue}) { {.op_name  = op .input  = input} }\n" ++
-        ".f = \\(task : FileTask) AnyValue {(#anyValue (#uncraft (mkTask \"download.file\" (#anyValue (#uncraft task)))))}\n", "f");
+        ".f = \\(task : FileTask) AnyValue {(#anyValue (#cast (#Product String AnyValue) (mkTask \"download.file\" (#anyValue (#cast (#Product (#List String) B256 String) task)))))}\n", "f");
 
     const url = try myc.String.init(r.io(), r.wo(), "https://example.com/a.tar");
     const urls = try myc.List(myc.String).initPacked(r.io(), std.testing.allocator, r.wo(), &.{url});
@@ -3394,10 +3416,10 @@ test "a typed task wrapper uncraffts its struct task" {
     const input = try myc.AnyValue.init(FileTask, r.io(), r.wo(), task);
     const result = try unwrapErased(&r, try r.runProcSync(proc_value, input));
 
-    // The uncraft result's static type is the base Task product, so the
-    // value crossing the port carries the plain Product descriptor (the
-    // shape the host's unwrapAnyValue expects). The def returns AnyValue, so
-    // the result is a real erased cell wrapping that Product.
+    // The cast result's static type is the base Task product, so the value
+    // crossing the port carries the plain Product descriptor (the shape the
+    // host's unwrapAnyValue expects). The def returns AnyValue, so the
+    // result is a real erased cell wrapping that Product.
     try std.testing.expectEqual(myc.Type2.Product(2), result._type.type2);
     var ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), result._type);
     defer ht.deinit();

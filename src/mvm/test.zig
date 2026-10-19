@@ -91,9 +91,8 @@ test "apply" {
         try ApplyCase(u64, u24).init(0xABCDEF, 0, buildWide),
         try ApplyCase(u16, u32).init(0x01234567, 0, buildSize),
         try ApplyCase(u32, bool).init(false, 1, buildZero),
-        try ApplyCase(u32, bool).init(true, 1, buildUncraftOne),
-        try ApplyCase(u32, bool).init(true, 1, buildCraftOne),
-        try ApplyCase(u16, u16).init(0x1234, 0, buildCraftWord),
+        try ApplyCase(u32, bool).init(true, 1, buildCastOne),
+        try ApplyCase(u16, u16).init(0x1234, 0, buildCastWord),
         try ApplyCase(Pair, u16).init(0xABCD, std.mem.zeroes(Pair), buildField),
         try ApplyCase(Triple, u8).init(0xCD, std.mem.zeroes(Triple), buildSlot),
         try ApplyCase(myc.Ref(u16), u16).init(0xBEEF, try myc.Ref(u16).init(std.testing.io, test_store.wo(), 0xBEEF), buildLoadInput),
@@ -178,7 +177,7 @@ test "eval" {
         .{ try buildLazy(u16, buildWord), 0xBEEF },
         .{ try buildLazy(u24, buildWide), 0xABCDEF },
         .{ try buildLazy(u32, buildSize), 0x01234567 },
-        .{ try buildLazy(bool, buildCraftOne), true },
+        .{ try buildLazy(bool, buildCastOne), true },
         .{ try buildLazy(u16, buildSection), 0x4567 },
         .{ try buildLazy(u16, buildSectionBits), 0x3456 },
         .{ try buildLazy(bool, buildSlotBit), true },
@@ -256,7 +255,7 @@ fn anyTypeOfValue(comptime T: type, wo: stores.WO) !myc.AnyType {
 
 /// typeBoxData posts `at` as an AnyType value and returns program data typed
 /// AnyType, so a `data()` node is a statically-resolvable type descriptor (the
-/// type operand form CRAFT/MAKE_SUM/ANY*_UNWRAP require).
+/// type operand form CAST/MAKE_SUM/ANY*_UNWRAP require).
 fn typeBoxData(wo: stores.WO, at: myc.AnyType) !myc.AnyValue {
     var boxed = at;
     const cid = try wo.post(std.testing.io, 0, std.mem.asBytes(&boxed));
@@ -315,21 +314,16 @@ fn buildIdentityOne(b: *myc.Builder, _: stores.WO) !void {
     _ = try b.identity(try b.one());
 }
 
-/// buildUncraftOne evaluates to Bit 1 through an UNCRAFT alias.
-fn buildUncraftOne(b: *myc.Builder, _: stores.WO) !void {
-    _ = try b.uncraft(try b.one());
-}
-
-/// buildCraftOne crafts Bit 1 from the Bit descriptor and a Bit 1 value.
-fn buildCraftOne(b: *myc.Builder, wo: stores.WO) !void {
+/// buildCastOne casts Bit 1 from the Bit descriptor and a Bit 1 value.
+fn buildCastOne(b: *myc.Builder, wo: stores.WO) !void {
     try setTypeData(b, wo, myc.Bit);
-    _ = try b.craft(try b.data(), try b.one());
+    _ = try b.cast(try b.data(), try b.one());
 }
 
-/// buildCraftWord crafts Array[Bit, 16] 0x1234 from its descriptor and value.
-fn buildCraftWord(b: *myc.Builder, wo: stores.WO) !void {
+/// buildCastWord casts Array[Bit, 16] 0x1234 from its descriptor and value.
+fn buildCastWord(b: *myc.Builder, wo: stores.WO) !void {
     try setTypeData(b, wo, u16);
-    _ = try b.craft(try b.data(), try b.bitArray(16, 0x1234));
+    _ = try b.cast(try b.data(), try b.bitArray(16, 0x1234));
 }
 
 /// buildSection evaluates to bits [0, 16) of a Size constant, exercising a
@@ -354,19 +348,19 @@ fn buildSlotBitZero(b: *myc.Builder, _: stores.WO) !void {
     _ = try b.slot(try b.bitArray(8, 0xAB), try b.sizeConst(2));
 }
 
-/// buildField crafts a Product[u8, u16] from a 24-bit constant typed by the
+/// buildField casts a Product[u8, u16] from a 24-bit constant typed by the
 /// product descriptor in DATA, then selects field 1 with a PICK_BYTES.
 fn buildField(b: *myc.Builder, wo: stores.WO) !void {
     try setTypeData(b, wo, myc.Product(&.{ u8, u16 }));
-    const prod = try b.craft(try b.data(), try b.bitArray(24, 0xABCDEF));
+    const prod = try b.cast(try b.data(), try b.bitArray(24, 0xABCDEF));
     _ = try b.field(prod, try b.sizeConst(1));
 }
 
-/// buildSlot crafts an Array[u8, 3] from a 24-bit constant typed by the
+/// buildSlot casts an Array[u8, 3] from a 24-bit constant typed by the
 /// array descriptor in DATA, then selects slot 1 with a PICK_BYTES.
 fn buildSlot(b: *myc.Builder, wo: stores.WO) !void {
     try setTypeData(b, wo, myc.Array(u8, 3));
-    const arr = try b.craft(try b.data(), try b.bitArray(24, 0xABCDEF));
+    const arr = try b.cast(try b.data(), try b.bitArray(24, 0xABCDEF));
     _ = try b.slot(arr, try b.sizeConst(1));
 }
 
@@ -449,19 +443,19 @@ fn buildIdentityInput(b: *myc.Builder, _: stores.WO) !void {
     _ = try b.identity(try b.input());
 }
 
-/// buildUnit crafts the empty product from a zero-width value and the Unit
+/// buildUnit casts the empty product from a zero-width value and the Unit
 /// descriptor in DATA.
 fn buildUnit(b: *myc.Builder, wo: stores.WO) !void {
     try setTypeData(b, wo, myc.Unit);
-    _ = try b.craft(try b.data(), try b.bitArray(0, 0));
+    _ = try b.cast(try b.data(), try b.bitArray(0, 0));
 }
 
-/// buildWideField crafts Product[u32, u64] from the concatenation of three
+/// buildWideField casts Product[u32, u64] from the concatenation of three
 /// Size constants and selects field 1: 64 bits, a misc-pooled result.
 fn buildWideField(b: *myc.Builder, wo: stores.WO) !void {
     try setTypeData(b, wo, myc.Product(&.{ u32, u64 }));
     const v = try b.concat(try concatPair(b), try b.sizeConst(0x03333333));
-    const prod = try b.craft(try b.data(), v);
+    const prod = try b.cast(try b.data(), v);
     _ = try b.field(prod, try b.sizeConst(1));
 }
 
@@ -591,7 +585,7 @@ fn buildNestedMap(b: *myc.Builder, s: stores.WO) !void {
 
     const arr = try b.input();
     const outer = try b.mapEnter(arr);
-    const one = try b.craft(arr_ex, outer);
+    const one = try b.cast(arr_ex, outer);
     const inner = try b.mapEnter(one);
     const widened = try b.concat(inner, outer);
     const mapped = try b.mapExit(widened);
@@ -624,7 +618,7 @@ fn buildMux(b: *myc.Builder, _: stores.WO) !void {
 /// table's Array[u4,2] descriptor is carried in DATA.
 fn buildMuxNibble(b: *myc.Builder, wo: stores.WO) !void {
     try setTypeData(b, wo, myc.Array(u4, 2));
-    const table = try b.craft(try b.data(), try b.bitArray(8, 0xAB));
+    const table = try b.cast(try b.data(), try b.bitArray(8, 0xAB));
     _ = try b.mux(table, try b.bitArray(1, 0));
 }
 

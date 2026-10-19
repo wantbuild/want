@@ -219,12 +219,12 @@ fn add32Fn(x: AddIn) u32 {
     return x.data.@"0" +% x.data.@"1";
 }
 
-/// arr1 wraps a lone Bit as an Array[Bit, 1] (same bits, retyped by CRAFT).
+/// arr1 wraps a lone Bit as an Array[Bit, 1] (same bits, retyped by CAST).
 /// CONCAT accepts only Products and same-element Arrays, so single bits must
 /// be widened before they can be joined. The type operand is the Array[Bit,1]
 /// descriptor carried by DATA's last field.
 fn arr1(b: *Builder, desc: CNode, bit: CNode) !CNode {
-    return b.craft(desc, bit);
+    return b.cast(desc, bit);
 }
 
 /// buildBitOp builds the Proc[Product[Bit, Bit], Bit] program for a
@@ -318,7 +318,7 @@ fn buildFullAdder(io_arg: std.Io, wo: stores.WO) !myc.AnyProg {
 const FullAdderData = myc.Product(&.{ myc.Array(myc.Bit, 8), myc.Array(myc.Bit, 8), myc.AnyType });
 
 // sum[ai + 2bi + 4cin] = ai xor bi xor cin ; carry[ai+2bi+4cin] = majority.
-// The last field is the Array[Bit,1] descriptor the arr1 CRAFTs name.
+// The last field is the Array[Bit,1] descriptor the arr1 CASTs name.
 fn fullAdderData(io_arg: std.Io, wo: stores.WO) !myc.AnyValue {
     const bit_at = try myc.AnyType.init(myc.BitType, io_arg, wo, .{});
     const arr1_at = try myc.AnyType.init(myc.ArrayType, io_arg, wo, .{ .elem = bit_at, .len = 1 });

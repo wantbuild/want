@@ -155,7 +155,7 @@ fn nestedMapAskProc(wo: myc.WO) !myc.Proc(myc.Array(u8, 2), myc.Array(u8, 2)) {
 
     const arr = try b.input();
     const outer = try b.mapEnter(arr);
-    const one = try b.craft(arr_ex, outer);
+    const one = try b.cast(arr_ex, outer);
     const inner = try b.mapEnter(one);
     const asked = try b.ask(port, inner);
     const mapped = try b.mapExit(asked);

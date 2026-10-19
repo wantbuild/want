@@ -837,15 +837,6 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
                 const x = try rel(i, inst.arg0);
                 if (infos[x].map == null) return error.MapExitWithoutEnter;
             },
-            // UNCRAFT on a List must yield the canonical
-            // Product[Ref[Run[T]], B32] layout.
-            .UNCRAFT => {
-                const t = try argType(infos, i, inst.arg0);
-                if (t == .list) {
-                    const want = try uncraftListType(io, a, rw, t.list.elem);
-                    if (!infos[i].type_.eql(want)) return error.UncraftShape;
-                }
-            },
             else => {},
         },
         .i2 => |inst| switch (inst.op) {
@@ -866,8 +857,8 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
                 const arg_ty = try argType(infos, i, inst.arg1);
                 if (!arg_ty.eql(in_ty)) return error.AskInputMismatch;
             },
-            // CRAFT's checks live in checkCraft.
-            .CRAFT => try checkCraft(io, a, rw, data, prog, infos, i, inst.arg0, inst.arg1),
+            // CAST's checks live in checkCast.
+            .CAST => try checkCast(io, a, rw, data, prog, infos, i, inst.arg0, inst.arg1),
             // MUX: the selector must be Array[Bit, n] and the table
             // must hold exactly 2^n entries.
             .MUX => {
@@ -1018,76 +1009,227 @@ fn checkSizeIndex(io: std.Io, a: std.mem.Allocator, rw: stores.RW, infos: []cons
     if (elem != .bit) return error.IndexNotSize;
 }
 
-/// checkCraft validates a CRAFT(ty, value) node.
+/// Segment is one piece of a type's packed layout: a run of bits with no
+/// Refs, a Ref, or a Sum whose cases carry Refs. A Sum with Refs has a
+/// runtime-dependent internal layout, so the whole Sum is compared as one
+/// atom (by type identity).
+const Segment = struct {
+    offset: myc.Size,
+    kind: union(enum) {
+        /// A Ref-free run of `bits` bits.
+        bits: myc.Size,
+        /// A Ref with the given element type.
+        ref: myc.AnyType,
+        /// A Sum whose cases contain Refs, compared by identity.
+        sum: myc.AnyType,
+    },
+};
+
+/// checkCast validates a CAST(ty, value) node.
 ///
-/// The target must resolve statically (staticType) to a concrete type: an
-/// AnyValue/AnyType target is assembled by MAKE_ANYVALUE/MAKE_ANYTYPE, never
-/// crafted, and Refs/Runs are not bit-identical retypes. AnyValue, AnyType,
-/// and AnyLazy targets are rejected outright: allowing a craft would let a
-/// program forge self-describing bytes the MVM cannot verify.
+/// CAST is a strict, bit-identical retype. The first test is size equality:
+/// an instance of the target must be exactly as wide as the value, with no
+/// silent widening or narrowing. The target must resolve statically
+/// (staticType), and AnyValue/AnyType/AnyLazy targets are rejected outright:
+/// those cells are assembled by MAKE_ANYVALUE/MAKE_ANYTYPE, and a cast into
+/// one would let a program forge self-describing bytes the MVM cannot verify.
+/// A target that contains no Refs must still be processable by the MVM:
+/// Opaque and Run only exist behind a Ref.
 ///
-/// CRAFT is a strict, bit-identical retype: the payload's static size must
-/// equal the target's static size, with no silent widening or narrowing. The
-/// only width-1 reinterpretation (Bit <-> Array[Bit, 1]) is covered by the
-/// equal-size rule. The value's retype chain (IDENTITY/CRAFT aliases) must
-/// itself preserve width, so a widened register cannot hide behind an alias;
-/// see craftPreservesWidth.
-fn checkCraft(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo, i: usize, arg0: u32, arg1: u32) !void {
-    const val_abs = try rel(i, arg1);
+/// Types that contain no Refs are freely repackable at the same width
+/// (Array[Bit, 8] <-> Product[u4, u4]). A Ref cannot be retyped, conjured,
+/// dropped, or moved: every Ref must land on the same bit offset in both
+/// types and its element type must itself be cast-compatible, recursively.
+/// The one exception is Opaque: a Ref's element may become Opaque (never the
+/// reverse), which is how an AnyValue is inspected as
+/// Product[Ref[Opaque], AnyType].
+///
+/// A Sum whose cases carry Refs has a runtime-dependent layout, so it may
+/// only be cast to the identical Sum (TODO: match case layouts).
+fn checkCast(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo, i: usize, arg0: u32, arg1: u32) !void {
     const ty = try staticType(io, a, rw, data, prog, infos, try rel(i, arg0));
     const val = try argType(infos, i, arg1);
 
-    if (ty == .any_value) return error.CraftAnyValue;
-    if (ty == .any_type) return error.CraftAnyType;
-    if (ty == .any_lazy) return error.CraftAnyLazy;
-    if (ty == .ref) return error.CraftRef;
-    if (ty == .run) return error.CraftRun;
-    // The target must be processable by the MVM: no Opaque or Run component
-    // (other than behind a Ref, which is rejected above).
-    if (!isConcrete(io, a, rw, ty)) return error.CraftNotConcrete;
-
-    // A List[T] may only be crafted from its canonical shape
-    // Product[Ref[Run[T]], B32]. Re-typing a List[T] as a List[U] (including
-    // List[T] -> List[T]) is useless and rejected; the ref must be Ref[Run[T]],
-    // never Ref[Array[T, n]], Ref[Opaque], or any other ref. This is what keeps
-    // every list ref of a given element type on one storeKey.
-    if (ty == .list) {
-        if (val == .list) return error.CraftListIdentity;
-        if (val != .product or val.product.len != 2) return error.CraftListShape;
-        const ref_t = try loadType(io, a, rw, val.product[0]);
-        if (ref_t != .ref) return error.CraftListShape;
-        const elem_t = try loadType(io, a, rw, ref_t.ref.elem);
-        if (elem_t != .run) return error.CraftListRef;
-        if (elem_t.run.elem != ty.list.elem) return error.CraftListRef;
-        const len_t = try loadType(io, a, rw, val.product[1]);
-        if (len_t != .array or len_t.array.len != 32) return error.CraftListShape;
-    }
-
-    const ts = try knownSize(io, a, rw, ty);
+    // The size test comes first: it is the defining constraint of a cast.
+    // An unresolvable target (Opaque or Run outside a Ref, a bad descriptor,
+    // a size overflow) is not a castable type.
+    const ts = knownSize(io, a, rw, ty) catch |e| switch (e) {
+        error.UnknownSize => return error.CastNotConcrete,
+        else => return e,
+    };
     const vs = try knownSize(io, a, rw, val);
-    if (ts != vs) return error.CraftSizeMismatch;
-    // The value's own retype chain must preserve width too, so a widened or
-    // narrowed register hidden behind an IDENTITY/CRAFT alias is rejected
-    // rather than emitted as a lying register.
-    if (!try craftPreservesWidth(io, a, rw, prog, infos, val_abs)) return error.CraftWidthMismatch;
+    if (ts != vs) return error.CastSizeMismatch;
+
+    // Cells that must be assembled from their parts, never cast into.
+    if (ty == .any_value) return error.CastAnyValue;
+    if (ty == .any_type) return error.CastAnyType;
+    if (ty == .any_lazy) return error.CastAnyLazy;
+
+    if (!try castsRefCompatible(io, a, rw, val, ty)) return error.CastRefMismatch;
 }
 
-/// craftPreservesWidth reports whether the retype chain rooted at node `abs`
-/// preserves bit width. A CRAFT/IDENTITY may only reinterpret bits, never
-/// widen or narrow them, so every node along the chain must have the same
-/// known size as the node it feeds. It returns false on the first mismatch,
-/// which is the invariant checkCraft asserts for every CRAFT.
-fn craftPreservesWidth(io: std.Io, a: std.mem.Allocator, rw: stores.RW, prog: []const myc.I, infos: []const NodeInfo, abs: usize) !bool {
-    const size = try knownSize(io, a, rw, infos[abs].type_);
-    const src: ?usize = switch (prog[abs]) {
-        .i1 => |inst| if (inst.op == .IDENTITY) abs - 1 - inst.arg0 else null,
-        .i2 => |inst| if (inst.op == .CRAFT) abs - 1 - inst.arg1 else null,
-        else => null,
-    };
-    const s = src orelse return true;
-    const src_size = try knownSize(io, a, rw, infos[s].type_);
-    if (src_size != size) return false;
-    return craftPreservesWidth(io, a, rw, prog, infos, s);
+/// castsRefCompatible reports whether `src` can be cast to `dst` as far as
+/// their Refs are concerned. Both types must have the same size; every Ref
+/// must sit at the same bit offset in both, and each pair of element types
+/// must itself be cast-compatible. The target element may be Opaque for any
+/// source element, while an Opaque source element may only stay Opaque: a
+/// Ref[Opaque] can never be retyped to a concrete pointee.
+///
+/// Ref-free runs may be re-partitioned arbitrarily, so only the non-bit
+/// segments (Refs and Sum-with-Refs atoms) must line up, offset for offset.
+fn castsRefCompatible(io: std.Io, a: std.mem.Allocator, rw: stores.RW, src: myc.DynType, dst: myc.DynType) anyerror!bool {
+    const ss = knownSize(io, a, rw, src) catch return false;
+    const ds = knownSize(io, a, rw, dst) catch return false;
+    if (ss != ds) return false;
+    // Anything may be cast to Opaque; nothing may be cast from Opaque.
+    if (dst == .opaque_) return true;
+    if (src == .opaque_) return false;
+
+    var src_segs: std.ArrayList(Segment) = .empty;
+    defer src_segs.deinit(a);
+    var dst_segs: std.ArrayList(Segment) = .empty;
+    defer dst_segs.deinit(a);
+    try collectSegments(io, a, rw, src, 0, &src_segs);
+    try collectSegments(io, a, rw, dst, 0, &dst_segs);
+
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < src_segs.items.len and j < dst_segs.items.len) {
+        // Ref-free runs are unconstrained: skip them on either side until a
+        // non-bit segment (or the end) is reached.
+        while (i < src_segs.items.len and src_segs.items[i].kind == .bits) i += 1;
+        while (j < dst_segs.items.len and dst_segs.items[j].kind == .bits) j += 1;
+        if (i == src_segs.items.len or j == dst_segs.items.len) break;
+        const s = src_segs.items[i];
+        const d = dst_segs.items[j];
+        if (s.offset != d.offset) return false;
+        switch (s.kind) {
+            .bits => unreachable,
+            .ref => |se| switch (d.kind) {
+                .ref => |de| if (!try refElemsCompatible(io, a, rw, se, de)) return false,
+                else => return false,
+            },
+            .sum => |sat| switch (d.kind) {
+                .sum => |dat| if (sat != dat) return false,
+                else => return false,
+            },
+        }
+        i += 1;
+        j += 1;
+    }
+    // A non-bit segment left on either side has no counterpart.
+    while (i < src_segs.items.len) : (i += 1) if (src_segs.items[i].kind != .bits) return false;
+    while (j < dst_segs.items.len) : (j += 1) if (dst_segs.items[j].kind != .bits) return false;
+    return true;
+}
+
+/// refElemsCompatible reports whether a Ref's element type can be recast
+/// from `src_elem` to `dst_elem`. Equal descriptors always match; a target
+/// element of Opaque matches anything (the Opaque exception), and anything
+/// else is decided by the recursive cast-compatibility rule.
+fn refElemsCompatible(io: std.Io, a: std.mem.Allocator, rw: stores.RW, src_elem: myc.AnyType, dst_elem: myc.AnyType) anyerror!bool {
+    if (src_elem == dst_elem) return true;
+    const dst_ty = loadType(io, a, rw, dst_elem) catch return false;
+    if (dst_ty == .opaque_) return true;
+    const src_ty = loadType(io, a, rw, src_elem) catch return false;
+    if (src_ty == .opaque_) return false;
+    return castsRefCompatible(io, a, rw, src_ty, dst_ty);
+}
+
+/// collectSegments appends the packed layout of `ty` to `out`, at offsets
+/// beginning at `off`. Containers are walked through their element layout;
+/// a Ref-free subtree becomes one bits run; the self-describing cells
+/// contribute their canonical segments (a List is Ref[Run[T]] ++ B32, an
+/// AnyValue is Ref[Opaque] ++ AnyType, and so on).
+fn collectSegments(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType, off: myc.Size, out: *std.ArrayList(Segment)) anyerror!void {
+    switch (ty) {
+        // No Refs: leaf types and the 256-bit host Port token.
+        .bit, .type2, .port => try appendBits(io, a, rw, ty, off, out),
+        // A bare Opaque or Run has no size, so knownSize already rejected it.
+        .opaque_, .run => return error.UnknownSize,
+        .ref => |r| try out.append(a, .{ .offset = off, .kind = .{ .ref = r.elem } }),
+        .array => |x| {
+            const e = try loadType(io, a, rw, x.elem);
+            const es = try knownSize(io, a, rw, e);
+            var k: myc.Size = 0;
+            while (k < x.len) : (k += 1) {
+                try collectSegments(io, a, rw, e, off + k * es, out);
+            }
+        },
+        .product => |fields| {
+            var cur = off;
+            for (fields) |f| {
+                const ft = try loadType(io, a, rw, f);
+                try collectSegments(io, a, rw, ft, cur, out);
+                cur += try knownSize(io, a, rw, ft);
+            }
+        },
+        .distinct => |d| try collectSegments(io, a, rw, try loadType(io, a, rw, d.base), off, out),
+        .tree => |t| try collectSegments(io, a, rw, try loadType(io, a, rw, t.node), off, out),
+        .sum => |cases| {
+            var has_refs = false;
+            for (cases) |c| {
+                const ct = try loadType(io, a, rw, c);
+                if (try ct.containsRefs(io, a, rw.ro())) {
+                    has_refs = true;
+                    break;
+                }
+            }
+            if (has_refs) {
+                try out.append(a, .{ .offset = off, .kind = .{ .sum = try anyTypeOf(io, rw, ty) } });
+            } else {
+                try appendBits(io, a, rw, ty, off, out);
+            }
+        },
+        // A List value is Ref[Run[T]] followed by its B32 length.
+        .list => |l| {
+            try out.append(a, .{
+                .offset = off,
+                .kind = .{ .ref = try anyTypeOf(io, rw, .{ .run = .{ .elem = l.elem } }) },
+            });
+            try out.append(a, .{ .offset = off + myc.REF_BITS, .kind = .{ .bits = myc.SIZE_BITS } });
+        },
+        // Proc/Lazy/AnyProg carry an opaque Ref to their program blob plus a
+        // 32-bit header; AnyType carries an opaque Ref to the descriptor plus
+        // its Type2 code.
+        .lazy, .proc, .any_prog, .any_type => {
+            try out.append(a, .{
+                .offset = off,
+                .kind = .{ .ref = try anyTypeOf(io, rw, .{ .opaque_ = .{} }) },
+            });
+            try out.append(a, .{ .offset = off + myc.REF_BITS, .kind = .{ .bits = myc.SIZE_BITS } });
+        },
+        // AnyValue is Ref[Opaque] ++ AnyType: the value's Ref and the
+        // descriptor's Ref.
+        .any_value => {
+            const opaque_at = try anyTypeOf(io, rw, .{ .opaque_ = .{} });
+            try out.append(a, .{ .offset = off, .kind = .{ .ref = opaque_at } });
+            try out.append(a, .{ .offset = off + myc.REF_BITS, .kind = .{ .ref = opaque_at } });
+            try out.append(a, .{ .offset = off + myc.REF_BITS + myc.REF_BITS, .kind = .{ .bits = myc.SIZE_BITS } });
+        },
+        // AnyLazy is AnyProg ++ AnyType: the program's Ref and the
+        // descriptor's Ref.
+        .any_lazy => {
+            const opaque_at = try anyTypeOf(io, rw, .{ .opaque_ = .{} });
+            try out.append(a, .{ .offset = off, .kind = .{ .ref = opaque_at } });
+            try out.append(a, .{ .offset = off + myc.ANY_PROG_BITS, .kind = .{ .ref = opaque_at } });
+            try out.append(a, .{ .offset = off + myc.ANY_PROG_BITS + myc.REF_BITS, .kind = .{ .bits = myc.SIZE_BITS } });
+        },
+    }
+}
+
+/// appendBits records `ty` as one Ref-free bit run, merging into the previous
+/// run when adjacent so arrays of ref-free elements stay compact.
+fn appendBits(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType, off: myc.Size, out: *std.ArrayList(Segment)) anyerror!void {
+    const n = try knownSize(io, a, rw, ty);
+    if (out.items.len > 0) {
+        const last = &out.items[out.items.len - 1];
+        if (last.kind == .bits and last.offset + last.kind.bits == off) {
+            last.kind.bits += n;
+            return;
+        }
+    }
+    try out.append(a, .{ .offset = off, .kind = .{ .bits = n } });
 }
 
 /// hasComplement reports whether some cond in `xs` is complemented by a
@@ -1200,14 +1342,6 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
         },
         .i1 => |inst| switch (inst.op) {
             .IDENTITY => try argType(infos, i, inst.arg0),
-            .UNCRAFT => blk: {
-                const t = try argType(infos, i, inst.arg0);
-                if (t == .distinct) break :blk try loadType(io, a, rw, t.distinct.base);
-                // List[T] UNCRAFTs to its canonical form:
-                // Product[Ref[Run[T]], B32].
-                if (t == .list) break :blk try uncraftListType(io, a, rw, t.list.elem);
-                break :blk t;
-            },
             .EVAL => blk: {
                 const t = try argType(infos, i, inst.arg0);
                 if (t != .lazy) return error.EvalNonLazy;
@@ -1266,8 +1400,8 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
             },
         },
         .i2 => |inst| switch (inst.op) {
-            // CRAFT's result type is arg0's statically-resolved type descriptor.
-            .CRAFT => try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg0)),
+            // CAST's result type is arg0's statically-resolved type descriptor.
+            .CAST => try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg0)),
             .EQ => myc.DynType{ .bit = .{} },
             .MUX => blk: {
                 const t = try argType(infos, i, inst.arg0);
@@ -1283,7 +1417,7 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
                 if (ta == .product and tb == .product) {
                     // The result type is the CONCAT of the ProductTypes:
                     // the fields concatenate. (A nested Product[Unit, Unit]
-                    // needs CRAFT(Product[Unit], u) units first.)
+                    // needs CAST(Product[Unit], u) units first.)
                     const fields = try a.alloc(myc.AnyType, ta.product.len + tb.product.len);
                     var off: usize = 0;
                     for (ta.product) |f| {
@@ -1725,20 +1859,6 @@ fn loadType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, at: myc.AnyType) !m
     return mt.x;
 }
 
-/// uncraftListType builds the canonical UNCRAFT result for a List[T]:
-/// Product[Ref[Run[T]], B32] — a ref to the list's backing run of elements,
-/// followed by its 32-bit length.
-fn uncraftListType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, elem: myc.AnyType) !myc.DynType {
-    const run = try anyTypeOf(io, rw, .{ .run = .{ .elem = elem } });
-    const ref = try anyTypeOf(io, rw, .{ .ref = .{ .elem = run } });
-    const len = try anyTypeOf(io, rw, .{ .array = .{ .elem = try bitElem(io, rw), .len = 32 } });
-    // Product fields are align(1) AnyType values.
-    const fields = try a.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
-    fields[0] = ref;
-    fields[1] = len;
-    return .{ .product = fields };
-}
-
 /// StaticIndex is a statically-known constant index: its numeric value and
 /// the number of bits it occupies.
 const StaticIndex = struct {
@@ -1801,7 +1921,7 @@ fn constIndexBits(io: std.Io, rw: stores.RW, maybe_data: ?myc.AnyValue, prog: []
 }
 
 /// staticType resolves a statically-known type-operand node to the mycelium
-/// type it describes. Type operands (CRAFT's target, PROC's In/Out,
+/// type it describes. Type operands (CAST's target, PROC's In/Out,
 /// ANYVALUE_UNWRAP/ANYTYPE_UNWRAP's T, MAKE_SUM's Sum) are values of the
 /// descriptor types in types.zig (e.g. ArrayType, ProductType(n)) or
 /// AnyType/Type2 values; the node must be a compile-time constant. Returns
@@ -1853,7 +1973,7 @@ pub fn staticTypeOfDescriptor(io: std.Io, a: std.mem.Allocator, rw: stores.RW, a
 /// constBits returns a freshly-allocated, zero-padded byte buffer holding the
 /// little-endian bits of a statically-known constant node, or null when the
 /// node is not a static constant. It folds FIELD(DATA, i) constant slots,
-/// IDENTITY, CONCAT, CRAFT, and the I0 literal classes.
+/// IDENTITY, CONCAT, CAST, and the I0 literal classes.
 fn constBits(io: std.Io, a: std.mem.Allocator, rw: stores.RW, maybe_data: ?myc.AnyValue, prog: []const myc.I, abs: usize, out_bits: *usize) ?[]const u8 {
     const ix = prog[abs];
     switch (ix) {
@@ -1887,8 +2007,8 @@ fn constBits(io: std.Io, a: std.mem.Allocator, rw: stores.RW, maybe_data: ?myc.A
                 out_bits.* = total;
                 return out;
             },
-            // A crafted value has the same bits as its source operand.
-            .CRAFT => return constBits(io, a, rw, maybe_data, prog, abs - 1 - inst.arg1, out_bits),
+            // A cast value has the same bits as its source operand.
+            .CAST => return constBits(io, a, rw, maybe_data, prog, abs - 1 - inst.arg1, out_bits),
             .FIELD => {
                 const prod_abs = abs - 1 - inst.arg0;
                 if (!isDataNode(prog[prod_abs])) return null;

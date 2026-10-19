@@ -293,7 +293,7 @@ sys   = (#import "sys")
 /// run spawns the container described by cspec through the linux executor,
 /// returning the CSpawnResult (exit code plus captured output). The spec is
 /// sent as its annotated Struct: the host unwraps the matching CSpawnTask
-/// Struct (its base Product is the same plain Product the spec would uncraft
+/// Struct (its base Product is the same plain Product the spec would cast
 /// to). Network interfaces come from the spec; `want run --net` additionally
 /// attaches an observe-only interface at the executor.
 .run = \(jc: build.JobCtx, cspec: CSpec) CSpawnResult {

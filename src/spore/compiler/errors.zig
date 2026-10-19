@@ -368,6 +368,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.LoopProcMismatch => "loop expects shouldRun: Proc[T, Bit] and transition: Proc[T, T]",
         error.MapArity => "map takes a container and a proc",
         error.MapUnsupportedContainer => "map supports only known-size arrays and lists",
+        error.ListLenNonList => "listlen requires a statically-known List",
         error.MapElemMismatch => "map proc's input type does not match the container's element type",
         error.FilterArity => "filter takes a list and a proc",
         error.FilterUnsupportedContainer => "filter supports only lists",

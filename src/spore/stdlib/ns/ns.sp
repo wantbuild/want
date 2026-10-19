@@ -2,7 +2,7 @@
 .NS    = (#List Entry)
 
 .len = \(ns: NS) B32 {
-	((#uncraft ns) 1)
+	(#listlen ns)
 }
 
 /// getIdx scans the namespace from index i forward for a name match. When i
@@ -10,7 +10,7 @@
 /// is returned. Otherwise the entry at i is checked: a match yields Just, and
 /// a miss recurses on i+1.
 getIdx = \(ns: NS, i: B32, name: String) (Maybe AnyValue) {
-	l = ((#uncraft ns) 1)
+	l = (#listlen ns)
 
 	(#match (#eq i l) {
 		0 => (#match (#eq name ((#listslot ns i) 0)) {

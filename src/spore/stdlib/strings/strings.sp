@@ -2,7 +2,7 @@
 /// A String is a List of Bytes.
 
 .len = \(s: String) B32 {
-	((#uncraft s) 1)
+	(#listlen s)
 }
 
 /// lte reports whether a <= b, by counting i up from 0 until it reaches
@@ -162,7 +162,7 @@ joinFrom = \(parts: (#List String), sep: String, i: B32, n: B32, acc: String) St
 
 /// join concatenates the elements of parts with sep between them.
 .join = \(parts: (#List String), sep: String) String {
-	(joinFrom parts sep 0 ((#uncraft parts) 1) "")
+	(joinFrom parts sep 0 (#listlen parts) "")
 }
 
 repeatFrom = \(s: String, count: B32, i: B32, acc: String) String {

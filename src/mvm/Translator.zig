@@ -586,12 +586,12 @@ const Lowerer = struct {
         try self.ixs.append(self.alloc, ix);
     }
 
-    /// canon resolves alias nodes (IDENTITY and CRAFT) to the node whose
+    /// canon resolves alias nodes (IDENTITY and CAST) to the node whose
     /// value they pass through, so gates can be compared by identity.
     fn canon(self: *Lowerer, abs: usize) usize {
         switch (self.info.input.nodes[abs]) {
             .i1 => |ix| if (ix.op == .IDENTITY) return self.canon(rel(abs, ix.arg0)),
-            .i2 => |ix| if (ix.op == .CRAFT) return self.canon(rel(abs, ix.arg1)),
+            .i2 => |ix| if (ix.op == .CAST) return self.canon(rel(abs, ix.arg1)),
             else => {},
         }
         return abs;
@@ -650,7 +650,7 @@ const Lowerer = struct {
             .i2 => |ix| switch (ix.op) {
                 .COND => return .{ .gate = self.canon(rel(abs, ix.arg0)), .expected = true, .arm = rel(abs, ix.arg1) },
                 .COND_NOT => return .{ .gate = self.canon(rel(abs, ix.arg0)), .expected = false, .arm = rel(abs, ix.arg1) },
-                .CRAFT => return self.condInfo(rel(abs, ix.arg1)),
+                .CAST => return self.condInfo(rel(abs, ix.arg1)),
                 else => {},
             },
             .i1 => |ix| switch (ix.op) {
@@ -668,7 +668,7 @@ const Lowerer = struct {
         switch (self.info.input.nodes[abs]) {
             .i0 => |ix| return ix.class == .SPECIAL and ix.payload.special == .SELF,
             .i1 => |ix| if (ix.op == .IDENTITY) return self.isSelf(rel(abs, ix.arg0)),
-            .i2 => |ix| if (ix.op == .CRAFT) return self.isSelf(rel(abs, ix.arg1)),
+            .i2 => |ix| if (ix.op == .CAST) return self.isSelf(rel(abs, ix.arg1)),
             else => {},
         }
         return false;
@@ -732,9 +732,6 @@ const Lowerer = struct {
         switch (ix.op) {
             // IDENTITY is a pure alias: same type, same representation.
             .IDENTITY => try self.node(rel(abs, ix.arg0)),
-            // UNCRAFT is bit-preserving but retypes the value, so its runtime
-            // representation may need normalizing.
-            .UNCRAFT => try self.lowerRetype(rel(abs, ix.arg0), self.info.nodes[abs].type_),
             // POST(x: T) => Ref[T]: x's static type T keys the store blob.
             .POST => {
                 const x_abs = rel(abs, ix.arg0);
@@ -857,9 +854,9 @@ const Lowerer = struct {
 
     fn lowerI2(self: *Lowerer, abs: usize, ninfo: myc.NodeInfo, ix: myc.I2) !void {
         switch (ix.op) {
-            // CRAFT is bit-preserving but retypes the value; normalize the
+            // CAST is bit-preserving but retypes the value; normalize the
             // representation when the target pool differs.
-            .CRAFT => try self.lowerRetype(rel(abs, ix.arg1), self.info.nodes[abs].type_),
+            .CAST => try self.lowerRetype(rel(abs, ix.arg1), self.info.nodes[abs].type_),
             .CONCAT => try self.lowerConcat(abs, ix),
             .EQ => try self.lowerEq(abs, ix),
             .MUX => try self.lowerMux(abs, ix),
@@ -974,10 +971,10 @@ const Lowerer = struct {
     }
 
     /// lowerRetype evaluates x, which is bit-identical to a value of `target`
-    /// (CRAFT and UNCRAFT are bit-preserving), and copies its bits into the
-    /// pool `target`'s representation names when the producer's pool differs.
-    /// Every consumer derives an operand's pool from its static type, so
-    /// retyped values must be normalized to keep that invariant.
+    /// (CAST is bit-preserving), and copies its bits into the pool `target`'s
+    /// representation names when the producer's pool differs. Every consumer
+    /// derives an operand's pool from its static type, so retyped values must
+    /// be normalized to keep that invariant.
     fn lowerRetype(self: *Lowerer, x_abs: usize, target: myc.DynType) !void {
         const src_ty = self.info.nodes[x_abs].type_;
         const src_bits = try self.sizeOfType(src_ty);

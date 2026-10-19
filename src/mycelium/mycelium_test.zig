@@ -427,12 +427,32 @@ fn bitData(rw: stores.RW) !mycelium.AnyValue {
 
 /// typeBoxData posts `at` as an AnyType value and returns program data typed
 /// AnyType, so a `data()` node is a statically-resolvable type descriptor (the
-/// type operand form CRAFT/PROC/ANY*_UNWRAP require).
+/// type operand form CAST/PROC/ANY*_UNWRAP require).
 fn typeBoxData(rw: stores.RW, at: mycelium.AnyType) !mycelium.AnyValue {
     var boxed = at;
     const cid = try rw.wo().post(std.testing.io, 0, std.mem.asBytes(&boxed));
     const box_ty = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_type = .{} });
     return .{ .ref = .{ .cid = cid }, ._type = box_ty };
+}
+
+/// runCastCheck builds and checks `\(x: in_at) out_at { CAST(out_at, x) }`,
+/// where the target descriptor rides in the program data.
+fn runCastCheck(rw: stores.RW, a: std.mem.Allocator, in_at: mycelium.AnyType, out_at: mycelium.AnyType) !void {
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = in_at, .out = out_at } };
+    const data = try typeBoxData(rw, out_at);
+
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var b = mycelium.Builder.init(fba.allocator());
+    defer b.deinit();
+    const ty = try b.data();
+    const v = try b.input();
+    _ = try b.cast(ty, v);
+
+    const prog = try decodeProg(a, &b);
+    const infos = try a.alloc(analyze.NodeInfo, prog.len);
+    try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
+    try analyze.check(std.testing.io, a, rw, ctx, data, prog, infos);
 }
 
 test "analyze + check infers node info (table)" {
@@ -758,7 +778,7 @@ test "MAP_ENTER/MAP_EXIT track a map context and type the exit array" {
     );
 }
 
-test "check rejects CRAFT into an AnyValue target" {
+test "check rejects CAST into an AnyValue target" {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
@@ -768,11 +788,13 @@ test "check rejects CRAFT into an AnyValue target" {
     const a = arena.allocator();
 
     // The target type operand is a descriptor for the AnyValue erasure.
-    // AnyValue cells are assembled by MAKE_ANYVALUE, so a CRAFT into one is
-    // rejected.
+    // AnyValue cells are assembled by MAKE_ANYVALUE, so a CAST into one is
+    // rejected. The source is a same-width bit string, so the size test
+    // passes and the target restriction is what rejects the cast.
     const av_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_value = .{} });
     const bit_at = try bitAnyType(rw);
-    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = bit_at, .out = av_at } };
+    const src_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = mycelium.ANY_VALUE_BITS } });
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = src_at, .out = av_at } };
 
     var buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
@@ -780,16 +802,16 @@ test "check rejects CRAFT into an AnyValue target" {
     defer b.deinit();
     const v = try b.input();
     const ty = try b.data();
-    _ = try b.craft(ty, v);
+    _ = try b.cast(ty, v);
 
     const prog = try decodeProg(a, &b);
     const infos = try a.alloc(analyze.NodeInfo, prog.len);
     const data = try typeBoxData(rw, av_at);
     try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
-    try std.testing.expectError(error.CraftAnyValue, analyze.check(std.testing.io, a, rw, ctx, data, prog, infos));
+    try std.testing.expectError(error.CastAnyValue, analyze.check(std.testing.io, a, rw, ctx, data, prog, infos));
 }
 
-test "check rejects CRAFT into an AnyType target" {
+test "check rejects CAST into an AnyType target" {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
@@ -799,10 +821,12 @@ test "check rejects CRAFT into an AnyType target" {
     const a = arena.allocator();
 
     // The target type operand is a descriptor for the AnyType erasure. AnyType
-    // boxes are assembled by MAKE_ANYTYPE, so a CRAFT into one is rejected.
+    // boxes are assembled by MAKE_ANYTYPE, so a CAST into one is rejected. The
+    // source is a same-width bit string, so the size test passes.
     const at_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_type = .{} });
     const bit_at = try bitAnyType(rw);
-    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = bit_at, .out = at_at } };
+    const src_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = mycelium.ANY_TYPE_BITS } });
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = src_at, .out = at_at } };
 
     var buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
@@ -810,13 +834,13 @@ test "check rejects CRAFT into an AnyType target" {
     defer b.deinit();
     const v = try b.input();
     const ty = try b.data();
-    _ = try b.craft(ty, v);
+    _ = try b.cast(ty, v);
 
     const prog = try decodeProg(a, &b);
     const infos = try a.alloc(analyze.NodeInfo, prog.len);
     const data = try typeBoxData(rw, at_at);
     try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
-    try std.testing.expectError(error.CraftAnyType, analyze.check(std.testing.io, a, rw, ctx, data, prog, infos));
+    try std.testing.expectError(error.CastAnyType, analyze.check(std.testing.io, a, rw, ctx, data, prog, infos));
 }
 
 test "Analyzer caches program analyses by (program, input)" {
@@ -1071,7 +1095,7 @@ test "POST_RUN types as Ref[Run[T]]" {
     try std.testing.expectEqual(run_at.ref.cid, got.ref.elem.ref.cid);
 }
 
-test "check rejects crafting a List from a Ref[Array] backing" {
+test "check rejects casting a List from a Ref[Array] backing" {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
@@ -1083,32 +1107,17 @@ test "check rejects crafting a List from a Ref[Array] backing" {
     const bit_at = try bitAnyType(rw);
     const list_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .list = .{ .elem = bit_at } });
 
-    // The value being crafted is typed Product[Ref[Array[Bit, 8]], B32]: a
-    // list whose backing ref keeps its Array shape.
+    // The value being cast is typed Product[Ref[Array[Bit, 8]], B32]: a
+    // list whose backing ref keeps its Array shape. The target List[Bit]'s
+    // Ref points at Run[Bit], so the refs are not cast-compatible.
     const Byte = mycelium.Array(mycelium.Bit, 8);
     const B32 = mycelium.Array(mycelium.Bit, 32);
     const Bad = mycelium.Product(&.{ mycelium.Ref(Byte), B32 });
     const bad_at = (try mycelium.AnyValue.init(Bad, std.testing.io, rw.wo(), Bad{ .data = .{ .@"0" = .{ .cid = 0 }, .@"1" = 0 } }))._type;
-    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = bad_at, .out = list_at } };
-
-    // The type operand is a descriptor for List[Bit].
-    const data = try typeBoxData(rw, list_at);
-
-    var buf: [4096]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    var b = mycelium.Builder.init(fba.allocator());
-    defer b.deinit();
-    const ty = try b.data();
-    const v = try b.input();
-    _ = try b.craft(ty, v);
-
-    const prog = try decodeProg(a, &b);
-    const infos = try a.alloc(analyze.NodeInfo, prog.len);
-    try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
-    try std.testing.expectError(error.CraftListRef, analyze.check(std.testing.io, a, rw, ctx, data, prog, infos));
+    try std.testing.expectError(error.CastRefMismatch, runCastCheck(rw, a, bad_at, list_at));
 }
 
-test "check accepts crafting a List from a Ref[Run] backing" {
+test "check accepts casting a List from a Ref[Run] backing" {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
@@ -1120,28 +1129,166 @@ test "check accepts crafting a List from a Ref[Run] backing" {
     const bit_at = try bitAnyType(rw);
     const list_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .list = .{ .elem = bit_at } });
 
-    // The value being crafted is typed Product[Ref[Run[Bit]], B32]: the
-    // canonical list shape.
+    // The value being cast is typed Product[Ref[Run[Bit]], B32]: the
+    // canonical list shape, whose Ref matches the List's Ref[Run[Bit]].
     const B32 = mycelium.Array(mycelium.Bit, 32);
     const Good = mycelium.Product(&.{ mycelium.Ref(mycelium.Run(mycelium.Bit)), B32 });
     const good_at = (try mycelium.AnyValue.init(Good, std.testing.io, rw.wo(), Good{ .data = .{ .@"0" = .{ .cid = 0 }, .@"1" = 0 } }))._type;
-    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = good_at, .out = list_at } };
+    try runCastCheck(rw, a, good_at, list_at);
+    // The reverse direction is the same cast-compatibility rule.
+    try runCastCheck(rw, a, list_at, good_at);
+}
 
-    // The type operand is a descriptor for List[Bit].
-    const data = try typeBoxData(rw, list_at);
+test "CAST accepts same-width ref-free retypes" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
 
-    var buf: [4096]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    var b = mycelium.Builder.init(fba.allocator());
-    defer b.deinit();
-    const ty = try b.data();
-    const v = try b.input();
-    _ = try b.craft(ty, v);
+    const bit_at = try bitAnyType(rw);
+    const b4_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 4 } });
+    const b8_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 8 } });
+    const fields = [_]mycelium.AnyType{ b4_at, b4_at };
+    const prod_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &fields });
 
-    const prog = try decodeProg(a, &b);
-    const infos = try a.alloc(analyze.NodeInfo, prog.len);
-    try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
-    try analyze.check(std.testing.io, a, rw, ctx, data, prog, infos);
+    // Array[Bit,8] <-> Product[Array[Bit,4], Array[Bit,4]]: no Refs, so the
+    // bits may be repacked arbitrarily at equal width.
+    try runCastCheck(rw, a, b8_at, prod_at);
+    try runCastCheck(rw, a, prod_at, b8_at);
+}
+
+test "CAST accepts re-containerizing a Ref" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bit_at = try bitAnyType(rw);
+    const b32_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 32 } });
+    const ref_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = b32_at } });
+    const arr_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = ref_at, .len = 1 } });
+    const fields = [_]mycelium.AnyType{ref_at};
+    const prod_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &fields });
+
+    // Array[Ref[u32], 1] <-> Product[Ref[u32]]: the Ref keeps its offset and
+    // its element type, so no Ref was recast.
+    try runCastCheck(rw, a, arr_at, prod_at);
+    try runCastCheck(rw, a, prod_at, arr_at);
+}
+
+test "CAST rejects a Ref whose pointee changed" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bit_at = try bitAnyType(rw);
+    const b16_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 16 } });
+    const b32_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 32 } });
+    const ref16_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = b16_at } });
+    const ref32_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = b32_at } });
+
+    // Ref[u32] -> Ref[u16]: the pointee's size changed.
+    try std.testing.expectError(error.CastRefMismatch, runCastCheck(rw, a, ref32_at, ref16_at));
+}
+
+test "CAST treats Opaque as a one-way ref element" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bit_at = try bitAnyType(rw);
+    const b32_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 32 } });
+    const opaque_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .opaque_ = .{} });
+    const ref32_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = b32_at } });
+    const ref_opaque_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = opaque_at } });
+
+    // Ref[T] -> Ref[Opaque] is the Opaque exception; Opaque never goes back
+    // to a concrete pointee.
+    try runCastCheck(rw, a, ref32_at, ref_opaque_at);
+    try runCastCheck(rw, a, ref_opaque_at, ref_opaque_at);
+    try std.testing.expectError(error.CastRefMismatch, runCastCheck(rw, a, ref_opaque_at, ref32_at));
+}
+
+test "CAST decomposes an AnyValue into Ref[Opaque] and AnyType" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const opaque_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .opaque_ = .{} });
+    const ref_opaque_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = opaque_at } });
+    const any_type_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_type = .{} });
+    const av_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_value = .{} });
+    const fields = [_]mycelium.AnyType{ ref_opaque_at, any_type_at };
+    const prod_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &fields });
+
+    // AnyValue is Ref[Opaque] ++ AnyType, so its parts can be inspected.
+    try runCastCheck(rw, a, av_at, prod_at);
+    // A Ref[Bit] where Opaque is required is not accepted: "not from Opaque".
+    const bit_at = try bitAnyType(rw);
+    const ref_bit_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = bit_at } });
+    const bad_fields = [_]mycelium.AnyType{ ref_bit_at, any_type_at };
+    const bad_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &bad_fields });
+    try std.testing.expectError(error.CastRefMismatch, runCastCheck(rw, a, av_at, bad_at));
+}
+
+test "CAST rejects refs that move or vanish" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bit_at = try bitAnyType(rw);
+    const b8_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 8 } });
+    const b32_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 32 } });
+    const ref_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = b32_at } });
+    // Product[Ref[u32], u8] is 264 bits: a Ref followed by a byte.
+    const fields = [_]mycelium.AnyType{ ref_at, b8_at };
+    const src_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &fields });
+    // The same two pieces, swapped: the Ref moved from bit 0 to bit 8.
+    const swapped_fields = [_]mycelium.AnyType{ b8_at, ref_at };
+    const moved_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &swapped_fields });
+    try std.testing.expectError(error.CastRefMismatch, runCastCheck(rw, a, src_at, moved_at));
+
+    // The Ref dissolved into plain bits at the same width.
+    const bits264_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 264 } });
+    try std.testing.expectError(error.CastRefMismatch, runCastCheck(rw, a, src_at, bits264_at));
+    // And the reverse: a Ref cannot be conjured out of bits.
+    try std.testing.expectError(error.CastRefMismatch, runCastCheck(rw, a, bits264_at, src_at));
+}
+
+test "CAST rejects a size mismatch" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bit_at = try bitAnyType(rw);
+    const b16_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 16 } });
+    try std.testing.expectError(error.CastSizeMismatch, runCastCheck(rw, a, bit_at, b16_at));
 }
 
 test "analyzer rejects a value-exemplar type operand" {
@@ -1153,7 +1300,7 @@ test "analyzer rejects a value-exemplar type operand" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // A List-typed value used as CRAFT's type operand is a value exemplar, not
+    // A List-typed value used as CAST's type operand is a value exemplar, not
     // a type descriptor; the analyzer must reject it.
     const bit_at = try bitAnyType(rw);
     const list_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .list = .{ .elem = bit_at } });
@@ -1165,7 +1312,7 @@ test "analyzer rejects a value-exemplar type operand" {
     defer b.deinit();
     const ty = try b.input();
     const v = try b.data();
-    _ = try b.craft(ty, v);
+    _ = try b.cast(ty, v);
 
     const prog = try decodeProg(a, &b);
     const infos = try a.alloc(analyze.NodeInfo, prog.len);

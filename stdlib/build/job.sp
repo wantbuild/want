@@ -42,8 +42,7 @@ ns = (#import "core:ns")
 })
 
 /// SpawnReq is the spawn request payload: the child's limits and its task
-/// (the plain uncrafted `(Product SmallString AnyValue)` the host's sys.Task
-/// marshals to).
+/// (the plain `(Product SmallString AnyValue)` the host's sys.Task marshals to).
 .SpawnReq = (#Struct {
 	.limits = Limits
 	.task   = (#Product SmallString AnyValue)
@@ -88,7 +87,7 @@ mkTask = \(op: SmallString, input: AnyValue) Task {
 /// They give the union literals a declared return type, since a bare `{.case}`
 /// literal needs an expected TaggedUnion type.
 jobReqSpawn = \(limits: Limits, task: Task) JobReq {
-	{.spawn = {.limits = limits .task = (#uncraft task)}}
+	{.spawn = {.limits = limits .task = (#base task)}}
 }
 
 jobReqInspect = \(id: JobID) JobReq {
@@ -106,7 +105,7 @@ jobReqLimits = \() JobReq {
 /// spawn asks the host to run the operator op on input as a child job under
 /// `limits`, returning the child's JobID immediately. The op name is a
 /// compile-time SmallString literal, e.g. `(SmallString "want.pick")`; the
-/// task is uncrafted to its plain Product[SmallString, AnyValue] so the host's
+/// task is cast to its base Product[SmallString, AnyValue] so the host's
 /// sys.Task matches. The host answers a spawn request with the `.spawned`
 /// case, so its payload (`resp 0`) is the JobID.
 .spawn = \(jc: JobCtx, limits: Limits, op: SmallString, input: AnyValue) JobID {

@@ -152,7 +152,13 @@ pub const Prim = enum {
     zip,
     pipe,
 
-    uncraft,
+    /// cast retypes a value to a type of the same width; the value's bits are
+    /// unchanged. Refs cannot be retyped: a Ref keeps its bit offset and its
+    /// element type must itself be cast-compatible, except that an element
+    /// may become Opaque (never the reverse).
+    cast,
+    /// listlen returns the number of elements of a List as B32.
+    listlen,
     /// base returns the base value of a Distinct value.
     base,
     /// Base returns the base type of a Distinct type.
@@ -182,6 +188,9 @@ pub const Prim = enum {
     Proc,
     Port,
     Ref,
+    /// Run is a list's backing storage: only meaningful as a Ref's element,
+    /// as in `(#Ref (#Run T))`, the canonical List[T] cell's ref.
+    Run,
     Closure,
 
     lazy,
@@ -228,7 +237,8 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "flatten", Prim.flatten },
         .{ "zip", Prim.zip },
         .{ "=>", Prim.pipe },
-        .{ "uncraft", Prim.uncraft },
+        .{ "cast", Prim.cast },
+        .{ "listlen", Prim.listlen },
         .{ "base", Prim.base },
         .{ "Base", Prim.Base },
         .{ "which", Prim.which },
@@ -249,6 +259,7 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "Proc", Prim.Proc },
         .{ "Port", Prim.Port },
         .{ "Ref", Prim.Ref },
+        .{ "Run", Prim.Run },
         .{ "Closure", Prim.Closure },
         .{ "lazy", Prim.lazy },
         .{ "fnr", Prim.fnr },
@@ -449,7 +460,7 @@ pub const InvalidTypeExpr = error.InvalidTypeExpr;
 /// TypeName is the head of a type application SExpr: `(Product ...)`,
 /// `(Sum ...)`, `(List T)`, `(Array T n)`, `(Port M S)`, `(Proc I O)`,
 /// `(Struct {name: T, ...})`, `(TaggedUnion {name: T, ...})`,
-/// `(#Enum <nbits> {variants})`, `(#Base D)`.
+/// `(#Enum <nbits> {variants})`, `(#Base D)`, `(#Run T)`.
 pub const TypeName = union(enum) {
     product,
     sum,
@@ -458,6 +469,7 @@ pub const TypeName = union(enum) {
     port,
     proc,
     ref,
+    run,
     @"struct",
     @"union",
     @"enum",
@@ -1010,6 +1022,7 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
             .Array => .array,
             .Port => .port,
             .Ref => .ref,
+            .Run => .run,
             .Proc => .proc,
             .Struct => .@"struct",
             .TaggedUnion => .@"union",
@@ -1069,6 +1082,15 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
             if (children.len != 2) return error.InvalidTypeExpr;
             const elem = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[1], depth);
             return .{ .ref = .{ .elem = try anyTypeFor(io, wo, elem) } };
+        },
+        .run => {
+            // `(#Run T)` is a list's backing storage: only meaningful as a
+            // Ref's element (a value of type Run cannot be processed; see
+            // assertNoRun). It lets a program name the canonical List[T]
+            // cell, `(#Product (#Ref (#Run T)) B32)`, for a #cast.
+            if (children.len != 2) return error.InvalidTypeExpr;
+            const elem = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[1], depth);
+            return .{ .run = .{ .elem = try anyTypeFor(io, wo, elem) } };
         },
         .@"struct" => {
             // A Struct's type expression is `(Struct {.name = T, ...})`. The

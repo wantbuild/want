@@ -179,12 +179,14 @@ fn emitBundle(self: *@This(), b: I0.Bundle) !void {
     });
 }
 
-pub fn craft(self: *@This(), ty: u32, val: u32) !Node {
+/// cast retypes `val` as the type named by the statically-resolved type
+/// descriptor `ty`, without changing its bits. See I2.op.CAST.
+pub fn cast(self: *@This(), ty: u32, val: u32) !Node {
     const e_ty = try self.ensureNear(ty);
     const e_val = try self.ensureNear(val);
     const r_ty = try self.rel8(e_ty);
     const r_val = try self.rel8(e_val);
-    try self.emit(I{ .i2 = I2{ .op = .CRAFT, .arg0 = r_ty, .arg1 = r_val } });
+    try self.emit(I{ .i2 = I2{ .op = .CAST, .arg0 = r_ty, .arg1 = r_val } });
     return self.len() - 1;
 }
 
@@ -367,12 +369,6 @@ pub fn selfNode(self: *@This()) !Node {
 /// the ArrayType Array[Bit, 32] descriptor.
 pub fn sizeType(self: *@This()) !Node {
     try self.emitSpecial(.SIZE_TYPE);
-    return self.len() - 1;
-}
-
-pub fn uncraft(self: *@This(), x: Node) !Node {
-    const r_x = try self.rel24(x);
-    try self.emit(I{ .i1 = I1{ .op = .UNCRAFT, .arg0 = r_x } });
     return self.len() - 1;
 }
 
