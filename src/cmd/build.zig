@@ -21,6 +21,7 @@ const tui = @import("tui");
 const run_cmd = @import("run.zig");
 const secrets_cmd = @import("secrets.zig");
 const serve_http_cmd = @import("serve_http.zig");
+const jsonout = @import("jsonout.zig");
 
 const want_exec = exec.want_exec;
 
@@ -42,17 +43,18 @@ pub fn build(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Al
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    const tty_opts = ttyOptions(io, environ_map, args);
+    var output = outputOptions(io, environ_map, args);
     const bargs = parseBuildArgs(aalloc, args) catch |err| {
         try printBuildUsage(io, program_name, err);
         std.process.exit(2);
     };
+    applyJson(&output, bargs.json);
     const query = try parseQuery(aalloc, bargs.positionals);
     var ws = try openWorkspace(io, dir, system);
     defer ws.deinit(system.alloc);
     const named = loadSecrets(system, aalloc, bargs.publish, bargs.secret_specs, config_path);
     defer secrets_cmd.unload(system, named);
-    var out = try runBuild(system, aalloc, ws.source(), query, bargs.publish, named, tty_opts, null);
+    var out = try runBuild(system, aalloc, ws.source(), query, bargs.publish, named, output, null);
     out.modcfg.deinit(aalloc);
 }
 
@@ -66,11 +68,12 @@ pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    const tty_opts = ttyOptions(io, environ_map, args);
+    var output = outputOptions(io, environ_map, args);
     const bargs = parseBuildArgs(aalloc, args) catch |err| {
         try printBuildUsage(io, program_name, err);
         std.process.exit(2);
     };
+    applyJson(&output, bargs.json);
     const positionals = bargs.positionals;
     const ref: []const u8 = if (positionals.len > 0) positionals[0] else "HEAD";
     const rest: []const []const u8 = if (positionals.len > 0) positionals[1..] else positionals;
@@ -93,7 +96,7 @@ pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     // reads it from ctx.metadata under the key "git".
     const rw = system.fsstore.rw();
     const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
-    var out = try runBuild(system, aalloc, git_src.source, query, bargs.publish, named, tty_opts, metadata);
+    var out = try runBuild(system, aalloc, git_src.source, query, bargs.publish, named, output, metadata);
     out.modcfg.deinit(aalloc);
 }
 
@@ -104,8 +107,8 @@ pub fn ls(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Alloc
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    const tty_opts = ttyOptions(io, environ_map, args);
-    const out = try buildForQuery(io, dir, aalloc, system, tty_opts);
+    const output = outputOptions(io, environ_map, args);
+    const out = try buildForQuery(io, dir, aalloc, system, output);
     try want.listOutput(system, out, commandArg(args) orelse "");
 }
 
@@ -116,9 +119,9 @@ pub fn cat(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allo
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    const tty_opts = ttyOptions(io, environ_map, args);
+    const output = outputOptions(io, environ_map, args);
     const path = commandArg(args) orelse return error.MissingArgument;
-    const out = try buildForQuery(io, dir, aalloc, system, tty_opts);
+    const out = try buildForQuery(io, dir, aalloc, system, output);
     want.catOutput(system, out, path) catch |err| {
         std.log.err("cat: no output file '{s}' ({s})", .{ path, @errorName(err) });
         std.process.exit(1);
@@ -137,7 +140,7 @@ pub fn serveHttp(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.me
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    const tty_opts = ttyOptions(io, environ_map, args);
+    const output = outputOptions(io, environ_map, args);
     const listen_addr = commandArg(args) orelse {
         try printServeHttpUsage(io, program_name);
         std.process.exit(2);
@@ -152,7 +155,7 @@ pub fn serveHttp(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.me
         std.process.exit(2);
     };
 
-    const out = try buildForQuery(io, dir, aalloc, system, tty_opts);
+    const out = try buildForQuery(io, dir, aalloc, system, output);
     // Serving allocations use the system allocator (and are freed per
     // request), not the build arena, which only grows.
     return serve_http_cmd.serve(io, system.alloc, address, out, system.fsstore.rw().ro());
@@ -255,17 +258,19 @@ fn eraseImportLines(io: std.Io) void {
     import_lines = 0;
 }
 
-/// TtyOpts is the per-command decision on whether (and how) to render the
-/// live job tree: stdout must be a tty, the terminal must not be dumb, and
-/// `--no-tty` must be absent. Colors additionally require NO_COLOR to be
-/// unset.
-const TtyOpts = struct {
+/// OutputOpts is the per-command decision on how a build reports itself: the
+/// live tty job tree (stdout must be a tty, the terminal must not be dumb, and
+/// `--no-tty` must be absent; colors additionally require NO_COLOR to be
+/// unset), or JSON Lines events on stdout (`--json`, which suppresses the
+/// tree).
+const OutputOpts = struct {
     enabled: bool,
     color: bool,
+    json: bool = false,
 };
 
-/// ttyOptions decides whether a command should render the live job tree.
-fn ttyOptions(io: std.Io, environ_map: anytype, args: []const [:0]const u8) TtyOpts {
+/// outputOptions decides whether a command should render the live job tree.
+fn outputOptions(io: std.Io, environ_map: anytype, args: []const [:0]const u8) OutputOpts {
     if (hasFlag(args, "--no-tty")) return .{ .enabled = false, .color = false };
     if (environ_map.get("TERM")) |term| {
         if (std.mem.eql(u8, term, "dumb")) return .{ .enabled = false, .color = false };
@@ -273,6 +278,13 @@ fn ttyOptions(io: std.Io, environ_map: anytype, args: []const [:0]const u8) TtyO
     const is_tty = std.Io.File.stdout().isTty(io) catch false;
     const no_color = if (environ_map.get("NO_COLOR")) |v| v.len > 0 else false;
     return .{ .enabled = is_tty, .color = is_tty and !no_color };
+}
+
+/// applyJson switches a command's output to JSON Lines: the tty tree is
+/// suppressed and the JSON reporter takes stdout.
+fn applyJson(output: *OutputOpts, json: bool) void {
+    output.json = json;
+    if (json) output.enabled = false;
 }
 
 fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
@@ -297,15 +309,16 @@ fn commandArg(args: []const [:0]const u8) ?[]const u8 {
 /// to parseBuildArgs.
 const BuildArgs = struct {
     publish: bool = false,
+    json: bool = false,
     secret_specs: []const secrets_cmd.Spec = &.{},
     positionals: []const []const u8 = &.{},
 };
 
 /// parseBuildArgs parses `build`/`build-git`'s arguments: the flags
-/// (`--publish`, `--no-tty`, `--secret NAME:PATH`, `--secrets NAME:PATH`) and
-/// every other argument as a positional, in order. `--flag=value` is accepted
-/// too. Secret flags may be repeated and mixed; a name supplied twice is
-/// error.DuplicateSecretName.
+/// (`--publish`, `--json`, `--no-tty`, `--secret NAME:PATH`,
+/// `--secrets NAME:PATH`) and every other argument as a positional, in order.
+/// `--flag=value` is accepted too. Secret flags may be repeated and mixed; a
+/// name supplied twice is error.DuplicateSecretName.
 fn parseBuildArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !BuildArgs {
     var out = BuildArgs{};
     var specs = std.array_list.Managed(secrets_cmd.Spec).init(alloc);
@@ -318,6 +331,10 @@ fn parseBuildArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !BuildAr
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--publish")) {
             out.publish = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--json")) {
+            out.json = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--no-tty")) continue;
@@ -380,8 +397,8 @@ fn printBuildUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
         else => "invalid arguments",
     };
     try w.print("error: {s}\n\n", .{reason});
-    try w.print("usage: {s} build [path...] [--publish] [--secret NAME:PATH] [--secrets NAME:PATH]\n", .{program_name});
-    try w.print("       {s} build-git [ref] [path...] [--publish] [--secret NAME:PATH] [--secrets NAME:PATH]\n", .{program_name});
+    try w.print("usage: {s} build [path...] [--publish] [--json] [--secret NAME:PATH] [--secrets NAME:PATH]\n", .{program_name});
+    try w.print("       {s} build-git [ref] [path...] [--publish] [--json] [--secret NAME:PATH] [--secrets NAME:PATH]\n", .{program_name});
     try fw.interface.flush();
 }
 
@@ -411,7 +428,7 @@ fn parseQuery(alloc: std.mem.Allocator, args: []const []const u8) ![]want.PathSe
 /// when tty output is enabled and registers it with the logger and signal
 /// handler. Returns null when rendering is disabled or the renderer cannot
 /// start.
-fn startReporter(bys: *sys.System, root: *sys.Job, started_ms: i128, opts: TtyOpts) ?*tui.Reporter {
+fn startReporter(bys: *sys.System, root: *sys.Job, started_ms: i128, opts: OutputOpts) ?*tui.Reporter {
     if (!opts.enabled) return null;
     const rep = tui.Reporter.start(bys.alloc, bys.io, bys, root, started_ms, opts.color) catch return null;
     active_reporter.store(rep, .release);
@@ -437,12 +454,12 @@ fn deinitReporter(rep: ?*tui.Reporter) void {
 /// `want build`. A tty build renders the live job tree on stdout and erases it
 /// before the caller writes the query's output. The read-only commands never
 /// publish, so sinks do not run.
-fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sys.System, tty_opts: TtyOpts) !want.wantfs.Segment {
+fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sys.System, output: OutputOpts) !want.wantfs.Segment {
     var ws = try openWorkspace(io, dir, bys);
     defer ws.deinit(bys.alloc);
 
     const all_query = [_]want.PathSet{.all};
-    var out = try runBuild(bys, alloc, ws.source(), &all_query, false, &.{}, tty_opts, null);
+    var out = try runBuild(bys, alloc, ws.source(), &all_query, false, &.{}, output, null);
     defer out.modcfg.deinit(alloc);
     // A query sees the whole built module: the original files overlaid with
     // the files the build produced (the two are disjoint).
@@ -462,7 +479,8 @@ fn isBuildFailure(err: anyerror) bool {
 }
 
 /// runBuild spawns the workspace build for `source` as a root want.build job,
-/// renders the live job tree while it runs, and returns the build's Output.
+/// reports it while it runs (the live tty job tree, or the JSON Lines event
+/// stream when `output.json` is set), and returns the build's Output.
 /// `query` selects the targets to build (empty selects the whole plan);
 /// `publish` makes the build run the plan's sinks once it is green; `secrets`
 /// are the named secret ports a publish build may grant to the files a WANT
@@ -472,7 +490,7 @@ fn isBuildFailure(err: anyerror) bool {
 /// exit non-zero with the frozen tree left on screen; any other error
 /// propagates to the caller. Outputs stay in the store; nothing is
 /// materialized on disk.
-fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, secrets: []const secrets_cmd.NamedSecret, tty_opts: TtyOpts, metadata: ?myccanon.NS) !want.Output {
+fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, secrets: []const secrets_cmd.NamedSecret, output: OutputOpts, metadata: ?myccanon.NS) !want.Output {
     const io = system.io;
     const rw = system.fsstore.rw();
     const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
@@ -481,18 +499,28 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
     const spawned = try want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), source.segment, query, publish, secrets, md);
     const job = spawned[1];
 
-    const rep = startReporter(system, job, started_ms, tty_opts);
+    const rep = if (output.json) null else startReporter(system, job, started_ms, output);
     defer deinitReporter(rep);
+    const jrep: ?*jsonout.Reporter = if (output.json) jsonout.Reporter.start(system.alloc, io, system, job, .stdout()) catch |err| {
+        std.log.err("build: json output unavailable: {s}", .{@errorName(err)});
+        std.process.exit(1);
+    } else null;
+    defer deinitJsonReporter(jrep);
 
     const res = job.await() catch |err| {
         finishReporter(rep, .failed);
-        printFailedLogs(system, job);
+        finishJsonReporter(jrep);
+        printFailedLogs(system, job, logFile(output));
         if (isBuildFailure(err)) std.process.exit(1);
         return err;
     };
     switch (res) {
         .ok => |ok| {
             finishReporter(rep, .ok);
+            // The reporter's final sweep is what replays a build the polls
+            // never saw (e.g. a whole-tree cache hit): it must run before the
+            // command returns, and before stdout is used for anything else.
+            finishJsonReporter(jrep);
             // The job tree is erased on success; its import lines sit directly
             // above the erased region, so take them with it.
             if (rep != null) eraseImportLines(io);
@@ -500,11 +528,28 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
         },
         .err => |val| {
             finishReporter(rep, .failed);
-            printFailedLogs(system, job);
+            finishJsonReporter(jrep);
+            printFailedLogs(system, job, logFile(output));
             logJobFailure(system, val);
             std.process.exit(1);
         },
     }
+}
+
+/// logFile is where a failed build's log dump goes: stdout below the frozen
+/// tty tree, or stderr when stdout carries JSONL (which must stay parseable).
+fn logFile(output: OutputOpts) std.Io.File {
+    return if (output.json) .stderr() else .stdout();
+}
+
+/// finishJsonReporter ends the JSON reporter (final replay sweep + flush)
+/// without freeing it; deinitJsonReporter does that later.
+fn finishJsonReporter(jrep: ?*jsonout.Reporter) void {
+    if (jrep) |r| r.finish();
+}
+
+fn deinitJsonReporter(jrep: ?*jsonout.Reporter) void {
+    if (jrep) |r| r.deinit();
 }
 
 /// logJobFailure logs a failed build's err payload: its marshalled Failure
@@ -522,18 +567,19 @@ fn logJobFailure(system: *sys.System, val: myc.AnyValue) void {
 }
 
 /// printFailedLogs prints the logs of every failing branch of the build tree
-/// rooted at `root`, below the frozen tree. A branch is dumped from its
-/// deepest failed job down: the job whose error surfaced (a target's mvm.apply
-/// job) usually holds no logs, while the child that ran the failing container
-/// does -- and a non-zero container exit is an ok Result, so the logs belong to
-/// a job that did not fail itself. Successful branches are not printed, and a
-/// job with no logs prints nothing. Best-effort: a log that cannot be read is
-/// skipped.
-fn printFailedLogs(system: *sys.System, root: *sys.Job) void {
-    var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.Writer.init(.stdout(), system.io, &stdout_buffer);
-    dumpFailedLogs(system.io, system.alloc, root, &stdout_writer.interface) catch {};
-    stdout_writer.interface.flush() catch {};
+/// rooted at `root`, below the frozen tree (or to `file`: stderr under
+/// `--json`, so the JSONL on stdout stays parseable). A branch is dumped from
+/// its deepest failed job down: the job whose error surfaced (a target's
+/// mvm.apply job) usually holds no logs, while the child that ran the failing
+/// container does -- and a non-zero container exit is an ok Result, so the logs
+/// belong to a job that did not fail itself. Successful branches are not
+/// printed, and a job with no logs prints nothing. Best-effort: a log that
+/// cannot be read is skipped.
+fn printFailedLogs(system: *sys.System, root: *sys.Job, file: std.Io.File) void {
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.File.Writer.init(file, system.io, &buffer);
+    dumpFailedLogs(system.io, system.alloc, root, &writer.interface) catch {};
+    writer.interface.flush() catch {};
 }
 
 /// dumpFailedLogs is printFailedLogs against an explicit writer: it collects
@@ -928,6 +974,7 @@ test "parseBuildArgs parses flags, secrets, and positionals" {
     const args = [_][:0]const u8{
         "build/*",
         "--publish",
+        "--json",
         "--no-tty",
         "--secret",
         "CLOUDFLARE_API_TOKEN:~/.cf/token",
@@ -939,6 +986,7 @@ test "parseBuildArgs parses flags, secrets, and positionals" {
     defer alloc.free(parsed.positionals);
 
     try std.testing.expect(parsed.publish);
+    try std.testing.expect(parsed.json);
     try std.testing.expectEqual(@as(usize, 2), parsed.positionals.len);
     try std.testing.expectEqualStrings("build/*", parsed.positionals[0]);
     try std.testing.expectEqualStrings("*.pb.go", parsed.positionals[1]);

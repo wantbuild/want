@@ -378,25 +378,17 @@ pub const System = struct {
 
         const hex_name = fqid.toString();
 
-        if (parent) |p| {
-            // The parent's dir is set up (or being set up) on its background
-            // setup task; block until it exists, then append this job to its
-            // children record.
-            const parent_dir = try p.dir.unwrap(self.io);
-
-            var children_buf: [4096]u8 = undefined;
-            const existing = parent_dir.readFile(self.io, "children", &children_buf) catch &.{};
-            const offset = existing.len;
-            const id_bytes = std.mem.asBytes(&fqid);
-            @memcpy(children_buf[offset .. offset + id_bytes.len], id_bytes);
-            try parent_dir.writeFile(self.io, .{ .sub_path = "children", .data = children_buf[0 .. offset + id_bytes.len] });
-        } else {
+        if (parent == null) {
             var link_path_buf: [9 + 32 + 1]u8 = undefined;
             const link_path = try std.fmt.bufPrint(&link_path_buf, "root_job/{s}", .{hex_name[0..]});
             var target_buf: [7 + 32 + 1]u8 = undefined;
             const target = try std.fmt.bufPrint(&target_buf, "../job/{s}", .{hex_name[0..]});
             try self.state_dir.symLink(self.io, target, link_path, .{ .is_directory = true });
         }
+        // A child's record in the parent's on-disk `children` file is written
+        // by Job.spawn, under the parent's children_lock: the record offset is
+        // the child's handle, so it must be written in the same critical
+        // section as the in-memory list append (see Job.spawn).
 
         const root_job = try self.alloc.create(Job);
         // The scratch dir is set up lazily: Job.setupDir runs on the job's
@@ -452,6 +444,31 @@ pub const System = struct {
         return try self.loadRootJob(id);
     }
 
+    /// loadJob loads any job's recorded tree from the state dir: the job's
+    /// task, its done record, and recursively the children recorded at spawn
+    /// time (with their handles). It is for reading history — the JSON
+    /// reporter replays a cached job tree through it — and never caches.
+    /// `alloc` owns the returned tree (see Job.initDone): pass an arena to
+    /// reclaim a whole replay in one deinit. The caller releases the tree
+    /// with `job.deinit()` (which closes its scratch dirs), then frees the
+    /// root job itself with `alloc.destroy(job)` unless `alloc` is an arena.
+    pub fn loadJob(self: *System, id: FQJobID, alloc: std.mem.Allocator) !*Job {
+        const hex = id.toString();
+        var path_buf: [4 + 32 + 1]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "job/{s}", .{hex[0..]});
+        const dir = self.state_dir.openDir(self.io, path, .{ .iterate = true }) catch |err| {
+            if (err == error.FileNotFound) return error.JobNotFound;
+            return err;
+        };
+        errdefer dir.close(self.io);
+
+        const job = try alloc.create(Job);
+        errdefer alloc.destroy(job);
+
+        job.* = try Job.initDone(self, alloc, dir, id, self.limits);
+        return job;
+    }
+
     // loadRootJob loads a single root job from disk into the cache on demand.
     fn loadRootJob(self: *System, id: FQJobID) !*Job {
         const hex = id.toString();
@@ -466,7 +483,7 @@ pub const System = struct {
         const root_job = try self.alloc.create(Job);
         errdefer self.alloc.destroy(root_job);
 
-        root_job.* = try Job.initDone(self, sub_dir, id, self.limits);
+        root_job.* = try Job.initDone(self, self.alloc, sub_dir, id, self.limits);
         try self.root_job_cache.put(id, root_job);
         return root_job;
     }

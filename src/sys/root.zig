@@ -13,6 +13,7 @@ pub const Job = jobs.Job;
 pub const Task = jobs.Task;
 pub const JobInfo = Ctx.JobInfo;
 pub const Result = jobs.Result;
+pub const DoneRecord = jobs.DoneRecord;
 
 const rsc = @import("resource.zig");
 pub const Resource = rsc.Resource;

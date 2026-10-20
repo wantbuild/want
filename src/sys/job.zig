@@ -75,6 +75,12 @@ pub const JobID = Ctx.JobHandle;
 /// Job holds all of the state for a single Job.
 pub const Job = struct {
     system: *System,
+    /// alloc is the allocator this job, its children list, and its child jobs
+    /// came from. A live job uses the System's allocator; a restored job
+    /// (initDone) may use a caller-provided arena, so deinit returns its
+    /// storage through the same allocator and the caller can drop the whole
+    /// tree in one batch.
+    alloc: std.mem.Allocator,
     /// parent is the job that spawned this one (null for a root job). Claims
     /// walk it up to the root.
     parent: ?*Job,
@@ -85,6 +91,22 @@ pub const Job = struct {
     input_store: stores.RO,
     dir: Lazy(std.Io.Dir),
     fqid: FQJobID,
+
+    /// parent_handle is this job's index in its parent's children list: the value
+    /// Job.spawn returns and Ctx.start accepts. It equals the job's record
+    /// offset in the parent's on-disk `children` file, which Job.spawn writes
+    /// in the same critical section as the in-memory append (see spawn).
+    /// Zero for a root job, which no parent ever addresses.
+    parent_handle: JobID = 0,
+    /// restored marks a job rebuilt by initDone from the state dir. A restored
+    /// job is history: its done record must never be rewritten (see
+    /// persistDone).
+    restored: bool = false,
+    /// done_record is the job's persisted outcome, loaded by initDone from the
+    /// job's scratch dir. It carries the transition times and result the JSON
+    /// replay needs; null for live jobs (JobInfo has their state) and for
+    /// restored jobs whose record is absent or unreadable.
+    done_record: ?DoneRecord = null,
 
     /// budget is one semaphore per resource, capacity = limit, tracking how
     /// much this job's subtree currently holds.
@@ -233,6 +255,7 @@ pub const Job = struct {
 
     pub fn init(system: *System, parent: ?*Job, dir: Lazy(std.Io.Dir), ro: stores.RO, task: Task, fqid: FQJobID, limit: Resources) !Job {
         return .{
+            .alloc = system.alloc,
             .fqid = fqid,
             .dir = dir,
             .input_store = ro,
@@ -247,7 +270,12 @@ pub const Job = struct {
         };
     }
 
-    pub fn initDone(system: *System, dir: std.Io.Dir, fqid: FQJobID, limit: Resources) !Job {
+    /// initDone restores a job tree from a job's scratch dir. `alloc` owns
+    /// everything this call produces (the job's children list, every restored
+    /// child job); a caller replaying a tree passes a per-sweep arena and
+    /// drops the whole tree with one arena deinit after the tree's events
+    /// were written. The static tree is read-only: do not spawn into it.
+    pub fn initDone(system: *System, alloc: std.mem.Allocator, dir: std.Io.Dir, fqid: FQJobID, limit: Resources) !Job {
         const stat = try dir.stat(system.io);
 
         var task_buf: [@sizeOf(Task)]u8 = undefined;
@@ -257,52 +285,33 @@ pub const Job = struct {
         var task: Task = undefined;
         @memcpy(std.mem.asBytes(&task), task_data);
 
+        // A restored job is history: its done record, when present, is the
+        // source of its transition times, limits, and outcome.
+        const rec = readDoneRecord(system, dir);
+
         var children = std.ArrayList(*Job).empty;
+        errdefer {
+            for (children.items) |child| child.deinit();
+            children.deinit(alloc);
+        }
+        try loadChildren(system, alloc, &children, dir, limit);
 
-        var children_buf: [4096]u8 = undefined;
-        if (dir.readFile(system.io, "children", &children_buf)) |children_data| {
-            const num_children = children_data.len / @sizeOf(FQJobID);
-            if (num_children > 0) {
-                try children.ensureTotalCapacity(system.alloc, num_children);
-                var offset: usize = 0;
-                for (0..num_children) |_| {
-                    var child_fqid: FQJobID = undefined;
-                    @memcpy(std.mem.asBytes(&child_fqid), children_data[offset .. offset + @sizeOf(FQJobID)]);
-                    offset += @sizeOf(FQJobID);
-                    const hex_name = child_fqid.toString();
-                    var child_path_buf: [4 + 32 + 1]u8 = undefined;
-                    const child_path = try std.fmt.bufPrint(&child_path_buf, "job/{s}", .{hex_name[0..]});
-                    const child_dir = system.state_dir.openDir(system.io, child_path, .{ .iterate = true }) catch {
-                        std.log.err("failed to load child job {s}", .{hex_name[0..]});
-                        continue;
-                    };
-                    const child_job = system.alloc.create(Job) catch {
-                        child_dir.close(system.io);
-                        continue;
-                    };
-                    child_job.* = Job.initDone(system, child_dir, child_fqid, limit) catch |err| {
-                        system.alloc.destroy(child_job);
-                        child_dir.close(system.io);
-                        std.log.err("failed to init done child job {s}: {any}", .{ hex_name[0..], err });
-                        continue;
-                    };
-                    children.appendAssumeCapacity(child_job);
-                }
-            }
-        } else |_| {}
-
-        const spawned_at = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(fqid.created_at)) * std.time.ns_per_ms);
+        const spawned_at = if (rec) |r| r.spawned_at else std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(fqid.created_at)) * std.time.ns_per_ms);
+        const job_limit = if (rec) |r| r.limits else limit;
         return .{
+            .alloc = alloc,
             .fqid = fqid,
             .dir = .initReady(dir),
             .input_store = undefined,
             .parent = null,
-            .limit = limit,
-            .budget = ResourceSet.init(system.io, limit),
+            .limit = job_limit,
+            .budget = ResourceSet.init(system.io, job_limit),
             .system = system,
             .task = task,
             .children = children,
             .spawned_at = spawned_at,
+            .restored = true,
+            .done_record = rec,
             .done = .{
                 .spawned_at = spawned_at,
                 .queued_at = .zero,
@@ -311,6 +320,82 @@ pub const Job = struct {
                 .result = error.AlreadyDone,
             },
         };
+    }
+
+    /// loadChildren reads a parent's on-disk `children` record stream and
+    /// appends one restored Job per record, setting each child's handle from
+    /// its record index (the file position is the handle; see spawn). A
+    /// missing children file is an empty list; a child whose own dir cannot be
+    /// loaded is skipped, and every later child keeps its recorded handle.
+    fn loadChildren(system: *System, alloc: std.mem.Allocator, children: *std.ArrayList(*Job), dir: std.Io.Dir, limit: Resources) !void {
+        const io = system.io;
+        const file = dir.openFile(io, "children", .{ .mode = .read_only }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer file.close(io);
+
+        const size = (try file.stat(io)).size;
+        const record_bytes = @sizeOf(FQJobID);
+        try children.ensureTotalCapacity(alloc, @intCast(size / record_bytes));
+
+        var chunk: [4096]u8 = undefined;
+        var offset: u64 = 0;
+        var index: JobID = 0;
+        while (offset < size) {
+            const got = file.readPositional(io, &.{chunk[0..]}, offset) catch break;
+            if (got == 0) break;
+            // Records are fixed-size; a partial tail record (a torn write)
+            // ends the list at the last full one.
+            if (got % record_bytes != 0) break;
+            var i: usize = 0;
+            while (i < got) : (i += record_bytes) {
+                var child_fqid: FQJobID = undefined;
+                @memcpy(std.mem.asBytes(&child_fqid), chunk[i..][0..record_bytes]);
+                if (loadChild(system, alloc, child_fqid, limit, index)) |child_job| {
+                    children.appendAssumeCapacity(child_job);
+                }
+                index += 1;
+            }
+            offset += got;
+        }
+    }
+
+    /// loadChild restores one child job from its scratch dir, or returns null
+    /// (and logs at debug) when the child's dir is missing or unreadable. The
+    /// caller owns the returned job.
+    fn loadChild(system: *System, alloc: std.mem.Allocator, child_fqid: FQJobID, limit: Resources, handle: JobID) ?*Job {
+        const io = system.io;
+        const child_hex = child_fqid.toString();
+        var child_path_buf: [4 + 32 + 1]u8 = undefined;
+        const child_path = std.fmt.bufPrint(&child_path_buf, "job/{s}", .{child_hex[0..]}) catch return null;
+        const child_dir = system.state_dir.openDir(io, child_path, .{ .iterate = true }) catch {
+            std.log.debug("restored tree: child job {s} is gone", .{child_hex[0..]});
+            return null;
+        };
+        const child_job = alloc.create(Job) catch {
+            child_dir.close(io);
+            return null;
+        };
+        child_job.* = Job.initDone(system, alloc, child_dir, child_fqid, limit) catch |err| {
+            alloc.destroy(child_job);
+            child_dir.close(io);
+            std.log.debug("restored tree: child job {s} failed to load: {any}", .{ child_hex[0..], err });
+            return null;
+        };
+        child_job.parent_handle = handle;
+        return child_job;
+    }
+
+    /// readDoneRecord loads the job's persisted done record, or null when the
+    /// record is absent, short, from another version, or unreadable.
+    fn readDoneRecord(system: *System, dir: std.Io.Dir) ?DoneRecord {
+        var buf: [@sizeOf(DoneRecordDisk)]u8 = undefined;
+        const data = dir.readFile(system.io, "done", &buf) catch return null;
+        if (data.len != @sizeOf(DoneRecordDisk)) return null;
+        var disk: DoneRecordDisk = undefined;
+        @memcpy(std.mem.asBytes(&disk), data);
+        return doneRecordFromDisk(disk);
     }
 
     // do not call this method, the System will call it on the root.
@@ -348,9 +433,11 @@ pub const Job = struct {
         }
         for (self.children.items) |child| {
             child.deinit();
-            self.system.alloc.destroy(child);
+            // An arena-backed tree's children are reclaimed when the arena
+            // goes away, so destroy is a no-op for them.
+            self.alloc.destroy(child);
         }
-        self.children.deinit(self.system.alloc);
+        self.children.deinit(self.alloc);
         // The background setup task writes the task file and may be setting
         // the dir up; wait for it before the dir goes away. take releases the
         // handle whether it is still open or was already closed on done.
@@ -416,10 +503,17 @@ pub const Job = struct {
         self.killContainer();
         // Record the outcome and unlink the job from the queue. A running
         // body keeps running, but its result is discarded by finish.
+        const was_finished = self.finished();
         const body_running = self.system.jobs.cancel(self);
         // A body that never ran will not finish through runAsync, so release
         // the scratch-dir handle here; a running body keeps it until then.
-        if (!body_running) self.closeDir();
+        if (!body_running) {
+            self.closeDir();
+            // Persist the cancellation: runAsync will not run to write it. An
+            // already-finished job's record was written by runAsync (or by an
+            // earlier cancel), and is left untouched.
+            if (!was_finished) self.persistDone();
+        }
     }
 
     /// cancelChildren cancels every child, recursively. The children list may
@@ -623,7 +717,29 @@ pub const Job = struct {
         // Readers of a finished job's logs reopen the dir on demand
         // (openLogReader, logNames).
         self.closeDir();
-        return self.system.jobs.finish(self, result);
+        const final = self.system.jobs.finish(self, result);
+        // Persist the outcome for later replay (best-effort, like the task
+        // file). The record is written after finish, so it holds the recorded
+        // outcome even when a cancellation overrode the body's result.
+        self.persistDone();
+        return final;
+    }
+
+    /// persistDone writes the job's done record into its scratch dir, so a
+    /// later run can replay a cached job tree with its transition times and
+    /// outcome. Best-effort: a job without a scratch dir (setup failed, or the
+    /// dir is gone) is skipped, and a restored job is never rewritten.
+    fn persistDone(self: *Job) void {
+        if (self.restored) return;
+        const state = self.system.jobs.state(self);
+        const done = state.done orelse return;
+
+        const rec = doneRecordFromState(done, self.limit);
+        const disk = doneRecordToDisk(rec);
+
+        const dir = self.openDir() catch return;
+        defer dir.close(self.system.io);
+        dir.writeFile(self.system.io, .{ .sub_path = "done", .data = std.mem.asBytes(&disk) }) catch {};
     }
 
     /// finishSubtree enforces the job subtree rule once the task has exited:
@@ -781,16 +897,41 @@ pub const Job = struct {
 
     // spawn creates a child Job, with this Job as the parent. `limit` is the
     // child's ceiling and may not exceed this job's limit.
+    //
+    // The child's handle is its index in this job's children list. The list
+    // append and the child's record in the on-disk `children` file happen in
+    // the same critical section, and the file record is written at
+    // handle*record_bytes, so the file position and the in-memory index cannot
+    // diverge: the file is the handle table.
     pub fn spawn(self: *Job, task: Task, limit: Resources) !JobID {
         const child = (try self.system._spawn(self, self.input_store, task, limit))[1];
         errdefer {
             child.deinit();
             self.system.alloc.destroy(child);
         }
-        self.children_lock.lockUncancelable(self.system.io);
-        defer self.children_lock.unlock(self.system.io);
-        try self.children.append(self.system.alloc, child);
-        return @as(JobID, @intCast(self.children.items.len - 1));
+
+        const io = self.system.io;
+        self.children_lock.lockUncancelable(io);
+        defer self.children_lock.unlock(io);
+
+        // Reserve first: the record write below must not be followed by a
+        // failed list append, or the file and the list would disagree.
+        try self.children.ensureUnusedCapacity(self.system.alloc, 1);
+
+        const offset = self.children.items.len * @sizeOf(FQJobID);
+        const dir = try self.dir.unwrap(io);
+        const file = dir.createFile(io, "children", .{ .truncate = false }) catch |err| return err;
+        defer file.close(io);
+        file.writePositionalAll(io, std.mem.asBytes(&child.fqid), offset) catch |err| {
+            // A failed write may have left a partial record; drop it so the
+            // next append starts at a record boundary.
+            file.setLength(io, offset) catch {};
+            return err;
+        };
+
+        child.parent_handle = @intCast(self.children.items.len);
+        self.children.appendAssumeCapacity(child);
+        return child.parent_handle;
     }
 
     // getChild lookups a child job by id. The returned Job is heap-allocated
@@ -1226,5 +1367,160 @@ pub fn Lazy(comptime T: type) type {
             self.payload = null;
             return payload;
         }
+    };
+}
+/// DoneRecord is a finished job's persisted outcome, written to the job's
+/// scratch dir (`done`) when the job finishes. A job dir otherwise records
+/// only the task and the children list, which have neither transition times
+/// nor results; the record is what lets a later run replay a cached job tree
+/// faithfully. It is fixed-size and self-describing (magic + version), so a
+/// missing, short, or foreign record simply reads as absent.
+pub const DoneRecord = struct {
+    limits: Resources,
+    spawned_at: std.Io.Timestamp,
+    queued_at: std.Io.Timestamp,
+    running_at: std.Io.Timestamp,
+    done_at: std.Io.Timestamp,
+    outcome: Outcome,
+
+    pub const Outcome = union(enum) {
+        ok: Ok,
+        err: myc.AnyValue,
+        /// sys_error is a system error (cancelled, timeout, &c), stored by
+        /// name: the record is fixed-size and @errorName always fits.
+        sys_error: SysErrorName,
+
+        pub const Ok = struct {
+            value: myc.AnyValue,
+            computed_by: ?FQJobID,
+            do_not_cache: bool,
+        };
+
+        pub const SysErrorName = struct {
+            len: u8,
+            buf: [63]u8,
+
+            pub fn name(self: *const SysErrorName) []const u8 {
+                return self.buf[0..self.len];
+            }
+        };
+    };
+};
+
+/// done_record_magic/version identify the record layout on disk. A record
+/// with a different magic or version is treated as absent.
+const done_record_magic: u32 = 0x4a4f4244; // "JOBD"
+const done_record_version: u16 = 1;
+
+/// DoneRecordDisk is DoneRecord's fixed on-disk layout. Encoding is explicit
+/// (rather than the in-memory struct's bytes) so the union tag is validated
+/// before it is trusted.
+const DoneRecordDisk = packed struct {
+    magic: u32,
+    version: u16,
+    kind: u8, // 0 ok, 1 err, 2 sys_error
+    do_not_cache: bool,
+    spawned_at: i96,
+    queued_at: i96,
+    running_at: i96,
+    done_at: i96,
+    limit_memory: u64,
+    limit_cpu: u64,
+    limit_max_duration: u64,
+    computed_by: FQJobID,
+    value: myc.AnyValue,
+    err_len: u8,
+    /// The error name bytes, as one 63-byte integer: packed structs cannot
+    /// hold array fields.
+    err_buf: u504,
+};
+
+fn doneRecordToDisk(rec: DoneRecord) DoneRecordDisk {
+    var disk: DoneRecordDisk = .{
+        .magic = done_record_magic,
+        .version = done_record_version,
+        .kind = 0,
+        .do_not_cache = false,
+        .spawned_at = rec.spawned_at.nanoseconds,
+        .queued_at = rec.queued_at.nanoseconds,
+        .running_at = rec.running_at.nanoseconds,
+        .done_at = rec.done_at.nanoseconds,
+        .limit_memory = rec.limits.memory,
+        .limit_cpu = rec.limits.cpu,
+        .limit_max_duration = rec.limits.max_duration,
+        .computed_by = .{ .created_at = 0, .random = 0 },
+        .value = std.mem.zeroes(myc.AnyValue),
+        .err_len = 0,
+        .err_buf = 0,
+    };
+    switch (rec.outcome) {
+        .ok => |ok| {
+            disk.kind = 0;
+            disk.do_not_cache = ok.do_not_cache;
+            disk.computed_by = ok.computed_by orelse .{ .created_at = 0, .random = 0 };
+            disk.value = ok.value;
+        },
+        .err => |av| {
+            disk.kind = 1;
+            disk.value = av;
+        },
+        .sys_error => |s| {
+            disk.kind = 2;
+            disk.err_len = s.len;
+            disk.err_buf = @bitCast(s.buf);
+        },
+    }
+    return disk;
+}
+
+fn doneRecordFromDisk(disk: DoneRecordDisk) ?DoneRecord {
+    if (disk.magic != done_record_magic or disk.version != done_record_version) return null;
+    const outcome: DoneRecord.Outcome = switch (disk.kind) {
+        0 => .{ .ok = .{
+            .value = disk.value,
+            .computed_by = if (disk.computed_by.created_at == 0 and disk.computed_by.random == 0) null else disk.computed_by,
+            .do_not_cache = disk.do_not_cache,
+        } },
+        1 => .{ .err = disk.value },
+        2 => .{ .sys_error = .{ .len = disk.err_len, .buf = @bitCast(disk.err_buf) } },
+        else => return null,
+    };
+    return .{
+        .limits = .{
+            .memory = disk.limit_memory,
+            .cpu = disk.limit_cpu,
+            .max_duration = disk.limit_max_duration,
+        },
+        .spawned_at = .fromNanoseconds(disk.spawned_at),
+        .queued_at = .fromNanoseconds(disk.queued_at),
+        .running_at = .fromNanoseconds(disk.running_at),
+        .done_at = .fromNanoseconds(disk.done_at),
+        .outcome = outcome,
+    };
+}
+
+/// doneRecordFromState builds the record for the outcome `done` names.
+fn doneRecordFromState(done: Ctx.JobInfo.Done, limit: Resources) DoneRecord {
+    const outcome: DoneRecord.Outcome = if (done.result) |res| switch (res) {
+        .ok => |ok| .{ .ok = .{
+            .value = ok.value,
+            .computed_by = ok.computed_by,
+            .do_not_cache = ok.do_not_cache,
+        } },
+        .err => |av| .{ .err = av },
+    } else |err| blk: {
+        const name = @errorName(err);
+        var s: DoneRecord.Outcome.SysErrorName = .{ .len = 0, .buf = @splat(0) };
+        s.len = @intCast(@min(name.len, s.buf.len));
+        @memcpy(s.buf[0..s.len], name[0..s.len]);
+        break :blk .{ .sys_error = s };
+    };
+    return .{
+        .limits = limit,
+        .spawned_at = done.spawned_at,
+        .queued_at = done.queued_at,
+        .running_at = done.running_at,
+        .done_at = done.done_at,
+        .outcome = outcome,
     };
 }

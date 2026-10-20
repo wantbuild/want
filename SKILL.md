@@ -25,7 +25,7 @@ Lisp-like language that compiles to Mycelium values.
 | Command | Purpose |
 | --- | --- |
 | `want init` | Initialize the current directory as a module: write the default `WANT` (and a default `.wantignore` when absent). |
-| `want build [path...] [--publish] [--secrets NAME:PATH]` | Load the module in the current directory, plan, and build the targets matching `path...` (default: all). On a tty, renders the live job tree (`--no-tty` disables). `--publish` runs the unit files' `.sink` procs once the build is green. `--secret NAME:PATH` supplies one raw secret, `--secrets NAME:PATH` one spore map of named values (see section 3). |
+| `want build [path...] [--publish] [--json] [--secrets NAME:PATH]` | Load the module in the current directory, plan, and build the targets matching `path...` (default: all). On a tty, renders the live job tree (`--no-tty` disables); `--json` writes JSON Lines job events on stdout instead (see below). `--publish` runs the unit files' `.sink` procs once the build is green. `--secret NAME:PATH` supplies one raw secret, `--secrets NAME:PATH` one spore map of named values (see section 3). |
 | `want ls [path]` | Build, then list the output filesystem's immediate children (`path` defaults to root). Directories get a trailing `/`. |
 | `want cat <path>` | Build, then write one output file to stdout (redirect to materialize it). |
 | `want serve-http <addr>` | Build, then serve the output filesystem over HTTP on `<addr>` (an IP literal with a port, e.g. `127.0.0.1:8080`; `:8080` binds all interfaces). Directories render an HTML index of links, files get a content type from their extension. Ctrl-C stops the server. |
@@ -35,7 +35,7 @@ Lisp-like language that compiles to Mycelium values.
 | `want sp test <path>` | Build and run tests. `<path>` may be `./...` to run every module in the tree. |
 | `want sp fmt [-w] <dir>` | Check (or with `-w`, rewrite) formatting of `.sp` files. |
 | `want fmt [-w]` | Check/rewrite formatting of `.sp` **and** config (`.want`/`.wants`/`WANT`) files. |
-| `want build-git [ref] [path...] [--publish]` | Build the WANT module at a git revision's tree (default ref: `HEAD`), targets matching `path...` (default: all). |
+| `want build-git [ref] [path...] [--publish] [--json]` | Build the WANT module at a git revision's tree (default ref: `HEAD`), targets matching `path...` (default: all). `--json` as for `build`. |
 | `want config` | Print the resolved state directory (`WANT_STATE_DIR`). |
 | `want ui` | Interactive UI (must be run inside a git repo). |
 | `want help` | Usage. |
@@ -86,6 +86,26 @@ printed below the frozen tree, so the failing op's output — compiler errors,
 container stderr — is visible without digging through the state directory.
 std.log lines keep streaming on stderr, scrolling above the tree. Pass
 `--no-tty` to force plain log output.
+
+**JSON output.** `build --json` and `build-git --json` replace the live job
+tree with one JSON object per line (JSON Lines) on stdout, for clients that
+consume the build programmatically. Each line is a job lifecycle event:
+`{"job_spawned":{...}}`, `job_queued`, `job_running`, `job_done` — a tagged
+union is an object with exactly one variant field, and a client must reject
+objects with zero, two, or unknown variant fields. Spawned events carry the
+job's `fqid` (32 hex digits), `task`/`input` (raw packed bytes, base64),
+`op`, `limits`, and a `parent` relation (`fqid` plus the child's handle — its
+index in the parent's children list) for non-root jobs. Timestamps are
+ISO-8601 UTC with milliseconds; `job_done.outcome` is `ok`/`err`/`sys_error`,
+where `ok`/`err` carry the result as raw packed `AnyValue` bytes (base64:
+mycelium values are embedded in canonical form, never decomposed into JSON
+objects), plus `do_not_cache` and, for a task-cache hit, `cached_from`: the
+producing job's id and transition times. A cache hit also replays the producer's
+recorded subtree as ordinary events (the producer itself is represented only
+by `cached_from`, since its task is identical to the hitting job's), so a warm
+build that changed nothing still emits the complete event tree of the run that
+did the work. Diagnostics (import progress, `std.log`, and a failed build's
+log dump) go to stderr; stdout stays parseable JSONL.
 
 **Import progress.** Importing the host tree (for `build`, `ls`, `cat`,
 `serve-http`, and `run`) or the git revision's tree (for `build-git`) happens

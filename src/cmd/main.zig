@@ -422,17 +422,18 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.print("Usage: {s} <command>\n\n", .{program_name});
     try stdout_writer.writeAll("Commands:\n");
     try stdout_writer.writeAll("  init    Initialize the current directory as a want module (writes WANT and .wantignore)\n");
-    try stdout_writer.writeAll("  build   Import and build the workspace (build [path...] [--publish] [--secret NAME:PATH] [--secrets NAME:PATH]; default all, --no-tty disables the job tree)\n");
+    try stdout_writer.writeAll("  build   Import and build the workspace (build [path...] [--publish] [--json] [--secret NAME:PATH] [--secrets NAME:PATH]; default all, --no-tty disables the job tree)\n");
     try stdout_writer.writeAll("  ls      Build, then list the output filesystem (ls [path])\n");
     try stdout_writer.writeAll("  cat     Build, then write an output file to stdout (cat <path>)\n");
     try stdout_writer.writeAll("  serve-http <addr>  Build, then serve the output filesystem over HTTP (e.g. serve-http 127.0.0.1:8080)\n");
     try stdout_writer.writeAll("  run     Compile and run a spore program with a build context (--net <name>:<internet|private|stdout>)\n");
     try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test | sp fmt)\n");
     try stdout_writer.writeAll("  fmt     Check formatting of spore and config files; -w rewrites them\n");
-    try stdout_writer.writeAll("  build-git [ref] [path...] [--publish] [--secret NAME:PATH] [--secrets NAME:PATH]  Build a WANT module loaded from Git (default ref: HEAD, all targets)\n");
+    try stdout_writer.writeAll("  build-git [ref] [path...] [--publish] [--json] [--secret NAME:PATH] [--secrets NAME:PATH]  Build a WANT module loaded from Git (default ref: HEAD, all targets)\n");
     try stdout_writer.writeAll("  config  Print the resolved state directory (WANT_STATE_DIR)\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
     try stdout_writer.writeAll("\nOn a tty, build/ls/cat/serve-http/build-git render a live job tree on stdout.\n");
+    try stdout_writer.writeAll("--json (build/build-git) writes JSON Lines job events on stdout instead, replaying cached trees.\n");
     try stdout_writer.writeAll("--publish runs the unit wantfiles' .sink procs once the build is green.\n");
     try stdout_writer.writeAll("--secret NAME:PATH supplies a raw secret; --secrets NAME:PATH a spore map of named values.\n");
     try stdout_writer.writeAll("Secrets are matched against the WANT's .secrets grants and used by --publish builds.\n");
@@ -683,6 +684,7 @@ test "secrets.load resolves @ paths in the config secret directory" {
 // would otherwise be skipped silently.
 test {
     _ = @import("build.zig");
+    _ = @import("jsonout.zig");
     _ = @import("fmt.zig");
     _ = @import("init.zig");
     _ = @import("run.zig");

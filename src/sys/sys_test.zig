@@ -4,6 +4,7 @@ const Executor = @import("sys.zig").Executor;
 const Ctx = @import("ctx.zig");
 const FQJobID = @import("sys.zig").FQJobID;
 const job_mod = @import("job.zig");
+const JobID = job_mod.JobID;
 const Task = @import("job.zig").Task;
 const Result = @import("job.zig").Result;
 const stores = @import("stores");
@@ -181,6 +182,188 @@ fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, 
     const parent = try system.alloc.create(job_mod.Job);
     parent.* = try job_mod.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try systemLimit());
     return .{ parent, task };
+}
+
+test "the children record is the handle table and restores with its handles" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const io = system.io;
+
+    const started = try startParentJob(&system, "mvm.identity");
+    const parent = started[0];
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
+
+    // Handles are the in-memory indices...
+    const limit = try systemLimit();
+    var ids: [3]JobID = undefined;
+    for (0..3) |i| ids[i] = try parent.spawn(started[1], limit);
+    try std.testing.expectEqual(@as(JobID, 0), ids[0]);
+    try std.testing.expectEqual(@as(JobID, 1), ids[1]);
+    try std.testing.expectEqual(@as(JobID, 2), ids[2]);
+
+    // ...and the same records, in the same order, in the on-disk file.
+    const parent_hex = parent.fqid.toString();
+    var dir_path_buf: [4 + 32 + 1]u8 = undefined;
+    const dir_path = try std.fmt.bufPrint(&dir_path_buf, "job/{s}", .{parent_hex[0..]});
+    const dir = try system.state_dir.openDir(io, dir_path, .{});
+    defer dir.close(io);
+    // The synthetic parent never ran its setup, so give it the task record a
+    // real job dir would have (initDone reads it back).
+    var parent_task = started[1];
+    try dir.writeFile(io, .{ .sub_path = "task", .data = std.mem.asBytes(&parent_task) });
+    var children_buf: [3 * @sizeOf(FQJobID)]u8 = undefined;
+    const children_data = try dir.readFile(io, "children", &children_buf);
+    try std.testing.expectEqual(@as(usize, 3 * @sizeOf(FQJobID)), children_data.len);
+    for (ids, 0..) |id, i| {
+        const child = try parent.getChild(id);
+        try std.testing.expectEqual(@as(JobID, @intCast(i)), child.parent_handle);
+        var fqid: FQJobID = undefined;
+        @memcpy(std.mem.asBytes(&fqid), children_data[i * @sizeOf(FQJobID) ..][0..@sizeOf(FQJobID)]);
+        try std.testing.expectEqual(child.fqid, fqid);
+    }
+
+    // Start the children so their scratch dirs (and done records) exist, then
+    // load the tree back: every restored child keeps its original handle.
+    for (ids) |id| {
+        const child = try parent.getChild(id);
+        try child.start();
+        _ = try child.await();
+    }
+    {
+        const tree = try system.loadJob(parent.fqid, system.alloc);
+        defer {
+            tree.deinit();
+            system.alloc.destroy(tree);
+        }
+        try std.testing.expectEqual(@as(usize, 3), tree.children.items.len);
+        for (tree.children.items, 0..) |child, i| {
+            try std.testing.expectEqual(@as(JobID, @intCast(i)), child.parent_handle);
+        }
+    }
+
+    // A child whose dir is gone is skipped, and the ones after it keep the
+    // handles recorded in the file.
+    const missing_hex = (try parent.getChild(ids[1])).fqid.toString();
+    var missing_path_buf: [4 + 32 + 1]u8 = undefined;
+    const missing_path = try std.fmt.bufPrint(&missing_path_buf, "job/{s}", .{missing_hex[0..]});
+    try system.state_dir.deleteTree(io, missing_path);
+
+    const tree = try system.loadJob(parent.fqid, system.alloc);
+    defer {
+        tree.deinit();
+        system.alloc.destroy(tree);
+    }
+    try std.testing.expectEqual(@as(usize, 2), tree.children.items.len);
+    try std.testing.expectEqual(@as(JobID, 0), tree.children.items[0].parent_handle);
+    try std.testing.expectEqual(@as(JobID, 2), tree.children.items[1].parent_handle);
+}
+
+test "a finished job persists its done record for replay" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const io = system.io;
+    const rw = system.fsstore.rw();
+    const op_list = try myccanon.SmallString.init("mvm.identity");
+    const input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "hello"));
+    const result = try system.spawn(rw.ro(), Task{ .op_name = op_list, .input = input });
+    const job = result[1];
+    const res = try job.await();
+    switch (res) {
+        .ok => {},
+        .err => return error.Unexpected,
+    }
+    try waitDoneRecord(&system, job.fqid);
+
+    const tree = try system.loadJob(job.fqid, system.alloc);
+    defer {
+        tree.deinit();
+        system.alloc.destroy(tree);
+    }
+    try std.testing.expect(tree.restored);
+    const rec = tree.done_record orelse return error.MissingDoneRecord;
+    try std.testing.expectEqual(job.spawned_at.nanoseconds, rec.spawned_at.nanoseconds);
+    try std.testing.expect(rec.queued_at.nanoseconds != 0);
+    try std.testing.expect(rec.running_at.nanoseconds != 0);
+    try std.testing.expect(rec.done_at.nanoseconds != 0);
+    // The record carries the job's limits, so a replayed tree reports them.
+    try std.testing.expectEqual(job.limit.memory, rec.limits.memory);
+    switch (rec.outcome) {
+        .ok => |ok| {
+            try std.testing.expectEqual(input.ref.cid, ok.value.ref.cid);
+            try std.testing.expectEqual(@as(?FQJobID, null), ok.computed_by);
+            try std.testing.expect(!ok.do_not_cache);
+        },
+        .err, .sys_error => return error.Unexpected,
+    }
+}
+
+test "a cancelled running job persists a sys_error record" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const io = system.io;
+    const rw = system.fsstore.rw();
+    const op_list = try myccanon.SmallString.init("test.sleep");
+    const input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, ""));
+    const result = try system.spawn(rw.ro(), Task{ .op_name = op_list, .input = input });
+    const job = result[1];
+
+    // Wait for the background task-file setup to finish before cancelling:
+    // the record is written into the job's scratch dir, and a cancellation
+    // that aborts setup mid-flight would (correctly) have nothing to write.
+    const job_hex = job.fqid.toString();
+    while (true) {
+        var task_path_buf: [4 + 32 + 5 + 1]u8 = undefined;
+        const task_path = try std.fmt.bufPrint(&task_path_buf, "job/{s}/task", .{job_hex[0..]});
+        if (system.state_dir.statFile(io, task_path, .{})) |_| break else |_| {}
+        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake);
+    }
+
+    // The body blocks in sleep until the cancellation arrives; runAsync then
+    // records the Canceled outcome and persists it.
+    job.cancel();
+    try std.testing.expectError(error.Canceled, job.await());
+    try waitDoneRecord(&system, job.fqid);
+
+    const tree = try system.loadJob(job.fqid, system.alloc);
+    defer {
+        tree.deinit();
+        system.alloc.destroy(tree);
+    }
+    const rec = tree.done_record orelse return error.MissingDoneRecord;
+    switch (rec.outcome) {
+        .sys_error => |s| try std.testing.expectEqualStrings("Canceled", s.name()),
+        .ok, .err => return error.Unexpected,
+    }
+}
+
+/// waitDoneRecord blocks until `id`'s done record exists in the state dir.
+/// The record is written after the job's outcome is published (await returns
+/// first), so a test that loads the record right after await must wait.
+fn waitDoneRecord(system: *System, id: FQJobID) !void {
+    const io = system.io;
+    const hex = id.toString();
+    var path_buf: [4 + 32 + 5 + 1]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "job/{s}/done", .{hex[0..]});
+    for (0..1000) |_| {
+        if (system.state_dir.statFile(io, path, .{})) |_| return else |_| {}
+        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake);
+    }
+    return error.DoneRecordTimeout;
 }
 
 /// lazyDouble is a Lazy(u32) setup proc: it doubles the counter it points at.
