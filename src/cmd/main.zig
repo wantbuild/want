@@ -10,6 +10,7 @@ const zio = @import("zio");
 const spore_cmd = @import("spore.zig");
 const fmt_cmd = @import("fmt.zig");
 const init_cmd = @import("init.zig");
+const create_cmd = @import("create.zig");
 const run_cmd = @import("run.zig");
 const secrets_cmd = @import("secrets.zig");
 const config = @import("config.zig");
@@ -261,6 +262,25 @@ fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator
         return;
     }
 
+    if (std.mem.eql(u8, command, "create")) {
+        const path = parseCreatePath(args[2..]) catch |err| {
+            try printCreateUsage(io, program_name, err);
+            std.process.exit(2);
+        };
+        create_cmd.run(io, std.Io.Dir.cwd(), path) catch |err| switch (err) {
+            error.EmptyPath, error.UnknownExtension => {
+                try printCreateUsage(io, program_name, err);
+                std.process.exit(2);
+            },
+            error.PathAlreadyExists => {
+                std.log.err("create: {s} already exists", .{path});
+                std.process.exit(1);
+            },
+            else => return err,
+        };
+        return;
+    }
+
     var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
 
@@ -397,6 +417,34 @@ fn parseNetBackend(s: []const u8) !run_cmd.NetBackend {
     return error.UnknownNetBackend;
 }
 
+/// parseCreatePath validates `create`'s single path argument: exactly one
+/// non-empty argument is required.
+fn parseCreatePath(args: []const [:0]const u8) ![]const u8 {
+    if (args.len == 0) return error.MissingArgument;
+    if (args.len > 1) return error.TooManyArguments;
+    if (args[0].len == 0) return error.EmptyPath;
+    return args[0];
+}
+
+/// printCreateUsage reports a `create` argument or template error with usage
+/// and an example.
+fn printCreateUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.Writer.init(.stderr(), io, &buf);
+    const w = &fw.interface;
+    const reason = switch (err) {
+        error.MissingArgument => "want create needs a path",
+        error.TooManyArguments => "too many arguments",
+        error.EmptyPath => "path cannot be empty",
+        error.UnknownExtension => "path must end in .want or .wants",
+        else => "invalid arguments",
+    };
+    try w.print("error: {s}\n\n", .{reason});
+    try w.print("usage: {s} create <path>\n", .{program_name});
+    try w.print("example: {s} create hello_world.want\n", .{program_name});
+    try fw.interface.flush();
+}
+
 /// printRunUsage reports a `run` argument error with usage and an example.
 fn printRunUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
     var buf: [4096]u8 = undefined;
@@ -427,6 +475,7 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.print("Usage: {s} <command>\n\n", .{program_name});
     try stdout_writer.writeAll("Commands:\n");
     try stdout_writer.writeAll("  init    Initialize the current directory as a want module (writes WANT and .wantignore)\n");
+    try stdout_writer.writeAll("  create  Create an empty templated .want or .wants planning file (create <path>)\n");
     try stdout_writer.writeAll("  build   Import and build the workspace (build [path...] [--publish] [--json] [--secret NAME:PATH] [--secrets NAME:PATH]; default all, --no-tty disables the job tree)\n");
     try stdout_writer.writeAll("  generate Build the workspace, then write the derived files matching the query into it (generate <path...> [--json])\n");
     try stdout_writer.writeAll("  ls      Build, then list the output filesystem (ls [path])\n");
@@ -694,6 +743,7 @@ test {
     _ = @import("jsonout.zig");
     _ = @import("fmt.zig");
     _ = @import("init.zig");
+    _ = @import("create.zig");
     _ = @import("run.zig");
     _ = @import("secrets.zig");
     _ = @import("serve_http.zig");
