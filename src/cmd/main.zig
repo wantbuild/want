@@ -291,6 +291,11 @@ fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator
         return;
     }
 
+    if (std.mem.eql(u8, command, "generate")) {
+        try build_cmd.generate(io, dir, &system, alloc, args[2..], init.environ_map, program_name);
+        return;
+    }
+
     if (std.mem.eql(u8, command, "ls")) {
         try build_cmd.ls(io, dir, &system, alloc, args[2..], init.environ_map);
         return;
@@ -423,6 +428,7 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("Commands:\n");
     try stdout_writer.writeAll("  init    Initialize the current directory as a want module (writes WANT and .wantignore)\n");
     try stdout_writer.writeAll("  build   Import and build the workspace (build [path...] [--publish] [--json] [--secret NAME:PATH] [--secrets NAME:PATH]; default all, --no-tty disables the job tree)\n");
+    try stdout_writer.writeAll("  generate Build the workspace, then write the derived files matching the query into it (generate <path...> [--json])\n");
     try stdout_writer.writeAll("  ls      Build, then list the output filesystem (ls [path])\n");
     try stdout_writer.writeAll("  cat     Build, then write an output file to stdout (cat <path>)\n");
     try stdout_writer.writeAll("  serve-http <addr>  Build, then serve the output filesystem over HTTP (e.g. serve-http 127.0.0.1:8080)\n");
@@ -432,11 +438,12 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  build-git [ref] [path...] [--publish] [--json] [--secret NAME:PATH] [--secrets NAME:PATH]  Build a WANT module loaded from Git (default ref: HEAD, all targets)\n");
     try stdout_writer.writeAll("  config  Print the resolved state directory (WANT_STATE_DIR)\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
-    try stdout_writer.writeAll("\nOn a tty, build/ls/cat/serve-http/build-git render a live job tree on stdout.\n");
-    try stdout_writer.writeAll("--json (build/build-git) writes JSON Lines job events on stdout instead, replaying cached trees.\n");
+    try stdout_writer.writeAll("\nOn a tty, build/ls/cat/generate/serve-http/build-git render a live job tree on stdout.\n");
+    try stdout_writer.writeAll("--json (build/build-git/generate) writes JSON Lines job events on stdout instead, replaying cached trees.\n");
     try stdout_writer.writeAll("--publish runs the unit wantfiles' .sink procs once the build is green.\n");
     try stdout_writer.writeAll("--secret NAME:PATH supplies a raw secret; --secrets NAME:PATH a spore map of named values.\n");
     try stdout_writer.writeAll("Secrets are matched against the WANT's .secrets grants and used by --publish builds.\n");
+    try stdout_writer.writeAll("generate refuses to overwrite files that are part of the source tree; add generated paths to .wantignore to allow it.\n");
     try stdout_writer.flush();
 }
 

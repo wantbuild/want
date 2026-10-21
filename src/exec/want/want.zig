@@ -73,9 +73,10 @@ pub const NamedSecret = struct {
 /// compiled-in build environment (see buildEnvID); it keys the task so a
 /// cached build from a different want binary is never reused. `query` selects
 /// the targets to build: the OR'd PathSet specs, in module-frame paths. An
-/// empty list selects every target (the default whole-module build), so a
-/// submodule's build — which cannot be narrowed before its own plan exists —
-/// is unaffected.
+/// empty list selects every target (the default whole-module build); a
+/// submodule's query is its parent's restricted to the submodule's subtree
+/// (see planner.submoduleQuery), so a build that names paths in one submodule
+/// does not build the others.
 pub const BuildTask = struct {
     srcfs: wantfs.Segment,
     env: stores.CID,

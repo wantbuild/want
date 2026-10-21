@@ -176,12 +176,15 @@ fn collectExample(io: Io, ex: Io.Dir, arena: Allocator, entry: CatalogEntry) !Ex
     };
 }
 
-/// isBuildOutput reports whether a path inside an example directory is one of
-/// the example's build outputs: the "build" entry the unit target's derived
-/// output name produces (or anything beneath it).
+/// isBuildOutput reports whether a path inside an example directory is a build
+/// output rather than a source: the "build" entry the unit target's derived
+/// output name produces (or anything beneath it), and the protoc-generated Go
+/// code the protobuf example's .wants target declares as its outputs.
 fn isBuildOutput(path: []const u8) bool {
     if (std.mem.eql(u8, path, "build")) return true;
-    return std.mem.startsWith(u8, path, "build/");
+    if (std.mem.startsWith(u8, path, "build/")) return true;
+    if (std.mem.endsWith(u8, path, ".pb.go")) return true;
+    return std.mem.endsWith(u8, path, ".twirp.go");
 }
 
 /// findCatalog returns the catalog entry named `name`, or null.

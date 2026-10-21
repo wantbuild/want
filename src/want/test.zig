@@ -1426,6 +1426,66 @@ test "plan records the submodules each target needs" {
     try std.testing.expectEqual(@as(u32, 0), plan.targets[0].need_submodules[0]);
 }
 
+test "plan transforms a build query into each submodule's frame" {
+    const alloc = std.testing.allocator;
+    const Tag = std.meta.Tag(want.PathSet);
+    const Want = struct { tag: Tag, path: []const u8 = "" };
+    const Case = struct {
+        spec: want.PathSet,
+        root: []const u8,
+        want: []const Want,
+    };
+    const cases = [_]Case{
+        // A unit spec is re-rooted inside the submodule.
+        .{ .spec = .{ .unit = "sub/a.txt" }, .root = "sub", .want = &.{.{ .tag = .unit, .path = "a.txt" }} },
+        // Specs naming nothing under the root are dropped.
+        .{ .spec = .{ .unit = "other/a.txt" }, .root = "sub", .want = &.{} },
+        .{ .spec = .{ .unit = "sub" }, .root = "sub", .want = &.{} },
+        .{ .spec = .{ .prefix = "other/" }, .root = "sub", .want = &.{} },
+        .{ .spec = .empty, .root = "sub", .want = &.{} },
+        // A prefix under the root narrows; at or above the root it covers the
+        // whole submodule.
+        .{ .spec = .{ .prefix = "sub/out/" }, .root = "sub", .want = &.{.{ .tag = .prefix, .path = "out/" }} },
+        .{ .spec = .{ .prefix = "sub/" }, .root = "sub", .want = &.{.{ .tag = .all }} },
+        .{ .spec = .{ .prefix = "sub" }, .root = "sub", .want = &.{.{ .tag = .all }} },
+        .{ .spec = .{ .prefix = "s" }, .root = "sub", .want = &.{.{ .tag = .all }} },
+        // A suffix (and all) reads the same at any depth.
+        .{ .spec = .{ .suffix = ".pb.go" }, .root = "sub", .want = &.{.{ .tag = .suffix, .path = ".pb.go" }} },
+        .{ .spec = .all, .root = "sub", .want = &.{.{ .tag = .all }} },
+    };
+    for (cases) |case| {
+        const got = try want.Planner.submoduleQuery(alloc, &.{case.spec}, case.root);
+        defer {
+            for (got) |*spec| spec.destroy(alloc);
+            alloc.free(got);
+        }
+        try std.testing.expectEqual(case.want.len, got.len);
+        for (case.want, got) |w, g| {
+            try std.testing.expectEqual(w.tag, std.meta.activeTag(g));
+            switch (g) {
+                .unit, .prefix, .suffix => |p| try std.testing.expectEqualStrings(w.path, p),
+                else => {},
+            }
+        }
+    }
+
+    // The whole-module build (an empty query) selects everything, and the
+    // specs are OR'd like the parent's.
+    const all = try want.Planner.submoduleQuery(alloc, &.{}, "sub");
+    defer alloc.free(all);
+    try std.testing.expectEqual(@as(usize, 1), all.len);
+    try std.testing.expectEqual(Tag.all, std.meta.activeTag(all[0]));
+
+    const both = try want.Planner.submoduleQuery(alloc, &.{ .{ .unit = "sub/a" }, .{ .suffix = ".txt" } }, "sub");
+    defer {
+        for (both) |*spec| spec.destroy(alloc);
+        alloc.free(both);
+    }
+    try std.testing.expectEqual(@as(usize, 2), both.len);
+    try std.testing.expectEqualStrings("a", both[0].unit);
+    try std.testing.expectEqualStrings(".txt", both[1].suffix);
+}
+
 test "plan rejects a target that writes into a submodule" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2523,6 +2583,82 @@ test "Build" {
                 sub_out_file[0],    sub_out_file[1],
                 sub_seed_file[0],   sub_seed_file[1],
             }),
+            .want_err = null,
+            .check = .{ .files = &built_checks },
+        },
+        // A query naming a path inside a submodule is transformed into that
+        // submodule's frame: only the matching target there runs, so the
+        // submodule's other (failing) target cannot fail the build.
+        .{
+            .name = "query reaches submodule",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],     want_file[1],
+                unit_file[0],     unit_file[1],
+                input_file[0],    input_file[1],
+                sub_want_file[0], sub_want_file[1],
+                sub_bad_file[0],  sub_bad_file[1],
+                sub_out_file[0],  sub_out_file[1],
+                sub_seed_file[0], sub_seed_file[1],
+            }),
+            .query = &.{.{ .unit = "sub/out.txt" }},
+            .want_err = null,
+            .check = .{
+                .files = &.{.{ .path = "sub/out.txt", .data = "sub seed\n" }},
+                .absent = &.{"hello.txt"},
+            },
+        },
+        // A query that names nothing under a submodule leaves it unbuilt, so
+        // its failing target never runs; the parent target the query names
+        // still builds.
+        .{
+            .name = "query skips submodule",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],     want_file[1],
+                unit_file[0],     unit_file[1],
+                input_file[0],    input_file[1],
+                sub_want_file[0], sub_want_file[1],
+                sub_bad_file[0],  sub_bad_file[1],
+            }),
+            .query = &.{.{ .unit = "hello.txt" }},
+            .want_err = null,
+            .check = .{
+                .files = &.{.{ .path = "hello.txt", .data = "hi from the table\n" }},
+                .sub_seed = false,
+            },
+        },
+        // A suffix query is passed to submodules unchanged, and reaches the
+        // submodule's target; the parent has no matching target.
+        .{
+            .name = "query suffix reaches submodule",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],     want_file[1],
+                sub_want_file[0], sub_want_file[1],
+                sub_out_file[0],  sub_out_file[1],
+                sub_seed_file[0], sub_seed_file[1],
+            }),
+            .query = &.{.{ .suffix = ".txt" }},
+            .want_err = null,
+            .check = .{ .files = &.{
+                .{ .path = "sub/out.txt", .data = "sub seed\n" },
+            } },
+        },
+        // A selected target that reads a submodule forces its build even
+        // though the query names nothing under it: the submodule builds whole,
+        // and the target reads its output file.
+        .{
+            .name = "query with needed submodule",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],       want_file[1],
+                read_built_file[0], read_built_file[1],
+                sub_want_file[0],   sub_want_file[1],
+                sub_out_file[0],    sub_out_file[1],
+                sub_seed_file[0],   sub_seed_file[1],
+            }),
+            .query = &.{.{ .unit = "read-built" }},
             .want_err = null,
             .check = .{ .files = &built_checks },
         },

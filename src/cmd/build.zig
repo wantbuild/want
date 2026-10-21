@@ -12,6 +12,7 @@ const exec = @import("exec");
 const git = @import("git");
 const want = @import("want");
 const pipeline = @import("pipeline");
+const stores = @import("stores");
 const wantfs = @import("wantfs");
 const myc = @import("mycelium");
 const myccanon = @import("myccanon");
@@ -126,6 +127,235 @@ pub fn cat(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allo
         std.log.err("cat: no output file '{s}' ({s})", .{ path, @errorName(err) });
         std.process.exit(1);
     };
+}
+
+/// generate implements `want generate <path...>`: it builds the local
+/// workspace over the query exactly as `want build` does, then writes every
+/// derived file the query covers into the worktree. A matching file that is
+/// included in the source snapshot is refused, because writing it would
+/// overwrite a source file: the snapshot is the worktree with the root
+/// `.wantignore` applied, so ignoring a generated path (e.g. `*.pb.go`) is
+/// what allows generate to clobber it.
+pub fn generate(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allocator, args: []const [:0]const u8, environ_map: anytype, program_name: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    var output = outputOptions(io, environ_map, args);
+    const gargs = parseGenerateArgs(aalloc, args) catch |err| {
+        try printGenerateUsage(io, program_name, err);
+        std.process.exit(2);
+    };
+    applyJson(&output, gargs.json);
+    const query = parseQuery(aalloc, gargs.positionals) catch |err| {
+        try printGenerateUsage(io, program_name, err);
+        std.process.exit(2);
+    };
+
+    var ws = try openWorkspace(io, dir, system);
+    defer ws.deinit(system.alloc);
+    var out = try runBuild(system, aalloc, ws.source(), query, false, &.{}, output, null);
+    defer out.modcfg.deinit(aalloc);
+
+    const rw = system.fsstore.rw();
+    const ro = rw.ro();
+    var files = std.array_list.Managed(GeneratedFile).init(aalloc);
+    const tree = try writeSet(io, aalloc, rw, out.outfs, query, &files);
+    if (files.items.len == 0) {
+        std.log.err("generate: query matched no derived files", .{});
+        std.process.exit(1);
+    }
+    // The build's derived paths are module-frame and normally clean, but a
+    // unit target's whole do result is placed beneath its output without
+    // output filtering, so generate must not blindly trust them.
+    for (files.items) |f| {
+        if (generatedPathUnsafe(f.path)) {
+            std.log.err("generate: refusing to write unsafe path \"{s}\" from the build", .{f.path});
+            std.process.exit(1);
+        }
+    }
+    // Refuse before writing anything: report every conflict, write nothing.
+    const conflicts = try sourceConflicts(io, aalloc, ro, out.srcfs, files.items);
+    if (conflicts.len > 0) {
+        for (conflicts) |path| {
+            std.log.err("generate: refusing to overwrite \"{s}\": it is included in the source (add it to .wantignore to allow)", .{path});
+        }
+        std.process.exit(1);
+    }
+    try wantfs.materialize(io, aalloc, ro, tree, dir);
+    printGenerated(io, files.items);
+}
+
+/// GenerateArgs is parseGenerateArgs's result: generate's flags and its
+/// positional build-query patterns (one or more). The slices are owned by the
+/// allocator passed to parseGenerateArgs.
+const GenerateArgs = struct {
+    json: bool = false,
+    positionals: []const []const u8 = &.{},
+};
+
+/// parseGenerateArgs parses `generate`'s arguments: the `--json` and
+/// `--no-tty` flags and every other argument as a positional query pattern, in
+/// order. An unknown flag, or an invocation with no pattern, is an error:
+/// generate must be told what to write.
+fn parseGenerateArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !GenerateArgs {
+    var out = GenerateArgs{};
+    var positionals = std.array_list.Managed([]const u8).init(alloc);
+    errdefer positionals.deinit();
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) {
+            out.json = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--no-tty")) continue;
+        if (arg.len > 1 and arg[0] == '-') return error.UnknownFlag;
+        try positionals.append(arg);
+    }
+    if (positionals.items.len == 0) return error.MissingQuery;
+    out.positionals = try positionals.toOwnedSlice();
+    return out;
+}
+
+/// printGenerateUsage reports a generate argument error with usage.
+fn printGenerateUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.Writer.init(.stderr(), io, &buf);
+    const w = &fw.interface;
+    const reason = switch (err) {
+        error.MissingQuery => "generate needs at least one query pattern naming the files to write",
+        error.UnknownFlag => "unknown flag; generate accepts --json and --no-tty",
+        error.EmptyPattern => "empty query pattern",
+        error.UnsupportedPattern => "a pattern may only have a wildcard at its start or its end",
+        error.TooManyWildcards => "a pattern may contain at most one wildcard",
+        else => "invalid arguments",
+    };
+    try w.print("error: {s}\n\n", .{reason});
+    try w.print("usage: {s} generate <path...> [--json] [--no-tty]\n", .{program_name});
+    try w.print("example: {s} generate '*.pb.go'\n", .{program_name});
+    try fw.interface.flush();
+}
+
+/// GeneratedFile is one derived file a generate will write: its module-frame
+/// path, owned by the allocator writeSet was called with.
+const GeneratedFile = struct {
+    path: []const u8,
+};
+
+/// writeSet builds the tree generate materializes: every entry of `outfs`
+/// whose path one of `query`'s specs contains, minus directory entries (and
+/// the empty root path) — materialize creates parent directories on demand.
+/// Each kept file's path is appended to `files` in path order, one entry per
+/// regular file or symlink; the file's extents are kept with it. The returned
+/// Segment's blobs live in the store.
+fn writeSet(io: std.Io, alloc: std.mem.Allocator, rw: stores.RW, outfs: wantfs.Segment, query: []const want.PathSet, files: *std.array_list.Managed(GeneratedFile)) !wantfs.Segment {
+    var w = wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    var it = try wantfs.Iter.init(io, alloc, rw.ro(), outfs, .{});
+    defer it.deinit();
+    while (try it.next(io)) |entry| {
+        const path = entry.key.path;
+        if (path.len == 0 or !queryContains(query, path)) continue;
+        switch (entry.value) {
+            .info => |info| {
+                const type_bits = info.mode & 0o170000;
+                // Directories are recreated as parents of the files they hold.
+                if (type_bits == 0o040000 or std.mem.endsWith(u8, path, "/")) continue;
+                try files.append(.{ .path = try alloc.dupe(u8, path) });
+            },
+            // An extent follows the info entry of the file it holds data for;
+            // the file was kept, so its data is kept too.
+            .extent => {},
+        }
+        try w.push(io, entry);
+    }
+    return w.flush(io);
+}
+
+/// queryContains reports whether any of the query's specs contains `path`
+/// (the specs are implicitly OR'd, exactly as for the build query).
+fn queryContains(query: []const want.PathSet, path: []const u8) bool {
+    for (query) |spec| {
+        if (spec.contains(path)) return true;
+    }
+    return false;
+}
+
+/// sourceConflicts returns every path in `files` that materializing would
+/// collide with the source snapshot `srcfs`: the tree already holds an entry
+/// at the path, an entry strictly beneath it (a directory holding source
+/// entries), or a file at a strict ancestor (which would have to become a
+/// directory). The paths, and the slice itself, are owned by `alloc`.
+fn sourceConflicts(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, srcfs: wantfs.Segment, files: []const GeneratedFile) ![]const []const u8 {
+    if (files.len == 0) return &.{};
+
+    const Refused = struct { path: []const u8, hit: bool = false };
+    const refused = try alloc.alloc(Refused, files.len);
+    defer alloc.free(refused);
+    for (files, 0..) |f, i| refused[i] = .{ .path = f.path };
+
+    var remaining = refused.len;
+    var it = try wantfs.Iter.init(io, alloc, ro, srcfs, .{});
+    defer it.deinit();
+    while (remaining > 0) {
+        const entry = (try it.next(io)) orelse break;
+        // Only info entries name a path; extents share their file's path.
+        if (entry.key.end_at != 0) continue;
+        const path = std.mem.trimEnd(u8, entry.key.path, "/");
+        if (path.len == 0) continue;
+        const is_dir = switch (entry.value) {
+            .info => |info| (info.mode & 0o170000) == 0o040000 or std.mem.endsWith(u8, entry.key.path, "/"),
+            .extent => false,
+        };
+        for (refused) |*r| {
+            if (r.hit or !pathConflicts(r.path, path, is_dir)) continue;
+            r.hit = true;
+            remaining -= 1;
+        }
+    }
+
+    var out = std.array_list.Managed([]const u8).init(alloc);
+    errdefer {
+        for (out.items) |p| alloc.free(p);
+        out.deinit();
+    }
+    for (refused) |r| {
+        if (r.hit) try out.append(try alloc.dupe(u8, r.path));
+    }
+    return out.toOwnedSlice();
+}
+
+/// pathConflicts reports whether writing the generated file `want_path` would
+/// collide with the source entry `src_path` (trailing slashes trimmed):
+/// the same path, a source entry beneath it, or a source file above it.
+fn pathConflicts(want_path: []const u8, src_path: []const u8, src_is_dir: bool) bool {
+    if (std.mem.eql(u8, want_path, src_path)) return true;
+    if (src_path.len > want_path.len and std.mem.startsWith(u8, src_path, want_path) and src_path[want_path.len] == '/') return true;
+    if (!src_is_dir and want_path.len > src_path.len and std.mem.startsWith(u8, want_path, src_path) and want_path[src_path.len] == '/') return true;
+    return false;
+}
+
+/// generatedPathUnsafe reports whether a built path may not be written into
+/// the worktree: an absolute path or one with a ".." segment could escape the
+/// module root. (The planner normalizes spec paths, but a unit target's whole
+/// do result lands beneath its output without output filtering.)
+fn generatedPathUnsafe(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/') return true;
+    var segs = std.mem.splitScalar(u8, path, '/');
+    while (segs.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return true;
+    }
+    return false;
+}
+
+/// printGenerated lists the files generate wrote, one per line on stderr. The
+/// listing is command output (it must show at the default log level), so it is
+/// written directly rather than through std.log.
+fn printGenerated(io: std.Io, files: []const GeneratedFile) void {
+    if (comptime builtin.is_test) return;
+    var buf: [512]u8 = undefined;
+    var fw = std.Io.File.Writer.initStreaming(.stderr(), io, &buf);
+    for (files) |f| fw.interface.print("generate: wrote {s}\n", .{f.path}) catch {};
+    fw.interface.flush() catch {};
 }
 
 /// serveHttp implements `want serve-http <listen-addr>`: build the whole
@@ -1012,4 +1242,179 @@ test "parseBuildArgs rejects a duplicate secret name" {
         "--secret", "TOKEN:/a", "--secrets", "TOKEN:/b",
     };
     try std.testing.expectError(error.DuplicateSecretName, parseBuildArgs(alloc, &args));
+}
+
+test "parseGenerateArgs requires a pattern and parses flags" {
+    const alloc = std.testing.allocator;
+    const args = [_][:0]const u8{ "--no-tty", "*.pb.go", "--json", "build/*" };
+    const parsed = try parseGenerateArgs(alloc, &args);
+    defer alloc.free(parsed.positionals);
+
+    try std.testing.expect(parsed.json);
+    try std.testing.expectEqual(@as(usize, 2), parsed.positionals.len);
+    try std.testing.expectEqualStrings("*.pb.go", parsed.positionals[0]);
+    try std.testing.expectEqualStrings("build/*", parsed.positionals[1]);
+
+    // Generate must be told what to write, and does not take build's other
+    // flags.
+    try std.testing.expectError(error.MissingQuery, parseGenerateArgs(alloc, &[_][:0]const u8{}));
+    try std.testing.expectError(error.UnknownFlag, parseGenerateArgs(alloc, &[_][:0]const u8{"--publish"}));
+}
+
+test "generatedPathUnsafe rejects absolute and parent-relative paths" {
+    try std.testing.expect(!generatedPathUnsafe("src/a.pb.go"));
+    try std.testing.expect(!generatedPathUnsafe("a..b/c"));
+    try std.testing.expect(generatedPathUnsafe(""));
+    try std.testing.expect(generatedPathUnsafe("/etc/passwd"));
+    try std.testing.expect(generatedPathUnsafe("../escape"));
+    try std.testing.expect(generatedPathUnsafe("a/../b"));
+}
+
+/// treeSegment posts a synthetic wantfs tree into `rw`: each path is a
+/// regular file (with the byte "x"), or a directory entry when it ends in
+/// "/". Paths must be in strict path order.
+fn treeSegment(io: std.Io, alloc: std.mem.Allocator, rw: stores.RW, paths: []const []const u8) !wantfs.Segment {
+    var w = wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    for (paths) |path| {
+        if (std.mem.endsWith(u8, path, "/")) {
+            try w.startFile(io, path, 0o040000 | 0o755);
+        } else {
+            try w.putFile(io, path, 0o100644, "x");
+        }
+    }
+    return w.flush(io);
+}
+
+/// emptySegment posts an empty tree into `rw` and returns its Segment.
+fn emptySegment(io: std.Io, alloc: std.mem.Allocator, rw: stores.RW) !wantfs.Segment {
+    var w = wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    return w.flush(io);
+}
+
+test "writeSet selects query-matched derived files and materializes them" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
+    defer system.deinit();
+    const rw = system.fsstore.rw();
+
+    var w = wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    try w.startFile(io, "src/", 0o040000 | 0o755);
+    try w.putFile(io, "src/a.pb.go", 0o100644, "package a\n");
+    try w.putFile(io, "src/b.txt", 0o100644, "b\n");
+    const outfs = try w.flush(io);
+
+    var query = [_]want.PathSet{try want.PathSet.parse(alloc, "*.pb.go")};
+    defer query[0].destroy(alloc);
+    var files = std.array_list.Managed(GeneratedFile).init(alloc);
+    defer {
+        for (files.items) |f| alloc.free(f.path);
+        files.deinit();
+    }
+    const tree = try writeSet(io, alloc, rw, outfs, &query, &files);
+
+    // The directory entry and the non-matching file are not written; the
+    // matching file is, with its data.
+    try std.testing.expectEqual(@as(usize, 1), files.items.len);
+    try std.testing.expectEqualStrings("src/a.pb.go", files.items[0].path);
+
+    const srcfs = try emptySegment(io, alloc, rw);
+    const conflicts = try sourceConflicts(io, alloc, rw.ro(), srcfs, files.items);
+    defer {
+        for (conflicts) |p| alloc.free(p);
+        alloc.free(conflicts);
+    }
+    try std.testing.expectEqual(@as(usize, 0), conflicts.len);
+    try wantfs.materialize(io, alloc, rw.ro(), tree, tmp.dir);
+
+    const data = try tmp.dir.readFileAlloc(io, "src/a.pb.go", alloc, .unlimited);
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("package a\n", data);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.readFileAlloc(io, "src/b.txt", alloc, .unlimited));
+}
+
+test "sourceConflicts refuses entries at, under, and above a generated path" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
+    defer system.deinit();
+    const rw = system.fsstore.rw();
+
+    const files = [_]GeneratedFile{.{ .path = "src/a.pb.go" }};
+    const Case = struct { src: []const []const u8, conflict: bool };
+    const cases = [_]Case{
+        // The generated file itself is a source file.
+        .{ .src = &.{"src/a.pb.go"}, .conflict = true },
+        // The generated file would replace a directory holding source files.
+        .{ .src = &.{ "src/", "src/a.pb.go/child" }, .conflict = true },
+        // A source file would have to become a directory.
+        .{ .src = &.{"src"}, .conflict = true },
+        // A source directory holding the generated file is the normal case.
+        .{ .src = &.{"src/"}, .conflict = false },
+        .{ .src = &.{"other.txt"}, .conflict = false },
+    };
+    for (cases) |case| {
+        const srcfs = try treeSegment(io, alloc, rw, case.src);
+        const conflicts = try sourceConflicts(io, alloc, rw.ro(), srcfs, &files);
+        defer {
+            for (conflicts) |p| alloc.free(p);
+            alloc.free(conflicts);
+        }
+        try std.testing.expectEqual(case.conflict, conflicts.len > 0);
+    }
+}
+
+test "generate writes a built file into the worktree" {
+    const io = std.testing.io;
+    const sio = sys.testIo();
+
+    var module_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer module_tmp.cleanup();
+    try module_tmp.dir.writeFile(io, .{ .sub_path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}\n" });
+    try module_tmp.dir.writeFile(io, .{ .sub_path = "input.txt", .data = "hi from disk\n" });
+    try module_tmp.dir.writeFile(io, .{ .sub_path = "hello.txt.want", .data = gitUnitSnippet });
+
+    // The build machinery is still growing its deinit story, so its
+    // allocations live in an arena; the System frees what it owns.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var state_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer state_tmp.cleanup();
+    var system = try sys.System.initTest(state_tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
+    defer system.deinit();
+
+    var ws = try openWorkspace(sio, module_tmp.dir, &system);
+    defer ws.deinit(system.alloc);
+
+    const query = try parseQuery(alloc, &.{"hello.txt"});
+    var out = try runBuild(&system, alloc, ws.source(), query, false, &.{}, .{ .enabled = false, .color = false }, null);
+    defer out.modcfg.deinit(alloc);
+
+    const rw = system.fsstore.rw();
+    var files = std.array_list.Managed(GeneratedFile).init(alloc);
+    const tree = try writeSet(sio, alloc, rw, out.outfs, query, &files);
+    try std.testing.expectEqual(@as(usize, 1), files.items.len);
+    try std.testing.expectEqualStrings("hello.txt", files.items[0].path);
+
+    // The unit output is derived (absent from the source), so it does not
+    // conflict and is written out.
+    const conflicts = try sourceConflicts(sio, alloc, rw.ro(), out.srcfs, files.items);
+    try std.testing.expectEqual(@as(usize, 0), conflicts.len);
+    try wantfs.materialize(sio, alloc, rw.ro(), tree, module_tmp.dir);
+
+    const data = try module_tmp.dir.readFileAlloc(io, "hello.txt", alloc, .unlimited);
+    try std.testing.expectEqualStrings("hi from disk\n", data);
 }

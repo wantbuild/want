@@ -78,6 +78,27 @@ This simple translation of inputs to outputs is what makes Want so easy to use a
 
 Armed with just `want ls`, `want cat`, and `want build`, you can get pretty far.  To learn more about what you can build with Want, read the [Build Configuration](./30_Build_Configuration.md) section.
 
+## Generating Files
+
+`want generate <path...>` builds the local module over the query (exactly as
+`want build` does) and then writes every derived file the query matches into
+your working tree.  Generated files remain part of the source tree on the next
+build, so they must be *ignored* before they can be regenerated in place: add
+the generated paths (for example `*.pb.go`) to `.wantignore`.
+
+```shell
+# write every derived file ending in .pb.go into the worktree
+$ want generate '*.pb.go'
+generate: wrote api.pb.go
+generate: wrote messages.pb.go
+```
+
+`want generate` refuses to overwrite a file that is part of the source
+snapshot (the worktree with `.wantignore` applied): it reports every conflict
+and writes nothing at all if any match conflicts.  A query that matches no
+derived files is an error, and a missing query or an unknown flag is a usage
+error.
+
 ## Publishing and Secrets
 A unit file may export an optional `.sink` proc: the side effect to run after
 the build is green.  Sinks do not run in a normal build; `want build

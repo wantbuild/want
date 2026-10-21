@@ -9,3 +9,11 @@ zig-cache/
 # local dev artifact with its own WANT module and stale .want fixtures, so it
 # must not be scanned as part of this module's planning tree.
 etc/zed/grammars/
+# Generated protobuf code. The example module writes it with
+# `want generate '*.pb.go' '*.twirp.go'` (see
+# example/protobuf-go/protobuf.wants); ignoring it here keeps a local generate
+# from changing what the example submodule imports when the repo is built from
+# this root — a submodule scan inherits this filter and never reads
+# example/.wantignore.
+*.pb.go
+*.twirp.go

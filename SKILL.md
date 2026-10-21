@@ -28,6 +28,7 @@ Lisp-like language that compiles to Mycelium values.
 | `want build [path...] [--publish] [--json] [--secrets NAME:PATH]` | Load the module in the current directory, plan, and build the targets matching `path...` (default: all). On a tty, renders the live job tree (`--no-tty` disables); `--json` writes JSON Lines job events on stdout instead (see below). `--publish` runs the unit files' `.sink` procs once the build is green. `--secret NAME:PATH` supplies one raw secret, `--secrets NAME:PATH` one spore map of named values (see section 3). |
 | `want ls [path]` | Build, then list the output filesystem's immediate children (`path` defaults to root). Directories get a trailing `/`. |
 | `want cat <path>` | Build, then write one output file to stdout (redirect to materialize it). |
+| `want generate <path...> [--json]` | Build the local workspace over the query (exactly as `build`), then write every derived file the query covers into the working tree. Refuses to overwrite a file that is part of the source tree: add generated paths (e.g. `*.pb.go`) to `.wantignore` to allow clobbering. At least one pattern is required. |
 | `want serve-http <addr>` | Build, then serve the output filesystem over HTTP on `<addr>` (an IP literal with a port, e.g. `127.0.0.1:8080`; `:8080` binds all interfaces). Directories render an HTML index of links, files get a content type from their extension. Ctrl-C stops the server. |
 | `want run [--net [<name>:]<backend>] <path>` | Compile and run a Spore program's `main` with a **system context**. |
 | `want sp build <path>` | Compile a Spore module and print its AST (debugging). |
@@ -40,13 +41,23 @@ Lisp-like language that compiles to Mycelium values.
 | `want ui` | Interactive UI (must be run inside a git repo). |
 | `want help` | Usage. |
 
-**Build queries.** `build` and `build-git` accept optional path patterns. Each
-pattern is a `PathSet` spec, and the list is OR'd: a target runs when its
+**Build queries.** `build`, `build-git`, and `generate` accept path patterns.
+Each pattern is a `PathSet` spec, and the list is OR'd: a target runs when its
 outputs could produce a matching path, along with every target it needs
 (transitively). The planner still plans the whole module, so an unselected
 target is never spawned. A plain path is a unit (`build/execs`), a trailing
 `*` is a prefix (`build/*`), a leading `*` is a suffix (`*.pb.go`), and `*`
-alone is everything. No patterns means `all`.
+alone is everything. For `build`/`build-git` no patterns means `all`;
+`generate` requires at least one and uses the same patterns to pick the
+derived files it writes out.
+
+**Submodule queries.** A query that names paths inside a submodule is passed
+down to that submodule's build with the submodule prefix stripped: from the
+repo root, `want generate 'example/protobuf-go/hellopb/*'` builds the example
+module's generator target (and nothing else in the parent or the other
+modules) and writes its files out. A submodule the query does not reach is
+not built at all, unless a selected parent target reads files from it — then
+it builds whole, so the files that target reads exist.
 
 Environment:
 
@@ -60,7 +71,7 @@ Environment:
 - `NO_COLOR` — disables color in the tty job tree (the tree still renders).
 - `TERM=dumb` — disables the tty job tree, as does a non-tty stdout.
 
-**Live job tree.** On a tty, `build`, `build-git`, `ls`, `cat`, and
+**Live job tree.** On a tty, `build`, `build-git`, `ls`, `cat`, `generate`, and
 `serve-http` render a live job tree on stdout while they run. Every line —
 starting with the build's own root line — follows the same pattern: a state
 glyph, a marker column, and the elapsed time in the left margin, then the
@@ -118,7 +129,11 @@ tree.
 **Outputs are not written to your working tree.** `want build` computes the
 output tree into the content store; `want ls`/`want cat` read it back, and
 `want serve-http` serves it over HTTP. To put a file on disk,
-`want cat <path> > <file>`.
+`want cat <path> > <file>`, or `want generate <path...>` to write the derived
+files a build query matches straight into the working tree. `generate` refuses
+to overwrite a file that is part of the source snapshot (the worktree with
+`.wantignore` applied), so a generated path must be ignored — e.g. `*.pb.go`
+in `.wantignore` — before it can be regenerated in place.
 
 ---
 

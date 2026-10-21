@@ -20,7 +20,7 @@
   {
     "name": "protobuf-go",
     "title": "Protobuf → Go gRPC codegen",
-    "summary": "Generate Go messages plus gRPC and Twirp stubs from a .proto file with the pinned protoc plugins, then compile the module against a fetched module cache.",
+    "summary": "Generate Go messages plus gRPC and Twirp stubs from a .proto file with the pinned protoc plugins, then compile the module against a fetched module cache. The generator is a .wants target, so `want generate 'protobuf-go/hellopb/*'` writes the generated code into your tree.",
     "tags": ["protobuf", "go", "codegen"]
   },
   {

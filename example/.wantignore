@@ -1,0 +1,8 @@
+# Ignore the protobuf example's generated code (see
+# protobuf-go/protobuf.wants): `want generate '*.pb.go' '*.twirp.go'` writes
+# protoc's output into protobuf-go/hellopb/. Ignoring the generated files
+# keeps them out of the module's source tree, so the build reads them from the
+# generator target and generate may clobber the copies on disk.
+
+*.pb.go
+*.twirp.go

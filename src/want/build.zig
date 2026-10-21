@@ -200,6 +200,21 @@ fn joinPath(alloc: std.mem.Allocator, root: []const u8, p: []const u8) ![]u8 {
     return std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, p });
 }
 
+/// allQuery returns a one-element `all` query, owned by `alloc`. A submodule
+/// with no query of its own (one a selected target reads) builds whole.
+fn allQuery(alloc: std.mem.Allocator) ![]pathset.PathSet {
+    const out = try alloc.alloc(pathset.PathSet, 1);
+    out[0] = .all;
+    return out;
+}
+
+/// freeQuery releases a query slice built by allQuery or
+/// planner.submoduleQuery: every spec's path and the slice itself.
+fn freeQuery(alloc: std.mem.Allocator, query: []pathset.PathSet) void {
+    for (query) |*spec| spec.destroy(alloc);
+    alloc.free(query);
+}
+
 /// related reports whether `path` is `dir` itself or lies beneath it,
 /// respecting path boundaries ("a/bc" is not under "a/b").
 fn related(path: []const u8, dir: []const u8) bool {
@@ -883,9 +898,9 @@ pub const Build = struct {
         try self.plan();
 
         // Publish this build's child-job metadata for the job-tree renderer:
-        // the plan is known, the sub-build entries are already registered, and
-        // target/sink entries register under meta_lock as they spawn. The
-        // hook clears when run returns, before the Build's memory is.
+        // the plan is known, and sub-build/target/sink entries register under
+        // meta_lock as they spawn. The hook clears when run returns, before the
+        // Build's memory is.
         self.jc.hook(@ptrCast(self));
         defer self.jc.unhook();
 
@@ -911,6 +926,11 @@ pub const Build = struct {
         // queried files are configured to receive. Fail before any target
         // runs, so a missing secret never produces a partial publish.
         if (self.publish) try self.checkSecrets(planned);
+
+        // Start the submodule builds this build needs: the submodule the query
+        // reaches (with the query restricted to it), plus any submodule a
+        // selected target reads. The rest are not built at all.
+        try self.startSubbuilds(planned, selected);
 
         // Run every selected target concurrently: each makeTarget call blocks
         // until the targets it needs have finished, then assembles its input
@@ -1238,41 +1258,18 @@ pub const Build = struct {
             try it.skipPrefix(io, prefix);
         }
 
-        // Pass 2: pick each submodule's srcfs and start its build. The whole
-        // subtree is picked; its own submodules are that build's business.
-        // Only a whole-module publish publishes submodules (see the task
-        // below); their secrets come along only when it does.
-        const sub_publish = self.publish and planner.queryIsAll(self.query);
+        // Pass 2: pick each submodule's srcfs. The whole subtree is picked; its
+        // own submodules are that build's business. The sub-build job itself is
+        // started later, by startSubbuilds: only then does the plan say whether
+        // the build query reaches the submodule or a selected target reads it.
         for (roots.items) |root| {
             const sub_srcfs = try self.srcfs.pick(io, alloc, self.jc.store.ro(), self.jc.store.wo(), root);
             // The map owns the key.
             const key = try self.state.dupe(u8, root);
             errdefer self.state.free(key);
             try self.modules.put(key, sub_srcfs);
-            const task = sys.Task{
-                .op_name = try myccanon.SmallString.init(exec.want_exec.OP_BUILD),
-                .input = try self.system.makeAnyValue(exec.want_exec.BuildTask, io, .{
-                    .srcfs = sub_srcfs,
-                    .env = exec.want_exec.buildEnvID(io),
-                    // A submodule has no query of its own, so every target in
-                    // it is "direct". Only a whole-module publish (empty query
-                    // or all) publishes there: a submodule built to satisfy a
-                    // named target's needs is an implementation detail, and
-                    // its sinks were not directly queried.
-                    .publish = @intFromBool(sub_publish),
-                    .secrets = if (sub_publish) self.secrets else &.{},
-                    // Sub-builds carry this build's metadata (see BuildTask).
-                    .metadata = self.metadata,
-                }),
-            };
-            const child = try self.jc.spawn(task, self.jc.limits);
-            try self.jc.start(child);
-            // The submodule list owns its root; the map owns the key.
-            try self.submodules.append(.{ .root = try self.state.dupe(u8, root), .job = child });
-            // The sub-build's job reads as the module's WANT file.
-            const wantfile = try std.fmt.allocPrint(self.state, "{s}/{s}", .{ root, MODULE_CONFIG_PATH });
-            self.publishJobMeta(.{ .job = child, .wantfile = wantfile });
-            std.log.info("build: module \"{s}\": spawned sub-build job {d}", .{ root, child });
+            // The submodule list owns its root.
+            try self.submodules.append(.{ .root = try self.state.dupe(u8, root) });
         }
 
         // This module's tree leaves a gap at each submodule root, and its
@@ -1282,6 +1279,67 @@ pub const Build = struct {
         // "" names this module, in the module-frame paths used by checkPlan.
         try self.modules.put("", gapped);
         std.log.info("build: module: {d} entries, {d} planning entries", .{ gapped.idx.item_count, self.cfgfs.idx.item_count });
+    }
+
+    /// startSubbuilds starts the want.build job for each submodule this build
+    /// needs: a submodule the build query reaches, or one a selected target
+    /// reads (its outputs must exist, so it builds whole). The query a
+    /// submodule runs with is the parent query restricted to the submodule's
+    /// subtree (see planner.submoduleQuery); a submodule the query does not
+    /// reach and no selected target reads is not built at all, so a build
+    /// that only names paths in one submodule never pays for the others.
+    fn startSubbuilds(self: *Build, planned: []const Target, selected: []const bool) !void {
+        const io = self.jc.io;
+        const alloc = self.jc.allocator;
+        // Only a whole-module publish publishes submodules (see BuildTask):
+        // their sinks were not directly queried by a narrowed build.
+        const sub_publish = self.publish and planner.queryIsAll(self.query);
+        for (self.submodules.items, 0..) |*sm, index| {
+            const query = if (submoduleNeeded(planned, selected, index))
+                try allQuery(alloc)
+            else
+                try planner.submoduleQuery(alloc, self.query, sm.root);
+            defer freeQuery(alloc, query);
+            if (query.len == 0) {
+                std.log.info("build: module \"{s}\": query does not reach it; not built", .{sm.root});
+                continue;
+            }
+            const sub_srcfs = self.modules.get(sm.root) orelse return error.UnknownModule;
+            const task = sys.Task{
+                .op_name = try myccanon.SmallString.init(exec.want_exec.OP_BUILD),
+                .input = try self.system.makeAnyValue(exec.want_exec.BuildTask, io, .{
+                    .srcfs = sub_srcfs,
+                    .env = exec.want_exec.buildEnvID(io),
+                    .query = query,
+                    .publish = @intFromBool(sub_publish),
+                    .secrets = if (sub_publish) self.secrets else &.{},
+                    // Sub-builds carry this build's metadata (see BuildTask).
+                    .metadata = self.metadata,
+                }),
+            };
+            const child = try self.jc.spawn(task, self.jc.limits);
+            try self.jc.start(child);
+            sm.job = child;
+            // The sub-build's job reads as the module's WANT file.
+            const wantfile = try std.fmt.allocPrint(self.state, "{s}/{s}", .{ sm.root, MODULE_CONFIG_PATH });
+            self.publishJobMeta(.{ .job = child, .wantfile = wantfile });
+            std.log.info("build: module \"{s}\": spawned sub-build job {d}", .{ sm.root, child });
+        }
+    }
+
+    /// submoduleNeeded reports whether any selected target reads the submodule
+    /// at `index` (its `need_submodules`, from the plan): the target's input
+    /// tree includes that submodule's built files, so its build must run in
+    /// full whatever the build query says.
+    fn submoduleNeeded(planned: []const Target, selected: []const bool, index: usize) bool {
+        const want_index: u32 = @intCast(index);
+        for (planned, 0..) |t, i| {
+            if (!selected[i]) continue;
+            for (t.need_submodules) |need| {
+                if (need == want_index) return true;
+            }
+        }
+        return false;
     }
 
     /// gapTree returns this module's tree: srcfs with each submodule's
@@ -1379,21 +1437,23 @@ pub const Build = struct {
     }
 
     /// awaitSubbuilds loads every submodule's want.build job (spawned by
-    /// scanModules) and fails this build if any of them failed. Loading also
+    /// startSubbuilds) and fails this build if any of them failed. Loading also
     /// records each submodule's output tree for the parent's targets and for
-    /// this build's own outfs. It is run's last step.
+    /// this build's own outfs. A submodule the query did not reach and no
+    /// target reads has no job: it contributes nothing. It is run's last step.
     fn awaitSubbuilds(self: *Build) !void {
         var failed = false;
-        for (self.submodules.items, 0..) |_, i| {
+        for (self.submodules.items, 0..) |sm, i| {
+            if (sm.job == null) continue;
             try self.ensureSubmodule(@intCast(i));
-            const sm = self.submodules.items[i];
-            if (sm.do_not_cache) self.do_not_cache = true;
-            if (!sm.failed) continue;
+            const loaded = self.submodules.items[i];
+            if (loaded.do_not_cache) self.do_not_cache = true;
+            if (!loaded.failed) continue;
             failed = true;
-            if (sm.err) |val| {
-                self.logFailure("sub-build", sm.job, val);
+            if (loaded.err) |val| {
+                self.logFailure("sub-build", loaded.job.?, val);
             } else {
-                logErr("build: sub-build job {d} failed", .{sm.job});
+                logErr("build: sub-build job {d} failed", .{loaded.job.?});
             }
         }
         if (failed) return error.SubbuildFailed;
@@ -1410,6 +1470,9 @@ pub const Build = struct {
         const alloc = self.jc.allocator;
 
         if (index >= self.submodules.items.len) return error.UnknownSubmodule;
+        // A target only reaches a submodule startSubbuilds started for it, so a
+        // missing job is an internal error, not a state to wait on.
+        const job = self.submodules.items[index].job orelse return error.UnknownSubmoduleJob;
 
         self.target_lock.lockUncancelable(io);
         while (true) {
@@ -1438,7 +1501,7 @@ pub const Build = struct {
         var failed = false;
         var do_not_cache = false;
         var err_val: ?myc.AnyValue = null;
-        const res: ?sys.Result = if (self.jc.future(self.submodules.items[index].job)) |fut| fut.await(io) catch |err| blk: {
+        const res: ?sys.Result = if (self.jc.future(job)) |fut| fut.await(io) catch |err| blk: {
             logErr("build: submodule \"{s}\": job failed: {s}", .{ root, @errorName(err) });
             break :blk null;
         } else |err| blk: {
@@ -1604,15 +1667,18 @@ pub const Build = struct {
     }
 
     /// Submodule is one direct submodule's build: its root relative to this
-    /// module, its want.build child job, and the derived state its dependents
-    /// read. `loading`/`done` are guarded by target_lock and make loading lazy
-    /// and single-flight: the first waiter at a submodule's result awaits the
-    /// job and records `outfs`; the rest wait on target_cond.
+    /// module, its want.build child job (once started, see startSubbuilds),
+    /// and the derived state its dependents read. `loading`/`done` are guarded
+    /// by target_lock and make loading lazy and single-flight: the first
+    /// waiter at a submodule's result awaits the job and records `outfs`; the
+    /// rest wait on target_cond.
     const Submodule = struct {
         /// root is the submodule's root, relative to this module's root.
         root: []const u8,
-        /// job is the want.build child job spawned for it.
-        job: sys.Ctx.JobHandle,
+        /// job is the want.build child job spawned for it, or null when the
+        /// build query does not reach the submodule and no selected target
+        /// reads it: then it is never built, and contributes no output.
+        job: ?sys.Ctx.JobHandle = null,
         /// loading is set while a waiter loads the job's result.
         loading: bool = false,
         /// done is set once the load has recorded its outcome.

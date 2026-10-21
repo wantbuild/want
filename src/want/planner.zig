@@ -1073,6 +1073,61 @@ pub fn queryIsAll(query: []const pathset.PathSet) bool {
     return false;
 }
 
+/// submoduleQuery transforms a module-frame build query into the query the
+/// submodule rooted at `root` runs with: each spec is restricted to the
+/// submodule's subtree and the root is stripped from its paths. A unit spec
+/// names a file under the root; a prefix spec either covers the whole
+/// submodule (its paths all lie under the prefix) or narrows to its remainder
+/// under the root; a suffix spec is unchanged, since stripping a leading path
+/// never changes what a path ends with. Specs that cannot name anything inside
+/// the submodule are dropped, so an empty result means the submodule has
+/// nothing the query asks for. An empty `query` (the whole-module build)
+/// selects everything. The result is owned by `alloc`.
+pub fn submoduleQuery(alloc: std.mem.Allocator, query: []const pathset.PathSet, root: []const u8) ![]pathset.PathSet {
+    if (query.len == 0) {
+        const out = try alloc.alloc(pathset.PathSet, 1);
+        out[0] = .all;
+        return out;
+    }
+    var out = std.array_list.Managed(pathset.PathSet).init(alloc);
+    errdefer {
+        for (out.items) |*spec| spec.destroy(alloc);
+        out.deinit();
+    }
+    for (query) |spec| switch (spec) {
+        .empty => {},
+        .all => try out.append(.all),
+        .suffix => |s| try out.append(.{ .suffix = try alloc.dupe(u8, s) }),
+        .unit => |p| {
+            const rel = stripRoot(root, p) orelse continue;
+            // A unit spec naming the submodule's own root has no file target
+            // inside the submodule to name.
+            if (rel.len == 0) continue;
+            try out.append(.{ .unit = try alloc.dupe(u8, rel) });
+        },
+        .prefix => |p| {
+            if (std.mem.startsWith(u8, root, p)) {
+                // Every path under the root starts with the prefix.
+                try out.append(.all);
+            } else if (stripRoot(root, p)) |rel| {
+                try out.append(if (rel.len == 0) .all else .{ .prefix = try alloc.dupe(u8, rel) });
+            }
+        },
+    };
+    return out.toOwnedSlice();
+}
+
+/// stripRoot returns `path` relative to the submodule `root` when it names the
+/// root or lies beneath it (the root itself yields ""), else null. A prefix
+/// spec may carry the separator the root ends at ("sub/" for the root "sub"),
+/// which names the whole subtree too.
+fn stripRoot(root: []const u8, path: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, path, root)) return "";
+    if (path.len == root.len + 1 and std.mem.startsWith(u8, path, root) and path[root.len] == '/') return "";
+    if (path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/') return path[root.len + 1 ..];
+    return null;
+}
+
 /// selectTargets marks the targets a build with `query` should run: every
 /// target whose outputs could produce a path one of the query's specs
 /// contains, plus every target those targets need, transitively. An empty

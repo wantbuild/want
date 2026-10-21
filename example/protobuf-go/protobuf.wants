@@ -1,0 +1,59 @@
+// Generate Go code from a .proto file. protobuf.newGo pairs the pinned protoc
+// with a pinned Go toolchain that builds the plugins; protoc emits the message
+// types plus gRPC and Twirp service stubs, and the target declares them as its
+// outputs, so they are the files `want generate` can write out:
+//
+//     want generate 'protobuf-go/hellopb/*'          (from example/)
+//     want generate 'example/protobuf-go/hellopb/*'  (from the repo root)
+//
+// The prefix query selects only this target — a query naming paths inside a
+// submodule is passed down with the submodule prefix stripped — and writes its
+// three files into protobuf-go/hellopb/. A suffix query names the same files —
+// `want generate '*.pb.go' '*.twirp.go'` — but any suffix can fit under any
+// unit target's output tree, so that form conservatively selects every unit
+// target in the module (all the example binaries).
+//
+// The generated files are ignored by the module's .wantignore (see
+// example/.wantignore), which keeps them out of the source tree: build.want
+// reads them from this target instead of from the tree, and generate may
+// clobber the copies on disk on a later run.
+build    = (#import "want:build")
+paths    = (#import "want:build/paths")
+go       = (#import "want:lang/go")
+protobuf = (#import "want:codec/protobuf")
+
+.targets = [
+	{
+		// The proto source is module-root-relative like every input, so it is
+		// read through the "protobuf-go/" prefix the example directory adds.
+		.input = [
+			(paths.unit "./hellopb/hello.proto"),
+		]
+		// The paths the target may write, relative to this file's directory:
+		// every file protoc emits ends in one of these suffixes.
+		.output = [
+			(paths.suffix ".pb.go"),
+			(paths.suffix ".twirp.go"),
+		]
+		.do     = \(ctx: build.Ctx) build.FS {
+			jc = ctx.jobs
+			// Input paths are module-root-relative (protobuf-go/...), so
+			// re-root the example directory before handing it to the tools
+			// (it becomes /src in the container).
+			src = (build.pickRoot jc ctx.input "protobuf-go")
+			// One context per tool: protobuf.new selects protoc, go.new
+			// selects the toolchain that builds the plugins, and newGo
+			// combines them.
+			pb   = (protobuf.new jc (build.limits jc) protobuf.linux_amd64 protobuf.LATEST)
+			gtx  = (go.new jc (build.limits jc) go.linux_amd64 go.LATEST)
+			gctx = (protobuf.newGo pb gtx)
+			// Generate messages plus both service backends in one protoc
+			// run; the generated files keep their source-relative paths.
+
+			(protobuf.generateGoWith gctx src [
+				(protobuf.grpcBackend gctx),
+				(protobuf.twirpBackend gctx),
+			] ["hellopb/hello.proto"])
+		}
+	},
+]
