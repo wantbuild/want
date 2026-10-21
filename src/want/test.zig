@@ -1426,6 +1426,37 @@ test "plan records the submodules each target needs" {
     try std.testing.expectEqual(@as(u32, 0), plan.targets[0].need_submodules[0]);
 }
 
+test "plan collects the input specs a submodule's build must satisfy" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
+        .{ .path = "gen.wants", .data =
+        \\paths = (#import "want:build/paths")
+        \\ns = (#import "core:ns")
+        \\.targets = [{.input = [(paths.unit "sub/a.txt") (paths.unit "other/b.txt") (paths.prefix "sub/dir/") (paths.suffix ".pb.go")] .output = [(paths.unit "out.gen")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}]
+        \\
+        },
+    });
+    defer f.deinit();
+    f.submods = &.{"sub"};
+
+    const plan = try f.plan(alloc);
+
+    // The reads that could name a path in "sub" narrow its build: the unit,
+    // the prefix and the suffix all reach it, in plan order; the unit naming
+    // another directory does not.
+    var reads = std.array_list.Managed(want.PathSet).init(alloc);
+    defer reads.deinit();
+    try want.Planner.appendReadSpecsInSubmodule(alloc, plan.targets[0], "sub", &reads);
+    try std.testing.expectEqual(@as(usize, 3), reads.items.len);
+    try std.testing.expectEqualStrings("sub/a.txt", reads.items[0].unit);
+    try std.testing.expectEqualStrings("sub/dir/", reads.items[1].prefix);
+    try std.testing.expectEqualStrings(".pb.go", reads.items[2].suffix);
+}
+
 test "plan transforms a build query into each submodule's frame" {
     const alloc = std.testing.allocator;
     const Tag = std.meta.Tag(want.PathSet);
@@ -2645,9 +2676,9 @@ test "Build" {
                 .{ .path = "sub/out.txt", .data = "sub seed\n" },
             } },
         },
-        // A selected target that reads a submodule forces its build even
-        // though the query names nothing under it: the submodule builds whole,
-        // and the target reads its output file.
+        // A selected target that reads a submodule's built file narrows the
+        // submodule's build to that file: the submodule's other (failing)
+        // target cannot fail the build.
         .{
             .name = "query with needed submodule",
             .fixtures = fro,
@@ -2655,6 +2686,7 @@ test "Build" {
                 want_file[0],       want_file[1],
                 read_built_file[0], read_built_file[1],
                 sub_want_file[0],   sub_want_file[1],
+                sub_bad_file[0],    sub_bad_file[1],
                 sub_out_file[0],    sub_out_file[1],
                 sub_seed_file[0],   sub_seed_file[1],
             }),
@@ -2662,7 +2694,10 @@ test "Build" {
             .want_err = null,
             .check = .{ .files = &built_checks },
         },
-        // A parent target that reads a submodule's original file.
+        // A parent target that reads a submodule's original file: the
+        // submodule's build runs narrowed to that read, which names no target
+        // there, so nothing in it is built (its failing target cannot fail the
+        // build) while its sources still reach the parent.
         .{
             .name = "submodule source file",
             .fixtures = fro,
@@ -2670,14 +2705,17 @@ test "Build" {
                 want_file[0],        want_file[1],
                 read_source_file[0], read_source_file[1],
                 sub_want_file[0],    sub_want_file[1],
+                sub_bad_file[0],     sub_bad_file[1],
                 sub_out_file[0],     sub_out_file[1],
                 sub_seed_file[0],    sub_seed_file[1],
             }),
+            .query = &.{.{ .unit = "read-source" }},
             .want_err = null,
             .check = .{ .files = &source_checks },
         },
-        // A suffix input reaches every submodule; through it the target reads
-        // the submodule's built file.
+        // A suffix input reaches every submodule and is passed down to the
+        // submodule's build unchanged; through it the target reads the
+        // submodule's built file.
         .{
             .name = "suffix reaches submodule",
             .fixtures = fro,
@@ -2688,6 +2726,7 @@ test "Build" {
                 sub_out_file[0],     sub_out_file[1],
                 sub_seed_file[0],    sub_seed_file[1],
             }),
+            .query = &.{.{ .unit = "read-suffix" }},
             .want_err = null,
             .check = .{ .files = &suffix_checks },
         },

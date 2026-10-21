@@ -101,20 +101,23 @@ pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     out.modcfg.deinit(aalloc);
 }
 
-/// ls implements `want ls`: build the whole workspace and list the built
-/// output filesystem, or `path` within it.
+/// ls implements `want ls`: build what can add entries at or under `path` (the
+/// whole workspace when no path is given) and list that filesystem, or `path`
+/// within it.
 pub fn ls(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allocator, args: []const [:0]const u8, environ_map: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
 
     const output = outputOptions(io, environ_map, args);
-    const out = try buildForQuery(io, dir, aalloc, system, output);
-    try want.listOutput(system, out, commandArg(args) orelse "");
+    const path = std.mem.trim(u8, commandArg(args) orelse "", "/");
+    const query = try listQuery(aalloc, path);
+    const out = try buildForQuery(io, dir, aalloc, system, output, query);
+    try want.listOutput(system, out, path);
 }
 
-/// cat implements `want cat`: build the whole workspace and write the output
-/// file at `path` to stdout.
+/// cat implements `want cat`: build the file at `path` (only the targets that
+/// could produce it run) and write it to stdout.
 pub fn cat(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allocator, args: []const [:0]const u8, environ_map: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -122,7 +125,8 @@ pub fn cat(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allo
 
     const output = outputOptions(io, environ_map, args);
     const path = commandArg(args) orelse return error.MissingArgument;
-    const out = try buildForQuery(io, dir, aalloc, system, output);
+    const query = try fileQuery(aalloc, path);
+    const out = try buildForQuery(io, dir, aalloc, system, output, query);
     want.catOutput(system, out, path) catch |err| {
         std.log.err("cat: no output file '{s}' ({s})", .{ path, @errorName(err) });
         std.process.exit(1);
@@ -385,7 +389,8 @@ pub fn serveHttp(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.me
         std.process.exit(2);
     };
 
-    const out = try buildForQuery(io, dir, aalloc, system, output);
+    const all_query = [_]want.PathSet{.all};
+    const out = try buildForQuery(io, dir, aalloc, system, output, &all_query);
     // Serving allocations use the system allocator (and are freed per
     // request), not the build arena, which only grows.
     return serve_http_cmd.serve(io, system.alloc, address, out, system.fsstore.rw().ro());
@@ -679,21 +684,42 @@ fn deinitReporter(rep: ?*tui.Reporter) void {
     if (rep) |r| r.deinit();
 }
 
-/// buildForQuery runs the workspace build and returns its output tree, for the
-/// read-only `ls`/`cat` commands. Build failures exit non-zero, matching
-/// `want build`. A tty build renders the live job tree on stdout and erases it
-/// before the caller writes the query's output. The read-only commands never
-/// publish, so sinks do not run.
-fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sys.System, output: OutputOpts) !want.wantfs.Segment {
+/// buildForQuery runs the workspace build over `query` and returns its output
+/// tree, for the read-only `ls`/`cat` commands. Build failures exit non-zero,
+/// matching `want build`. A tty build renders the live job tree on stdout and
+/// erases it before the caller writes the query's output. The read-only
+/// commands never publish, so sinks do not run.
+fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sys.System, output: OutputOpts, query: []const want.PathSet) !want.wantfs.Segment {
     var ws = try openWorkspace(io, dir, bys);
     defer ws.deinit(bys.alloc);
 
-    const all_query = [_]want.PathSet{.all};
-    var out = try runBuild(bys, alloc, ws.source(), &all_query, false, &.{}, output, null);
+    var out = try runBuild(bys, alloc, ws.source(), query, false, &.{}, output, null);
     defer out.modcfg.deinit(alloc);
     // A query sees the whole built module: the original files overlaid with
     // the files the build produced (the two are disjoint).
     return want.wantfs.merge(io, alloc, bys.fsstore.rw(), &.{ out.srcfs, out.outfs });
+}
+
+/// fileQuery returns the build query that produces the file at `path`: a unit
+/// spec, so only the targets whose output could be that file run. The
+/// original files stay readable whatever the query is: the build overlays
+/// them.
+fn fileQuery(alloc: std.mem.Allocator, path: []const u8) ![]want.PathSet {
+    const out = try alloc.alloc(want.PathSet, 1);
+    errdefer alloc.free(out);
+    out[0] = .{ .unit = try alloc.dupe(u8, path) };
+    return out;
+}
+
+/// listQuery returns the build query for listing `path`'s children: a prefix
+/// spec over the path's subtree, so only the targets that could add entries
+/// under it run. An empty path lists the whole tree, which every target can
+/// add to.
+fn listQuery(alloc: std.mem.Allocator, path: []const u8) ![]want.PathSet {
+    const out = try alloc.alloc(want.PathSet, 1);
+    errdefer alloc.free(out);
+    out[0] = if (path.len == 0) .all else .{ .prefix = try std.fmt.allocPrint(alloc, "{s}/", .{path}) };
+    return out;
 }
 
 /// isBuildFailure reports whether `err` is one of the build failures the
@@ -1091,6 +1117,40 @@ test "parseQuery parses positional patterns and defaults to all" {
     try std.testing.expectEqualStrings("build/", query[1].prefix);
     try std.testing.expectEqual(Tag.suffix, std.meta.activeTag(query[2]));
     try std.testing.expectEqualStrings(".pb.go", query[2].suffix);
+}
+
+test "fileQuery and listQuery scope the read-only builds to the path" {
+    const alloc = std.testing.allocator;
+    const Tag = std.meta.Tag(want.PathSet);
+
+    // cat reads one file: a unit spec, so only its producer runs.
+    const file = try fileQuery(alloc, "build/crosvm");
+    defer {
+        for (file) |*spec| spec.destroy(alloc);
+        alloc.free(file);
+    }
+    try std.testing.expectEqual(@as(usize, 1), file.len);
+    try std.testing.expectEqual(Tag.unit, std.meta.activeTag(file[0]));
+    try std.testing.expectEqualStrings("build/crosvm", file[0].unit);
+    try std.testing.expect(!file[0].contains("build/crosvm/"));
+
+    // ls lists a directory's children: a prefix spec over its subtree.
+    const list = try listQuery(alloc, "build");
+    defer {
+        for (list) |*spec| spec.destroy(alloc);
+        alloc.free(list);
+    }
+    try std.testing.expectEqual(@as(usize, 1), list.len);
+    try std.testing.expectEqual(Tag.prefix, std.meta.activeTag(list[0]));
+    try std.testing.expectEqualStrings("build/", list[0].prefix);
+    try std.testing.expect(list[0].contains("build/crosvm"));
+    try std.testing.expect(!list[0].contains("stdlib"));
+
+    // ls with no path lists the root: every target can add to it.
+    const root = try listQuery(alloc, "");
+    defer alloc.free(root);
+    try std.testing.expectEqual(@as(usize, 1), root.len);
+    try std.testing.expectEqual(Tag.all, std.meta.activeTag(root[0]));
 }
 
 test "formatImportMs renders seconds with millisecond precision" {

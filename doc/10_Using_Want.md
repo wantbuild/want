@@ -69,6 +69,12 @@ This filesystem only exists virtually, within Want, but it can be inspected usin
 
 `want ls <path>` will list the contents of a tree in the build output.  Compare this to the output of regular `ls`.
 
+`want ls` and `want cat` build only what the path they print could come from:
+`want cat hello.txt` builds the target that produces `hello.txt`, and `want ls
+fetch` the targets that can add entries under `fetch/`.  A source file needs
+no targets at all, so `want cat input.txt` just prints it.  (`want ls` with no
+path lists the whole output, so it builds the whole workspace.)
+
 `want serve-http <addr>` builds the output and serves it as a read-only HTTP
 file tree (for example `want serve-http 127.0.0.1:8080`): directories render
 as an index of links, and files are written with a content type guessed from

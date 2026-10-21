@@ -98,7 +98,7 @@ WBS defines a build as a transformation from one filesystem tree containing a `W
 
 When `want build` is run:
 1. Checks if the current working directory has a `WANT` file, if not exit with "not a module" error.
-2. Scan recursively through all the files in the Module looking for more `WANT` files.  Submodules are removed from the current module, and built recursively.  i.e. submodules go back to step 1.
+2. Scan recursively through all the files in the Module looking for more `WANT` files.  Submodules are removed from the current module, and built recursively.  i.e. submodules go back to step 1.  A submodule's build gets the query restricted to its subtree, plus the files the selected targets read from it, so it only builds what this module asks for.  `want ls <path>` and `want cat <path>` scope their queries the same way: they build what the path they print could come from.
 3. Now we know that we have a Module, and what files are in it and not in it, plan the module build.  Find all files ending in `.want` and `.wants`. Evaluate each to produce a Target or a list of Targets.
 4. Validate that the targets together are a valid build Plan.  Targets are not allowed to write to submodules, collide with other targets or existing source files, or import relative paths above the Module root.
 5. Run the build according to the Plan.

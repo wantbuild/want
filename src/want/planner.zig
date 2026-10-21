@@ -1161,6 +1161,21 @@ fn inputsReachSubmodule(alloc: std.mem.Allocator, t: models.Target, submod: []co
     return false;
 }
 
+/// appendReadSpecsInSubmodule appends to `out` every input spec of `t` that
+/// could name a path at or under the submodule root `submod`. Input specs are
+/// module-relative (see models.Target), so no frame applies; transformed with
+/// submoduleQuery, these specs name exactly what `t` reads inside the
+/// submodule, which is what the submodule's build is narrowed to. The specs
+/// are borrowed from the plan: `out` owns only its own buffer.
+pub fn appendReadSpecsInSubmodule(alloc: std.mem.Allocator, t: models.Target, submod: []const u8, out: *std.array_list.Managed(pathset.PathSet)) !void {
+    const subreg = Region{ .subtree = submod };
+    for (t.input) |spec| {
+        const ireg = try specRegion(alloc, "", false, spec);
+        defer ireg.deinit(alloc);
+        if (regionsMeet(subreg, ireg)) try out.append(spec);
+    }
+}
+
 /// checkSubmoduleWrites reports every one of `t`'s output specs that could
 /// write a path at or under one of the module's submodules, and returns true
 /// when anything was reported. A submodule's subtree is a gap in this module:

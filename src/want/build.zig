@@ -200,21 +200,6 @@ fn joinPath(alloc: std.mem.Allocator, root: []const u8, p: []const u8) ![]u8 {
     return std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, p });
 }
 
-/// allQuery returns a one-element `all` query, owned by `alloc`. A submodule
-/// with no query of its own (one a selected target reads) builds whole.
-fn allQuery(alloc: std.mem.Allocator) ![]pathset.PathSet {
-    const out = try alloc.alloc(pathset.PathSet, 1);
-    out[0] = .all;
-    return out;
-}
-
-/// freeQuery releases a query slice built by allQuery or
-/// planner.submoduleQuery: every spec's path and the slice itself.
-fn freeQuery(alloc: std.mem.Allocator, query: []pathset.PathSet) void {
-    for (query) |*spec| spec.destroy(alloc);
-    alloc.free(query);
-}
-
 /// related reports whether `path` is `dir` itself or lies beneath it,
 /// respecting path boundaries ("a/bc" is not under "a/b").
 fn related(path: []const u8, dir: []const u8) bool {
@@ -1283,11 +1268,13 @@ pub const Build = struct {
 
     /// startSubbuilds starts the want.build job for each submodule this build
     /// needs: a submodule the build query reaches, or one a selected target
-    /// reads (its outputs must exist, so it builds whole). The query a
-    /// submodule runs with is the parent query restricted to the submodule's
-    /// subtree (see planner.submoduleQuery); a submodule the query does not
-    /// reach and no selected target reads is not built at all, so a build
-    /// that only names paths in one submodule never pays for the others.
+    /// reads. The query a submodule runs with is the parent query restricted
+    /// to the submodule's subtree (see planner.submoduleQuery), plus the input
+    /// specs the selected targets read from it (see submoduleReads), likewise
+    /// restricted: a parent target that reads one file narrows the submodule's
+    /// build to what produces that file. A submodule the query does not reach
+    /// and no selected target reads is not built at all, so a build that only
+    /// names paths in one submodule never pays for the others.
     fn startSubbuilds(self: *Build, planned: []const Target, selected: []const bool) !void {
         const io = self.jc.io;
         const alloc = self.jc.allocator;
@@ -1295,13 +1282,33 @@ pub const Build = struct {
         // their sinks were not directly queried by a narrowed build.
         const sub_publish = self.publish and planner.queryIsAll(self.query);
         for (self.submodules.items, 0..) |*sm, index| {
-            const query = if (submoduleNeeded(planned, selected, index))
-                try allQuery(alloc)
-            else
-                try planner.submoduleQuery(alloc, self.query, sm.root);
-            defer freeQuery(alloc, query);
-            if (query.len == 0) {
-                std.log.info("build: module \"{s}\": query does not reach it; not built", .{sm.root});
+            // The query the submodule's build runs with: what this build's
+            // query asks for inside it, plus the files the selected targets
+            // read from it. A read narrows the submodule's build to the files
+            // that feed this build instead of building the submodule whole.
+            var query = std.array_list.Managed(pathset.PathSet).init(alloc);
+            defer {
+                for (query.items) |*spec| spec.destroy(alloc);
+                query.deinit();
+            }
+            const reached = try planner.submoduleQuery(alloc, self.query, sm.root);
+            try moveQuery(&query, reached, alloc);
+
+            // A selected target that reads the submodule must wait on its
+            // build (see ensureSubmodule), so the build runs even when the
+            // build query names nothing inside it. Its reads say what it needs
+            // there; reads that name only the submodule's own root need no
+            // target at all, and a single `empty` spec selects none — unlike
+            // an empty query, which would build the whole submodule.
+            if (submoduleNeeded(planned, selected, index)) {
+                const reads = try self.submoduleReads(alloc, planned, selected, index);
+                defer alloc.free(reads);
+                const narrow = try planner.submoduleQuery(alloc, reads, sm.root);
+                try moveQuery(&query, narrow, alloc);
+                if (query.items.len == 0) try query.append(.empty);
+            }
+            if (query.items.len == 0) {
+                std.log.info("build: module \"{s}\": query does not reach it and nothing reads it; not built", .{sm.root});
                 continue;
             }
             const sub_srcfs = self.modules.get(sm.root) orelse return error.UnknownModule;
@@ -1310,7 +1317,7 @@ pub const Build = struct {
                 .input = try self.system.makeAnyValue(exec.want_exec.BuildTask, io, .{
                     .srcfs = sub_srcfs,
                     .env = exec.want_exec.buildEnvID(io),
-                    .query = query,
+                    .query = query.items,
                     .publish = @intFromBool(sub_publish),
                     .secrets = if (sub_publish) self.secrets else &.{},
                     // Sub-builds carry this build's metadata (see BuildTask).
@@ -1327,10 +1334,25 @@ pub const Build = struct {
         }
     }
 
+    /// moveQuery moves the specs `submoduleQuery` returned into `list`, which
+    /// takes their ownership, and frees the slice. On error the specs not yet
+    /// moved are destroyed.
+    fn moveQuery(list: *std.array_list.Managed(pathset.PathSet), specs: []pathset.PathSet, alloc: std.mem.Allocator) !void {
+        for (specs, 0..) |spec, i| {
+            list.append(spec) catch |err| {
+                for (specs[i..]) |*rest| rest.destroy(alloc);
+                alloc.free(specs);
+                return err;
+            };
+        }
+        alloc.free(specs);
+    }
+
     /// submoduleNeeded reports whether any selected target reads the submodule
     /// at `index` (its `need_submodules`, from the plan): the target's input
-    /// tree includes that submodule's built files, so its build must run in
-    /// full whatever the build query says.
+    /// tree includes that submodule's files, so its build must run whatever
+    /// the build query says. The query it runs with is narrowed to the reads
+    /// of the selected targets (see submoduleReads).
     fn submoduleNeeded(planned: []const Target, selected: []const bool, index: usize) bool {
         const want_index: u32 = @intCast(index);
         for (planned, 0..) |t, i| {
@@ -1340,6 +1362,28 @@ pub const Build = struct {
             }
         }
         return false;
+    }
+
+    /// submoduleReads returns the input specs the selected targets read from
+    /// the submodule at `index`: what the submodule's build must produce for
+    /// this build. The specs are module-frame (input specs are module-relative,
+    /// see Target) and borrowed from the plan: only the returned slice is owned
+    /// by `alloc`.
+    fn submoduleReads(self: *Build, alloc: std.mem.Allocator, planned: []const Target, selected: []const bool, index: usize) ![]pathset.PathSet {
+        const submod = self.submodules.items[index].root;
+        const want_index: u32 = @intCast(index);
+        var out = std.array_list.Managed(pathset.PathSet).init(alloc);
+        errdefer out.deinit();
+        for (planned, 0..) |t, i| {
+            if (!selected[i]) continue;
+            var needed = false;
+            for (t.need_submodules) |need| {
+                if (need == want_index) needed = true;
+            }
+            if (!needed) continue;
+            try planner.appendReadSpecsInSubmodule(alloc, t, submod, &out);
+        }
+        return out.toOwnedSlice();
     }
 
     /// gapTree returns this module's tree: srcfs with each submodule's
