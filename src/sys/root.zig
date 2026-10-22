@@ -23,6 +23,8 @@ pub const systemLimit = rsc.systemLimit;
 pub const cpu_per_core = rsc.cpu_per_core;
 pub const roundCpuQuota = rsc.roundCpuQuota;
 
+pub const Monitor = @import("Monitor.zig");
+
 pub const runtime_options = sys.runtime_options;
 pub const testIo = sys.testIo;
 pub const testRuntime = sys.testRuntime;

@@ -190,8 +190,6 @@ pub fn readEvent(alloc: std.mem.Allocator, line: []const u8) !std.json.Parsed(Ev
 
 // -- reporter ------------------------------------------------------------
 
-const refresh_interval_ms = 100;
-
 /// Status is a job's position in the lifecycle, in order.
 const Status = enum(u2) {
     spawned = 0,
@@ -201,12 +199,15 @@ const Status = enum(u2) {
 };
 
 /// Reporter writes the build's JSONL event stream to one file (stdout in
-/// production). It polls the live job tree and emits each job's transitions
-/// once, backfilled from the recorded timestamps, so a build that finishes
-/// before the first poll still produces the complete replay. Cached results
-/// link their producer and replay the producer's recorded subtree. All writes
-/// happen on the reporter's fiber (or the caller of finish, after the fiber
-/// stops); the output file is flushed after every sweep.
+/// production). It subscribes to a Monitor over the build's root job: each job
+/// transition Monitor observes is emitted once, backfilled from the recorded
+/// timestamps, so a build that finishes before the first observation still
+/// produces the complete replay. Cached results link their producer and replay
+/// the producer's recorded subtree. The final sweep after Monitor is stopped
+/// emits anything the observations missed. All writes happen on Monitor's poll
+/// fiber or on the caller of finish (after Monitor is stopped), so there is
+/// only ever one writer at a time; the output file is flushed after every
+/// event.
 pub const Reporter = struct {
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -221,16 +222,19 @@ pub const Reporter = struct {
     /// resolved for it; its presence means the producer's subtree was already
     /// replayed (or its record was already determined to be absent).
     producers: std.AutoHashMapUnmanaged(sys.FQJobID, ?Event.JobDone.CachedFrom) = .empty,
-    /// pending is the producer tree resolveProducer loaded (from the sweep
+    /// monitor is the shared job-tree observer. It replaces the reporter's own
+    /// poll loop: every job transition it observes becomes one onMonitorChange
+    /// call.
+    monitor: ?*sys.Monitor = null,
+    /// pending is the producer tree resolveProducer loaded (from the emit
     /// arena) and replayProducer has not consumed yet; only used between the
-    /// two calls in one sweep, so the arena reclaims it at sweep end.
+    /// two calls in one emit, so the arena reclaims it at emit end.
     pending: ?*sys.Job = null,
-    stop: std.atomic.Value(bool) = .init(false),
-    worker: ?std.Io.Future(void) = null,
     finished: std.atomic.Value(bool) = .init(false),
 
-    /// start allocates a reporter and starts its poll fiber. The caller must
-    /// stop it with finish (deinit also finishes).
+    /// start allocates a reporter, subscribes it to a Monitor over `root`, and
+    /// starts observing. The caller must stop it with finish (deinit also
+    /// finishes).
     pub fn start(
         alloc: std.mem.Allocator,
         io: std.Io,
@@ -249,21 +253,23 @@ pub const Reporter = struct {
             .root = root,
             .out = std.Io.File.Writer.init(file, io, buf),
         };
-        self.worker = std.Io.async(io, loop, .{self});
+
+        const monitor = try alloc.create(sys.Monitor);
+        errdefer alloc.destroy(monitor);
+        monitor.* = sys.Monitor.init(io, std.heap.ArenaAllocator.init(alloc));
+        errdefer monitor.deinit();
+        try monitor.onChange(self, onMonitorChange);
+        try monitor.addJob(root);
+        self.monitor = monitor;
         return self;
     }
 
-    /// finish stops the poll fiber, runs one final replay sweep (emitting
-    /// every transition not yet written, including the trailing job_done
-    /// events), and flushes. Idempotent.
+    /// finish stops Monitor (so no callback can fire again), runs one final
+    /// replay sweep (emitting every transition not yet written, including the
+    /// trailing job_done events), and flushes. Idempotent.
     pub fn finish(self: *Reporter) void {
         if (self.finished.swap(true, .acq_rel)) return;
-        self.stop.store(true, .release);
-        if (self.worker) |*worker| {
-            _ = worker.cancel(self.io);
-            worker.await(self.io);
-            self.worker = null;
-        }
+        if (self.monitor) |monitor| monitor.deinit();
         self.sweep();
         self.out.interface.flush() catch {};
     }
@@ -271,24 +277,34 @@ pub const Reporter = struct {
     /// deinit finishes (if the caller did not) and frees the reporter.
     pub fn deinit(self: *Reporter) void {
         if (!self.finished.load(.acquire)) self.finish();
+        if (self.monitor) |monitor| self.alloc.destroy(monitor);
         self.seen.deinit(self.alloc);
         self.producers.deinit(self.alloc);
         self.alloc.free(self.out.interface.buffer);
         self.alloc.destroy(self);
     }
 
-    /// loop polls until finish stops it.
-    fn loop(self: *Reporter) void {
-        while (!self.stop.load(.acquire)) {
-            self.sweep();
-            std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(refresh_interval_ms), .awake) catch return;
-        }
+    /// onMonitorChange is Monitor's change callback: it emits the lifecycle
+    /// transitions the changed job has reached. It runs on Monitor's poll
+    /// fiber, so it shields itself (a cancellation mid-line would corrupt the
+    /// stream) and relies on Monitor having been stopped before the final
+    /// sweep runs.
+    fn onMonitorChange(userdata: *anyopaque, change: sys.Monitor.Change) void {
+        const self: *Reporter = @ptrCast(@alignCast(userdata));
+        sys.beginShield();
+        defer sys.endShield();
+
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const parent: ?sys.FQJobID = if (change.job.parent) |p| p.fqid else null;
+        self.emitLive(arena.allocator(), change.job, change.info, parent);
+        self.out.interface.flush() catch {};
     }
 
-    /// sweep writes every transition not yet emitted: first the live tree,
-    /// then (as job_done lines reveal cache hits) the producers' recorded
-    /// subtrees. A sweep is shielded from cancellation so finish cannot tear
-    /// an event mid-line; only this reporter writes to the stream.
+    /// sweep writes every transition not yet emitted by walking the live tree
+    /// directly. It runs once, after Monitor has stopped, to catch a
+    /// transition that happened after the last observation. A sweep is shielded
+    /// from cancellation so finish cannot tear an event mid-line.
     fn sweep(self: *Reporter) void {
         sys.beginShield();
         defer sys.endShield();
