@@ -388,6 +388,61 @@ test "GitImporter imports a commit's tree as a root" {
     try std.testing.expectEqualStrings("nested\n", nested);
 }
 
+test "GitImporter skips submodule entries" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept.txt", .data = "kept\n" });
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "add", "." });
+    try runProcess(alloc, io, tmp.dir, &.{
+        "git",            "-c",     "user.email=test@example.com", "-c",
+        "user.name=Test", "commit", "-q",                          "-m",
+        "init",
+    });
+
+    // Record a gitlink (a submodule entry) in the index. The commit id is
+    // well-formed but need not exist: a gitlink names another repository, and
+    // nothing about it is stored in this tree.
+    try runProcess(alloc, io, tmp.dir, &.{
+        "git",                                                             "update-index", "--add", "--cacheinfo",
+        "160000,0123456789012345678901234567890123456789,vendor/minijail",
+    });
+    try runProcess(alloc, io, tmp.dir, &.{
+        "git",            "-c",     "user.email=test@example.com", "-c",
+        "user.name=Test", "commit", "-q",                          "-m",
+        "submodule",
+    });
+
+    const repo = try git.Repo.open(tmp.dir, io);
+    const head = try repo.resolve(io, alloc, "HEAD");
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo());
+    const root = try imp.importCommit(io, alloc, head);
+    const seg = try root.segment(io, mem.rw().wo());
+
+    // The tree's own files import...
+    const kept = try wantfs.readFileAlloc(io, alloc, mem.rw().ro(), seg, "kept.txt");
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("kept\n", kept);
+
+    // ...and the gitlink leaves no entry behind: the vendor/ directory that
+    // held it is recorded, but nothing at or under vendor/minijail is.
+    var it = try wantfs.Iter.init(io, alloc, mem.rw().ro(), seg, .{});
+    defer it.deinit();
+    while (try it.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.key.path, "vendor/minijail")) {
+            std.debug.print("unexpected entry: {s}\n", .{entry.key.path});
+            return error.UnexpectedEntry;
+        }
+    }
+}
+
 test "GitImporter reads packed objects through the git fallback" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

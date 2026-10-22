@@ -356,6 +356,55 @@ The Rust release pins and the component picks used to fetch them
 package): `Version`, `LATEST`, `v1_99_1`, `Platform`, `x86_64_linux`,
 `tarballName`, `topDir`, `url`, `rustcDist`, `cargoDist`, and `stdDist`.
 
+## `vm`
+Boots hardware virtual machines through the `vm.amd64` executor
+(see `doc/23_Executors.md`).  Runs need a KVM host and a crosvm
+(`WANT_CROSVM` or `PATH`; `build/crosvm.want` builds a pinned one).
+
+- `run jc task -> VmResult`: boot an `AMD64Task` and return crosvm's status
+  and the run's output.  A non-zero status faults the build instead of
+  returning a result, so a failed run is never cached.
+- `AMD64Task`: `kernel` and `initrd` (flat single-file trees; `some fs` wraps
+  an initrd), `kargs` (extra kernel command line arguments), `block` devices
+  (`.raw` / `.qcow2` / `.output`), and `fs` shares (`.snapshot` / `.output`).
+  The guest sees disks as `vda`, `vdb`, ... and shares tagged `fs0`, `fs1`,
+  ... in list order; a read-write input device is a fresh copy per run.
+- A task may declare at most one output, created empty for the run:
+  `outputDisk size` attaches a fresh disk, `outputShare size` a fresh
+  directory.  When the guest stops, `run` captures it as
+  `Output{ block = FS | virtiofs = FS | none }`: a disk image or a tree,
+  content-addressed like any other FS.
+- `snapshotShare fs` shares a stored tree read-only.
+- `stdlib/vm/smoke.want` boots a downloaded kernel end to end (see DEV.md).
+
+## `vm/crosvm`
+Builds the pinned crosvm, the VMM the vm executor runs (`stdlib/vm/crosvm`).
+crosvm is not pure Rust: minijail's C library (the `third_party/minijail`
+submodule cargo patches in), libclang for bindgen, and python3 for the seccomp
+policy build are all part of it.  The build containers therefore run a
+dedicated Alpine dev environment (the minirootfs plus a pinned closure of
+build-base, linux headers, libcap, libclang, python3, and pkgconf, installed
+offline) and link through gcc rather than the toolchain's rust-lld.
+
+- `build jc -> FS`: the whole pipeline: fetch the pinned crosvm and minijail
+  trees, install the dev environment, vendor the crate graph with `cargo
+  vendor --locked` (audited), then `cargo build --release --locked --offline
+  --no-default-features --features qcow` with no network.  The result holds
+  `crosvm` at its root; `build/crosvm.want` is the target that materializes it.
+- `source jc -> FS`, `minijailTree jc -> FS`: the pinned source trees, fetched
+  with `download.git_commit_tree`.
+- `vendorPkgs jc src minijail devenv hash -> FS`: the audited `cargo vendor`
+  result, to mount at /vendor as CARGO_HOME.
+- `package jc src minijail devenv vendor -> FS`: the offline compile, which
+  captures the `crosvm` binary.
+- `versions.sp` pins the crosvm and minijail revisions, the Alpine branch, the
+  name, version, and sha256 of every .apk in the dev environment's package
+  closure, and the audited dev-environment and vendor-tree checksums.  The
+  packages are fetched by their versioned URLs and installed offline, so the
+  dev environment does not move when Alpine updates the branch.  When a fetch
+  changes, the build faults with the actual checksum, which should be pasted
+  back.
+
 ## `zig`
 The pinned Zig toolchain.
 

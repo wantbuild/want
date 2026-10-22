@@ -244,7 +244,7 @@ fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator
     if (std.mem.eql(u8, command, "config")) {
         // A config module that fails to compile was already reported by
         // loadModule; exit non-zero without an error trace.
-        config.printConfig(io, alloc, state_path, config_path) catch |err| switch (err) {
+        config.printConfig(io, alloc, init.environ_map, state_path, config_path) catch |err| switch (err) {
             error.CompileFailed => std.process.exit(1),
             else => return err,
         };

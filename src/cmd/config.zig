@@ -3,6 +3,7 @@ const stores = @import("stores");
 const spore = @import("spore");
 const myccanon = @import("myccanon");
 const zigcelium = @import("zigcelium");
+const exec = @import("exec");
 
 /// The environment variable that can be used to override the config path.
 /// When this is empty
@@ -28,16 +29,22 @@ pub fn resolveStatePath(environ_map: anytype, buf: []u8) ![]const u8 {
 }
 
 /// printConfig implements `want config`: it reports the resolved state and
-/// config directories, then compiles the config directory as a spore module
-/// (see Config.loadModule) and prints the module's exported names, one per
-/// line. A missing config directory is an empty module; a module that fails
-/// to compile has already been reported by loadModule.
-pub fn printConfig(io: std.Io, alloc: std.mem.Allocator, state_path: []const u8, config_path: []const u8) !void {
+/// config directories and the vm executor's crosvm override, then compiles
+/// the config directory as a spore module (see Config.loadModule) and prints
+/// the module's exported names, one per line. A missing config directory is
+/// an empty module; a module that fails to compile has already been reported
+/// by loadModule.
+pub fn printConfig(io: std.Io, alloc: std.mem.Allocator, environ_map: anytype, state_path: []const u8, config_path: []const u8) !void {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
     const stdout_writer = &stdout_file_writer.interface;
     try stdout_writer.print(ENV_STATE_DIR ++ " = {s}\n", .{state_path});
     try stdout_writer.print(ENV_CONFIG_DIR ++ " = {s}\n", .{config_path});
+    // The vm executor runs crosvm from this override when it is set, and
+    // from PATH otherwise.
+    try stdout_writer.print(exec.vm.ENV_CROSVM ++ " = {s}\n", .{
+        environ_map.get(exec.vm.ENV_CROSVM) orelse "(unset; vm.amd64 runs \"crosvm\" from PATH)",
+    });
 
     var config_dir = std.Io.Dir.cwd().openDir(io, config_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => {

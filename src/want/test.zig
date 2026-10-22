@@ -113,7 +113,7 @@ test "want stdlib packages compile cleanly" {
     // same way, exercising the release upload wrapper. The list covers every
     // package the build's planning files reach, so a package that only a
     // planning file imports cannot rot unseen.
-    for ([_][]const u8{ "want:build", "want:build/paths", "want:host", "want:docker", "want:linux", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:appimage", "want:mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian" }) |pkg| {
+    for ([_][]const u8{ "want:build", "want:build/paths", "want:host", "want:docker", "want:linux", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:appimage", "want:mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian", "want:vm/crosvm" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);

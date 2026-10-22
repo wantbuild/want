@@ -676,6 +676,7 @@ pub fn build(b: *std.Build) void {
         .{ .step = "exec-wasm", .desc = "Build and test the wasm executor", .filters = &.{"wasm."} },
         .{ .step = "exec-spore", .desc = "Build and test the spore executor", .filters = &.{"spore."} },
         .{ .step = "exec-want", .desc = "Build and test the want executor", .filters = &.{"want."} },
+        .{ .step = "exec-vm", .desc = "Build and test the vm executor", .filters = &.{"vm.root_test."} },
         .{ .step = "exec-cache", .desc = "Build and test the task cache and single-flight", .filters = &.{ "cache.", "singleflight." } },
     };
     execTestFilterGuard(b, &exec_test_groups);

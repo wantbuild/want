@@ -23,6 +23,16 @@ If something is incoming or outgoing to/from the build system, then it goes thro
 This executor spawns Linux containers to execute tasks.
 Think of this as "Linux as a Service".
 
+## VM Executor
+This executor runs hardware virtual machines with crosvm (https://crosvm.dev).
+`vm.amd64` boots an amd64 guest from a kernel, an optional initrd, any block
+devices the task provides, and any virtio-fs shares it exposes (read-only
+snapshots of stored trees), all as WantFS segments.
+A task may declare at most one output — a fresh disk or an empty share — which
+is captured back into WantFS when the guest stops.
+Think of this as "Linux as a Service", with the guest kernel coming from the
+task instead of the host.
+
 ## Wasm Executor
 This executor runs WebAssembly programs.
 

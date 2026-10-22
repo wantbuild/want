@@ -12,6 +12,7 @@ pub const wasm = @import("wasm/wasm.zig");
 pub const mvm = @import("mvm/mvm.zig");
 pub const io_exec = @import("io/io.zig");
 pub const spore = @import("spore/spore.zig");
+pub const vm = @import("vm/root.zig");
 pub const SporeCompilation = @import("spore/compilation.zig").JobCompilation;
 pub const want_exec = @import("want/want.zig");
 pub const Cache = @import("cache.zig").Cache;
@@ -61,8 +62,9 @@ const Wasm = wasm;
 const Mvm = mvm;
 const Io = io_exec;
 const Spore = spore;
+const Vm = vm;
 
-const ExecutorKind = enum { linux, wasm, mvm, io, spore, want };
+const ExecutorKind = enum { linux, wasm, mvm, io, spore, want, vm };
 
 const sub_executors = .{
     .{ .kind = .linux, .Exec = Linux.Executor },
@@ -71,6 +73,7 @@ const sub_executors = .{
     .{ .kind = .io, .Exec = Io.Executor },
     .{ .kind = .spore, .Exec = Spore.Executor },
     .{ .kind = .want, .Exec = want_exec.Executor },
+    .{ .kind = .vm, .Exec = Vm.Executor },
 };
 
 const OpRoute = struct { cid: stores.CID, kind: ExecutorKind };
@@ -231,6 +234,7 @@ pub const Executor = struct {
     io_exec: Io.Executor = undefined,
     spore: Spore.Executor = undefined,
     want: want_exec.Executor = undefined,
+    vm: Vm.Executor = undefined,
 
     // cache is a handle to the persistent task cache opened by the System.
     // It is optional (null when no cache is configured). Ops matched by
@@ -284,15 +288,17 @@ pub const Executor = struct {
         _ = userdata;
         // linux.cspawn claims the job's whole memory and CPU ceiling for the
         // container's run (the same values become the container's cgroup
-        // caps). The admission queue reserves that amount before the job
-        // starts, so an occupied ceiling queues the job instead of blocking
-        // inside cspawn. Every other op has no admission-time needs and starts
+        // caps), and vm.amd64 claims it for the guest's RAM and vCPUs. The
+        // admission queue reserves that amount before the job starts, so an
+        // occupied ceiling queues the job instead of blocking inside the
+        // executor. Every other op has no admission-time needs and starts
         // immediately.
         // Copy the packed field out before slicing; a pointer into the packed
         // Task cannot coerce to a normal pointer in Zig 0.17.
         const op_name = task.op_name;
         const name = op_name.str();
         if (std.mem.eql(u8, name, Linux.Executor.OP_CSPAWN)) return limit;
+        if (std.mem.eql(u8, name, Vm.OP_AMD64)) return limit;
         return .{};
     }
 
@@ -325,6 +331,8 @@ pub const Executor = struct {
         errdefer self.spore.state_dir.close(io);
         self.want = want_exec.Executor.init(try subStateDir(io, state_dir, "want"), &self.mvm);
         errdefer self.want.state_dir.close(io);
+        self.vm = Vm.Executor.init(try subStateDir(io, state_dir, "vm"));
+        errdefer self.vm.state_dir.close(io);
         self.flight = SingleFlight.init(alloc);
         self.initialized = true;
     }
@@ -346,6 +354,7 @@ pub const Executor = struct {
         self.io_exec.state_dir.close(self.io);
         self.spore.state_dir.close(self.io);
         self.want.state_dir.close(self.io);
+        self.vm.state_dir.close(self.io);
         self.state_dir.close(self.io);
     }
 
@@ -410,6 +419,7 @@ pub const Executor = struct {
                 .io => self.io_exec.exec(system, jc, task),
                 .spore => self.spore.exec(jc, task),
                 .want => self.want.exec(system, jc, task),
+                .vm => self.vm.exec(jc, task),
             };
             var handled = catchSystemError(jc, result);
 
@@ -500,6 +510,7 @@ test {
     _ = @import("spore/spore.zig");
     _ = @import("spore/compilation.zig");
     _ = @import("want/want.zig");
+    _ = @import("vm/root.zig");
     _ = @import("cache.zig");
     _ = @import("singleflight.zig");
 }

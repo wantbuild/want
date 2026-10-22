@@ -1,0 +1,19 @@
+// Builds the pinned crosvm (https://crosvm.dev), a static x86_64 Linux VMM,
+// and returns the binary: the unit output is `build/crosvm`, so
+// `want cat build/crosvm` materializes an executable.
+//
+// The vm executor runs whatever `crosvm` resolves to (WANT_CROSVM or PATH),
+// so pointing WANT_CROSVM at this output is how a host gets crosvm without a
+// system package. The build is cached like any other task: the dev
+// environment, the vendored crates, and the binary are each computed once per
+// pin (see stdlib/vm/crosvm/versions.sp).
+build  = (#import "want:build")
+crosvm = (#import "want:vm/crosvm")
+
+.input = []
+
+.do = \(ctx: build.Ctx) build.FS {
+	out = (crosvm.dist ctx.jobs)
+
+	(build.fileAt ctx.jobs out "crosvm")
+}

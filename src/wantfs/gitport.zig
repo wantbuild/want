@@ -452,6 +452,12 @@ pub const Importer = struct {
                     .mode = entry.mode,
                     .id = entry.value,
                 }),
+                // A gitlink (0o160000) names a submodule: another repository
+                // at a commit. The tree carries none of the submodule's files,
+                // so the import skips it rather than failing. A caller that
+                // wants those files imports that tree itself (the vm executor's
+                // crosvm build splices minijail into third_party/minijail).
+                0o160000 => {},
                 else => return error.UnsupportedGitMode,
             }
         }
