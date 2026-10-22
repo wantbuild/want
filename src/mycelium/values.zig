@@ -151,6 +151,15 @@ pub fn Ref(comptime T: type) type {
         }
 
         pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
+            if (comptime elem == Opaque) {
+                // Opaque blobs are never copied or descended into. The ref is
+                // only valid if its blob already lives in the destination; its
+                // owner is responsible for having put it (and its
+                // dependencies) there.
+                const cids = [_]stores.CID{self.cid};
+                if (!try dst.exists(io, &cids)) return error.OpaqueNotSynced;
+                return;
+            }
             const val = try load(elem, io, src, self);
             try sync_value(elem, io, alloc, src, dst, val);
             try stores.copy(io, alloc, src, dst, self.cid, try storeKey(elem, io, dst));

@@ -1,39 +1,10 @@
 paths = (#import "build/paths")
 
-/// Segment is the wire form of a wantfs.Segment: a contiguous region of a
-/// filesystem, marshalled with the myccanon Struct annotations every
-/// marshaller now applies. The field and case order mirrors wantfs.Segment's
-/// Zig types exactly, so a value produced by a host op (download.oci_image,
-/// want.pick, ...) round-trips unchanged through spore. FS is the same type
-/// under the name most of the stdlib uses.
-Extent = (#List Byte)
-Info   = (#Struct {.mode = B32})
-Value  = (#TaggedUnion {
-	.info   = Info
-	.extent = Extent
-})
-
-/// KeyDelta is the difference between two keys
-KeyDelta = (#Struct {
-	.append       = String
-	.backup       = B16
-	.padding      = B16
-	.end_at_delta = B32
-})
-/// WireEntry is a delta-encoded key an a Value
-WireEntry = (#Struct {
-	.key   = KeyDelta
-	.value = Value
-})
-
-WireIndex = (#Struct {
-	.entries    = (#List WireEntry)
-	.first      = KeyDelta
-	.last       = KeyDelta
-	.item_count = B64
-	.byte_count = B64
-})
-.Segment  = (#Struct {.idx = WireIndex})
+/// Segment is the wire form of a wantfs.Segment: an opaque, content-addressed
+/// reference to a contiguous region of a filesystem. The host owns the
+/// structure behind the ref; spore only passes it between ops. FS is the same
+/// type under the name most of the stdlib uses.
+.Segment  = (#Ref Opaque)
 .FS       = Segment
 
 /// PickTask is the input to the want.pick operator: the FS to pick from

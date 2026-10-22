@@ -256,6 +256,37 @@ test "sync copies a value's dependencies" {
     }
 }
 
+test "Ref(Opaque) sync checks presence and never copies" {
+    const allocator = std.testing.allocator;
+    var src = stores.Mem.init(allocator);
+    defer src.deinit();
+    var dst = stores.Mem.init(allocator);
+    defer dst.deinit();
+
+    const bytes = "opaque payload";
+    const cid = try src.wo().post(std.testing.io, 0, bytes);
+    const ref = values.Ref(values.Opaque){ .cid = cid };
+
+    // Absent from the destination: the typed sync path fails...
+    try std.testing.expectError(error.OpaqueNotSynced, mycelium.sync(values.Ref(values.Opaque), std.testing.io, allocator, src.ro(), dst.wo(), ref));
+    // ...and nothing was copied.
+    var cids = [_]stores.CID{cid};
+    try std.testing.expect(!try dst.ro().exists(std.testing.io, &cids));
+
+    // Present in the destination: sync succeeds without copying.
+    _ = try dst.wo().post(std.testing.io, 0, bytes);
+    try mycelium.sync(values.Ref(values.Opaque), std.testing.io, allocator, src.ro(), dst.wo(), ref);
+
+    // The dynamic path (dyn.syncRef, reached through an AnyValue) applies the
+    // same rule: fail when absent, never materialize the opaque blob.
+    const P = mycelium.Product(&.{values.Ref(values.Opaque)});
+    const packed_value = P{ .data = .{ .@"0" = ref } };
+    const av = try mycelium.AnyValue.init(P, std.testing.io, src.wo(), packed_value);
+    var empty = stores.Mem.init(allocator);
+    defer empty.deinit();
+    try std.testing.expectError(error.OpaqueNotSynced, mycelium.sync(mycelium.AnyValue, std.testing.io, allocator, src.ro(), empty.wo(), av));
+}
+
 test "sync chains from src through dst1 to dst2" {
     const allocator = std.testing.allocator;
     var src = stores.Mem.init(allocator);

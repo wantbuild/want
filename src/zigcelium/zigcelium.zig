@@ -16,8 +16,11 @@
 //! a TypeInfo (a mycelium `Struct`/`TaggedUnion`) for a struct/union, or an
 //! EnumInfo for an enum. The annotation applies recursively to nested
 //! struct/union/enum fields, except types listed in `do_not_annotate`, which
-//! stay plain wherever they appear. Mycelium value types (including
-//! `List`/`Array` elements) and the annotation machinery stay plain.
+//! stay plain wherever they appear. Types listed in `marshalRefOpaque` take
+//! still higher precedence: they marshal to `myc.Ref(myc.Opaque)` and must
+//! provide their own `myceliumMarshal`/`myceliumUnmarshal` methods. Mycelium
+//! value types (including `List`/`Array` elements) and the annotation
+//! machinery stay plain.
 //!
 //! `can_marshal` is the single source of truth for which Zig types are
 //! supported; `typeOfMarshal`, `marshal`, and `unmarshal` mirror it.
@@ -31,6 +34,10 @@ const values = myc;
 /// can_marshal returns true if a value of type `x` could be passed to
 /// `marshal`.
 pub fn can_marshal(x: type) bool {
+    switch (@typeInfo(x)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => if (@hasDecl(x, "myceliumMarshal")) return true,
+        else => {},
+    }
     return switch (@typeInfo(x)) {
         .bool => true,
         .void => true,
@@ -80,6 +87,13 @@ pub const Marshaller = struct {
     /// other boundaries whose plain shape a counterpart depends on.
     do_not_annotate: []const type = &.{},
 
+    /// marshalRefOpaque lists Zig types that marshal to `myc.Ref(myc.Opaque)`
+    /// instead of being annotated or plain-marshaled. Membership takes
+    /// precedence over every other rule. Each listed type must provide
+    /// `myceliumMarshal` and `myceliumUnmarshal`; mycelium never syncs an
+    /// opaque ref, it only checks that the blob is already in the destination.
+    marshalRefOpaque: []const type = &.{},
+
     /// typeOfMarshal returns the Mycelium type for the Zig type `T`,
     /// honoring this Marshaller's options.
     pub fn typeOfMarshal(comptime self: Marshaller, comptime T: type) type {
@@ -91,6 +105,7 @@ pub const Marshaller = struct {
     /// and the annotation machinery itself (TypeInfo/FieldInfo/EnumInfo/
     /// EnumValue) are never annotated, which terminates mark construction.
     fn annotates(comptime self: Marshaller, comptime T: type) bool {
+        if (comptime self.isRefOpaque(T)) return false;
         if (comptime isAnnotationMachinery(T)) return false;
         if (comptime isNamespaceWire(T)) return false;
         if (comptime myc.isValue(T)) return false;
@@ -108,6 +123,21 @@ pub const Marshaller = struct {
     /// excluded reports whether `T` appears in do_not_annotate.
     fn excluded(comptime self: Marshaller, comptime T: type) bool {
         inline for (self.do_not_annotate) |E| {
+            if (T == E) return true;
+        }
+        return false;
+    }
+
+    /// isRefOpaque reports whether `T` marshals to `myc.Ref(myc.Opaque)` under
+    /// this Marshaller. Membership is resolved against this Marshaller's list
+    /// and the type's own `pub const marshaller` declaration, so a type that
+    /// opts itself in stays opaque in every Marshaller, including as a nested
+    /// field or collection element.
+    fn isRefOpaque(comptime self: Marshaller, comptime T: type) bool {
+        inline for (self.marshalRefOpaque) |E| {
+            if (T == E) return true;
+        }
+        inline for (marshallerOf(T).marshalRefOpaque) |E| {
             if (T == E) return true;
         }
         return false;
@@ -161,6 +191,12 @@ pub const Marshaller = struct {
     /// references are findable alongside those already in `src`, then copies
     /// every referenced blob from either source into `dst`.
     pub fn sync(comptime self: Marshaller, comptime T: type, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, value: T) !void {
+        // Opaque refs are not synced by mycelium itself; the type's
+        // myceliumSync explicitly writes the ref and everything it
+        // references into the destination.
+        if (comptime self.isRefOpaque(T)) {
+            return value.myceliumSync(io, alloc, src, dst);
+        }
         var tmp = stores.Mem.init(alloc);
         defer tmp.deinit();
         const mx = try self.marshal(T, io, tmp.wo(), value);
@@ -199,6 +235,7 @@ pub const Marshaller = struct {
 /// nested type mapped the same way.
 fn typeOfMarshalCtx(comptime self: Marshaller, comptime T: type) type {
     @setEvalBranchQuota(1_000_000);
+    if (comptime self.isRefOpaque(T)) return myc.Ref(myc.Opaque);
     if (comptime self.annotates(T)) {
         return values.Distinct(annotatedBase(self, T), Mark(T));
     }
@@ -292,6 +329,7 @@ pub fn enumTag(comptime Tag: type) type {
 /// `values.Distinct`.
 fn marshalCtx(comptime self: Marshaller, comptime T: type, io: std.Io, s: stores.WO, x: T) !typeOfMarshalCtx(self, T) {
     @setEvalBranchQuota(1_000_000);
+    if (comptime self.isRefOpaque(T)) return try x.myceliumMarshal(io, s);
     if (comptime self.annotates(T)) {
         return .{ .inner = try marshalBase(self, T, io, s, x) };
     }
@@ -374,6 +412,7 @@ fn marshalBase(comptime self: Marshaller, comptime T: type, io: std.Io, s: store
 /// unmarshalCtx reverses `marshalCtx`.
 fn unmarshalCtx(comptime self: Marshaller, comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, x: typeOfMarshalCtx(self, T)) !T {
     @setEvalBranchQuota(1_000_000);
+    if (comptime self.isRefOpaque(T)) return try T.myceliumUnmarshal(io, allocator, ro, x);
     if (comptime self.annotates(T)) {
         return unmarshalBase(self, T, allocator, io, ro, x.inner);
     }

@@ -660,3 +660,43 @@ test "GitImporter reuses a cached root without walking the repository" {
     defer alloc.free(data);
     try std.testing.expectEqualStrings("cached root\n", data);
 }
+
+test "Segment and Root marshal as opaque refs and round-trip" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    var w = wantfs.Writer.init(alloc, mem.wo());
+    defer w.deinit();
+    try w.putFile(io, "hello.txt", 0o100644, "hello opaque\n");
+    const seg = try w.flush(io);
+
+    // The wire form is the trivial stable Ref(Opaque), not the structural
+    // annotated MIndex.
+    comptime {
+        if (zigcelium.typeOfMarshal(wantfs.Segment) != myc.Ref(myc.Opaque)) {
+            @compileError("Segment must marshal to Ref(Opaque)");
+        }
+    }
+
+    // Segment round-trips through an opaque ref and reads back.
+    const ref = try seg.myceliumMarshal(io, mem.wo());
+    const got = try wantfs.Segment.myceliumUnmarshal(io, alloc, mem.ro(), ref);
+    const data = try wantfs.readFileAlloc(io, alloc, mem.ro(), got, "hello.txt");
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("hello opaque\n", data);
+
+    // Root uses the same inner encoding and round-trips too.
+    const root = wantfs.Root{
+        .entries = seg.idx.entries,
+        .item_count = seg.idx.item_count,
+        .byte_count = seg.idx.byte_count,
+    };
+    const root_ref = try root.myceliumMarshal(io, mem.wo());
+    const got_root = try wantfs.Root.myceliumUnmarshal(io, alloc, mem.ro(), root_ref);
+    try std.testing.expectEqual(root.entries.len, got_root.entries.len);
+    try std.testing.expectEqual(root.item_count, got_root.item_count);
+    try std.testing.expectEqual(root.byte_count, got_root.byte_count);
+}

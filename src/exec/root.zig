@@ -5,6 +5,7 @@ const myc = @import("mycelium");
 const myccanon = @import("myccanon");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
+const wantfs = @import("wantfs");
 const lmdb = @import("lmdb");
 
 pub const linux = @import("linux/linux.zig");
@@ -28,6 +29,7 @@ const SingleFlight = @import("singleflight.zig").SingleFlight;
 /// shape build.sp casts to before sending a task through the sys port.
 pub const task_marshaller: zigcelium.Marshaller = .{
     .do_not_annotate = &.{ sys.Task, myccanon.SmallString },
+    .marshalRefOpaque = wantfs.ref_opaque,
 };
 
 /// JobPort is the typed jobs-system port: the mycelium Port whose motor is

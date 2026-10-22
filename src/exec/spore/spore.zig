@@ -743,6 +743,10 @@ test "spore.build Task syncs across stores" {
     const av = try exec_root.task_marshaller.makeAnyValue(BuildTask, std.testing.io, src.wo(), task);
     const stask = sys.Task{ .op_name = try myccanon.SmallString.init("spore.eval"), .input = av };
 
+    // Opaque refs are not copied by task sync: the source FS and every blob it
+    // references must already be in the destination. Materialize it first,
+    // then task sync only has to confirm it is present.
+    try root.myceliumSync(std.testing.io, alloc, src.ro(), dst.wo());
     try zigcelium.sync(sys.Task, std.testing.io, alloc, src.ro(), dst.wo(), stask);
 
     var cids = [_]stores.CID{root.idx.entries.ref.cid};
@@ -974,6 +978,9 @@ test "spore.eval Task syncs a directory tree across stores" {
     const av = try exec_root.task_marshaller.makeAnyValue(BuildTask, std.testing.io, src.wo(), task);
     const stask = sys.Task{ .op_name = try myccanon.SmallString.init("spore.eval"), .input = av };
 
+    // Opaque refs are not copied by task sync: the source FS and every blob it
+    // references must already be in the destination. Materialize it first.
+    try root.myceliumSync(std.testing.io, alloc, src.ro(), dst.wo());
     try zigcelium.sync(sys.Task, std.testing.io, alloc, src.ro(), dst.wo(), stask);
 
     const mentries = try zigcelium.unmarshal([]wantfs.MEntry, alloc, std.testing.io, src.ro(), root.idx.entries);

@@ -65,6 +65,34 @@ const StructWithRef = struct {
     n: u8,
 };
 
+/// OpaqueCounter is a minimal refOpaque type: its wire form is a Ref(Opaque)
+/// pointing at a single u32. It exercises marshalRefOpaque end to end.
+const OpaqueCounter = struct {
+    value: u32,
+
+    pub const marshaller: zigcelium.Marshaller = .{ .marshalRefOpaque = &.{OpaqueCounter} };
+
+    pub fn myceliumMarshal(self: OpaqueCounter, io: std.Io, wo: stores.WO) !mycelium.Ref(mycelium.Opaque) {
+        return (try mycelium.post(u32, io, wo, self.value)).castOpaque();
+    }
+
+    pub fn myceliumUnmarshal(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, ref: mycelium.Ref(mycelium.Opaque)) !OpaqueCounter {
+        _ = alloc;
+        return .{ .value = try mycelium.load(u32, io, ro, ref.cast(u32)) };
+    }
+
+    pub fn myceliumSync(self: OpaqueCounter, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) !void {
+        _ = alloc;
+        _ = src;
+        _ = try self.myceliumMarshal(io, dst);
+    }
+};
+
+const WrapOpaque = struct {
+    counter: OpaqueCounter,
+    n: u8,
+};
+
 comptime {
     // Stationary types.
     comptimeExpectSameType(zigcelium.typeOfMarshal(u8), u8);
@@ -416,6 +444,47 @@ test "sync copies a Proc across stores" {
 fn expectExists(ro: stores.RO, cid: stores.CID) !void {
     var cids = [_]stores.CID{cid};
     try std.testing.expect(try ro.exists(std.testing.io, &cids));
+}
+
+test "Marshaller marshalRefOpaque maps listed types to Ref(Opaque)" {
+    comptime {
+        const m: zigcelium.Marshaller = .{ .marshalRefOpaque = &.{OpaqueCounter} };
+
+        // The listed type is an opaque ref, under the explicit Marshaller and
+        // under the type's own declared Marshaller.
+        comptimeExpectSameType(m.typeOfMarshal(OpaqueCounter), mycelium.Ref(mycelium.Opaque));
+        comptimeExpectSameType(zigcelium.typeOfMarshal(OpaqueCounter), mycelium.Ref(mycelium.Opaque));
+
+        // The opt-in applies wherever the type is nested.
+        const outer = m.typeOfMarshal(WrapOpaque);
+        comptimeExpect(@hasDecl(outer, "is_distinct"));
+        comptimeExpectSameType(@field(outer, "base_elem").fields[0], mycelium.Ref(mycelium.Opaque));
+        comptimeExpect(!@hasDecl(m.typeOfMarshal(OpaqueCounter), "is_distinct"));
+    }
+}
+
+test "marshalRefOpaque roundtrips and syncs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var src = stores.Mem.init(allocator);
+    defer src.deinit();
+    var dst = stores.Mem.init(allocator);
+    defer dst.deinit();
+
+    const m: zigcelium.Marshaller = .{ .marshalRefOpaque = &.{OpaqueCounter} };
+    const value = OpaqueCounter{ .value = 7 };
+
+    // makeAnyValue/unwrapAnyValue go through myceliumMarshal/myceliumUnmarshal.
+    const av = try m.makeAnyValue(OpaqueCounter, std.testing.io, src.wo(), value);
+    const got = try m.unwrapAnyValue(OpaqueCounter, std.testing.io, allocator, src.ro(), av);
+    try std.testing.expectEqual(@as(u32, 7), got.value);
+
+    // sync routes through the type's myceliumSync, which materializes the blob.
+    const ref = try value.myceliumMarshal(std.testing.io, src.wo());
+    try m.sync(OpaqueCounter, std.testing.io, allocator, src.ro(), dst.wo(), value);
+    try expectExists(dst.ro(), ref.cid);
 }
 
 test "Ctx caches descriptors and makeAnyValueCtx roundtrips" {

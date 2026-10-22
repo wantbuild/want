@@ -221,9 +221,40 @@ pub const MIndex = zmyc.assertType(packed struct {
     byte_count: u64,
 });
 
-/// MSegment is the mycelium type for a Segment: its marshaled form, used as
-/// the fs Proc's out type on the wire.
-pub const MSegment = zmyc.typeOfMarshal(Segment);
+/// marshalIndex encodes an index into the store and returns it as an opaque
+/// ref. The annotated MIndex is the host-private form behind the ref; spore
+/// only ever sees `Ref(Opaque)`.
+fn marshalIndex(io: std.Io, wo: stores.WO, idx: MIndex) !myc.Ref(myc.Opaque) {
+    const MT = zmyc.typeOfMarshal(MIndex);
+    const inner = try zmyc.marshal(MIndex, io, wo, idx);
+    return (try myc.post(MT, io, wo, inner)).castOpaque();
+}
+
+/// syncIndex copies an index and every blob it references from `src` into
+/// `dst`, posting the annotated MIndex (the blob an opaque ref points at)
+/// along the way. `myceliumMarshal` only has a write store, so this is the
+/// explicit copy path behind a type's `myceliumSync`.
+fn syncIndex(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, idx: MIndex) !void {
+    var tmp = stores.Mem.init(alloc);
+    defer tmp.deinit();
+    const MT = zmyc.typeOfMarshal(MIndex);
+    const inner = try zmyc.marshal(MIndex, io, tmp.wo(), idx);
+    const chain = [_]stores.RO{ src, tmp.ro() };
+    try myc.sync(MT, io, alloc, stores.unionRO(&chain[0..]), dst, inner);
+    // Distinct.sync only copies the base value and the mark, not the Distinct
+    // blob itself; post the MIndex so the opaque ref cid exists in dst.
+    _ = try myc.post(MT, io, dst, inner);
+}
+
+/// ref_opaque is the set of wantfs types whose wire form is an opaque ref:
+/// the host keeps the structural encoding private behind the ref, and spore
+/// only passes the 256-bit content address around.
+pub const ref_opaque: []const type = &.{ Segment, Root };
+
+/// MSegment is the mycelium type for a Segment: an opaque content-addressed
+/// ref. It is the fs Proc's out type on the wire and, through models.MyFS,
+/// the spore build.FS.
+pub const MSegment = (zmyc.Marshaller{ .marshalRefOpaque = ref_opaque }).typeOfMarshal(Segment);
 
 pub const FilterFn = fn (ent: Entry) bool;
 
@@ -257,21 +288,57 @@ pub const Root = struct {
     item_count: u64,
     byte_count: u64,
 
+    pub const marshaller: zmyc.Marshaller = .{ .marshalRefOpaque = ref_opaque };
+
+    /// rootIndex builds the encoded index for this root. A Root is a Segment
+    /// whose first and last keys are the empty key.
+    fn rootIndex(r: Root, io: std.Io, wo: stores.WO) !MIndex {
+        const empty = try zmyc.marshal([]const u8, io, wo, "");
+        const empty_key = MKey{ .append = empty, .backup = 0, .padding = 0, .end_at_delta = 0 };
+        return .{
+            .entries = r.entries,
+            .first = empty_key,
+            .last = empty_key,
+            .item_count = r.item_count,
+            .byte_count = r.byte_count,
+        };
+    }
+
     /// segment converts this root into a Segment for manipulation. A Root's
     /// first key is empty by definition; its last key is not recorded here
     /// yet, so it is left empty.
     pub fn segment(r: Root, io: std.Io, wo: stores.WO) !Segment {
-        const empty = try zmyc.marshal([]const u8, io, wo, "");
-        const empty_key = MKey{ .append = empty, .backup = 0, .padding = 0, .end_at_delta = 0 };
+        return .{ .idx = try r.rootIndex(io, wo) };
+    }
+
+    /// myceliumMarshal encodes this root and returns it as an opaque ref.
+    pub fn myceliumMarshal(r: Root, io: std.Io, wo: stores.WO) !myc.Ref(myc.Opaque) {
+        return marshalIndex(io, wo, try r.rootIndex(io, wo));
+    }
+
+    /// myceliumUnmarshal reverses myceliumMarshal.
+    pub fn myceliumUnmarshal(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, ref: myc.Ref(myc.Opaque)) !Root {
+        const seg = try Segment.myceliumUnmarshal(io, alloc, ro, ref);
         return .{
-            .idx = .{
-                .entries = r.entries,
-                .first = empty_key,
-                .last = empty_key,
-                .item_count = r.item_count,
-                .byte_count = r.byte_count,
-            },
+            .entries = seg.idx.entries,
+            .item_count = seg.idx.item_count,
+            .byte_count = seg.idx.byte_count,
         };
+    }
+
+    /// myceliumSync copies this root's encoded index and every blob it
+    /// references from `src` into `dst`.
+    pub fn myceliumSync(r: Root, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) !void {
+        var tmp = stores.Mem.init(alloc);
+        defer tmp.deinit();
+        const idx = try r.rootIndex(io, tmp.wo());
+        const MT = zmyc.typeOfMarshal(MIndex);
+        const inner = try zmyc.marshal(MIndex, io, tmp.wo(), idx);
+        const chain = [_]stores.RO{ src, tmp.ro() };
+        try myc.sync(MT, io, alloc, stores.unionRO(&chain[0..]), dst, inner);
+        // Distinct.sync does not post the Distinct blob itself; do it so the
+        // opaque ref cid exists in dst.
+        _ = try myc.post(MT, io, dst, inner);
     }
 };
 
@@ -279,6 +346,27 @@ pub const Root = struct {
 // first key is not constrained to the empty path: it may begin at any key.
 pub const Segment = packed struct {
     idx: MIndex,
+
+    pub const marshaller: zmyc.Marshaller = .{ .marshalRefOpaque = ref_opaque };
+
+    /// myceliumMarshal encodes this segment's index and returns it as an
+    /// opaque ref. The annotated MIndex stays host-private behind the ref.
+    pub fn myceliumMarshal(seg: Segment, io: std.Io, wo: stores.WO) !myc.Ref(myc.Opaque) {
+        return marshalIndex(io, wo, seg.idx);
+    }
+
+    /// myceliumUnmarshal reverses myceliumMarshal.
+    pub fn myceliumUnmarshal(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, ref: myc.Ref(myc.Opaque)) !Segment {
+        const MT = zmyc.typeOfMarshal(MIndex);
+        const inner = try myc.load(MT, io, ro, ref.cast(MT));
+        return .{ .idx = try zmyc.unmarshal(MIndex, alloc, io, ro, inner) };
+    }
+
+    /// myceliumSync copies this segment's encoded index and every blob it
+    /// references from `src` into `dst`.
+    pub fn myceliumSync(seg: Segment, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) !void {
+        return syncIndex(io, alloc, src, dst, seg.idx);
+    }
 
     // asRoot attempts to convert this segment into a root. Not every segment
     // can be converted: the segment must start at the empty path.

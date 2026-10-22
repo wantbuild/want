@@ -314,6 +314,16 @@ pub const Value = struct {
             try ty.elem.sync(io, alloc, src, dst);
             return;
         }
+        // A Ref[Opaque] is never copied or descended into. It is only valid if
+        // its blob already lives in the destination; its owner is responsible
+        // for having put it (and its dependencies) there. This mirrors
+        // values.Ref(Opaque).sync for the dynamic path (dyn.syncRef bypasses
+        // that method).
+        if (ty.elem.type2.code == .OPAQUE) {
+            const cids = [_]stores.CID{cid};
+            if (!try dst.exists(io, &cids)) return error.OpaqueNotSynced;
+            return;
+        }
         const pointee = values.AnyValue{ .ref = .{ .cid = cid }, ._type = ty.elem };
         try pointee.sync(io, alloc, src, dst);
     }

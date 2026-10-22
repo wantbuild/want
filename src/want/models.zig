@@ -64,7 +64,10 @@ pub const ModuleConfig = struct {
     /// users write in a WANT. Secret is excluded too: the WANT's optional
     /// `.secrets` export is compiled and read through this marshaller even
     /// though it is not a ModuleConfig field (see planner.parseConfig).
-    pub const marshaller: zigcelium.Marshaller = .{ .do_not_annotate = &.{ Dep, Secret } };
+    pub const marshaller: zigcelium.Marshaller = .{
+        .do_not_annotate = &.{ Dep, Secret },
+        .marshalRefOpaque = wantfs.ref_opaque,
+    };
 
     /// deinit frees memory allocated while parsing the config.
     pub fn deinit(self: *ModuleConfig, alloc: std.mem.Allocator) void {
@@ -152,8 +155,8 @@ pub const BuildCtx = struct {
 pub const MycBuildCtx = zigcelium.typeOfMarshal(BuildCtx);
 
 /// MycFS is wantfs.Segment mapped into its marshaled (mycelium) form: the
-/// type the spore stdlib names build.FS.
-pub const MycFS = zigcelium.typeOfMarshal(wantfs.Segment);
+/// opaque `Ref(Opaque)` the spore stdlib names build.FS.
+pub const MycFS = exec.task_marshaller.typeOfMarshal(wantfs.Segment);
 
 /// DepWork is a dependency's build proc: `(#Proc build.Ctx build.FS)`. Unlike
 /// a target's Work (whose output is the permissive AnyValue), a dep's output
