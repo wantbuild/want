@@ -20,6 +20,7 @@ pub const Resource = rsc.Resource;
 pub const Cost = rsc.Cost;
 pub const ResourceSet = rsc.ResourceSet;
 pub const hostCost = rsc.hostCost;
+pub const executorClaim = rsc.executorClaim;
 pub const cpu_per_core = rsc.cpu_per_core;
 pub const roundCpuQuota = rsc.roundCpuQuota;
 

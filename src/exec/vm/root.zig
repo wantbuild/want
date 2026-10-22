@@ -153,6 +153,12 @@ pub const Executor = struct {
         // The job's scratch dir is set up lazily; blocks until ready.
         const job_dir = try jc.dir();
 
+        // Claim a slice of the job's budget for the guest; the rest stays
+        // available for this executor's own Ctx.allocator scratch.
+        const limits = sys.executorClaim(jc.limits);
+        try jc.claim(limits);
+        defer jc.release(limits);
+
         // Which device, if any, the run's output comes from. Validating here
         // keeps a task that declares two outputs from booting a VM at all.
         const out = try selectOutput(task);
@@ -224,15 +230,15 @@ pub const Executor = struct {
         try job_dir.createDirPath(io, "pivot");
         try argv.append(alloc, "--pivot-root");
         try argv.append(alloc, try std.fs.path.join(alloc, &.{ job_abs, "pivot" }));
-        // The guest's ceilings are the job's limits: guest RAM maps to the
-        // memory limit and the CPU bandwidth limit to the vCPU count. Zero
-        // means no ceiling was set, so crosvm's defaults stand.
-        if (jc.limits.memory > 0) {
-            const mib = std.math.divCeil(u64, jc.limits.memory, 1 << 20) catch unreachable;
+        // The guest's ceilings come from the claimed slice: guest RAM maps to
+        // the memory claim and the CPU bandwidth to the vCPU count. Zero means
+        // no ceiling was set, so crosvm's defaults stand.
+        if (limits.memory > 0) {
+            const mib = std.math.divCeil(u64, limits.memory, 1 << 20) catch unreachable;
             try argv.append(alloc, "--mem");
             try argv.append(alloc, try std.fmt.allocPrint(alloc, "size={d}", .{mib}));
         }
-        const cpus: u64 = if (jc.limits.cpu == 0) 0 else @max(@as(u64, 1), jc.limits.cpu / sys.cpu_per_core);
+        const cpus: u64 = if (limits.cpu == 0) 0 else @max(@as(u64, 1), limits.cpu / sys.cpu_per_core);
         if (cpus > 0) {
             try argv.append(alloc, "--cpus");
             try argv.append(alloc, try std.fmt.allocPrint(alloc, "num-cores={d}", .{cpus}));

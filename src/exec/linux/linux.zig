@@ -89,12 +89,12 @@ pub const Executor = struct {
         // The job's scratch dir is set up lazily; blocks until ready.
         const job_dir = try jc.dir();
 
-        // The job's whole memory and CPU limit is claimed for the container's
-        // run; the same values become the container's cgroup caps. The
-        // admission queue reserves that amount before starting this job (see
-        // Executor.resourcesFor), so the body must not claim it again: the
-        // reservation is held until the job finishes.
-        const limits = jc.limits;
+        // Claim a slice of the job's budget for the container's run; the same
+        // values become the container's cgroup caps. The rest stays available
+        // for this executor's own Ctx.allocator scratch.
+        const limits = sys.executorClaim(jc.limits);
+        try jc.claim(limits);
+        defer jc.release(limits);
 
         // A cspawn may declare at most one output mount. Count before any
         // staging, snapshotting, or forking so the error is observable without

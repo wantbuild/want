@@ -56,11 +56,6 @@ pub const Executor = struct {
     init: *const fn (userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void,
     deinit: *const fn (userdata: *anyopaque) void,
     exec: *const fn (userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerror!jobm.Result,
-    /// resources_for reports the resources `task` would claim if it ran under
-    /// `limit`. The admission queue reserves the amount before starting the
-    /// job, so an op that would block on a claim is queued instead. Returning
-    /// zero means the task has no admission-time needs and starts immediately.
-    resources_for: *const fn (userdata: *anyopaque, task: Task, limit: Cost) Cost,
 };
 
 /// Config tunes a System's behavior.
@@ -68,11 +63,11 @@ pub const Config = struct {
     /// db_sync forces each LMDB commit to be fsynced to disk. initTest turns
     /// it off: test caches need not survive a crash.
     db_sync: bool = true,
-    /// limits are the defaults for root jobs: a root job spawned without an
-    /// explicit ceiling gets its resource set from `limits` (see spawn).
-    /// Required: the caller decides the machine budget. The CLI resolves it
-    /// from the config's `.budget` (or the 75% default) in src/cmd/config.zig;
-    /// tests and embedders pass an explicit ceiling.
+    /// limits are the defaults for root jobs and the root queue's ceiling. A
+    /// root job spawned without an explicit ceiling gets its resource set from
+    /// `limits` (see spawn). Required: the caller decides the machine budget.
+    /// The CLI resolves it from the config's `.budget` (or the 75% default) in
+    /// src/cmd/config.zig; tests and embedders pass an explicit ceiling.
     limits: Cost,
 };
 
@@ -238,7 +233,7 @@ pub const System = struct {
         const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
         const type_ctx = zigcelium.Ctx.init(allocator, fsstore.rw().wo());
-        var jobs = JobQueue.init(io, rt, execs.resources_for, execs.userdata);
+        var jobs = JobQueue.init(io, null, cfg.limits);
         errdefer jobs.deinit();
         var self = System{
             .io = io,

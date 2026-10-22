@@ -31,7 +31,6 @@ const test_executor = Executor{
     .init = testExecInit,
     .deinit = testExecDeinit,
     .exec = testExec,
-    .resources_for = testResourcesFor,
 };
 
 fn testExecInit(userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void {
@@ -65,14 +64,18 @@ fn testExec(userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerr
         return .{ .ok = .{ .value = task.input } };
     }
     if (std.mem.eql(u8, op, "test.heavy")) {
-        // Long enough that a second job requesting the same ceiling finds it
-        // held; short enough to keep tests quick.
+        // Claim the whole ceiling so a sibling requesting the same ceiling
+        // parks in claim (queued) until this one finishes and releases it.
+        ctx.claim(ctx.limits) catch return error.Canceled;
+        defer ctx.release(ctx.limits);
         std.Io.sleep(ctx.io, std.Io.Duration.fromMilliseconds(50), .awake) catch return error.Canceled;
         return .{ .ok = .{ .value = task.input } };
     }
     if (std.mem.eql(u8, op, "test.hold")) {
-        // Sleep until the job is cancelled; its reservation is held the whole
-        // time, so a sibling requesting the same ceiling stays queued.
+        // Sleep until the job is cancelled; its claim is held the whole time,
+        // so a sibling requesting the same ceiling stays queued.
+        ctx.claim(ctx.limits) catch return error.Canceled;
+        defer ctx.release(ctx.limits);
         std.Io.sleep(ctx.io, std.Io.Duration.fromSeconds(60), .awake) catch {};
         return error.Canceled;
     }
@@ -99,18 +102,6 @@ fn readTestState(out: *TestState, state: *const TestState) anyerror!void {
     out.* = state.*;
 }
 
-/// testResourcesFor makes test.heavy claim the job's whole ceiling, so the
-/// admission queue holds a second heavy job queued until the first one
-/// finishes and releases its reservation. Every other test op starts
-/// immediately.
-fn testResourcesFor(userdata: *anyopaque, task: Task, limit: Cost) Cost {
-    _ = userdata;
-    // Copy the packed field out before slicing; a pointer into the packed
-    // Task cannot coerce to a normal pointer in Zig 0.17.
-    const op_name = task.op_name;
-    if (std.mem.eql(u8, op_name.str(), "test.heavy") or std.mem.eql(u8, op_name.str(), "test.hold")) return limit;
-    return .{};
-}
 
 /// initSystem builds a System for the sys module's tests, backed by
 /// test_executor. The executor is a copy with io patched to the shared test
@@ -119,6 +110,23 @@ fn initSystem(state_dir: std.Io.Dir) !System {
     var execs = test_executor;
     execs.io = System.testIo();
     return System.initTest(state_dir, execs);
+}
+
+/// waitQueued spins until `job` parks in a claim (queued) or records an
+/// outcome. A job runs until it first claims, so the state is only observable
+/// queued once its task reaches the claim.
+fn waitQueued(job: *job_mod.Job) !void {
+    const io = job.system.io;
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        switch (job.info().state) {
+            .queued => return,
+            .done => return error.JobDone,
+            .spawned, .running => {},
+        }
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    return error.JobNotQueued;
 }
 
 test "system spawns mvm.identity task and awaits result" {
@@ -149,8 +157,8 @@ test "system spawns mvm.identity task and awaits result" {
     // its resource set from the caller-provided System.limits.
     try std.testing.expectEqual(system.limits.memory, job.limit.memory);
     try std.testing.expectEqual(system.limits.cpu, job.limit.cpu);
-    try std.testing.expectEqual(system.limits.memory, job.budget.memory.capacity);
-    try std.testing.expectEqual(system.limits.cpu, job.budget.cpu.capacity);
+    try std.testing.expectEqual(system.limits.memory, system.jobs.resources.memory.capacity);
+    try std.testing.expectEqual(system.limits.cpu, system.jobs.resources.cpu.capacity);
 
     const res = try job.await();
     const got = switch (res) {
@@ -242,8 +250,8 @@ test "the children record is the handle table and restores with its handles" {
             tree.deinit();
             system.alloc.destroy(tree);
         }
-        try std.testing.expectEqual(@as(usize, 3), tree.children.items.len);
-        for (tree.children.items, 0..) |child, i| {
+        try std.testing.expectEqual(@as(usize, 3), tree.children.?.jobs.items.len);
+        for (tree.children.?.jobs.items, 0..) |child, i| {
             try std.testing.expectEqual(@as(JobID, @intCast(i)), child.parent_handle);
         }
     }
@@ -260,9 +268,9 @@ test "the children record is the handle table and restores with its handles" {
         tree.deinit();
         system.alloc.destroy(tree);
     }
-    try std.testing.expectEqual(@as(usize, 2), tree.children.items.len);
-    try std.testing.expectEqual(@as(JobID, 0), tree.children.items[0].parent_handle);
-    try std.testing.expectEqual(@as(JobID, 2), tree.children.items[1].parent_handle);
+    try std.testing.expectEqual(@as(usize, 2), tree.children.?.jobs.items.len);
+    try std.testing.expectEqual(@as(JobID, 0), tree.children.?.jobs.items[0].parent_handle);
+    try std.testing.expectEqual(@as(JobID, 2), tree.children.?.jobs.items[1].parent_handle);
 }
 
 test "a finished job persists its done record for replay" {
@@ -293,7 +301,7 @@ test "a finished job persists its done record for replay" {
     try std.testing.expect(tree.restored);
     const rec = tree.done_record orelse return error.MissingDoneRecord;
     try std.testing.expectEqual(job.spawned_at.nanoseconds, rec.spawned_at.nanoseconds);
-    try std.testing.expect(rec.queued_at.nanoseconds != 0);
+    try std.testing.expect(rec.running_at.nanoseconds != 0);
     try std.testing.expect(rec.running_at.nanoseconds != 0);
     try std.testing.expect(rec.done_at.nanoseconds != 0);
     // The record carries the job's limits, so a replayed tree reports them.
@@ -475,10 +483,7 @@ test "cancelling a queued job releases its scratch-dir handle" {
     const victim = try parent.getChild(victim_id);
     try victim.start();
 
-    switch (victim.info().state) {
-        .queued => {},
-        .spawned, .running, .done => return error.JobNotQueued,
-    }
+    try waitQueued(victim);
 
     // Force the delayed setup so the handle exists when cancel runs. The
     // job's Ctx is the public way to reach its scratch dir.
@@ -487,8 +492,10 @@ test "cancelling a queued job releases its scratch-dir handle" {
     _ = try victim_ctx.dir();
     try std.testing.expect(victim.dir.hasRun(io));
 
-    // A queued body never runs, so cancel releases the handle itself.
+    // The parked body is cancelled; joining its task waits for runAsync to
+    // release the scratch-dir handle.
     victim.cancel();
+    victim.joinTask();
     try std.testing.expect(!victim.dir.hasRun(io));
     try std.testing.expectError(error.Canceled, victim.await());
 
@@ -572,10 +579,7 @@ test "admission queues a job whose request does not fit" {
     const second = try parent.getChild(second_id);
     try second.start();
 
-    switch (second.info().state) {
-        .queued => {},
-        .spawned, .running, .done => return error.JobNotQueued,
-    }
+    try waitQueued(second);
 
     // The first child's finish releases the reservation; the queue admits the
     // second, which then runs to completion too.

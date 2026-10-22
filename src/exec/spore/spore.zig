@@ -1094,7 +1094,7 @@ test "spore.run spawns a compile child and an mvm.apply child" {
     const res = try root_job.await();
 
     // A single root job orchestrates a compile child and an mvm.apply child.
-    try std.testing.expectEqual(@as(usize, 2), root_job.children.items.len);
+    try std.testing.expectEqual(@as(usize, 2), root_job.children.?.jobs.items.len);
 
     const got = switch (res) {
         .ok => |v| v.value,

@@ -99,25 +99,29 @@ pub const Executor = struct {
     state_dir: std.Io.Dir,
     /// domain is the long-lived translation domain shared by every job this
     /// executor runs: compiled programs stay cached between jobs. It is
-    /// created on the first job and released by deinit.
+    /// created on the first job and released by deinit. It uses the executor's
+    /// allocator, not a job's, because it outlives every job.
     domain: ?mvm.Domain = null,
+    /// alloc is the executor's (System) allocator, for state that outlives a
+    /// job.
+    alloc: std.mem.Allocator,
     /// domain_lock serializes the lazy creation in domainGet. Jobs run
     /// concurrently (a test run starts every test before awaiting any), and an
     /// unguarded `if (domain == null)` would let two jobs build a domain and
     /// drop one.
     domain_lock: std.Io.Mutex = .init,
 
-    pub fn init(state_dir: std.Io.Dir) Executor {
-        return .{ .state_dir = state_dir };
+    pub fn init(state_dir: std.Io.Dir, alloc: std.mem.Allocator) Executor {
+        return .{ .state_dir = state_dir, .alloc = alloc };
     }
 
     /// domainGet returns the shared translation domain, creating it on first
-    /// use. Every job of one executor has the same system store and allocator,
-    /// so whichever job wins the race builds the domain on everyone's behalf.
+    /// use. It is executor state and outlives the job that first creates it,
+    /// so it uses the executor allocator.
     fn domainGet(self: *Executor, jc: *sys.Ctx) !*mvm.Domain {
         self.domain_lock.lockUncancelable(jc.io);
         defer self.domain_lock.unlock(jc.io);
-        if (self.domain == null) self.domain = try mvm.Domain.init(jc.io, jc.allocator, jc.store);
+        if (self.domain == null) self.domain = try mvm.Domain.init(jc.io, self.alloc, jc.store);
         return &self.domain.?;
     }
 

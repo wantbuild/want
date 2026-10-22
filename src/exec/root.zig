@@ -281,27 +281,8 @@ pub const Executor = struct {
             .init = initImpl,
             .deinit = deinitImpl,
             .exec = execImpl,
-            .resources_for = resourcesForImpl,
             .io = self.io,
         };
-    }
-
-    fn resourcesForImpl(userdata: *anyopaque, task: sys.Task, limit: sys.Cost) sys.Cost {
-        _ = userdata;
-        // linux.cspawn claims the job's whole memory and CPU ceiling for the
-        // container's run (the same values become the container's cgroup
-        // caps), and vm.amd64 claims it for the guest's RAM and vCPUs. The
-        // admission queue reserves that amount before the job starts, so an
-        // occupied ceiling queues the job instead of blocking inside the
-        // executor. Every other op has no admission-time needs and starts
-        // immediately.
-        // Copy the packed field out before slicing; a pointer into the packed
-        // Task cannot coerce to a normal pointer in Zig 0.17.
-        const op_name = task.op_name;
-        const name = op_name.str();
-        if (std.mem.eql(u8, name, Linux.Executor.OP_CSPAWN)) return limit;
-        if (std.mem.eql(u8, name, Vm.OP_AMD64)) return limit;
-        return .{};
     }
 
     fn initImpl(userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void {
@@ -321,7 +302,7 @@ pub const Executor = struct {
         errdefer self.linux.state_dir.close(io);
         self.wasm = Wasm.Executor.init(try subStateDir(io, state_dir, "wasm"));
         errdefer self.wasm.state_dir.close(io);
-        self.mvm = Mvm.Executor.init(try subStateDir(io, state_dir, "mvm"));
+        self.mvm = Mvm.Executor.init(try subStateDir(io, state_dir, "mvm"), self.alloc);
         errdefer self.mvm.state_dir.close(io);
         const io_dir = try subStateDir(io, state_dir, "io");
         self.io_exec = Io.Executor.init(io_dir, lmdb_env, &self.linux) catch |err| {

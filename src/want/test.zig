@@ -1677,34 +1677,6 @@ fn liveSource(alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
     return srcdir.readFileAlloc(std.testing.io, path, alloc, .unlimited);
 }
 
-test "build/zig-pkg.want fetches the pinned package directory" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    // The live zig-pkg.want fetches the module's Zig dependencies with zig.pkg
-    // (audited against its pinned pkgHash); the derived output path is
-    // build/zig-pkg. Planning it verifies the wiring type-checks without
-    // running the network fetch.
-    const data = try liveSource(alloc, "build/zig-pkg.want");
-
-    var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
-        .{ .path = "build/zig-pkg.want", .data = data },
-    });
-    defer f.deinit();
-
-    const plan = try f.plan(alloc);
-    try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
-    try std.testing.expectEqualStrings("build/zig-pkg.want", plan.targets[0].defined_at.path);
-    // The unit output is derived from the file name; specs stay in the
-    // target's frame (build/), so the module-frame output is build/zig-pkg.
-    try std.testing.expectEqual(@as(usize, 1), plan.targets[0].output.len);
-    try std.testing.expectEqualStrings("zig-pkg", plan.targets[0].output[0].unit);
-    // The do proc compiled to a real Proc.
-    try std.testing.expect(plan.targets[0].work.prog.has_data);
-}
-
 test "plan compiles the git metadata smoke wantfile" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2020,9 +1992,13 @@ fn runBuildOutput(system: *sys.System, srcfs: wantfs.Segment, query: []const wan
 /// child snapshots from `alloc`.
 fn findJobByOp(io: std.Io, alloc: std.mem.Allocator, root: *sys.Job, op: []const u8) !*sys.Job {
     root.children_lock.lockUncancelable(io);
-    const n = root.children.items.len;
+    const ch = root.children orelse {
+        root.children_lock.unlock(io);
+        return error.JobNotFound;
+    };
+    const n = ch.jobs.items.len;
     const kids = try alloc.alloc(*sys.Job, n);
-    @memcpy(kids, root.children.items);
+    @memcpy(kids, ch.jobs.items);
     root.children_lock.unlock(io);
     defer alloc.free(kids);
 

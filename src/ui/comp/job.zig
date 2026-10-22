@@ -540,7 +540,7 @@ fn drawNodeRows(forrest: *JobForrest, io: std.Io, root_id: sys.FQJobID, job: *co
     const layout = nodeLayout(ctx);
     const indent = @as(f32, @floatFromInt(depth)) * layout.indent_step;
     const op_x = indent + layout.disclosure_w + layout.icon_gap;
-    const has_children = job.children.items.len > 0;
+    const has_children = if (job.children) |ch| ch.jobs.items.len > 0 else false;
     const expanded = nodeExpanded(forrest, root_id, job, depth == 0);
 
     const info = @constCast(job).info();
@@ -659,8 +659,10 @@ fn drawJobChildren(forrest: *JobForrest, io: std.Io, root_id: sys.FQJobID, job: 
 
     var content_h: f32 = 0;
     if (expanded) {
-        for (job.children.items) |child| {
-            content_h += nodeHeight(forrest, root_id, child, ctx, false, true);
+        if (job.children) |ch| {
+            for (ch.jobs.items) |child| {
+                content_h += nodeHeight(forrest, root_id, child, ctx, false, true);
+            }
         }
     }
 
@@ -671,28 +673,30 @@ fn drawJobChildren(forrest: *JobForrest, io: std.Io, root_id: sys.FQJobID, job: 
     vps.beginClip();
     var inner_y: f32 = viewport_region.y - vps.offsetY();
     if (expanded) {
-        for (job.children.items, 0..) |child, child_idx| {
-            if (inner_y > viewport_region.y + viewport_region.h) break;
+        if (job.children) |ch| {
+            for (ch.jobs.items, 0..) |child, child_idx| {
+                if (inner_y > viewport_region.y + viewport_region.h) break;
 
-            const child_h = nodeHeight(forrest, root_id, child, ctx, false, true);
-            if (inner_y + child_h < viewport_region.y) {
-                inner_y += child_h;
-                continue;
+                const child_h = nodeHeight(forrest, root_id, child, ctx, false, true);
+                if (inner_y + child_h < viewport_region.y) {
+                    inner_y += child_h;
+                    continue;
+                }
+
+                var child_local_y = inner_y - viewport_region.y;
+                drawNodeRows(
+                    forrest,
+                    io,
+                    root_id,
+                    child,
+                    ctx.transform(.{ .x = label_x, .y = viewport_region.y }),
+                    &child_local_y,
+                    depth + 1,
+                    @intCast(child_idx),
+                    true,
+                );
+                inner_y = viewport_region.y + child_local_y;
             }
-
-            var child_local_y = inner_y - viewport_region.y;
-            drawNodeRows(
-                forrest,
-                io,
-                root_id,
-                child,
-                ctx.transform(.{ .x = label_x, .y = viewport_region.y }),
-                &child_local_y,
-                depth + 1,
-                @intCast(child_idx),
-                true,
-            );
-            inner_y = viewport_region.y + child_local_y;
         }
     }
     vps.endClip();

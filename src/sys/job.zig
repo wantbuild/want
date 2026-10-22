@@ -6,15 +6,16 @@ const FQJobID = @import("sys.zig").FQJobID;
 const Capability = @import("sys.zig").Capability;
 const resource = @import("resource.zig");
 const Cost = resource.Cost;
-const ResourceSet = resource.ResourceSet;
+const JobQueue = @import("jobqueue.zig").JobQueue;
 const Ctx = @import("ctx.zig");
 const myc = @import("mycelium");
 const myccanon = @import("myccanon");
 const stores = @import("stores");
 
 /// ClaimError is what acquiring a resource claim can fail with: cancellation
-/// while blocked, or a request larger than the job's limit.
-pub const ClaimError = std.Io.Cancelable || error{ResourceLimitExceeded};
+/// while blocked, a request larger than the job's limit, or a request an
+/// ancestor could never grant (a deadlock).
+pub const ClaimError = std.Io.Cancelable || error{ ResourceLimitExceeded, ResourceDeadlock };
 
 // Task is a well-defined unit of work. The op name is a SmallString: short
 // enough to carry inline, so a task holds no store reference for its name.
@@ -72,6 +73,15 @@ pub const JobState = enum(u2) {
 
 pub const JobID = Ctx.JobHandle;
 
+/// Children is the child list and the queue that gates those children,
+/// created lazily on the first spawn (and on initDone for a restored tree).
+pub const Children = struct {
+    /// queue schedules and gates resources for these children.
+    queue: JobQueue,
+    /// jobs is the ordered child list; the index is the JobID/handle.
+    jobs: std.ArrayList(*Job) = .empty,
+};
+
 /// Job holds all of the state for a single Job.
 pub const Job = struct {
     system: *System,
@@ -108,48 +118,46 @@ pub const Job = struct {
     /// restored jobs whose record is absent or unreadable.
     done_record: ?DoneRecord = null,
 
-    /// budget is one semaphore per resource, capacity = limit, tracking how
-    /// much this job's subtree currently holds.
-    budget: ResourceSet,
-    /// handle is the runtime task running this job's body, set by the queue
-    /// when the job is admitted. The queue joins it at shutdown; Job.deinit
-    /// joins it before freeing the job (joining a finished task is a no-op).
+    /// claimed is the resources this Job currently holds, reserved from its
+    /// parent queue. Claims are additive; each child tracks its own claim.
+    claimed: Cost = .{},
+    /// handle is the runtime task running this job's body. The queue joins it
+    /// at shutdown; Job.deinit joins it before freeing the job (joining a
+    /// finished task is a no-op).
     handle: ?zio.JoinHandle(void) = null,
-    /// admission is the resource reservation the queue acquired before
-    /// admitting this job. It is released when the job finishes, which is also
-    /// when queued jobs waiting on the same limits get another chance to be
-    /// admitted.
-    admission: ?Reservation = null,
     /// setup_handle is the background task writing the job's task file, so
-    /// setup overlaps with the job's execution. Reaped by runJobTask (or by
-    /// deinit if the job never ran).
+    /// setup overlaps with the job's execution. Reaped by closeDir (from
+    /// runAsync) or by deinit if the job never ran.
     setup_handle: ?zio.JoinHandle(void) = null,
-    /// run_node links this job into the queue's `running` list while it is
-    /// admitted and not finished. Guarded by System.jobs.mutex.
+    /// setup_lock serializes setup_handle creation and joining: the job's own
+    /// task and a cancelling thread can both try to join it.
+    setup_lock: std.Io.Mutex = .init,
+    /// run_node links this job into its parent queue's `running` list while it
+    /// executes. Guarded by the parent queue's mutex.
     run_node: std.DoublyLinkedList.Node = .{},
-    children: std.ArrayList(*Job) = .empty,
+    /// children is the lazily-created child list and queue. Null until the
+    /// first child is spawned (or a restored tree is built).
+    children: ?*Children = null,
     /// children_lock guards the in-memory `children` list. A Job may be
     /// spawned into from several threads at once (e.g. a spore Session that
     /// compiles imports concurrently), so appends and lookups must not race on
     /// the ArrayList's reallocation. The on-disk children record is written
     /// under the System lock by `_spawn`.
     children_lock: std.Io.Mutex = .init,
-    /// queue_node links this job in the JobQueue's ready list while it waits
-    /// for a worker (intrusive; see jobqueue.zig).
+    /// queue_node links this job in its parent queue's ready list while it is
+    /// parked in a claim (intrusive; see jobqueue.zig).
     queue_node: std.DoublyLinkedList.Node = .{},
-    /// queued is true while the job waits in the JobQueue. Guarded by
-    /// System.jobs.mutex.
+    /// queued is true while the job is parked in a claim. Guarded by the
+    /// parent queue's mutex.
     queued: bool = false,
-    /// running is true while a worker or a helping thread runs runAsync.
-    /// Guarded by System.jobs.mutex.
+    /// running is true while the job executes. Guarded by the parent queue's
+    /// mutex.
     running: bool = false,
     done: ?Ctx.JobInfo.Done = null,
-    /// spawned_at is when the job was created. queued_at and running_at are
-    /// the admission and pickup times; they are null before the job reaches
-    /// that state. All three are guarded by System.jobs.mutex, and are copied
-    /// into JobInfo.Done when the job finishes.
+    /// spawned_at is when the job was created and running_at when its task
+    /// started; running_at is null before then. Both are guarded by the parent
+    /// queue's mutex, and are copied into JobInfo.Done when the job finishes.
     spawned_at: std.Io.Timestamp,
-    queued_at: ?std.Io.Timestamp = null,
     running_at: ?std.Io.Timestamp = null,
     /// output is the out-of-band result slot (see Ctx.output): an executor
     /// whose program hands its result back through a syscall deposits it here,
@@ -176,6 +184,8 @@ pub const Job = struct {
     kill_pgid: std.atomic.Value(i32) = .init(0),
 
     fn setup(self: *Job) void {
+        self.setup_lock.lockUncancelable(self.system.io);
+        defer self.setup_lock.unlock(self.system.io);
         if (self.setup_handle != null) return;
         self.setup_handle = self.system.runtime.spawn(writeTaskFile, .{
             self.system.io, &self.dir, self.task,
@@ -187,11 +197,11 @@ pub const Job = struct {
     /// dir's delayed setup, so setup overlaps with the job's execution.
     fn writeTaskFile(io: std.Io, job_dir: *Lazy(std.Io.Dir), task: Task) void {
         const dir = job_dir.unwrap(io) catch |err| {
-            std.log.err("job task file: dir setup failed: {any}", .{err});
+            if (err != error.Canceled) std.log.err("job task file: dir setup failed: {any}", .{err});
             return;
         };
         dir.writeFile(io, .{ .sub_path = "task", .data = std.mem.asBytes(&task) }) catch |err| {
-            std.log.err("job task file: write failed: {any}", .{err});
+            if (err != error.Canceled) std.log.err("job task file: write failed: {any}", .{err});
         };
     }
 
@@ -261,10 +271,8 @@ pub const Job = struct {
             .input_store = ro,
             .parent = parent,
             .limit = limit,
-            .budget = ResourceSet.init(system.io, limit),
             .system = system,
             .task = task,
-            .children = .empty,
             .done = null,
             .spawned_at = std.Io.Timestamp.now(system.io, .real),
         };
@@ -298,6 +306,13 @@ pub const Job = struct {
 
         const spawned_at = if (rec) |r| r.spawned_at else std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(fqid.created_at)) * std.time.ns_per_ms);
         const job_limit = if (rec) |r| r.limits else limit;
+        // Restored jobs are history and are never scheduled, but they carry a
+        // queue so the Children shape is uniform and deinit is simple.
+        const ch = try alloc.create(Children);
+        ch.* = .{
+            .queue = JobQueue.init(system.io, null, job_limit),
+            .jobs = children,
+        };
         return .{
             .alloc = alloc,
             .fqid = fqid,
@@ -305,16 +320,14 @@ pub const Job = struct {
             .input_store = undefined,
             .parent = null,
             .limit = job_limit,
-            .budget = ResourceSet.init(system.io, job_limit),
             .system = system,
             .task = task,
-            .children = children,
+            .children = ch,
             .spawned_at = spawned_at,
             .restored = true,
             .done_record = rec,
             .done = .{
                 .spawned_at = spawned_at,
-                .queued_at = .zero,
                 .running_at = .zero,
                 .done_at = stat.mtime,
                 .result = error.AlreadyDone,
@@ -407,6 +420,7 @@ pub const Job = struct {
         // that; freeing children while it is still inside finishSubtree would
         // be a use-after-free.
         self.joinTask();
+
         // The state is the task's to free; clearing only drops the pointer.
         self.hookTaskState(null);
         if (self.log_writers) |*log_writers| {
@@ -431,13 +445,18 @@ pub const Job = struct {
             }
             log_readers.deinit(self.system.alloc);
         }
-        for (self.children.items) |child| {
-            child.deinit();
-            // An arena-backed tree's children are reclaimed when the arena
-            // goes away, so destroy is a no-op for them.
-            self.alloc.destroy(child);
+        if (self.children) |ch| {
+            for (ch.jobs.items) |child| {
+                child.deinit();
+                // An arena-backed tree's children are reclaimed when the arena
+                // goes away, so destroy is a no-op for them.
+                self.alloc.destroy(child);
+            }
+            ch.queue.deinit();
+            ch.jobs.deinit(self.alloc);
+            self.alloc.destroy(ch);
+            self.children = null;
         }
-        self.children.deinit(self.alloc);
         // The background setup task writes the task file and may be setting
         // the dir up; wait for it before the dir goes away. take releases the
         // handle whether it is still open or was already closed on done.
@@ -457,41 +476,46 @@ pub const Job = struct {
 
     /// joinSetup waits for the background task-file setup, if one was started.
     pub fn joinSetup(self: *Job) void {
+        self.setup_lock.lockUncancelable(self.system.io);
+        defer self.setup_lock.unlock(self.system.io);
         if (self.setup_handle) |*h| {
             h.join();
             self.setup_handle = null;
         }
     }
 
-    /// start admits the job to the system's JobQueue: once its declared
-    /// resource request fits, it runs as a runtime task (see jobqueue.zig). A
-    /// second start of a queued or running job is rejected.
+    /// start boots the scratch-dir setup and spawns the job's task. The Job is
+    /// registered with its parent queue first, so it is live before the body
+    /// can run.
     pub fn start(self: *Job) !void {
-        // Kick the scratch-dir setup off before admission: the admitted body
-        // can finish and release the dir handle (closeDir) before start
-        // returns, and a setup that ran only after that would leave the
-        // handle open until deinit.
+        // Kick the scratch-dir setup off before the body: the body can finish
+        // and release the dir handle (closeDir) before start returns, and a
+        // setup that ran only after that would leave the handle open until
+        // deinit.
         self.setup();
-        try self.system.jobs.start(self);
+        const q = self.queue();
+        q.register(self);
+        self.handle = self.system.runtime.spawn(runJobTask, .{self}) catch |err| {
+            _ = q.finish(self, err) catch {};
+            return err;
+        };
     }
 
-    /// await waits for the job's result. While it waits, the queue runs other
-    /// admitted jobs on this thread, so waiting on a queued child makes
-    /// progress instead of deadlocking the pool.
+    /// await waits for the job's result.
     pub fn await(self: *Job) !Result {
-        return self.system.jobs.await(self);
+        return self.queue().await(self);
     }
 
     /// started reports whether the job was admitted: it is queued, running, or
     /// already has a recorded outcome.
     pub fn started(self: *Job) bool {
-        const state = self.system.jobs.state(self);
+        const state = self.queue().state(self);
         return state.queued or state.running or state.done != null;
     }
 
     /// finished reports whether the job has a recorded outcome.
     pub fn finished(self: *Job) bool {
-        return self.system.jobs.state(self).done != null;
+        return self.queue().state(self).done != null;
     }
 
     // cancel cancels the running Job and its whole subtree
@@ -504,10 +528,12 @@ pub const Job = struct {
         // Record the outcome and unlink the job from the queue. A running
         // body keeps running, but its result is discarded by finish.
         const was_finished = self.finished();
-        const body_running = self.system.jobs.cancel(self);
+        const body_live = self.queue().cancel(self);
         // A body that never ran will not finish through runAsync, so release
-        // the scratch-dir handle here; a running body keeps it until then.
-        if (!body_running) {
+        // the scratch-dir handle and its claim here; a live body keeps them
+        // until then.
+        if (!body_live) {
+            self.releaseAll();
             self.closeDir();
             // Persist the cancellation: runAsync will not run to write it. An
             // already-finished job's record was written by runAsync (or by an
@@ -527,8 +553,9 @@ pub const Job = struct {
             {
                 self.children_lock.lockUncancelable(io);
                 defer self.children_lock.unlock(io);
-                if (i < self.children.items.len) {
-                    child = self.children.items[i];
+                const ch = self.children orelse return;
+                if (i < ch.jobs.items.len) {
+                    child = ch.jobs.items[i];
                     i += 1;
                 }
             }
@@ -555,10 +582,10 @@ pub const Job = struct {
 
         // runAsync records completion as soon as the body finishes, so a job
         // has no recorded outcome only while it is still in flight: spawned
-        // before admission, queued while it waits for a worker, and running
-        // while a worker runs it. Checking done first lets awaitAny
-        // observe completion without an explicit await().
-        const state = self.system.jobs.state(self);
+        // before start, queued while parked in a claim, and running while it
+        // executes. Checking done first lets awaitAny observe completion
+        // without an explicit await().
+        const state = self.queue().state(self);
         if (state.done) |done| {
             return .{
                 .task = self.task,
@@ -573,7 +600,6 @@ pub const Job = struct {
                 .fqid = self.fqid,
                 .state = .{ .running = .{
                     .spawned_at = state.spawned_at,
-                    .queued_at = state.queued_at orelse state.spawned_at,
                     .running_at = state.running_at orelse state.spawned_at,
                 } },
             };
@@ -585,7 +611,6 @@ pub const Job = struct {
                 .fqid = self.fqid,
                 .state = .{ .queued = .{
                     .spawned_at = state.spawned_at,
-                    .queued_at = state.queued_at orelse state.spawned_at,
                 } },
             };
         }
@@ -605,6 +630,13 @@ pub const Job = struct {
         return result;
     }
 
+    /// allocator returns the std.mem.Allocator handed to executors as
+    /// Ctx.allocator: every allocation charges this Job's memory budget before
+    /// delegating to the System allocator. The memory must not outlive the Job.
+    pub fn allocator(self: *Job) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &job_allocator_vtable };
+    }
+
     /// Ctx returns the erased handle to this job: a Ctx whose vtable is
     /// backed by this Job. Executors receive it and reach the job system
     /// only through it.
@@ -613,7 +645,7 @@ pub const Job = struct {
             .userdata = self,
             .vtable = &job_Ctx_vtable_erased,
             .io = self.system.io,
-            .allocator = self.system.alloc,
+            .allocator = self.allocator(),
             .store = self.system.fsstore.rw(),
             .limits = self.limit,
         };
@@ -717,7 +749,8 @@ pub const Job = struct {
         // Readers of a finished job's logs reopen the dir on demand
         // (openLogReader, logNames).
         self.closeDir();
-        const final = self.system.jobs.finish(self, result);
+        self.releaseAll();
+        const final = self.queue().finish(self, result);
         // Persist the outcome for later replay (best-effort, like the task
         // file). The record is written after finish, so it holds the recorded
         // outcome even when a cancellation overrode the body's result.
@@ -731,7 +764,7 @@ pub const Job = struct {
     /// dir is gone) is skipped, and a restored job is never rewritten.
     fn persistDone(self: *Job) void {
         if (self.restored) return;
-        const state = self.system.jobs.state(self);
+        const state = self.queue().state(self);
         const done = state.done orelse return;
 
         const rec = doneRecordFromState(done, self.limit);
@@ -773,7 +806,8 @@ pub const Job = struct {
                 defer self.system.lock.unlockShared(io);
                 self.children_lock.lockUncancelable(io);
                 defer self.children_lock.unlock(io);
-                for (self.children.items) |child| {
+                const ch = self.children orelse return any;
+                for (ch.jobs.items) |child| {
                     if (!child.finished()) {
                         victim = child;
                         break;
@@ -843,56 +877,173 @@ pub const Job = struct {
         };
     }
 
-    /// acquire claims `resources` for this job, pulling them from the root
-    /// down: every job on the parent chain (root first, then this job) reserves
-    /// the amount, so no ancestor's subtree ever exceeds its limit. It blocks
-    /// until every level has capacity. The returned Reservation releases the
-    /// same amount back up the chain.
-    pub fn acquire(self: *Job, resources: Cost) ClaimError!Reservation {
-        if (resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
-        if (resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
-        try self.acquireUp(resources);
-        return .{ .job = self, .resources = resources };
+    /// queue returns the queue this Job is scheduled in: its parent's child
+    /// queue, or the System root queue when it has no parent.
+    pub fn queue(self: *Job) *JobQueue {
+        if (self.parent) |p| return &p.children.?.queue;
+        return &self.system.jobs;
     }
 
-    /// tryAcquire is acquire without blocking: it reserves `resources` across
-    /// the parent chain, or returns null and reserves nothing when any level
-    /// lacks capacity. The queue uses it to hold a job back until its declared
-    /// request would not exhaust a limit.
-    pub fn tryAcquire(self: *Job, resources: Cost) ClaimError!?Reservation {
-        if (resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
-        if (resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
-        if (!self.tryAcquireUp(resources)) return null;
-        return .{ .job = self, .resources = resources };
+    /// claim adds `resources` to this Job's own claim. It fails with
+    /// ResourceLimitExceeded when the addition would pass this Job's limit and
+    /// with ResourceDeadlock when an ancestor could never grant it. Otherwise
+    /// it blocks until every queue on the parent chain has room, reported as
+    /// queued while it waits.
+    pub fn claim(self: *Job, resources: Cost) ClaimError!void {
+        if (self.limit.memory != 0 and self.claimed.memory + resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
+        if (self.limit.cpu != 0 and self.claimed.cpu + resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
+        try self.checkDeadlock(resources);
+        self.setQueued(true);
+        errdefer self.setQueued(false);
+        try self.acquireUp(resources);
+        self.setQueued(false);
+        self.claimed = .{
+            .memory = self.claimed.memory + resources.memory,
+            .cpu = self.claimed.cpu + resources.cpu,
+        };
+    }
+
+    /// tryClaim is claim without blocking: it reserves `resources` across the
+    /// parent chain, or returns false and reserves nothing when any queue lacks
+    /// room. The Job allocator uses it so a host allocation can never deadlock
+    /// against the Job's own container claim.
+    pub fn tryClaim(self: *Job, resources: Cost) ClaimError!bool {
+        if (self.limit.memory != 0 and self.claimed.memory + resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
+        if (self.limit.cpu != 0 and self.claimed.cpu + resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
+        try self.checkDeadlock(resources);
+        if (!self.tryAcquireUp(resources)) return false;
+        self.claimed = .{
+            .memory = self.claimed.memory + resources.memory,
+            .cpu = self.claimed.cpu + resources.cpu,
+        };
+        return true;
     }
 
     fn tryAcquireUp(self: *Job, resources: Cost) bool {
         if (self.parent) |parent| {
             if (!parent.tryAcquireUp(resources)) return false;
-            if (!self.budget.tryAcquire(resources)) {
-                parent.releaseUp(resources);
+        } else {
+            if (!self.system.jobs.resources.tryAcquire(resources)) return false;
+        }
+        if (self.children) |ch| {
+            if (!ch.queue.resources.tryAcquire(resources)) {
+                self.releaseAncestors(resources);
                 return false;
             }
-            return true;
         }
-        return self.budget.tryAcquire(resources);
+        return true;
     }
 
+    /// releaseAncestors releases `resources` on the ancestor queues only (the
+    /// counterpart to the ancestor step of tryAcquireUp).
+    fn releaseAncestors(self: *Job, resources: Cost) void {
+        if (self.parent) |parent| {
+            parent.releaseUp(resources);
+        } else {
+            self.system.jobs.resources.release(resources);
+        }
+    }
+
+    /// release returns up to `resources` from this Job's own claim.
+    pub fn release(self: *Job, resources: Cost) void {
+        const drop: Cost = .{
+            .memory = @min(resources.memory, self.claimed.memory),
+            .cpu = @min(resources.cpu, self.claimed.cpu),
+        };
+        self.releaseUp(drop);
+        self.claimed = .{
+            .memory = self.claimed.memory - drop.memory,
+            .cpu = self.claimed.cpu - drop.cpu,
+        };
+    }
+
+    /// releaseAll returns everything this Job still holds. Idempotent, so the
+    /// running-cancel path (cancel records, then finish runs) does not double
+    /// release.
+    pub fn releaseAll(self: *Job) void {
+        self.release(self.claimed);
+    }
+
+    /// checkDeadlock fails a claim an ancestor could never satisfy: the most
+    /// an ancestor can ever free is limit minus its own claim. Its other
+    /// descendants may finish, but the ancestor's own claim is held until it
+    /// ends, and it is waiting on this subtree.
+    fn checkDeadlock(self: *Job, resources: Cost) ClaimError!void {
+        var a = self.parent;
+        while (a) |p| : (a = p.parent) {
+            if (p.limit.memory != 0 and resources.memory > p.limit.memory -| p.claimed.memory) return error.ResourceDeadlock;
+            if (p.limit.cpu != 0 and resources.cpu > p.limit.cpu -| p.claimed.cpu) return error.ResourceDeadlock;
+        }
+    }
+
+    /// acquireUp reserves `resources` on every queue bounding this Job's
+    /// subtree, root-first: the System root queue, each ancestor's queue, and
+    /// this Job's own queue when it has children.
     fn acquireUp(self: *Job, resources: Cost) std.Io.Cancelable!void {
         if (self.parent) |parent| {
             try parent.acquireUp(resources);
-            self.budget.acquire(resources) catch |err| {
-                parent.releaseUp(resources);
-                return err;
-            };
         } else {
-            try self.budget.acquire(resources);
+            try self.system.jobs.resources.acquire(resources);
+        }
+        if (self.children) |ch| try ch.queue.resources.acquire(resources);
+    }
+
+    /// releaseUp releases `resources` on the same queues acquireUp reserved.
+    fn releaseUp(self: *Job, resources: Cost) void {
+        if (self.children) |ch| ch.queue.resources.release(resources);
+        if (self.parent) |parent| {
+            parent.releaseUp(resources);
+        } else {
+            self.system.jobs.resources.release(resources);
         }
     }
 
-    fn releaseUp(self: *Job, resources: Cost) void {
-        if (self.parent) |parent| parent.releaseUp(resources);
-        self.budget.release(resources);
+    /// setQueued moves this Job between its queue's executing and parked
+    /// lists, so a Job blocked in a claim is observably queued.
+    fn setQueued(self: *Job, queued: bool) void {
+        const q = self.queue();
+        q.mutex.lockUncancelable(self.system.io);
+        defer q.mutex.unlock(self.system.io);
+        if (self.queued == queued) return;
+        // A cancellation may have already recorded the outcome and unlinked
+        // this Job while it was parked; do not put it back.
+        if (self.done != null) return;
+        if (queued) {
+            if (self.running) {
+                q.running.remove(&self.run_node);
+                self.running = false;
+                q.running_count -= 1;
+            }
+            q.ready.append(&self.queue_node);
+            self.queued = true;
+        } else {
+            if (self.queued) {
+                q.ready.remove(&self.queue_node);
+                self.queued = false;
+            }
+            q.running.append(&self.run_node);
+            self.running = true;
+            q.running_count += 1;
+        }
+        q.progress.broadcast(self.system.io);
+    }
+
+    /// ensureChildren creates the child list and queue on first use, seeding
+    /// the queue's own allocation from the Job's current claim so children
+    /// cannot over-subscribe memory this Job already holds.
+    fn ensureChildren(self: *Job) !void {
+        const io = self.system.io;
+        self.children_lock.lockUncancelable(io);
+        defer self.children_lock.unlock(io);
+        if (self.children != null) return;
+        const ch = try self.system.alloc.create(Children);
+        ch.* = .{
+            .queue = JobQueue.init(io, self, self.limit),
+            .jobs = .empty,
+        };
+        ch.queue.resources.memory.used = self.claimed.memory;
+        ch.queue.resources.cpu.used = self.claimed.cpu;
+        self.children = ch;
     }
 
     // spawn creates a child Job, with this Job as the parent. `limit` is the
@@ -904,6 +1055,7 @@ pub const Job = struct {
     // handle*record_bytes, so the file position and the in-memory index cannot
     // diverge: the file is the handle table.
     pub fn spawn(self: *Job, task: Task, limit: Cost) !JobID {
+        try self.ensureChildren();
         const child = (try self.system._spawn(self, self.input_store, task, limit))[1];
         errdefer {
             child.deinit();
@@ -913,12 +1065,13 @@ pub const Job = struct {
         const io = self.system.io;
         self.children_lock.lockUncancelable(io);
         defer self.children_lock.unlock(io);
+        const ch = self.children orelse unreachable;
 
         // Reserve first: the record write below must not be followed by a
         // failed list append, or the file and the list would disagree.
-        try self.children.ensureUnusedCapacity(self.system.alloc, 1);
+        try ch.jobs.ensureUnusedCapacity(self.system.alloc, 1);
 
-        const offset = self.children.items.len * @sizeOf(FQJobID);
+        const offset = ch.jobs.items.len * @sizeOf(FQJobID);
         const dir = try self.dir.unwrap(io);
         const file = dir.createFile(io, "children", .{ .truncate = false }) catch |err| return err;
         defer file.close(io);
@@ -929,8 +1082,8 @@ pub const Job = struct {
             return err;
         };
 
-        child.parent_handle = @intCast(self.children.items.len);
-        self.children.appendAssumeCapacity(child);
+        child.parent_handle = @intCast(ch.jobs.items.len);
+        ch.jobs.appendAssumeCapacity(child);
         return child.parent_handle;
     }
 
@@ -940,9 +1093,10 @@ pub const Job = struct {
     pub fn getChild(self: *Job, id: JobID) !*Job {
         self.children_lock.lockUncancelable(self.system.io);
         defer self.children_lock.unlock(self.system.io);
+        const ch = self.children orelse return error.InvalidJobID;
         const index: usize = @intCast(id);
-        if (index >= self.children.items.len) return error.InvalidJobID;
-        return self.children.items[index];
+        if (index >= ch.jobs.items.len) return error.InvalidJobID;
+        return ch.jobs.items[index];
     }
 
     // openLog opens a log stream.
@@ -1094,17 +1248,79 @@ pub const Job = struct {
     }
 };
 
-/// Reservation is a held resource claim on a job. It releases the same amount
-/// back up the parent chain when released; callers must release it exactly once
-/// (typically via `defer`).
-pub const Reservation = struct {
-    job: *Job,
-    resources: Cost,
+/// runJobTask is the runtime task body for a Job. runAsync records the
+/// outcome through the queue; setup_handle is reaped by runAsync's closeDir.
+fn runJobTask(j: *Job) void {
+    _ = j.runAsync() catch {};
+}
 
-    pub fn release(self: Reservation) void {
-        self.job.releaseUp(self.resources);
-    }
+/// job_allocator_vtable is the std.mem.Allocator handed to executors as
+/// Ctx.allocator. Each operation charges the Job's memory budget before
+/// delegating to System.alloc and returns the charge on free. The allocator's
+/// ptr is the *Job, so no extra Job field is needed.
+const job_allocator_vtable = std.mem.Allocator.VTable{
+    .alloc = jobAlloc,
+    .resize = jobResize,
+    .remap = jobRemap,
+    .free = jobFree,
 };
+
+fn jobFromAllocator(ctx: *anyopaque) *Job {
+    return @ptrCast(@alignCast(ctx));
+}
+
+/// lenAmount widens an allocation length to the u64 the resource budget uses.
+fn lenAmount(len: usize) ?Cost {
+    const memory = std.math.cast(u64, len) orelse return null;
+    return .{ .memory = memory };
+}
+
+fn jobAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+    const self = jobFromAllocator(ctx);
+    const amount = lenAmount(len) orelse return null;
+    if (!(self.tryClaim(amount) catch return null)) return null;
+    const p = self.system.alloc.rawAlloc(len, alignment, ret_addr);
+    if (p == null) self.release(amount);
+    return p;
+}
+
+fn jobResize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+    const self = jobFromAllocator(ctx);
+    if (new_len > memory.len) {
+        const delta = lenAmount(new_len - memory.len) orelse return false;
+        if (!(self.tryClaim(delta) catch return false)) return false;
+        if (self.system.alloc.rawResize(memory, alignment, new_len, ret_addr)) return true;
+        self.release(delta);
+        return false;
+    }
+    if (self.system.alloc.rawResize(memory, alignment, new_len, ret_addr)) {
+        self.release(lenAmount(memory.len - new_len) orelse return true);
+        return true;
+    }
+    return false;
+}
+
+fn jobRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+    const self = jobFromAllocator(ctx);
+    if (new_len > memory.len) {
+        const delta = lenAmount(new_len - memory.len) orelse return null;
+        if (!(self.tryClaim(delta) catch return null)) return null;
+        const p = self.system.alloc.rawRemap(memory, alignment, new_len, ret_addr);
+        if (p == null) self.release(delta);
+        return p;
+    }
+    const p = self.system.alloc.rawRemap(memory, alignment, new_len, ret_addr);
+    if (p != null) {
+        if (lenAmount(memory.len - new_len)) |delta| self.release(delta);
+    }
+    return p;
+}
+
+fn jobFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+    const self = jobFromAllocator(ctx);
+    if (lenAmount(memory.len)) |amount| self.release(amount);
+    self.system.alloc.rawFree(memory, alignment, ret_addr);
+}
 
 /// watch_scratch_len is how many watched jobs awaitAny resolves on
 /// the stack before falling back to the system allocator.
@@ -1135,7 +1351,8 @@ const job_Ctx_vtable = Ctx.VTable(Job){
     .info = Job.info,
     .output = CtxOutput,
     .set_output = CtxSetOutput,
-    .claim = Job.acquire,
+    .claim = Job.claim,
+    .release = Job.release,
     .input = CtxInput,
     .open_log = Job.openLog,
     .dir = CtxDir,
@@ -1225,7 +1442,7 @@ fn CtxAwaitAny(self: *Job, watching: []const JobID) anyerror!JobID {
     defer watched.deinit(self.system.alloc);
     if (watched.jobs.len == 0) return error.InvalidJobID;
 
-    const done = try self.system.jobs.awaitAny(watched.jobs);
+    const done = try self.children.?.queue.awaitAny(watched.jobs);
     for (watching) |id| {
         const child = self.getChild(id) catch continue;
         if (child == done) return id;
@@ -1378,7 +1595,6 @@ pub fn Lazy(comptime T: type) type {
 pub const DoneRecord = struct {
     limits: Cost,
     spawned_at: std.Io.Timestamp,
-    queued_at: std.Io.Timestamp,
     running_at: std.Io.Timestamp,
     done_at: std.Io.Timestamp,
     outcome: Outcome,
@@ -1410,7 +1626,7 @@ pub const DoneRecord = struct {
 /// done_record_magic/version identify the record layout on disk. A record
 /// with a different magic or version is treated as absent.
 const done_record_magic: u32 = 0x4a4f4244; // "JOBD"
-const done_record_version: u16 = 1;
+const done_record_version: u16 = 2;
 
 /// DoneRecordDisk is DoneRecord's fixed on-disk layout. Encoding is explicit
 /// (rather than the in-memory struct's bytes) so the union tag is validated
@@ -1421,7 +1637,6 @@ const DoneRecordDisk = packed struct {
     kind: u8, // 0 ok, 1 err, 2 sys_error
     do_not_cache: bool,
     spawned_at: i96,
-    queued_at: i96,
     running_at: i96,
     done_at: i96,
     limit_memory: u64,
@@ -1442,7 +1657,6 @@ fn doneRecordToDisk(rec: DoneRecord) DoneRecordDisk {
         .kind = 0,
         .do_not_cache = false,
         .spawned_at = rec.spawned_at.nanoseconds,
-        .queued_at = rec.queued_at.nanoseconds,
         .running_at = rec.running_at.nanoseconds,
         .done_at = rec.done_at.nanoseconds,
         .limit_memory = rec.limits.memory,
@@ -1492,7 +1706,6 @@ fn doneRecordFromDisk(disk: DoneRecordDisk) ?DoneRecord {
             .timeout = disk.limit_max_duration,
         },
         .spawned_at = .fromNanoseconds(disk.spawned_at),
-        .queued_at = .fromNanoseconds(disk.queued_at),
         .running_at = .fromNanoseconds(disk.running_at),
         .done_at = .fromNanoseconds(disk.done_at),
         .outcome = outcome,
@@ -1518,7 +1731,6 @@ fn doneRecordFromState(done: Ctx.JobInfo.Done, limit: Cost) DoneRecord {
     return .{
         .limits = limit,
         .spawned_at = done.spawned_at,
-        .queued_at = done.queued_at,
         .running_at = done.running_at,
         .done_at = done.done_at,
         .outcome = outcome,

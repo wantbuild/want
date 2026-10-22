@@ -1,82 +1,54 @@
-//! JobQueue is the job admission queue behind System. `start` enqueues a job;
-//! the queue admits jobs whose declared resource request fits and runs each
-//! admitted job as a zio runtime task (System.runtime). A job whose request
-//! would exhaust a limit stays queued: it is retried whenever an admitted job
-//! finishes and releases its reservation, so no subtree ever holds more than
-//! its ceiling even though every runnable job runs concurrently.
+//! JobQueue is the per-parent scheduler and resource gate. There is one queue
+//! per Job that has children, plus System.jobs for root jobs. A queue owns the
+//! ResourceSet that bounds its owner's subtree: a claim walks the parent chain,
+//! reserving on each queue root-first, and blocks on the first queue that is
+//! full. A Job parked in a claim sits in `ready` and is reported queued; an
+//! executing Job sits in `running`. Either list may be entered and left many
+//! times over one Job's life.
 //!
-//! Concurrency is not bounded by a worker pool: a task per admitted job is
-//! cheap, and a task that waits on children parks without occupying an OS
-//! thread. That also removes the old pool's starvation hazard, where a worker
-//! blocked on a child held the slot its child needed; a parent parks instead.
-//!
-//! Cancellation is queue-level: cancel records error.Canceled as the job's
-//! result, unlinks a queued job, cancels the subtree, kills the container, and
-//! wakes every waiter. A running job's task is also asked to cancel, so its
-//! body unwinds at its next cancellation point; the recorded result wins over
-//! anything the body reports afterwards.
+//! Claims fully replace admission: a Job is registered and its task spawned as
+//! soon as it starts, then it claims and releases resources from its parent
+//! queue until it is done. A Job that ends releases everything it holds (see
+//! Job.releaseAll); finish records the outcome and wakes awaiters.
 
 const std = @import("std");
-const zio = @import("zio");
 const job_mod = @import("job.zig");
 const Job = job_mod.Job;
 const JobDone = @import("ctx.zig").JobInfo.Done;
 const Result = job_mod.Result;
 const Cost = @import("resource.zig").Cost;
-
-/// ResourceRequestFn reports what resources the task `task` would claim if it
-/// ran under `limit`. The queue reserves the amount before admitting the job,
-/// so an op whose body would block on a claim is queued instead. It must be
-/// pure and cheap: admission calls it under the queue mutex.
-pub const ResourceRequestFn = *const fn (
-    userdata: *anyopaque,
-    task: job_mod.Task,
-    limit: Cost,
-) Cost;
+const ResourceSet = @import("resource.zig").ResourceSet;
 
 pub const JobQueue = struct {
-    /// io is the System's io handle, used for the queue's own mutex and
-    /// condition waits.
     io: std.Io,
-    /// rt spawns and cancels the task that runs each admitted job.
-    rt: *zio.Runtime,
-    resources_for: ResourceRequestFn,
-    resources_userdata: *anyopaque,
+    /// owner is the Job whose children this queue serves (null for the root
+    /// queue, whose children are the root jobs).
+    owner: ?*Job,
+    /// resources gates the owner's subtree; capacity is owner.limit (or
+    /// System.limits for the root queue).
+    resources: ResourceSet,
 
     mutex: std.Io.Mutex = .init,
-    /// progress wakes waiters whenever a job is enqueued, admitted, completes,
-    /// or is canceled.
+    /// progress wakes awaiters whenever a Job's done changes.
     progress: std.Io.Condition = .init,
-    /// ready is the FIFO of jobs waiting for admission, linked through
-    /// Job.queue_node. A canceled job is unlinked, so the list never holds a
-    /// freed job.
-    ready: std.DoublyLinkedList = .{},
-    /// running is every admitted job that has not finished, linked through
-    /// Job.run_node. Shutdown cancels and joins each.
+    /// running links executing Jobs through Job.run_node.
     running: std.DoublyLinkedList = .{},
-    /// waiting counts jobs in `ready`.
-    waiting: usize = 0,
-    /// running counts admitted jobs that have not finished.
+    /// ready links Jobs parked in a claim through Job.queue_node.
+    ready: std.DoublyLinkedList = .{},
     running_count: usize = 0,
     stopping: bool = false,
 
-    pub fn init(
-        io: std.Io,
-        rt: *zio.Runtime,
-        resources_for: ResourceRequestFn,
-        resources_userdata: *anyopaque,
-    ) JobQueue {
+    pub fn init(io: std.Io, owner: ?*Job, limit: Cost) JobQueue {
         return .{
             .io = io,
-            .rt = rt,
-            .resources_for = resources_for,
-            .resources_userdata = resources_userdata,
+            .owner = owner,
+            .resources = ResourceSet.init(io, limit),
         };
     }
 
-    /// deinit stops admission and cancels and joins every admitted job. It
-    /// must not hold the mutex while joining: a finishing task takes the mutex
-    /// in finish().
+    /// deinit stops the queue and joins every Job it still tracks. Job.deinit
+    /// cancels and joins its children first, so this is a fallback used by the
+    /// root queue's shutdown.
     pub fn deinit(self: *JobQueue) void {
         self.mutex.lockUncancelable(self.io);
         self.stopping = true;
@@ -85,69 +57,51 @@ pub const JobQueue = struct {
 
         while (true) {
             self.mutex.lockUncancelable(self.io);
-            const node = self.running.first;
+            var node = self.running.first;
+            var from_ready = false;
+            if (node == null) {
+                node = self.ready.first;
+                from_ready = true;
+            }
             self.mutex.unlock(self.io);
             const n = node orelse break;
-            const j = jobFromRunNode(n);
-            // The job may have finished between reading the head and here;
-            // cancelAndJoinTask is a no-op for a finished task.
-            cancelAndJoinTask(j);
+            const j = if (from_ready) jobFromQueueNode(n) else jobFromRunNode(n);
+            j.cancel();
+            j.joinTask();
         }
 
+        self.running = .{};
         self.ready = .{};
-        self.waiting = 0;
         self.running_count = 0;
     }
 
-    /// start enqueues `j` for admission and tries to admit queued jobs.
-    pub fn start(self: *JobQueue, j: *Job) !void {
+    /// register starts tracking `j` as executing. Called by Job.start before
+    /// the task is spawned.
+    pub fn register(self: *JobQueue, j: *Job) void {
         self.mutex.lockUncancelable(self.io);
-        if (j.queued or j.running) {
-            self.mutex.unlock(self.io);
-            return error.AlreadyStarted;
-        }
-        j.done = null;
-        j.queued_at = std.Io.Timestamp.now(self.io, .real);
-        j.running_at = null;
-        if (self.stopping) {
-            self.mutex.unlock(self.io);
-            return error.Canceled;
-        }
-        self.ready.append(&j.queue_node);
-        j.queued = true;
-        self.waiting += 1;
+        defer self.mutex.unlock(self.io);
+        j.running = true;
+        j.running_at = std.Io.Timestamp.now(self.io, .real);
+        self.running.append(&j.run_node);
+        self.running_count += 1;
         self.progress.broadcast(self.io);
-        self.drainLocked();
-        self.mutex.unlock(self.io);
     }
 
-    /// finish records a job body's result, keeping a cancellation that arrived
-    /// while it ran, releases its admission reservation, and admits whatever
-    /// queued jobs now fit.
+    /// finish records a Job body's result, keeping a cancellation that arrived
+    /// while it ran, and wakes awaiters.
     pub fn finish(self: *JobQueue, j: *Job, result: anyerror!Result) anyerror!Result {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (j.running) {
-            self.running.remove(&j.run_node);
-            self.running_count -= 1;
-            j.running = false;
-        }
-        j.queued = false;
-        if (j.admission) |reservation| {
-            j.admission = null;
-            reservation.release();
-        }
+        self.unlinkLocked(j);
         if (j.done == null) {
             j.done = .{
                 .spawned_at = j.spawned_at,
-                .queued_at = j.queued_at orelse .zero,
                 .running_at = j.running_at orelse .zero,
                 .done_at = std.Io.Timestamp.now(self.io, .real),
                 .result = result,
             };
         }
         self.progress.broadcast(self.io);
-        self.drainLocked();
         return j.done.?.result;
     }
 
@@ -163,8 +117,8 @@ pub const JobQueue = struct {
     }
 
     /// awaitAny waits until one of `watched` has a recorded outcome and returns
-    /// it. At least one watched job must be admitted; if none was started, it
-    /// returns error.NotStarted like await.
+    /// it. At least one watched Job must have been started, or it returns
+    /// error.NotStarted like await.
     pub fn awaitAny(self: *JobQueue, watched: []const *Job) anyerror!*Job {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -179,19 +133,11 @@ pub const JobQueue = struct {
         }
     }
 
-    /// State is a snapshot of a job's queue-guarded lifecycle: waiting for
-    /// admission (queued), admitted and running as a task, or finished with an
-    /// outcome (done). A job with none of the three is spawned: it exists but
-    /// has not been admitted to the queue. queued and running are mutually
-    /// exclusive; done may briefly coexist with running after a cancel of a
-    /// running body. The timestamps are the job's transition times, copied out
-    /// under the same mutex.
     pub const State = struct {
         queued: bool,
         running: bool,
         done: ?JobDone,
         spawned_at: std.Io.Timestamp,
-        queued_at: ?std.Io.Timestamp,
         running_at: ?std.Io.Timestamp,
     };
 
@@ -204,28 +150,21 @@ pub const JobQueue = struct {
             .running = j.running,
             .done = j.done,
             .spawned_at = j.spawned_at,
-            .queued_at = j.queued_at,
             .running_at = j.running_at,
         };
     }
 
-    /// cancel records a cancellation, unlinks a queued job so it is never
-    /// admitted, cancels a running job's task, and wakes every waiter. It
-    /// returns whether the body was running: a running body still owns the
-    /// job's scratch-dir handle until runAsync finishes.
+    /// cancel records a cancellation, unlinks `j`, cancels its task, and wakes
+    /// every waiter. It returns whether the Job was live (queued or running):
+    /// a live body owns its scratch-dir handle until runAsync finishes.
     pub fn cancel(self: *JobQueue, j: *Job) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const body_running = j.running;
-        if (j.queued) {
-            self.ready.remove(&j.queue_node);
-            j.queued = false;
-            self.waiting -= 1;
-        }
+        const was_live = j.queued or j.running;
+        self.unlinkLocked(j);
         if (j.done == null) {
             j.done = .{
                 .spawned_at = j.spawned_at,
-                .queued_at = j.queued_at orelse .zero,
                 .running_at = j.running_at orelse .zero,
                 .done_at = std.Io.Timestamp.now(self.io, .real),
                 .result = error.Canceled,
@@ -235,107 +174,36 @@ pub const JobQueue = struct {
         // keeps the recorded Canceled. The handle is only *asked* to cancel
         // here: JoinHandle.cancel waits for the task to exit, and the exiting
         // body takes this same mutex in finish(), so joining must happen
-        // outside the lock (the queue's shutdown and Job.deinit join).
-        if (j.running) {
-            if (j.handle) |*h| {
-                if (h.awaitable) |awaitable| awaitable.cancel();
-            }
+        // outside the lock (Job.deinit and JobQueue.deinit join).
+        if (j.handle) |*h| {
+            if (h.awaitable) |awaitable| awaitable.cancel();
         }
         self.progress.broadcast(self.io);
-        return body_running;
+        return was_live;
     }
 
-    /// drainLocked admits every queued job whose declared request fits right
-    /// now; jobs that do not fit stay queued and are retried on the next
-    /// release. Called with the mutex held.
-    fn drainLocked(self: *JobQueue) void {
-        if (self.stopping) return;
-        var node = self.ready.first;
-        while (node) |n| {
-            const next = n.next;
-            const j = jobFromNode(n);
-            const request = self.resources_for(self.resources_userdata, j.task, j.limit);
-            const acquired = j.tryAcquire(request) catch |err| {
-                // A request larger than the job's own limit can never fit;
-                // fail the job instead of leaving it queued forever.
-                self.ready.remove(n);
-                j.queued = false;
-                self.waiting -= 1;
-                j.done = .{
-                    .spawned_at = j.spawned_at,
-                    .queued_at = j.queued_at orelse .zero,
-                    .running_at = .zero,
-                    .done_at = std.Io.Timestamp.now(self.io, .real),
-                    .result = err,
-                };
-                node = next;
-                continue;
-            };
-            const reservation = acquired orelse {
-                node = next;
-                continue;
-            };
-            self.ready.remove(n);
+    /// unlinkLocked removes `j` from whichever of `ready`/`running` holds it.
+    fn unlinkLocked(self: *JobQueue, j: *Job) void {
+        if (j.queued) {
+            self.ready.remove(&j.queue_node);
             j.queued = false;
-            self.waiting -= 1;
-            j.admission = reservation;
-            j.running = true;
-            j.running_at = std.Io.Timestamp.now(self.io, .real);
-            self.running_count += 1;
-            self.running.append(&j.run_node);
-            j.handle = self.rt.spawn(runJobTask, .{j}) catch |err| {
-                // Spawning failed (out of memory). Record the failure and
-                // release the reservation so other jobs can proceed.
-                self.running.remove(&j.run_node);
-                self.running_count -= 1;
-                j.running = false;
-                j.admission = null;
-                reservation.release();
-                j.done = .{
-                    .spawned_at = j.spawned_at,
-                    .queued_at = j.queued_at orelse .zero,
-                    .running_at = .zero,
-                    .done_at = std.Io.Timestamp.now(self.io, .real),
-                    .result = err,
-                };
-                node = next;
-                continue;
-            };
-            node = next;
+        }
+        if (j.running) {
+            self.running.remove(&j.run_node);
+            j.running = false;
+            self.running_count -= 1;
         }
     }
 };
 
-/// runJobTask is the runtime task body for an admitted job. runAsync records
-/// the outcome through finish, so the task itself has no result.
-fn runJobTask(j: *Job) void {
-    _ = j.runAsync() catch {};
-    // Reap the background task-file setup inside the job's own task; it has
-    // almost always finished by now, and joining here keeps its handle from
-    // outliving the job.
-    j.joinSetup();
-}
-
-/// cancelAndJoinTask asks a running job's task to stop and waits for it to
-/// exit. Called without the queue mutex held (join waits on the body, whose
-/// finish takes the mutex).
-fn cancelAndJoinTask(j: *Job) void {
-    if (j.handle) |*h| {
-        h.cancel();
-        j.handle = null;
-    }
-}
-
-/// jobFromNode recovers the job a queue node belongs to.
-fn jobFromNode(node: *std.DoublyLinkedList.Node) *Job {
-    // queue_node sits at an offset that is a multiple of the job's alignment
-    // (it is a field of Job itself), so the node address is job-aligned.
-    return @alignCast(@fieldParentPtr("queue_node", node));
-}
-
-/// jobFromRunNode recovers the job a running-list node belongs to.
-fn jobFromRunNode(node: *std.DoublyLinkedList.Node) *Job {
+/// jobFromRunNode recovers the Job a running-list node belongs to.
+pub fn jobFromRunNode(node: *std.DoublyLinkedList.Node) *Job {
     return @alignCast(@fieldParentPtr("run_node", node));
+}
+
+/// jobFromQueueNode recovers the Job a ready-list node belongs to.
+pub fn jobFromQueueNode(node: *std.DoublyLinkedList.Node) *Job {
+    return @alignCast(@fieldParentPtr("queue_node", node));
 }
 
 test {

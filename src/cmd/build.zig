@@ -860,9 +860,10 @@ fn collectFailureOrigins(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, ou
     // Snapshot the children under the lock; the list grows while descendants
     // run, but a failed build is quiescent by the time this walks it.
     job.children_lock.lockUncancelable(io);
-    const n = job.children.items.len;
+    const ch = job.children;
+    const n = if (ch) |c| c.jobs.items.len else 0;
     const kids = try alloc.alloc(*sys.Job, n);
-    @memcpy(kids, job.children.items);
+    if (ch) |c| @memcpy(kids, c.jobs.items);
     job.children_lock.unlock(io);
 
     var child_failed = false;
@@ -879,9 +880,10 @@ fn printSubtreeLogs(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, w: *std
     try printJobLogs(io, alloc, job, w);
 
     job.children_lock.lockUncancelable(io);
-    const n = job.children.items.len;
+    const ch = job.children;
+    const n = if (ch) |c| c.jobs.items.len else 0;
     const kids = try alloc.alloc(*sys.Job, n);
-    @memcpy(kids, job.children.items);
+    if (ch) |c| @memcpy(kids, c.jobs.items);
     job.children_lock.unlock(io);
 
     for (kids) |kid| try printSubtreeLogs(io, alloc, kid, w);

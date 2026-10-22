@@ -13,7 +13,6 @@ const Ctx = @This();
 pub const Task = jobs.Task;
 pub const Cost = resource.Cost;
 pub const Result = jobs.Result;
-pub const Reservation = jobs.Reservation;
 pub const ClaimError = jobs.ClaimError;
 pub const LogWriter = jobs.LogWriter;
 
@@ -67,19 +66,16 @@ pub const JobInfo = struct {
 
     pub const Queued = struct {
         spawned_at: std.Io.Timestamp,
-        queued_at: std.Io.Timestamp,
     };
 
     pub const Running = struct {
         spawned_at: std.Io.Timestamp,
-        queued_at: std.Io.Timestamp,
         running_at: std.Io.Timestamp,
     };
 
     // Done is information only available when the job is done.
     pub const Done = struct {
         spawned_at: std.Io.Timestamp,
-        queued_at: std.Io.Timestamp,
         running_at: std.Io.Timestamp,
         done_at: std.Io.Timestamp,
 
@@ -103,7 +99,8 @@ pub fn VTable(T: type) type {
         pub const InputFn = *const fn (self: *T) Input;
         pub const OutputFn = *const fn (self: *T) ?jobs.Result;
         pub const SetOutputFn = *const fn (self: *T, result: jobs.Result) void;
-        pub const ClaimFn = *const fn (self: *T, resources: Cost) jobs.ClaimError!jobs.Reservation;
+        pub const ClaimFn = *const fn (self: *T, resources: Cost) jobs.ClaimError!void;
+        pub const ReleaseFn = *const fn (self: *T, resources: Cost) void;
         pub const OpenLogFn = *const fn (self: *T, name: []const u8) *jobs.LogWriter;
         pub const DirFn = *const fn (self: *T) anyerror!std.Io.Dir;
         pub const KillPgidFn = *const fn (self: *T) *std.atomic.Value(i32);
@@ -124,6 +121,7 @@ pub fn VTable(T: type) type {
         output: OutputFn,
         set_output: SetOutputFn,
         claim: ClaimFn,
+        release: ReleaseFn,
         dir: DirFn,
         open_log: OpenLogFn,
         kill_pgid: KillPgidFn,
@@ -154,6 +152,7 @@ pub fn VTable(T: type) type {
                 .output = @ptrCast(self.output),
                 .set_output = @ptrCast(self.set_output),
                 .claim = @ptrCast(self.claim),
+                .release = @ptrCast(self.release),
                 .input = @ptrCast(self.input),
                 .open_log = @ptrCast(self.open_log),
                 .dir = @ptrCast(self.dir),
@@ -184,10 +183,18 @@ pub fn future(self: Ctx, child_id: JobHandle) !Future {
     return try self.vtable.future(self.userdata, child_id);
 }
 
-/// claim reserves resources on this job, pulling from the root down. The
-/// executor calls this around the work that needs the resources.
-pub fn claim(self: Ctx, resources: Cost) ClaimError!Reservation {
+/// claim reserves `resources` on this job, pulling from its parent queue and
+/// every ancestor queue. The executor calls this around the work that needs
+/// the resources. It fails with ResourceLimitExceeded when the addition would
+/// pass this job's limit and ResourceDeadlock when an ancestor could never
+/// grant it; otherwise it blocks until the resources are available.
+pub fn claim(self: Ctx, resources: Cost) ClaimError!void {
     return self.vtable.claim(self.userdata, resources);
+}
+
+/// release returns up to `resources` from this job's claim.
+pub fn release(self: Ctx, resources: Cost) void {
+    return self.vtable.release(self.userdata, resources);
 }
 
 pub fn inspect(self: Ctx, id: JobHandle) !JobInfo {

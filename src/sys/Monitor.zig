@@ -115,10 +115,11 @@ fn emitIfChanged(self: *Self, job: *sys.Job) void {
 fn childrenOf(alloc: std.mem.Allocator, io: std.Io, job: *sys.Job) ![]*sys.Job {
     job.children_lock.lockUncancelable(io);
     defer job.children_lock.unlock(io);
-    const n = job.children.items.len;
+    const ch = job.children orelse return &.{};
+    const n = ch.jobs.items.len;
     if (n == 0) return &.{};
     const kids = try alloc.alloc(*sys.Job, n);
-    @memcpy(kids, job.children.items);
+    @memcpy(kids, ch.jobs.items);
     return kids;
 }
 

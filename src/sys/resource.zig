@@ -26,8 +26,12 @@ pub const Cost = struct {
 
     /// min returns a new cost which is the dimension-wise minimum.
     pub fn min(a: Cost, b: Cost) Cost {
-        const timeout = if (a.timeout == 0 and b.timeout == 0) 0 else if (a.timeout == 0) b.timeout else if (b.timeout == 0) a.timeout else @min(a.timeout, b.timeout);
-
+        const timeout = switch (true) {
+            (a.timeout == 0 and b.timeout == 0) => 0,
+            (a.timeout == 0) => b.timeout,
+            (b.timeout == 0) => a.timeout,
+            else => @min(a.timeout, b.timeout),
+        };
         return .{
             .memory = @min(a.memory, b.memory),
             .cpu = @min(a.cpu, b.cpu),
@@ -59,6 +63,21 @@ pub fn hostCost() !Cost {
 /// keeps the value the kernel enforces equal to the value we requested.
 pub fn roundCpuQuota(quota: u64) u64 {
     return (quota + 9_999) / 10_000 * 10_000;
+}
+
+/// executorClaim returns the resources an executor reserves from a Job's
+/// budget for its container or guest. It leaves a host-scratch allowance
+/// under the Job limit for Ctx.allocator: at least 10% of memory and at least
+/// 32 MiB (a container payload is staged through the Job allocator). CPU is
+/// not host-allocated, so it is passed on whole.
+pub fn executorClaim(limit: Cost) Cost {
+    const ten_percent = limit.memory / 10;
+    const reserve = @max(ten_percent, 32 << 20);
+    return .{
+        .memory = limit.memory -| reserve,
+        .cpu = limit.cpu,
+        .timeout = limit.timeout,
+    };
 }
 
 /// Semaphore is a weighted counting semaphore. Unlike std.Io.Semaphore, which

@@ -299,10 +299,11 @@ test "JobCompilation compiles a module and a script through jobs" {
     // the fold's task is cacheable, so its result is in the executor cache.
     var eval_jobs: usize = 0;
     var eval_task: ?sys.Task = null;
-    for (parent.children.items) |child| {
+    for (parent.children.?.jobs.items) |child| {
         const child_name = child.task.op_name;
         if (!std.mem.eql(u8, child_name.str(), exec_spore.OP_COMPILE)) continue;
-        for (child.children.items) |grandchild| {
+        const grandchildren = child.children orelse continue;
+        for (grandchildren.jobs.items) |grandchild| {
             const grandchild_name = grandchild.task.op_name;
             if (std.mem.eql(u8, grandchild_name.str(), exec_mvm.OP_EVAL)) {
                 eval_jobs += 1;
