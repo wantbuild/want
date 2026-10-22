@@ -288,7 +288,15 @@ fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator
     var state_dir = try std.Io.Dir.openDirAbsolute(io, state_path, .{ .iterate = true });
     defer state_dir.close(io);
 
-    var system = try sys.System.init(alloc, io, rt, state_dir, try exec.Executor.create(io, alloc), .{ .limits = try sys.systemLimit() });
+    // The root job's ceiling comes from the config's `.budget`, or the 75%
+    // default when it is unset (a missing config directory included). A config
+    // module that fails to compile was already reported by loadModule; exit
+    // non-zero without an error trace.
+    const budget = config.resolveBudget(io, alloc, config_path) catch |err| switch (err) {
+        error.CompileFailed => std.process.exit(1),
+        else => return err,
+    };
+    var system = try sys.System.init(alloc, io, rt, state_dir, try exec.Executor.create(io, alloc), .{ .limits = budget });
     defer system.deinit();
 
     // Ctrl-C: kill the active container (if any) and unwind; without a

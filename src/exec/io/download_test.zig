@@ -1294,7 +1294,7 @@ test "extractTar expands xz and zstd compressed archives" {
     // A bare Job is constructed (not spawned) solely to provide a Ctx; it owns
     // no resources (children/future/log writers are all empty), so `deinit` is
     // not required here — tmp.cleanup() reclaims the job directory.
-    var job = try sys.Job.init(&system, null, .initReady(tmp.dir), rw.ro(), std.mem.zeroes(sys.Task), .{ .created_at = 0, .random = 0 }, try sys.systemLimit());
+    var job = try sys.Job.init(&system, null, .initReady(tmp.dir), rw.ro(), std.mem.zeroes(sys.Task), .{ .created_at = 0, .random = 0 }, try sys.hostCost());
 
     const cases = [_]struct {
         archive: []const u8,

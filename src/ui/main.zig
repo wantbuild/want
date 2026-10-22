@@ -33,7 +33,7 @@ pub fn main(init: std.process.Init) !void {
     var runtime_dir = try std.Io.Dir.openDirAbsolute(io, runtime_path, .{ .iterate = true });
     defer runtime_dir.close(io);
 
-    var system = try sys.System.init(alloc, io, rt, runtime_dir, try exec.Executor.create(io, alloc), .{ .limits = try sys.systemLimit() });
+    var system = try sys.System.init(alloc, io, rt, runtime_dir, try exec.Executor.create(io, alloc), .{ .limits = try sys.hostCost() });
     defer system.deinit();
 
     const repo = git.Repo.open(dir, io) catch |err| {

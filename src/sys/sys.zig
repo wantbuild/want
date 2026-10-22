@@ -15,8 +15,8 @@ const Result = jobm.Result;
 
 const JobQueue = @import("jobqueue.zig").JobQueue;
 
-const Resources = @import("resource.zig").Resources;
-const systemLimit = @import("resource.zig").systemLimit;
+const Cost = @import("resource.zig").Cost;
+const hostCost = @import("resource.zig").hostCost;
 const cpu_per_core = @import("resource.zig").cpu_per_core;
 const CachedFS = @import("cachedfs.zig").CachedFS;
 
@@ -60,7 +60,7 @@ pub const Executor = struct {
     /// `limit`. The admission queue reserves the amount before starting the
     /// job, so an op that would block on a claim is queued instead. Returning
     /// zero means the task has no admission-time needs and starts immediately.
-    resources_for: *const fn (userdata: *anyopaque, task: Task, limit: Resources) Resources,
+    resources_for: *const fn (userdata: *anyopaque, task: Task, limit: Cost) Cost,
 };
 
 /// Config tunes a System's behavior.
@@ -68,11 +68,12 @@ pub const Config = struct {
     /// db_sync forces each LMDB commit to be fsynced to disk. initTest turns
     /// it off: test caches need not survive a crash.
     db_sync: bool = true,
-    /// limits are the defaults for root jobs: the job pool runs one worker per
-    /// CPU core of `limits.cpu`, and a root job spawned without an explicit
-    /// ceiling gets its resource set from `limits` (see spawn). Required: the
-    /// caller decides the machine budget, commonly sys.systemLimit().
-    limits: Resources,
+    /// limits are the defaults for root jobs: a root job spawned without an
+    /// explicit ceiling gets its resource set from `limits` (see spawn).
+    /// Required: the caller decides the machine budget. The CLI resolves it
+    /// from the config's `.budget` (or the 75% default) in src/cmd/config.zig;
+    /// tests and embedders pass an explicit ceiling.
+    limits: Cost,
 };
 
 // System manages all the jobs running in the build system.
@@ -87,7 +88,7 @@ pub const System = struct {
     execs: Executor,
     /// limits is Config.limits, kept on the System so spawn and loadRootJob
     /// can reach the configured defaults.
-    limits: Resources,
+    limits: Cost,
     /// jobs is the admission queue every started job runs through: the pool is
     /// bounded, jobs queue behind it, and waits run queued work (jobqueue.zig).
     jobs: JobQueue,
@@ -116,8 +117,8 @@ pub const System = struct {
     /// initTest initializes a System for tests: unlike `init`, LMDB commits
     /// are not fsynced (cfg.db_sync false). Tests create many short-lived
     /// Systems whose cache writes need not survive a crash, so the per-commit
-    /// fsync is pure overhead. The limits default to the host's systemLimit; a
-    /// test that needs a tighter ceiling spawns with spawnWithLimit.
+    /// fsync is pure overhead. The limits default to the host's full capacity;
+    /// a test that needs a tighter ceiling spawns with spawnWithLimit.
     ///
     /// The System gets the shared test runtime's regular io, the same handle
     /// production uses; the test thread is executor 0 (see testingRuntime), so
@@ -126,7 +127,7 @@ pub const System = struct {
         const rt = try testingRuntime();
         return init(std.testing.allocator, rt.io(), rt, state_dir, execs, .{
             .db_sync = false,
-            .limits = try systemLimit(),
+            .limits = try hostCost(),
         });
     }
 
@@ -359,12 +360,12 @@ pub const System = struct {
     // spawnWithLimit spawns a root job with an explicit resource ceiling,
     // overriding the system default. Tests that need a tighter ceiling than
     // the host's use it; production callers should spawn under System.limits.
-    pub fn spawnWithLimit(self: *System, ro: stores.RO, task: Task, limit: Resources) !struct { FQJobID, *Job } {
+    pub fn spawnWithLimit(self: *System, ro: stores.RO, task: Task, limit: Cost) !struct { FQJobID, *Job } {
         try task.input.sync(self.io, self.alloc, ro, self.fsstore.rw().wo());
         return _spawn(self, null, self.fsstore.rw().ro(), task, limit);
     }
 
-    pub fn _spawn(self: *System, parent: ?*Job, ro: stores.RO, task: Task, limit: Resources) !struct { FQJobID, *Job } {
+    pub fn _spawn(self: *System, parent: ?*Job, ro: stores.RO, task: Task, limit: Cost) !struct { FQJobID, *Job } {
         // A child may not exceed its parent's ceiling.
         if (parent) |p| {
             if (limit.memory > p.limit.memory) return error.ResourceLimitExceeded;

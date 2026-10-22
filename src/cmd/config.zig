@@ -1,6 +1,7 @@
 const std = @import("std");
 const stores = @import("stores");
 const spore = @import("spore");
+const sys = @import("sys");
 const myccanon = @import("myccanon");
 const zigcelium = @import("zigcelium");
 const exec = @import("exec");
@@ -26,6 +27,50 @@ pub fn resolveStatePath(environ_map: anytype, buf: []u8) ![]const u8 {
     if (environ_map.get(ENV_STATE_DIR)) |p| return p;
     const home = environ_map.get("HOME") orelse "/tmp";
     return std.fmt.bufPrint(buf, "{s}/.want", .{home});
+}
+
+/// root_num/root_den is the share of each host resource a root job may use
+/// when the config sets no `.budget`. Memory and CPU both derive from this one
+/// rule, so changing it moves both. The rule lives here, not in sys: sys only
+/// reports the host's full capacity (sys.hostCost), and the CLI decides how
+/// much of it a build may use.
+const root_num: u64 = 3;
+const root_den: u64 = 4;
+
+/// rootShare returns root_num/root_den of `total`.
+fn rootShare(total: u64) u64 {
+    return total / root_den * root_num;
+}
+
+/// defaultBudget returns the fallback root-job ceiling: about 75% of the host's
+/// total memory and CPU, so a root build may use most of the machine without
+/// exhausting it.
+pub fn defaultBudget() !sys.Cost {
+    const host = try sys.hostCost();
+    return .{
+        .memory = rootShare(host.memory),
+        .cpu = rootShare(host.cpu),
+    };
+}
+
+/// resolveBudget resolves the root-job ceiling from the config directory at
+/// `config_path`: its `.budget` export when present, otherwise the 75%
+/// default. A missing directory (no WANT_CONFIG_DIR and no
+/// $HOME/.config/want) yields the default. The config module is compiled into
+/// a scratch store local to this call.
+pub fn resolveBudget(io: std.Io, alloc: std.mem.Allocator, config_path: []const u8) !sys.Cost {
+    var config_dir = std.Io.Dir.cwd().openDir(io, config_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return defaultBudget(),
+        else => return err,
+    };
+    defer config_dir.close(io);
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    const config = Config.init(config_dir);
+    defer config.deinit();
+    return config.budget(io, alloc, mem.rw());
 }
 
 /// printConfig implements `want config`: it reports the resolved state and
@@ -124,6 +169,17 @@ pub const Config = struct {
 
     fn dirFilter(p: []const u8) bool {
         return !std.mem.startsWith(u8, p, "secret/");
+    }
+
+    /// budget resolves the root-job ceiling: the module's `.budget` export when
+    /// present, otherwise the 75% default (defaultBudget). The config module is
+    /// compiled into `store`; the returned Cost is a plain value, so the store
+    /// only has to outlive the call.
+    pub fn budget(self: Config, io: std.Io, alloc: std.mem.Allocator, store: stores.RW) !sys.Cost {
+        const ns = try self.loadModule(io, alloc, store);
+        const value = try myccanon.nsGet(io, alloc, store.ro(), ns, "budget");
+        if (value) |v| return zigcelium.unwrapAnyValue(sys.Cost, io, alloc, store.ro(), v);
+        return defaultBudget();
     }
 
     pub fn secretsDir(self: Config, io: std.Io) !std.Io.Dir {
@@ -371,4 +427,42 @@ test "getSecrets fails for a missing secret" {
 
     const config = Config.init(tmp.dir);
     try std.testing.expectError(error.FileNotFound, config.getSecrets(io, alloc, "nope", mem.rw()));
+}
+
+test "defaultBudget is 75% of the host's memory and cpu" {
+    const budget = try defaultBudget();
+    const host = try sys.hostCost();
+    try std.testing.expectEqual(host.memory / 4 * 3, budget.memory);
+    try std.testing.expectEqual(host.cpu / 4 * 3, budget.cpu);
+}
+
+test "budget reads the config's .budget export" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.sp", .data =
+        \\Budget = (#Struct {
+        \\  .memory = B64
+        \\  .cpu = B64
+        \\  .timeout = B64
+        \\})
+        \\.budget = (Budget {
+        \\  .memory = 1048576
+        \\  .cpu = 2000000
+        \\  .timeout = 30
+        \\})
+        \\
+    });
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    const config = Config.init(tmp.dir);
+    const budget = try config.budget(io, alloc, mem.rw());
+    try std.testing.expectEqual(@as(u64, 1048576), budget.memory);
+    try std.testing.expectEqual(@as(u64, 2_000_000), budget.cpu);
+    try std.testing.expectEqual(@as(u64, 30), budget.timeout);
 }

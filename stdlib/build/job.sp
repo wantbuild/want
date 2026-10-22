@@ -33,12 +33,12 @@ ns = (#import "core:ns")
 /// Limits is the resource ceiling a spawn requests for the child job. The host
 /// enforces it as the child's hard maximum and pulls claims from it. `memory`
 /// is in bytes; `cpu` is in microseconds per second (1_000_000 is one core);
-/// `max_duration` is a wall-clock ceiling in seconds (0 means no ceiling). A
-/// child running longer than `max_duration` is cancelled automatically.
+/// `timeout` is a wall-clock ceiling in seconds (0 means no ceiling). A
+/// child running longer than `timeout` is cancelled automatically.
 .Limits = (#Struct {
-	.memory       = B64
-	.cpu          = B64
-	.max_duration = B64
+	.memory  = B64
+	.cpu     = B64
+	.timeout = B64
 })
 
 /// SpawnReq is the spawn request payload: the child's limits and its task

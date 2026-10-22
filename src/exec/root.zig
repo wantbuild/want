@@ -284,7 +284,7 @@ pub const Executor = struct {
         };
     }
 
-    fn resourcesForImpl(userdata: *anyopaque, task: sys.Task, limit: sys.Resources) sys.Resources {
+    fn resourcesForImpl(userdata: *anyopaque, task: sys.Task, limit: sys.Cost) sys.Cost {
         _ = userdata;
         // linux.cspawn claims the job's whole memory and CPU ceiling for the
         // container's run (the same values become the container's cgroup

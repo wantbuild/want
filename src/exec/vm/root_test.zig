@@ -187,7 +187,7 @@ fn runCapturing(system: *System, io: std.Io, alloc: std.mem.Allocator, ro: store
     const spawned = try system.spawnWithLimit(ro, task, .{
         .memory = 256 << 20,
         .cpu = sys.cpu_per_core,
-        .max_duration = 120,
+        .timeout = 120,
     });
     const res = try spawned[1].await();
     const ok = switch (res) {
@@ -414,12 +414,12 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     };
     const task = try makeTask(io, wo, vtask);
 
-    // A ceiling bounds the guest's RAM and vCPUs; max_duration is the safety
+    // A ceiling bounds the guest's RAM and vCPUs; timeout is the safety
     // net in case the guest never prints (then the job is cancelled anyway).
     const spawned = try system.spawnWithLimit(rw.ro(), task, .{
         .memory = 512 << 20,
         .cpu = sys.cpu_per_core,
-        .max_duration = 120,
+        .timeout = 120,
     });
     const job = spawned[1];
 

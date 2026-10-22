@@ -11,7 +11,7 @@ const sys = @import("sys.zig");
 const Ctx = @This();
 
 pub const Task = jobs.Task;
-pub const Resources = resource.Resources;
+pub const Cost = resource.Cost;
 pub const Result = jobs.Result;
 pub const Reservation = jobs.Reservation;
 pub const ClaimError = jobs.ClaimError;
@@ -23,7 +23,7 @@ io: std.Io,
 allocator: std.mem.Allocator,
 store: stores.RW,
 /// limits is the job's spawn-time resource ceiling.
-limits: Resources,
+limits: Cost,
 
 /// Input is a task, paired with a store that can read from it.
 pub const Input = struct {
@@ -103,13 +103,13 @@ pub fn VTable(T: type) type {
         pub const InputFn = *const fn (self: *T) Input;
         pub const OutputFn = *const fn (self: *T) ?jobs.Result;
         pub const SetOutputFn = *const fn (self: *T, result: jobs.Result) void;
-        pub const ClaimFn = *const fn (self: *T, resources: Resources) jobs.ClaimError!jobs.Reservation;
+        pub const ClaimFn = *const fn (self: *T, resources: Cost) jobs.ClaimError!jobs.Reservation;
         pub const OpenLogFn = *const fn (self: *T, name: []const u8) *jobs.LogWriter;
         pub const DirFn = *const fn (self: *T) anyerror!std.Io.Dir;
         pub const KillPgidFn = *const fn (self: *T) *std.atomic.Value(i32);
         pub const LookupPortFn = *const fn (self: *T, port: sys.System.MycPort) ?sys.Capability;
 
-        pub const SpawnFn = *const fn (self: *T, task: Task, child_limit: Resources) anyerror!JobHandle;
+        pub const SpawnFn = *const fn (self: *T, task: Task, child_limit: Cost) anyerror!JobHandle;
         pub const StartFn = *const fn (self: *T, jid: JobHandle) anyerror!void;
         pub const CancelFn = *const fn (self: *T, jid: JobHandle) anyerror!void;
         pub const FutureFn = *const fn (self: *T, jid: JobHandle) anyerror!Future;
@@ -166,7 +166,7 @@ pub fn VTable(T: type) type {
 }
 
 /// spawn creates a child job but does not start it yet.
-pub fn spawn(self: Ctx, child_task: Task, child_limit: Resources) !JobHandle {
+pub fn spawn(self: Ctx, child_task: Task, child_limit: Cost) !JobHandle {
     return try self.vtable.spawn(self.userdata, child_task, child_limit);
 }
 
@@ -186,7 +186,7 @@ pub fn future(self: Ctx, child_id: JobHandle) !Future {
 
 /// claim reserves resources on this job, pulling from the root down. The
 /// executor calls this around the work that needs the resources.
-pub fn claim(self: Ctx, resources: Resources) ClaimError!Reservation {
+pub fn claim(self: Ctx, resources: Cost) ClaimError!Reservation {
     return self.vtable.claim(self.userdata, resources);
 }
 

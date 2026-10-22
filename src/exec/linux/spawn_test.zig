@@ -14,7 +14,7 @@ const wantfs = @import("wantfs");
 
 const System = sys.System;
 const Task = sys.Task;
-const systemLimit = sys.systemLimit;
+const hostCost = sys.hostCost;
 
 const payload_binary = embedded.want_payload_test;
 
@@ -1070,7 +1070,7 @@ test "linux.cspawn container is killed when the job is cancelled" {
     try std.testing.expect(gone);
 }
 
-test "linux.cspawn job is cancelled after exceeding max_duration" {
+test "linux.cspawn job is cancelled after exceeding timeout" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -1092,7 +1092,7 @@ test "linux.cspawn job is cancelled after exceeding max_duration" {
         .{ .dst = "/dev", .src = .empty_dir },
     };
 
-    // The payload loops until killed, so only the job's max_duration can end
+    // The payload loops until killed, so only the job's timeout can end
     // it (well before its own 60-second deadline).
     const cspawn_task = linux.CSpawnTask{
         .init = .{ .memfd = root },
@@ -1110,8 +1110,8 @@ test "linux.cspawn job is cancelled after exceeding max_duration" {
     const task = Task{ .op_name = op_list, .input = input };
 
     // A one-second ceiling, far shorter than the payload's 60-second loop.
-    var limit = try systemLimit();
-    limit.max_duration = 1;
+    var limit = try hostCost();
+    limit.timeout = 1;
 
     const result = try system.spawnWithLimit(rw.ro(), task, limit);
     const job = result[1];

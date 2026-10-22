@@ -61,7 +61,7 @@ pub const Event = union(enum) {
         /// parent relation, null for a root job.
         parent: ?ParentRel,
         /// limits is the limits spawned for the job.
-        limits: sys.Resources,
+        limits: sys.Cost,
     };
 
     pub const JobQueued = struct {
@@ -720,7 +720,7 @@ test "events round-trip through the reference client" {
             .op = op_name.str(),
             .input = .{ .data = myc.asBytes(myc.AnyValue, &task_input) },
             .parent = .{ .fqid = .{ .id = parent }, .handle = 3 },
-            .limits = .{ .memory = 1 << 30, .cpu = 2_000_000, .max_duration = 60 },
+            .limits = .{ .memory = 1 << 30, .cpu = 2_000_000, .timeout = 60 },
         } },
         .{ .job_queued = .{
             .fqid = .{ .id = fqid },
@@ -771,7 +771,7 @@ test "events round-trip through the reference client" {
                 try testing.expectEqual(@as(sys.Ctx.JobHandle, 3), got.parent.?.handle);
                 try testing.expectEqual(@as(u64, 1 << 30), got.limits.memory);
                 try testing.expectEqual(@as(u64, 2_000_000), got.limits.cpu);
-                try testing.expectEqual(@as(u64, 60), got.limits.max_duration);
+                try testing.expectEqual(@as(u64, 60), got.limits.timeout);
                 try testing.expectEqual(@as(i64, 1000), got.spawned_at.ts.toMilliseconds());
             },
             .job_queued => |got| {
@@ -937,7 +937,7 @@ test "a cache hit links its producer and replays the producer's tree" {
 
     // A child of the producer, so the replay has a tree to walk. The producer
     // is done; spawning into it just appends the record the replay reads.
-    const child_id = try producer.spawn(task, try sys.systemLimit());
+    const child_id = try producer.spawn(task, try sys.hostCost());
     const child = try producer.getChild(child_id);
     try child.start();
     _ = try child.await();

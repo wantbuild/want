@@ -13,8 +13,8 @@ const myc = @import("mycelium");
 const myccanon = @import("myccanon");
 const zmyc = @import("zigcelium");
 const resource = @import("resource.zig");
-const systemLimit = resource.systemLimit;
-const Resources = resource.Resources;
+const hostCost = resource.hostCost;
+const Cost = resource.Cost;
 
 /// test_exec_state is the dummy userdata of the test executor (never read).
 var test_exec_state: u8 = 0;
@@ -103,7 +103,7 @@ fn readTestState(out: *TestState, state: *const TestState) anyerror!void {
 /// admission queue holds a second heavy job queued until the first one
 /// finishes and releases its reservation. Every other test op starts
 /// immediately.
-fn testResourcesFor(userdata: *anyopaque, task: Task, limit: Resources) Resources {
+fn testResourcesFor(userdata: *anyopaque, task: Task, limit: Cost) Cost {
     _ = userdata;
     // Copy the packed field out before slicing; a pointer into the packed
     // Task cannot coerce to a normal pointer in Zig 0.17.
@@ -180,7 +180,7 @@ fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, 
     try system.state_dir.createDirPath(io, path);
     const dir = try system.state_dir.openDir(io, path, .{ .iterate = true });
     const parent = try system.alloc.create(job_mod.Job);
-    parent.* = try job_mod.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try systemLimit());
+    parent.* = try job_mod.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try hostCost());
     return .{ parent, task };
 }
 
@@ -201,7 +201,7 @@ test "the children record is the handle table and restores with its handles" {
     }
 
     // Handles are the in-memory indices...
-    const limit = try systemLimit();
+    const limit = try hostCost();
     var ids: [3]JobID = undefined;
     for (0..3) |i| ids[i] = try parent.spawn(started[1], limit);
     try std.testing.expectEqual(@as(JobID, 0), ids[0]);
@@ -466,7 +466,7 @@ test "cancelling a queued job releases its scratch-dir handle" {
 
     // The holder claims the parent's whole ceiling and keeps it until it is
     // cancelled, so the victim stays queued instead of being admitted.
-    const limit = try systemLimit();
+    const limit = try hostCost();
     const hold = Task{ .op_name = try myccanon.SmallString.init("test.hold"), .input = started[1].input };
     const holder_id = try parent.spawn(hold, limit);
     const holder = try parent.getChild(holder_id);
@@ -512,7 +512,7 @@ test "a successful job with a running child fails ChildrenStillRunning" {
 
     // The child is spawned but never started, so it cannot be done when the
     // parent's task exits.
-    const child_id = try parent.spawn(started[1], try systemLimit());
+    const child_id = try parent.spawn(started[1], try hostCost());
     const child = try parent.getChild(child_id);
 
     try parent.start();
@@ -563,7 +563,7 @@ test "admission queues a job whose request does not fit" {
 
     // Each heavy child requests the parent's whole ceiling, so the first is
     // admitted and the second stays queued instead of blocking in a claim.
-    const limit = try systemLimit();
+    const limit = try hostCost();
     const heavy = Task{ .op_name = try myccanon.SmallString.init("test.heavy"), .input = started[1].input };
     const first_id = try parent.spawn(heavy, limit);
     const first = try parent.getChild(first_id);
@@ -608,10 +608,10 @@ test "awaitAny returns a started job's outcome" {
     try parent.start();
 
     const identity = Task{ .op_name = try myccanon.SmallString.init("mvm.identity"), .input = started[1].input };
-    const id_a = try parent.spawn(identity, try systemLimit());
+    const id_a = try parent.spawn(identity, try hostCost());
     const a = try parent.getChild(id_a);
     try a.start();
-    const id_b = try parent.spawn(identity, try systemLimit());
+    const id_b = try parent.spawn(identity, try hostCost());
     const b = try parent.getChild(id_b);
     try b.start();
 
@@ -649,7 +649,7 @@ test "awaitAny returns an already-done watched job" {
 
     // One child has already finished...
     const identity = Task{ .op_name = try myccanon.SmallString.init("mvm.identity"), .input = started[1].input };
-    const done_id = try parent.spawn(identity, try systemLimit());
+    const done_id = try parent.spawn(identity, try hostCost());
     const done_child = try parent.getChild(done_id);
     try done_child.start();
     switch (try done_child.await()) {
@@ -659,7 +659,7 @@ test "awaitAny returns an already-done watched job" {
 
     // ...while a second is still sleeping when awaitAny runs.
     const slow = Task{ .op_name = try myccanon.SmallString.init("test.heavy"), .input = started[1].input };
-    const slow_id = try parent.spawn(slow, try systemLimit());
+    const slow_id = try parent.spawn(slow, try hostCost());
     const slow_child = try parent.getChild(slow_id);
     try slow_child.start();
 
@@ -690,7 +690,7 @@ test "a failed job keeps its error and cancels its children" {
         system.alloc.destroy(parent);
     }
 
-    const child_id = try parent.spawn(started[1], try systemLimit());
+    const child_id = try parent.spawn(started[1], try hostCost());
     const child = try parent.getChild(child_id);
 
     try parent.start();
@@ -700,7 +700,7 @@ test "a failed job keeps its error and cancels its children" {
     try std.testing.expectError(error.Canceled, child.await());
 }
 
-test "job is cancelled after exceeding max_duration" {
+test "job is cancelled after exceeding timeout" {
     const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -712,13 +712,13 @@ test "job is cancelled after exceeding max_duration" {
     const rw = system.fsstore.rw();
     const wo = rw.wo();
 
-    // test.sleep blocks until the job's max_duration cancels it.
+    // test.sleep blocks until the job's timeout cancels it.
     const op_list = try myccanon.SmallString.init("test.sleep");
     const input = try zmyc.makeAnyValue([]const u8, io, wo, @as([]const u8, ""));
     const task = Task{ .op_name = op_list, .input = input };
 
-    var limit = try systemLimit();
-    limit.max_duration = 1;
+    var limit = try hostCost();
+    limit.timeout = 1;
 
     const result = try system.spawnWithLimit(rw.ro(), task, limit);
     const job = result[1];

@@ -1213,7 +1213,7 @@ test "dumpFailedLogs prints a failed job's successful child's logs" {
     _ = parent.await() catch {};
 
     const ok_op = try myccanon.SmallString.init("mvm.identity");
-    const child_id = try parent.spawn(.{ .op_name = ok_op, .input = input }, try sys.systemLimit());
+    const child_id = try parent.spawn(.{ .op_name = ok_op, .input = input }, try sys.hostCost());
     const child = try parent.getChild(child_id);
     try child.start();
     _ = try child.await();

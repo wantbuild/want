@@ -58,7 +58,7 @@ pub const JobState = union(enum) {
 /// plain `sys.Task` Product (task_marshaller never annotates sys.Task),
 /// matching build.sp's spawn shape.
 pub const SpawnReq = struct {
-    limits: sys.Resources,
+    limits: sys.Cost,
     task: sys.Task,
 };
 
@@ -79,7 +79,7 @@ pub const JobResp = union(enum) {
     spawned: sys.Ctx.JobHandle,
     inspected: JobState,
     awaited: sys.Ctx.JobHandle,
-    limits: sys.Resources,
+    limits: sys.Cost,
 };
 
 /// EvalTask is the input to the mvm.eval op: a type-erased Lazy to evaluate.
@@ -508,7 +508,7 @@ const SysIOCtx = struct {
 
 /// askSys is the typed JobCtx handler: recover the JobReq motor, run the
 /// requested job operation (spawn(Task) -> JobID, inspect(JobID) -> JobState,
-/// awaitAny(List[JobID]) -> JobID, limits() -> Resources), and marshal the
+/// awaitAny(List[JobID]) -> JobID, limits() -> Cost), and marshal the
 /// JobResp sensor. The request's value blobs were posted into the job store
 /// by the VM, so child jobs can read them directly.
 fn askSys(ctx: *anyopaque, motor: MarshaledJobReq) anyerror!MarshaledJobResp {
@@ -664,7 +664,7 @@ fn testParent(system: *sys.System) !*sys.Job {
     try system.state_dir.createDirPath(io, path);
     const dir = try system.state_dir.openDir(io, path, .{ .iterate = true });
     const parent = try system.alloc.create(sys.Job);
-    parent.* = try sys.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try sys.systemLimit());
+    parent.* = try sys.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try sys.hostCost());
     return parent;
 }
 
@@ -686,7 +686,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
         parent.deinit();
         system.alloc.destroy(parent);
     }
-    const parent_limit = try sys.systemLimit();
+    const parent_limit = try sys.hostCost();
 
     var jc = parent.ctx();
     var do_not_cache = false;
@@ -701,7 +701,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     // spawn(Task) -> JobID. Requests are marshaled into the job store, as the
     // VM's ASK leaves them for the typed handler, and responses are unmarshaled
     // from the same store.
-    const req_spawn = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .spawn = .{ .limits = try sys.systemLimit(), .task = child_task } });
+    const req_spawn = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .spawn = .{ .limits = try sys.hostCost(), .task = child_task } });
     const resp_spawn = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_spawn));
     const id = switch (resp_spawn) {
         .spawned => |x| x,
@@ -736,7 +736,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     const value = try zigcelium.unwrapAnyValue(u8, io, alloc, rw.ro(), ok);
     try std.testing.expectEqual(@as(u8, 42), value);
 
-    // limits() -> Resources: the requesting job's own spawn-time ceiling, the
+    // limits() -> Cost: the requesting job's own spawn-time ceiling, the
     // value a spore caller passes straight back to spawn to propagate it down.
     const req_limits = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .limits = {} });
     const resp_limits = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_limits));
@@ -746,7 +746,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     };
     try std.testing.expectEqual(parent_limit.memory, got_limits.memory);
     try std.testing.expectEqual(parent_limit.cpu, got_limits.cpu);
-    try std.testing.expectEqual(parent_limit.max_duration, got_limits.max_duration);
+    try std.testing.expectEqual(parent_limit.timeout, got_limits.timeout);
 }
 
 test "serveIO writes stdout strings and is inert on Unit ports" {

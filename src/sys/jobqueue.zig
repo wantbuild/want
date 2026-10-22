@@ -22,7 +22,7 @@ const job_mod = @import("job.zig");
 const Job = job_mod.Job;
 const JobDone = @import("ctx.zig").JobInfo.Done;
 const Result = job_mod.Result;
-const Resources = @import("resource.zig").Resources;
+const Cost = @import("resource.zig").Cost;
 
 /// ResourceRequestFn reports what resources the task `task` would claim if it
 /// ran under `limit`. The queue reserves the amount before admitting the job,
@@ -31,8 +31,8 @@ const Resources = @import("resource.zig").Resources;
 pub const ResourceRequestFn = *const fn (
     userdata: *anyopaque,
     task: job_mod.Task,
-    limit: Resources,
-) Resources;
+    limit: Cost,
+) Cost;
 
 pub const JobQueue = struct {
     /// io is the System's io handle, used for the queue's own mutex and

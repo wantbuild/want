@@ -8,10 +8,10 @@ pub const Resource = enum {
     cpu,
 };
 
-/// Resources is a set of resource amounts. It is used both as a Job's
+/// Cost is a set of resource amounts. It is used both as a Job's
 /// spawn-time limit and as the amount an executor claims. A limit is a
 /// ceiling: a Job may use less than (but never more than) its limit.
-pub const Resources = struct {
+pub const Cost = struct {
     /// memory is a byte ceiling.
     memory: u64 = 0,
     /// cpu is a CPU bandwidth ceiling in microseconds per second, the unit
@@ -19,10 +19,21 @@ pub const Resources = struct {
     /// full core is `cpu_per_core` (1_000_000); values may exceed it, so
     /// 2_000_000 is two cores.
     cpu: u64 = 0,
-    /// max_duration is a wall-clock ceiling in seconds on how long a Job may
+    /// timeout is a wall-clock ceiling in seconds on how long a Job may
     /// run. A Job running longer than this is cancelled automatically. Zero
     /// means no ceiling: the Job runs until it finishes or is cancelled.
-    max_duration: u64 = 0,
+    timeout: u64 = 0,
+
+    /// min returns a new cost which is the dimension-wise minimum.
+    pub fn min(a: Cost, b: Cost) Cost {
+        const timeout = if (a.timeout == 0 and b.timeout == 0) 0 else if (a.timeout == 0) b.timeout else if (b.timeout == 0) a.timeout else @min(a.timeout, b.timeout);
+
+        return .{
+            .memory = @min(a.memory, b.memory),
+            .cpu = @min(a.cpu, b.cpu),
+            .timeout = timeout,
+        };
+    }
 };
 
 /// cpu_per_core is one core's CPU bandwidth (100%) in microseconds per second.
@@ -30,26 +41,16 @@ pub const Resources = struct {
 /// that lets a limit span multiple cores.
 pub const cpu_per_core: u64 = 1_000_000;
 
-/// root_num/root_den is the share of each host resource a root job may use.
-/// Memory and CPU both derive from this one rule, so changing it moves both.
-const root_num: u64 = 3;
-const root_den: u64 = 4;
-
-/// rootShare returns root_num/root_den of `total`. It is the single place the
-/// root allocation rule is applied, so memory and CPU stay in step.
-fn rootShare(total: u64) u64 {
-    return total / root_den * root_num;
-}
-
-/// systemLimit returns about 75% of the host's total memory and CPU, used as
-/// the ceiling for a root job. It is read from the system rather than
-/// hard-coded, so a root build may use most of the machine without exhausting
-/// it.
-pub fn systemLimit() !Resources {
+/// hostCost returns the host's total memory and CPU bandwidth. It is a
+/// policy-free query: the caller decides what fraction to grant a root job.
+/// The CLI applies the 75% default (or a configured `.budget`) in
+/// src/cmd/config.zig; tests and embedders that do not need a host-derived
+/// budget pass an explicit Cost instead.
+pub fn hostCost() !Cost {
     const cpus: u64 = @intCast(try std.Thread.getCpuCount());
     return .{
-        .memory = rootShare(try std.process.totalSystemMemory()),
-        .cpu = rootShare(cpus * cpu_per_core),
+        .memory = try std.process.totalSystemMemory(),
+        .cpu = cpus * cpu_per_core,
     };
 }
 
@@ -129,18 +130,18 @@ pub const ResourceSet = struct {
     memory: Semaphore,
     cpu: Semaphore,
 
-    pub fn init(io: std.Io, limit: Resources) ResourceSet {
+    pub fn init(io: std.Io, limit: Cost) ResourceSet {
         return .{
             .memory = Semaphore.init(io, limit.memory),
             .cpu = Semaphore.init(io, limit.cpu),
         };
     }
 
-    /// acquire reserves `amount` from every resource pool. Resources are taken
+    /// acquire reserves `amount` from every resource pool. Amounts are taken
     /// in a fixed order (memory before cpu), and all acquirers use the same
     /// order, so two contenders for the same pools cannot deadlock. If a later
     /// acquire is cancelled, the earlier reservations are released.
-    pub fn acquire(self: *ResourceSet, amount: Resources) std.Io.Cancelable!void {
+    pub fn acquire(self: *ResourceSet, amount: Cost) std.Io.Cancelable!void {
         try self.memory.acquire(amount.memory);
         errdefer self.memory.release(amount.memory);
         try self.cpu.acquire(amount.cpu);
@@ -149,7 +150,7 @@ pub const ResourceSet = struct {
     /// tryAcquire reserves `amount` from every pool without blocking. It
     /// reports whether the whole amount was reserved; a false return leaves
     /// every pool unchanged.
-    pub fn tryAcquire(self: *ResourceSet, amount: Resources) bool {
+    pub fn tryAcquire(self: *ResourceSet, amount: Cost) bool {
         if (!self.memory.tryAcquire(amount.memory)) return false;
         if (!self.cpu.tryAcquire(amount.cpu)) {
             self.memory.release(amount.memory);
@@ -158,7 +159,7 @@ pub const ResourceSet = struct {
         return true;
     }
 
-    pub fn release(self: *ResourceSet, amount: Resources) void {
+    pub fn release(self: *ResourceSet, amount: Cost) void {
         self.memory.release(amount.memory);
         self.cpu.release(amount.cpu);
     }
@@ -226,14 +227,6 @@ test "cpu reservations are tracked independently of memory" {
     set.release(.{ .memory = 512, .cpu = 2 * cpu_per_core });
     try std.testing.expectEqual(@as(u64, 0), set.memory.used);
     try std.testing.expectEqual(@as(u64, 0), set.cpu.used);
-}
-
-test "systemLimit shares one 75% rule across memory and cpu" {
-    const limit = try systemLimit();
-    const cpus: u64 = @intCast(try std.Thread.getCpuCount());
-    const total_mem = try std.process.totalSystemMemory();
-    try std.testing.expectEqual(total_mem / 4 * 3, limit.memory);
-    try std.testing.expectEqual(cpus * cpu_per_core / 4 * 3, limit.cpu);
 }
 
 test "roundCpuQuota rounds up to whole percent" {

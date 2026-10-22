@@ -512,7 +512,7 @@ pub const Executor = struct {
 /// container's user namespace, owns the cgroup (the kernel forbids cgroup
 /// management from a non-initial user namespace). On any failure it prints an
 /// obvious warning and returns; the container then runs uncapped.
-fn applyLimitsScope(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Resources) void {
+fn applyLimitsScope(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Cost) void {
     applyLimitsScopeInner(io, jc, pid, limits) catch |err| {
         warn(
             "warning: container {d} limits (memory {d} bytes, cpu {d} us/s) not enforced: {s}\n",
@@ -521,7 +521,7 @@ fn applyLimitsScope(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Resources) v
     };
 }
 
-fn applyLimitsScopeInner(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Resources) !void {
+fn applyLimitsScopeInner(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Cost) !void {
     const uid = linux.getuid();
     var addr_arg_buf: [80]u8 = undefined;
     const addr_arg = try std.fmt.bufPrint(&addr_arg_buf, "--address=unix:path=/run/user/{d}/bus", .{uid});

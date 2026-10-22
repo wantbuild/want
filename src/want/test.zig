@@ -2072,7 +2072,7 @@ test "Build caches the root task and keys it by build environment" {
     defer arena.deinit();
     const aalloc = arena.allocator();
     var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{
-        .limits = try sys.systemLimit(),
+        .limits = try sys.hostCost(),
         .db_sync = false,
     });
     defer system.deinit();
@@ -2406,7 +2406,7 @@ fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{ .limits = try sys.systemLimit() });
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{ .limits = try sys.hostCost() });
     defer system.deinit();
 
     // Get the case's tree into this system's store, then build it.
@@ -2956,7 +2956,7 @@ test "publish checks and attaches secret grants" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
-    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{ .limits = try sys.systemLimit() });
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{ .limits = try sys.hostCost() });
     defer system.deinit();
 
     var fixtures = stores.Mem.init(alloc);
@@ -3032,7 +3032,7 @@ test "a failing sink reports its child's failure, not the panic mechanism" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
-    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{ .limits = try sys.systemLimit() });
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{ .limits = try sys.hostCost() });
     defer system.deinit();
 
     var fixtures = stores.Mem.init(alloc);

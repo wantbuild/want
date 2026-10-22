@@ -5,7 +5,7 @@ const System = @import("sys.zig").System;
 const FQJobID = @import("sys.zig").FQJobID;
 const Capability = @import("sys.zig").Capability;
 const resource = @import("resource.zig");
-const Resources = resource.Resources;
+const Cost = resource.Cost;
 const ResourceSet = resource.ResourceSet;
 const Ctx = @import("ctx.zig");
 const myc = @import("mycelium");
@@ -86,7 +86,7 @@ pub const Job = struct {
     parent: ?*Job,
     /// limit is the ceiling set at spawn: neither this job nor its subtree may
     /// hold more than this.
-    limit: Resources,
+    limit: Cost,
     task: Task,
     input_store: stores.RO,
     dir: Lazy(std.Io.Dir),
@@ -253,7 +253,7 @@ pub const Job = struct {
         if (self.dir.take(io)) |dir| dir.close(io);
     }
 
-    pub fn init(system: *System, parent: ?*Job, dir: Lazy(std.Io.Dir), ro: stores.RO, task: Task, fqid: FQJobID, limit: Resources) !Job {
+    pub fn init(system: *System, parent: ?*Job, dir: Lazy(std.Io.Dir), ro: stores.RO, task: Task, fqid: FQJobID, limit: Cost) !Job {
         return .{
             .alloc = system.alloc,
             .fqid = fqid,
@@ -275,7 +275,7 @@ pub const Job = struct {
     /// child job); a caller replaying a tree passes a per-sweep arena and
     /// drops the whole tree with one arena deinit after the tree's events
     /// were written. The static tree is read-only: do not spawn into it.
-    pub fn initDone(system: *System, alloc: std.mem.Allocator, dir: std.Io.Dir, fqid: FQJobID, limit: Resources) !Job {
+    pub fn initDone(system: *System, alloc: std.mem.Allocator, dir: std.Io.Dir, fqid: FQJobID, limit: Cost) !Job {
         const stat = try dir.stat(system.io);
 
         var task_buf: [@sizeOf(Task)]u8 = undefined;
@@ -327,7 +327,7 @@ pub const Job = struct {
     /// its record index (the file position is the handle; see spawn). A
     /// missing children file is an empty list; a child whose own dir cannot be
     /// loaded is skipped, and every later child keeps its recorded handle.
-    fn loadChildren(system: *System, alloc: std.mem.Allocator, children: *std.ArrayList(*Job), dir: std.Io.Dir, limit: Resources) !void {
+    fn loadChildren(system: *System, alloc: std.mem.Allocator, children: *std.ArrayList(*Job), dir: std.Io.Dir, limit: Cost) !void {
         const io = system.io;
         const file = dir.openFile(io, "children", .{ .mode = .read_only }) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -364,7 +364,7 @@ pub const Job = struct {
     /// loadChild restores one child job from its scratch dir, or returns null
     /// (and logs at debug) when the child's dir is missing or unreadable. The
     /// caller owns the returned job.
-    fn loadChild(system: *System, alloc: std.mem.Allocator, child_fqid: FQJobID, limit: Resources, handle: JobID) ?*Job {
+    fn loadChild(system: *System, alloc: std.mem.Allocator, child_fqid: FQJobID, limit: Cost, handle: JobID) ?*Job {
         const io = system.io;
         const child_hex = child_fqid.toString();
         var child_path_buf: [4 + 32 + 1]u8 = undefined;
@@ -792,22 +792,22 @@ pub const Job = struct {
     }
 
     /// sleepMaxDuration is the Select task that fires when the job has been
-    /// running for longer than its max_duration ceiling.
+    /// running for longer than its timeout ceiling.
     fn sleepMaxDuration(self: *Job) void {
         // Clamp rather than overflow: an out-of-range ceiling means "no
         // practical deadline", which is the same as the i64 maximum.
-        const secs: i64 = @intCast(@min(self.limit.max_duration, @as(u64, std.math.maxInt(i64))));
+        const secs: i64 = @intCast(@min(self.limit.timeout, @as(u64, std.math.maxInt(i64))));
         std.Io.sleep(self.system.io, std.Io.Duration.fromSeconds(secs), .awake) catch {};
     }
 
-    /// runWithTimeout runs the job body, racing it against its max_duration
+    /// runWithTimeout runs the job body, racing it against its timeout
     /// limit when one is set. If the limit elapses first, the job is cancelled:
     /// its container is killed so a blocked wait observes the cancellation, the
     /// losing task is cancelled, and error.Canceled is returned. Select is
     /// threadsafe and owns both tasks, so no concurrent access to the job's
     /// future handle is needed.
     fn runWithTimeout(self: *Job) anyerror!Result {
-        if (self.limit.max_duration == 0) return self.run();
+        if (self.limit.timeout == 0) return self.run();
 
         const Race = union(enum) {
             work: anyerror!Result,
@@ -832,7 +832,7 @@ pub const Job = struct {
             // Routine diagnostic; skipped in test builds like logStart/logEnd,
             // so tests that exercise the timeout path stay silent.
             if (comptime !builtin.is_test) {
-                std.log.warn("job timed out after {d}s: created_at={d}", .{ self.limit.max_duration, self.fqid.created_at });
+                std.log.warn("job timed out after {d}s: created_at={d}", .{ self.limit.timeout, self.fqid.created_at });
             }
             self.killContainer();
         }
@@ -848,7 +848,7 @@ pub const Job = struct {
     /// the amount, so no ancestor's subtree ever exceeds its limit. It blocks
     /// until every level has capacity. The returned Reservation releases the
     /// same amount back up the chain.
-    pub fn acquire(self: *Job, resources: Resources) ClaimError!Reservation {
+    pub fn acquire(self: *Job, resources: Cost) ClaimError!Reservation {
         if (resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
         if (resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
         try self.acquireUp(resources);
@@ -859,14 +859,14 @@ pub const Job = struct {
     /// the parent chain, or returns null and reserves nothing when any level
     /// lacks capacity. The queue uses it to hold a job back until its declared
     /// request would not exhaust a limit.
-    pub fn tryAcquire(self: *Job, resources: Resources) ClaimError!?Reservation {
+    pub fn tryAcquire(self: *Job, resources: Cost) ClaimError!?Reservation {
         if (resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
         if (resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
         if (!self.tryAcquireUp(resources)) return null;
         return .{ .job = self, .resources = resources };
     }
 
-    fn tryAcquireUp(self: *Job, resources: Resources) bool {
+    fn tryAcquireUp(self: *Job, resources: Cost) bool {
         if (self.parent) |parent| {
             if (!parent.tryAcquireUp(resources)) return false;
             if (!self.budget.tryAcquire(resources)) {
@@ -878,7 +878,7 @@ pub const Job = struct {
         return self.budget.tryAcquire(resources);
     }
 
-    fn acquireUp(self: *Job, resources: Resources) std.Io.Cancelable!void {
+    fn acquireUp(self: *Job, resources: Cost) std.Io.Cancelable!void {
         if (self.parent) |parent| {
             try parent.acquireUp(resources);
             self.budget.acquire(resources) catch |err| {
@@ -890,7 +890,7 @@ pub const Job = struct {
         }
     }
 
-    fn releaseUp(self: *Job, resources: Resources) void {
+    fn releaseUp(self: *Job, resources: Cost) void {
         if (self.parent) |parent| parent.releaseUp(resources);
         self.budget.release(resources);
     }
@@ -903,7 +903,7 @@ pub const Job = struct {
     // the same critical section, and the file record is written at
     // handle*record_bytes, so the file position and the in-memory index cannot
     // diverge: the file is the handle table.
-    pub fn spawn(self: *Job, task: Task, limit: Resources) !JobID {
+    pub fn spawn(self: *Job, task: Task, limit: Cost) !JobID {
         const child = (try self.system._spawn(self, self.input_store, task, limit))[1];
         errdefer {
             child.deinit();
@@ -1099,7 +1099,7 @@ pub const Job = struct {
 /// (typically via `defer`).
 pub const Reservation = struct {
     job: *Job,
-    resources: Resources,
+    resources: Cost,
 
     pub fn release(self: Reservation) void {
         self.job.releaseUp(self.resources);
@@ -1376,7 +1376,7 @@ pub fn Lazy(comptime T: type) type {
 /// faithfully. It is fixed-size and self-describing (magic + version), so a
 /// missing, short, or foreign record simply reads as absent.
 pub const DoneRecord = struct {
-    limits: Resources,
+    limits: Cost,
     spawned_at: std.Io.Timestamp,
     queued_at: std.Io.Timestamp,
     running_at: std.Io.Timestamp,
@@ -1447,7 +1447,7 @@ fn doneRecordToDisk(rec: DoneRecord) DoneRecordDisk {
         .done_at = rec.done_at.nanoseconds,
         .limit_memory = rec.limits.memory,
         .limit_cpu = rec.limits.cpu,
-        .limit_max_duration = rec.limits.max_duration,
+        .limit_max_duration = rec.limits.timeout,
         .computed_by = .{ .created_at = 0, .random = 0 },
         .value = std.mem.zeroes(myc.AnyValue),
         .err_len = 0,
@@ -1489,7 +1489,7 @@ fn doneRecordFromDisk(disk: DoneRecordDisk) ?DoneRecord {
         .limits = .{
             .memory = disk.limit_memory,
             .cpu = disk.limit_cpu,
-            .max_duration = disk.limit_max_duration,
+            .timeout = disk.limit_max_duration,
         },
         .spawned_at = .fromNanoseconds(disk.spawned_at),
         .queued_at = .fromNanoseconds(disk.queued_at),
@@ -1500,7 +1500,7 @@ fn doneRecordFromDisk(disk: DoneRecordDisk) ?DoneRecord {
 }
 
 /// doneRecordFromState builds the record for the outcome `done` names.
-fn doneRecordFromState(done: Ctx.JobInfo.Done, limit: Resources) DoneRecord {
+fn doneRecordFromState(done: Ctx.JobInfo.Done, limit: Cost) DoneRecord {
     const outcome: DoneRecord.Outcome = if (done.result) |res| switch (res) {
         .ok => |ok| .{ .ok = .{
             .value = ok.value,
