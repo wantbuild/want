@@ -12,7 +12,7 @@ zig   = (#import "want:lang/zig")
 // package tree `zig build --fetch` downloads from the dependencies in
 // build.zig.zon. On a mismatch the target faults with the actual checksum,
 // which should be pasted back here.
-pkgHash = (B256 @71b9a02edd84b2ed31abad9c39fa907eeb7190b7e53e989674fbc6e55b7d5047)
+pkgHash = (B256 @c30b37443a11fd4c6ed12dbe5d2c8e6e65325f61d18648b3608e5e6dde5ffa20)
 
 // .input is exactly the manifests the fetch reads: the root build.zig.zon and
 // the manifest of every vendored path dependency it names (`zig build

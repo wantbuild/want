@@ -38,11 +38,11 @@ minijail_url = "https://chromium.googlesource.com/chromiumos/platform/minijail"
 /// audited. The tree is a function of the minirootfs and the pinned .apk
 /// files alone, so unlike an index-driven `apk add` it does not move when
 /// Alpine publishes a package update.
-.devenvHash = (B256 @4e4c4a0b8c109579a9df9fc21816ed383c3dbb4b87b4c35b59d9aea8a9d54068)
+.devenvHash = (B256 @5733f4dd960a750d74036279cea5f8b23f55bc483e440d9fb336c54eb90f5aae)
 
 /// vendorHash pins the vendored crate tree `cargo vendor` produces for the
 /// pinned crosvm revision and toolchain.
-.vendorHash = (B256 @198051144ef4ecc6cd83dc420b52577ab115d9b812f3f3ebb2449488cbf7bf64)
+.vendorHash = (B256 @8f786e69c88c88a4e6191d6a412401dc37b03b5f1d3dc316a9b326125b500eeb)
 
 /// ApkPin pins one .apk file: the package name, its Alpine
 /// version-revision, and the sha256 of the .apk as served.
