@@ -154,12 +154,6 @@ pub const Executor = struct {
         // The job's scratch dir is set up lazily; blocks until ready.
         const job_dir = try jc.dir();
 
-        // Resolve crosvm before claiming, staging, or forking. A binary that
-        // cannot be executed fails here, as CrosvmNotFound, with no child
-        // forked: the spawner forks first and reports the exec failure
-        // afterwards, leaving that child unreaped (a zombie until want exits).
-        const crosvm = try resolveCrosvm(alloc, io, self.crosvmPath());
-
         // Claim a slice of the job's budget for the guest; the rest stays
         // available for this executor's own Ctx.allocator scratch.
         const limits = sys.executorClaim(jc.limits);
@@ -216,10 +210,18 @@ pub const Executor = struct {
             try fs_names.append(alloc, name);
         }
 
+        // Resolve crosvm now that the task is known to be well-formed. A
+        // malformed task (a tree handed in as a file, two outputs, ...) must
+        // fail as such on every host, whether or not a crosvm exists: the
+        // host's missing VMM cannot mask a task bug. The binary is resolved
+        // before the fork so a missing one fails as CrosvmNotFound without
+        // leaving a child unreaped.
+        const crosvm = try resolveCrosvm(alloc, io, self.crosvmPath());
+
         // crosvm runs VMs through KVM. Without it crosvm fails on its own (an
         // application failure, never cached), but the check turns the most
-        // common host problem into a clear error before anything is staged.
-        // An explicit binary skips it (see crosvm_path).
+        // common host problem into a clear error before forking. An explicit
+        // binary skips it (see crosvm_path).
         if (self.crosvm_path == null) try checkKvm(io);
 
         // Absolute paths: the child inherits want's working directory, not

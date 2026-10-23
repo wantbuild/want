@@ -63,6 +63,16 @@ fn hasCrosvm(io: std.Io) bool {
     };
 }
 
+/// hasKvm reports whether /dev/kvm can be opened. crosvm cannot start a VM
+/// without it, and the executor fails with KvmUnavailable before crosvm runs,
+/// so tests that actually run the VMM skip without it (a crosvm-only test
+/// would otherwise report the host's missing hypervisor as a failure).
+fn hasKvm(io: std.Io) bool {
+    const f = std.Io.Dir.openFileAbsolute(io, "/dev/kvm", .{ .mode = .read_write }) catch return false;
+    f.close(io);
+    return true;
+}
+
 /// expectFailureCode awaits `job`, which must have failed, and checks the code
 /// of the Failure value the exec root marshalled from the returned error.
 fn expectFailureCode(io: std.Io, ro: stores.RO, job: *sys.Job, want: []const u8) !void {
@@ -319,8 +329,8 @@ test "vm.amd64 reports a missing crosvm as an application error" {
 test "vm.amd64 runs the resolved crosvm and surfaces its diagnostics" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
-    // Needs a real crosvm: WANT_CROSVM, or "crosvm" on PATH.
-    if (!hasCrosvm(io)) return error.SkipZigTest;
+    // Needs a real crosvm and a KVM host: WANT_CROSVM, or "crosvm" on PATH.
+    if (!hasCrosvm(io) or !hasKvm(io)) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -379,7 +389,7 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     // PATH --- e.g. the artifact `want build build/crosvm` produces).
     const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
     const initrd_env = std.c.getenv("WANT_VM_TEST_INITRD") orelse return error.SkipZigTest;
-    if (!hasCrosvm(io)) return error.SkipZigTest;
+    if (!hasCrosvm(io) or !hasKvm(io)) return error.SkipZigTest;
     const kernel_path = std.mem.span(kernel_env);
     const initrd_path = std.mem.span(initrd_env);
 
@@ -502,7 +512,7 @@ test "vm.amd64 captures its output on a clean stop" {
     // or crosvm reports that panic as a failure instead has no capture to
     // observe, and the test skips.
     const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
-    if (!hasCrosvm(io)) return error.SkipZigTest;
+    if (!hasCrosvm(io) or !hasKvm(io)) return error.SkipZigTest;
     const kernel_path = std.mem.span(kernel_env);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -5,7 +5,7 @@
 - `./want.sh build-git` is CI.  This must pass before merging, it builds all project artifacts.
 - The environment variable `WANT_STATE_DIR` can be used to change where want stores its state (defaults to `$HOME/.want`; `want config` prints it).
 - The environment variable `WANT_CROSVM` names the crosvm binary the `vm.amd64` executor runs (defaults to `crosvm` on PATH; `want config` prints it). `want build build/crosvm` builds the pinned crosvm for the host.
-- The `vm.amd64` tests run against that real crosvm (they skip without one). The ones that boot a guest also need a kernel in `WANT_VM_TEST_KERNEL` (e.g. `/boot/vmlinuz-linux`), and the one that boots to a login needs `WANT_VM_TEST_INITRD`; without them those tests skip.
+- The `vm.amd64` tests run against that real crosvm (they skip without one). They also need a usable `/dev/kvm` (they skip without it): a host with a crosvm but no hypervisor cannot boot a guest, so the tests report the host as unsupported rather than failing. The ones that boot a guest also need a kernel in `WANT_VM_TEST_KERNEL` (e.g. `/boot/vmlinuz-linux`), and the one that boots to a login needs `WANT_VM_TEST_INITRD`; without them those tests skip.
 - `want cat stdlib/vm/smoke` is the VM smoke test: it downloads a pinned kernel and initramfs, repacks the guest init, boots a VM through the vm executor, and materializes the file the guest wrote into its output share. It needs KVM, and about 24 MB of downloads the first time.
 - The environment variable `WANT_LOG_LEVEL` sets CLI log verbosity: `error` (default), `warn`, `info`, or `debug`. Use `info` to see the per-job log lines again while developing.
 - `std.Io` before `std.mem.Allocator` in argument lists.
