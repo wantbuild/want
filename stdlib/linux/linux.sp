@@ -297,9 +297,18 @@ host  = (#import "host")
 /// to). Network interfaces come from the spec; `want run --net` additionally
 /// attaches an observe-only interface at the executor.
 .run = \(jc: build.JobCtx, cspec: CSpec) CSpawnResult {
+	(runWith jc (build.limits jc) cspec)
+}
+
+/// runWith is run with an explicit resource ceiling for the container. The
+/// wantfile's VM session runs under the build's full limit, so a caller that
+/// knows the container needs less (a serial toolchain smoke, a rootfs unpack)
+/// passes a smaller Limits here instead of handing the container the whole
+/// machine.
+.runWith = \(jc: build.JobCtx, lim: build.Limits, cspec: CSpec) CSpawnResult {
 	(#unwrapAnyValue CSpawnResult (build.await
 		jc
-		(build.spawn jc (build.limits jc)
+		(build.spawn jc lim
 		(build.SmallString "linux.cspawn")
 		(#anyValue cspec)
 		)

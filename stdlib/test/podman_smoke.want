@@ -29,6 +29,15 @@ script = \() String {
      echo DONE`
 }
 
+// smokeLimits is this smoke's container ceiling: one core and enough memory
+// for the fixture. The wantfile's VM session runs under the build's full
+// budget; only the containers it spawns get less.
+smokeLimits = (build.Limits {
+	.memory  = 2147483648
+	.cpu     = 1000000
+	.timeout = 0
+})
+
 .input = []
 .do    = \(ctx: build.Ctx) build.FS {
 	jc    = ctx.jobs
@@ -38,14 +47,14 @@ script = \() String {
 		.algo = "sha256"
 		.hash = (amd64Digest)
 	})
-	proot = (docker.rootfs jc pimg)
+	proot = (docker.rootfsWith jc smokeLimits pimg)
 	dimg  = (docker.pull jc {
 		.url  = "https://ghcr.io/v2/"
 		.repo = "rblaine95/debian"
 		.algo = "sha256"
 		.hash = (debianDigest)
 	})
-	res   = (linux.run jc {
+	res   = (linux.runWith jc smokeLimits {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", (script)]
 		.env     = ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"]

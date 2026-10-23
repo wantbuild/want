@@ -43,7 +43,14 @@ cd /out
 /// the extraction and the output capture, so the file is directly executable
 /// when mounted.
 .mksquashfs = \(jc: b.JobCtx) b.FS {
-	deb  = (debian.rootfs jc)
+	(mksquashfsWith jc (b.limits jc))
+}
+
+/// mksquashfsWith is mksquashfs under an explicit ceiling for its extraction
+/// container, so a smoke that limits itself does not hand it the whole
+/// machine.
+.mksquashfsWith = \(jc: b.JobCtx, lim: b.Limits) b.FS {
+	deb  = (debian.rootfsWith jc lim)
 	tool = (b.downloadFile jc {
 		.urls        = ((#List String) [appimagetoolURL])
 		.hash        = appimagetoolHash
@@ -53,7 +60,7 @@ cd /out
 	src  = (b.place jc ((#List b.PlaceEnt) [
 		(b.ent "appimagetool.AppImage" tool),
 	]))
-	res  = (linux.run jc {
+	res  = (linux.runWith jc lim {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", extractionScript]
 		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]
@@ -111,14 +118,21 @@ chmod 755 /out/$FILE
 /// placed into a /tools tree (a flat file cannot be mounted at a path
 /// directly). The task faults if AppRun is missing or the container fails.
 .package = \(jc: b.JobCtx, spec: PackageSpec) b.FS {
-	deb   = (debian.rootfs jc)
+	(packageWith jc (b.limits jc) spec)
+}
+
+/// packageWith is package under an explicit ceiling for its assembly
+/// container, so a smoke that limits itself does not hand it the whole
+/// machine.
+.packageWith = \(jc: b.JobCtx, lim: b.Limits, spec: PackageSpec) b.FS {
+	deb   = (debian.rootfsWith jc lim)
 	rt    = (runtime jc spec.arch)
-	mks   = (mksquashfs jc)
+	mks   = (mksquashfsWith jc lim)
 	tools = (b.place jc ((#List b.PlaceEnt) [
 		(b.ent "runtime" rt),
 		(b.ent "mksquashfs" mks),
 	]))
-	res   = (linux.run jc {
+	res   = (linux.runWith jc lim {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", packageScript]
 		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", (#concat "FILE=" spec.file)]
@@ -234,9 +248,15 @@ symlinkMode = (B32 40960)
 /// make builds the AppDir described by spec.appdir with appDir and packages it
 /// with package, returning the AppImage as a flat single-file FS.
 .make = \(jc: b.JobCtx, spec: MakeSpec) b.FS {
+	(makeWith jc (b.limits jc) spec)
+}
+
+/// makeWith is make under an explicit ceiling for its packaging container, so
+/// a smoke that limits itself does not hand it the whole machine.
+.makeWith = \(jc: b.JobCtx, lim: b.Limits, spec: MakeSpec) b.FS {
 	dir = (appDir jc spec.appdir)
 
-	(package jc {
+	(packageWith jc lim {
 		.appdir = dir
 		.file   = spec.file
 		.arch   = spec.arch

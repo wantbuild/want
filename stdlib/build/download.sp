@@ -25,7 +25,15 @@ ns = (#import "core:ns")
 /// `task.hash`. On a checksum mismatch the job faults with a Failure naming
 /// the actual checksum, so the caller can update the pinned value.
 .downloadChecked = \(jc: JobCtx, task: CheckedTask) FS {
-	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.checked") (#anyValue task))))
+	(downloadCheckedWith jc (limits jc) task)
+}
+
+/// downloadCheckedWith is downloadChecked under an explicit ceiling: the
+/// callback runs as a child job with `lim`, so the containers it spawns
+/// inherit `lim` instead of the whole machine. A caller that knows the fetch
+/// needs less (a serial toolchain smoke) passes a smaller Limits.
+.downloadCheckedWith = \(jc: JobCtx, lim: Limits, task: CheckedTask) FS {
+	(#unwrapAnyValue FS (await jc (spawn jc lim (SmallString "download.checked") (#anyValue task))))
 }
 
 /// CompressionFormat names the compression applied to a downloaded payload.

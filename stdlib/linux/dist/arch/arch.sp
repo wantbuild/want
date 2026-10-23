@@ -38,6 +38,12 @@ image = \(jc: build.JobCtx) build.FS {
 	(docker.rootfs jc (image jc))
 }
 
+/// rootfsWith is rootfs under an explicit ceiling, so a smoke that limits
+/// itself does not hand the rootfs unpack the whole machine.
+.rootfsWith = \(jc: build.JobCtx, lim: build.Limits) build.FS {
+	(docker.rootfsWith jc lim (image jc))
+}
+
 /// fileAt pulls a single file out of the image's rootfs.
 .fileAt = \(jc: build.JobCtx, path: String) build.FS {
 	(build.fileAt jc (rootfs jc) path)

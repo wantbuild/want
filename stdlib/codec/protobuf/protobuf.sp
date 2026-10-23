@@ -114,7 +114,7 @@ baseArgs = ((#List String) ["protoc", "-I/src", "-I/protoc/include"])
 /// are statically linked, so the container root is empty apart from the
 /// mounts and has no network; ctx.env is prepended to a minimal environment.
 .cmd = \(ctx: Ctx, src: b.FS, plugins: (#List Plugin), args: (#List String)) linux.CSpawnResult {
-	(linux.run ctx.jc {
+	(linux.runWith ctx.jc ctx.limits {
 		.init    = (linux.initMemfd (protoc ctx))
 		.args    = (#concat baseArgs (#concat (pluginFlags plugins) args))
 		.env     = (#concat ctx.env ((#List String) [

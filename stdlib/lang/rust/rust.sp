@@ -80,9 +80,12 @@ debian = (#import "linux/dist/debian")
 /// finds libgcc_s.so.1 here at run time. Mount the tree at /usr/local/lib:
 /// that is in musl's default library search path, and the container RUSTFLAGS
 /// add it to the linker's search path.
-linkStubs = \(jc: b.JobCtx) b.FS {
+/// linkStubsWith is linkStubs under an explicit ceiling for its extraction
+/// container, so a smoke that limits itself does not hand it the whole
+/// machine.
+.linkStubsWith = \(jc: b.JobCtx, lim: b.Limits) b.FS {
 	rootfs = (alpine.rootfs jc)
-	libgcc = (alpine.libgcc jc)
+	libgcc = (alpine.libgccWith jc lim)
 
 	(b.place jc [
 		(b.ent "libc.so" (b.fileAt jc rootfs "lib/ld-musl-x86_64.so.1")),
@@ -152,11 +155,11 @@ fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	ctx       = (new jc (b.limits jc) p.platform p.version)
 	rootfs    = (alpine.rootfs jc)
 	roots     = (debian.caRoots jc)
-	stubs     = (linkStubs jc)
+	stubs     = (linkStubsWith jc ctx.limits)
 	gitTool   = (git.tool jc)
 	rustcTool = (rustcDist ctx)
 	cargoTool = (cargoDist ctx)
-	res       = (linux.run jc {
+	res       = (linux.runWith jc ctx.limits {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", fetchScript]
 		.env     = (#concat p.env fetchEnv)
@@ -211,7 +214,7 @@ fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.version  = ctx.version
 	})
 
-	(b.downloadChecked ctx.jc {
+	(b.downloadCheckedWith ctx.jc ctx.limits {
 		.fs    = fetchVendor
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -255,11 +258,11 @@ cmdEnv = ((#List String) [
 /// stdout/stderr stream to the job log.
 spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CSpawnResult {
 	rootfs    = (alpine.rootfs ctx.jc)
-	stubs     = (linkStubs ctx.jc)
+	stubs     = (linkStubsWith ctx.jc ctx.limits)
 	rustcTool = (rustcDist ctx)
 	cargoTool = (cargoDist ctx)
 
-	(linux.run ctx.jc {
+	(linux.runWith ctx.jc ctx.limits {
 		.init    = (linux.initPath init_path)
 		.args    = args
 		.env     = (#concat ctx.env cmdEnv)

@@ -69,9 +69,15 @@ libgccApk = \(jc: build.JobCtx) build.FS {
 /// unpacks it; libgcc_s.so.1 lands at usr/lib/libgcc_s.so.1. The extraction
 /// is a job like any other, so the result is cached.
 .libgcc = \(jc: build.JobCtx) build.FS {
+	(libgccWith jc (build.limits jc))
+}
+
+/// libgccWith is libgcc under an explicit ceiling: the extraction is a serial,
+/// low-resource job, so a smoke that limits itself passes a smaller Limits.
+.libgccWith = \(jc: build.JobCtx, lim: build.Limits) build.FS {
 	rootfs = (rootfs jc)
 	in     = (build.place jc [(build.ent "libgcc.apk" (libgccApk jc))])
-	res    = (linux.run jc {
+	res    = (linux.runWith jc lim {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", "set -e; mkdir -p /out; tar -xzf /in/libgcc.apk -C /out"]
 		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]

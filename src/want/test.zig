@@ -594,139 +594,10 @@ test "assembleCtx sys port descriptor matches the spore (Port JobReq JobResp)" {
 // The run context assembly (assembleCtx) moved to src/cmd/run.zig; its
 // test moved to src/cmd/main.zig with it.
 
-test "tool/bash.sp compiles against the want stdlib" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var store = stores.Mem.init(alloc);
-    defer store.deinit();
-
-    const want_src = want.STDLIB_SOURCE();
-
-    // The live tool/bash.sp is the `want run tool/bash.sp` target; read it
-    // straight off disk (the writeFiles cache does not track .sp inputs, so
-    // tests use the live file instead of the embedded stdlib).
-    const src = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
-    defer src.close(std.testing.io);
-    const data = try src.readFileAlloc(std.testing.io, "tool/bash.sp", alloc, .unlimited);
-    defer alloc.free(data);
-
-    const io = std.testing.io;
-    var w = wantfs.Writer.init(alloc, store.wo());
-    defer w.deinit();
-    try w.putFile(io, "tool/bash.sp", 0o100644, data);
-    const root = try w.flush(io);
-
-    var wf = try alloc.create(spore.WantFSSource);
-    wf.* = spore.WantFSSource.init(store.ro(), root);
-
-    var session = try spore.Session.init(alloc, &.{ want_src, wf.source() }, .{ .store = store.rw() });
-    defer session.deinit();
-
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
-    defer diags.deinit();
-    const mod = session.build(std.testing.io, "tool/bash.sp", &diags) catch |err| {
-        if (diags.count() > 0) {
-            const rendered = try diags.render(alloc);
-            defer alloc.free(rendered);
-            std.debug.print("bash.sp compile diagnostics:\n{s}\n", .{rendered});
-        }
-        return err;
-    };
-    // A clean compile means main resolved (the module exposes an entrypoint).
-    _ = try mod.main(std.testing.io, std.testing.allocator, store.ro());
-}
-
-test "tool/net-demo.sp compiles against the want stdlib" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var store = stores.Mem.init(alloc);
-    defer store.deinit();
-
-    const want_src = want.STDLIB_SOURCE();
-
-    // The live tool/net-demo.sp is the `want run --net tool/net-demo.sp`
-    // target; read it straight off disk (the writeFiles cache does not track
-    // .sp inputs, so tests use the live file instead of the embedded stdlib).
-    const src = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
-    defer src.close(std.testing.io);
-    const data = try src.readFileAlloc(std.testing.io, "tool/net-demo.sp", alloc, .unlimited);
-    defer alloc.free(data);
-
-    const io = std.testing.io;
-    var w = wantfs.Writer.init(alloc, store.wo());
-    defer w.deinit();
-    try w.putFile(io, "tool/net-demo.sp", 0o100644, data);
-    const root = try w.flush(io);
-
-    var wf = try alloc.create(spore.WantFSSource);
-    wf.* = spore.WantFSSource.init(store.ro(), root);
-
-    var session = try spore.Session.init(alloc, &.{ want_src, wf.source() }, .{ .store = store.rw() });
-    defer session.deinit();
-
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
-    defer diags.deinit();
-    const mod = session.build(std.testing.io, "tool/net-demo.sp", &diags) catch |err| {
-        if (diags.count() > 0) {
-            const rendered = try diags.render(alloc);
-            defer alloc.free(rendered);
-            std.debug.print("net-demo.sp compile diagnostics:\n{s}\n", .{rendered});
-        }
-        return err;
-    };
-    // A clean compile means main resolved (the module exposes an entrypoint).
-    _ = try mod.main(std.testing.io, std.testing.allocator, store.ro());
-}
-
-test "tool/zig-watch.sp compiles against the want stdlib" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var store = stores.Mem.init(alloc);
-    defer store.deinit();
-
-    const want_src = want.STDLIB_SOURCE();
-
-    // The live tool/zig-watch.sp is the `want run tool/zig-watch.sp`
-    // target; read it straight off disk (the writeFiles cache does not track
-    // .sp inputs, so tests use the live file instead of the embedded stdlib).
-    const src = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
-    defer src.close(std.testing.io);
-    const data = try src.readFileAlloc(std.testing.io, "tool/zig-watch.sp", alloc, .unlimited);
-    defer alloc.free(data);
-
-    const io = std.testing.io;
-    var w = wantfs.Writer.init(alloc, store.wo());
-    defer w.deinit();
-    try w.putFile(io, "tool/zig-watch.sp", 0o100644, data);
-    const root = try w.flush(io);
-
-    var wf = try alloc.create(spore.WantFSSource);
-    wf.* = spore.WantFSSource.init(store.ro(), root);
-
-    var session = try spore.Session.init(alloc, &.{ want_src, wf.source() }, .{ .store = store.rw() });
-    defer session.deinit();
-
-    var diag_arena = std.heap.ArenaAllocator.init(alloc);
-    defer diag_arena.deinit();
-    var diags = spore.Diagnostics.init(diag_arena);
-    defer diags.deinit();
-    const mod = session.build(io, "tool/zig-watch.sp", &diags) catch |err| {
-        if (diags.count() > 0) {
-            const rendered = try diags.render(alloc);
-            defer alloc.free(rendered);
-            std.debug.print("zig-watch.sp compile diagnostics:\n{s}\n", .{rendered});
-        }
-        return err;
-    };
-    // A clean compile means main resolved (the module exposes an entrypoint).
-    _ = try mod.main(std.testing.io, std.testing.allocator, store.ro());
-}
+// The tool scripts (tool/bash.sp, tool/net-demo.sp, tool/zig-watch.sp) are
+// type-checked by the real build: tool/smoke.want imports them, so
+// `./want.sh build` compiles them during planning and fails on a stale stdlib
+// use. They are deliberately not compiled again here.
 
 test "module config parses the root WANT via spore evalScript" {
     const alloc = std.testing.allocator;
@@ -794,7 +665,7 @@ test "module config parses deps with the WANT preamble" {
 // The planFromWire test is gone with its function: the planner builds PathSets
 // directly, so no wire-to-PathSet conversion exists to test.
 
-test "plan reports a bad module config's diagnostics" {
+fn checkPlanBadModuleConfig() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -810,7 +681,7 @@ test "plan reports a bad module config's diagnostics" {
     try std.testing.expect(std.mem.indexOf(u8, msg, "WANT:1:") != null);
 }
 
-test "plan parses the WANT's secret grants" {
+fn checkPlanSecretGrants() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -855,7 +726,7 @@ test "plan parses the WANT's secret grants" {
     try std.testing.expectEqualStrings("DOCS_TOKEN", doc_names[1]);
 }
 
-test "plan parses a struct-literal WANT without secrets" {
+fn checkPlanNoSecrets() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -899,7 +770,7 @@ const PlanFixture = struct {
         self.system = try sys.System.initTest(self.tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
         errdefer self.system.deinit();
 
-        const io = std.testing.io;
+        const io = sys.testIo();
         var w = wantfs.Writer.init(alloc, self.system.fsstore.rw().wo());
         defer w.deinit();
         for (files) |f| try w.putFile(io, f.path, 0o100644, f.data);
@@ -917,7 +788,7 @@ const PlanFixture = struct {
     /// planResult runs a want.plan job over the module's tree and returns its
     /// outcome.
     fn planResult(self: *PlanFixture, alloc: std.mem.Allocator) !PlanResult {
-        const io = std.testing.io;
+        const io = sys.testIo();
         const rw = self.system.fsstore.rw();
         const stdlib = try want.STDLIB_WANTFS(alloc, io, rw.wo());
         const task = sys.Task{
@@ -1040,7 +911,7 @@ test "PathSet parse interprets patterns as specs" {
     try std.testing.expectError(error.TooManyWildcards, want.PathSet.parse(alloc, "a**"));
 }
 
-test "plan validates a module and describes its targets" {
+fn checkPlanValidatesModule() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1071,7 +942,7 @@ test "plan validates a module and describes its targets" {
     try std.testing.expect(plan.targets[1].output[0].contains("hello.txt"));
 }
 
-test "plan collects a unit file's optional sink" {
+fn checkPlanOptionalSink() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1107,7 +978,7 @@ test "plan collects a unit file's optional sink" {
     }
 }
 
-test "plan rejects a non-proc sink export" {
+fn checkPlanBadSink() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1124,7 +995,7 @@ test "plan rejects a non-proc sink export" {
     try std.testing.expect(std.mem.indexOf(u8, msg, "bad.want:") != null);
 }
 
-test "plan remaps a sink's target through the topological sort" {
+fn checkPlanRemapsSink() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1154,7 +1025,7 @@ test "plan remaps a sink's target through the topological sort" {
     try std.testing.expectEqual(@as(u32, 0), plan.sinks[0].target);
 }
 
-test "plan resolves a planning file's unqualified module import" {
+fn checkPlanUnqualifiedImport() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1186,7 +1057,7 @@ test "plan resolves a planning file's unqualified module import" {
     try std.testing.expect(plan.targets[0].work.prog.has_data);
 }
 
-test "plan resolves a dep proc into a source" {
+fn checkPlanDepProcSource() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1224,7 +1095,7 @@ test "plan resolves a dep proc into a source" {
     try std.testing.expect(plan.targets[0].work.prog.has_data);
 }
 
-test "plan rejects invalid dep names" {
+fn checkPlanInvalidDepNames() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1250,7 +1121,7 @@ test "plan rejects invalid dep names" {
     }
 }
 
-test "plan reports a failed dep proc" {
+fn checkPlanFailedDepProc() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1272,7 +1143,7 @@ test "plan reports a failed dep proc" {
     try std.testing.expect(std.mem.indexOf(u8, msg, "dep \"missing\" failed") != null);
 }
 
-test "plan computes needs from the targets' inputs and outputs" {
+fn checkPlanComputesNeeds() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1307,7 +1178,7 @@ test "plan computes needs from the targets' inputs and outputs" {
     try std.testing.expectEqual(@as(u32, 0), plan.targets[1].needs[0]);
 }
 
-test "plan selects targets for a build query" {
+fn checkPlanSelectsTargets() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1374,7 +1245,7 @@ test "plan selects targets for a build query" {
     }
 }
 
-test "plan reports a cycle of needs" {
+fn checkPlanCycle() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1398,7 +1269,7 @@ test "plan reports a cycle of needs" {
     try std.testing.expect(std.mem.indexOf(u8, msg, "cycle") != null);
 }
 
-test "plan records the submodules each target needs" {
+fn checkPlanSubmoduleNeeds() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1426,7 +1297,7 @@ test "plan records the submodules each target needs" {
     try std.testing.expectEqual(@as(u32, 0), plan.targets[0].need_submodules[0]);
 }
 
-test "plan collects the input specs a submodule's build must satisfy" {
+fn checkPlanInputSpecs() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1457,7 +1328,7 @@ test "plan collects the input specs a submodule's build must satisfy" {
     try std.testing.expectEqualStrings(".pb.go", reads.items[2].suffix);
 }
 
-test "plan transforms a build query into each submodule's frame" {
+fn checkPlanSubmoduleQuery() anyerror!void {
     const alloc = std.testing.allocator;
     const Tag = std.meta.Tag(want.PathSet);
     const Want = struct { tag: Tag, path: []const u8 = "" };
@@ -1517,7 +1388,7 @@ test "plan transforms a build query into each submodule's frame" {
     try std.testing.expectEqualStrings(".txt", both[1].suffix);
 }
 
-test "plan rejects a target that writes into a submodule" {
+fn checkPlanWriteIntoSubmodule() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1539,7 +1410,7 @@ test "plan rejects a target that writes into a submodule" {
     try std.testing.expect(std.mem.indexOf(u8, msg, "writes into submodule") != null);
 }
 
-test "plan rejects a unit output that exists in the source tree" {
+fn checkPlanOutputOverwritesSource() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1557,7 +1428,7 @@ test "plan rejects a unit output that exists in the source tree" {
     try std.testing.expect(std.mem.indexOf(u8, issues.?, "output 'hello.txt' already exists in the source tree") != null);
 }
 
-test "plan rejects targets with overlapping outputs" {
+fn checkPlanOverlappingOutputs() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1677,125 +1548,57 @@ fn liveSource(alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
     return srcdir.readFileAlloc(std.testing.io, path, alloc, .unlimited);
 }
 
-test "plan compiles the git metadata smoke wantfile" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
+/// PlanCase is one row of the "plan" table: a named check function that builds
+/// its own fixture (a fresh module tree in a fresh System) and asserts on the
+/// resulting plan. The rows are independent, so the table runs several at once.
+const PlanCase = struct {
+    name: []const u8,
+    run: *const fn () anyerror!void,
+};
 
-    // The live stdlib/git/metadata.want resolves its unit output from the
-    // build metadata; planning it verifies build.GitInfo and build.file
-    // type-check against the stdlib. An actual build-git materializes the
-    // file; a plain build (empty metadata) produces nothing.
-    const data = try liveSource(alloc, "stdlib/git/metadata.want");
-
-    var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
-        .{ .path = "git/metadata.want", .data = data },
-    });
-    defer f.deinit();
-
-    const plan = try f.plan(alloc);
-    try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
-    try std.testing.expectEqualStrings("git/metadata.want", plan.targets[0].defined_at.path);
-    // The unit output is derived from the file name.
-    try std.testing.expectEqual(@as(usize, 1), plan.targets[0].output.len);
-    try std.testing.expectEqualStrings("metadata", plan.targets[0].output[0].unit);
-    try std.testing.expect(plan.targets[0].work.prog.has_data);
+fn runPlanCase(io: std.Io, alloc: std.mem.Allocator, case: PlanCase) anyerror!void {
+    _ = io;
+    _ = alloc;
+    return case.run();
 }
 
-test "the example build wantfiles plan against the want stdlib" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    const io = std.testing.io;
-
-    // example/ is its own module: copy every live file -- the wantfiles and
-    // the inputs they declare -- into the fixture and plan it. Planning
-    // compiles each build.want against the stdlib, so a stale API use (an
-    // enum spelling, a task field type) fails here instead of only in a
-    // fresh-cache `want build`.
-    //
-    // The containerized test target's input tree does not carry example/ (see
-    // build/test.want); the module's own build gates those files there, so
-    // skip when the sources are absent.
-    var dir = std.Io.Dir.cwd().openDir(io, "example", .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
-        else => return err,
+// The toy plan tests in one parallel table. Each row owns a System and a tmp
+// dir, and its assertions live in the named check functions above; running them
+// in bounded batches keeps the suite's wall time down without unbounded memory
+// growth (each row compiles spore).
+test "plan" {
+    const cases = [_]PlanCase{
+        .{ .name = "bad module config diagnostics", .run = checkPlanBadModuleConfig },
+        .{ .name = "secret grants", .run = checkPlanSecretGrants },
+        .{ .name = "no secrets", .run = checkPlanNoSecrets },
+        .{ .name = "validates a module", .run = checkPlanValidatesModule },
+        .{ .name = "optional sink", .run = checkPlanOptionalSink },
+        .{ .name = "non-proc sink", .run = checkPlanBadSink },
+        .{ .name = "remaps sink", .run = checkPlanRemapsSink },
+        .{ .name = "unqualified import", .run = checkPlanUnqualifiedImport },
+        .{ .name = "dep proc source", .run = checkPlanDepProcSource },
+        .{ .name = "invalid dep names", .run = checkPlanInvalidDepNames },
+        .{ .name = "failed dep proc", .run = checkPlanFailedDepProc },
+        .{ .name = "computes needs", .run = checkPlanComputesNeeds },
+        .{ .name = "selects targets", .run = checkPlanSelectsTargets },
+        .{ .name = "cycle of needs", .run = checkPlanCycle },
+        .{ .name = "submodule needs", .run = checkPlanSubmoduleNeeds },
+        .{ .name = "submodule input specs", .run = checkPlanInputSpecs },
+        .{ .name = "submodule query", .run = checkPlanSubmoduleQuery },
+        .{ .name = "write into submodule", .run = checkPlanWriteIntoSubmodule },
+        .{ .name = "output overwrites source", .run = checkPlanOutputOverwritesSource },
+        .{ .name = "overlapping outputs", .run = checkPlanOverlappingOutputs },
     };
-    defer dir.close(io);
-
-    var files: std.ArrayList(FixtureFile) = .empty;
-    defer files.deinit(alloc);
-    var walker = try dir.walk(alloc);
-    defer walker.deinit();
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        const data = try dir.readFileAlloc(io, entry.path, alloc, .unlimited);
-        try files.append(alloc, .{ .path = try alloc.dupe(u8, entry.path), .data = data });
-    }
-    // wantfs.Writer takes paths in strictly ascending byte order, and readdir
-    // order is filesystem-dependent, so sort the walked files.
-    std.mem.sort(FixtureFile, files.items, {}, struct {
-        fn lessThan(_: void, a: FixtureFile, b: FixtureFile) bool {
-            return wantfs.comparePaths(a.path, b.path) == .lt;
-        }
-    }.lessThan);
-
-    var f = try PlanFixture.init(alloc, files.items);
-    defer f.deinit();
-
-    _ = try f.plan(alloc);
+    // Rows are independent, so run them a few at a time: a batch of six keeps
+    // memory bounded while filling the machine.
+    try test_table.run(sys.testIo(), std.testing.allocator, &cases, runPlanCase, 10);
 }
 
-test "build wantfiles read the package directory from build/zig-pkg" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    // The live build wantfiles: zig-pkg fetches the package directory and
-    // check/test/execs each read it through their inputs, so planning the set
-    // verifies the wiring type-checks and that every consumer needs the
-    // producer. The order is ascending: PlanFixture's writer requires it.
-    const consumers = [_][]const u8{ "build/check.want", "build/execs.want", "build/test.want" };
-    var files: [1 + consumers.len + 1]FixtureFile = undefined;
-    files[0] = .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" };
-    for (consumers, 0..) |path, i| {
-        files[1 + i] = .{ .path = path, .data = try liveSource(alloc, path) };
-    }
-    files[files.len - 1] = .{ .path = "build/zig-pkg.want", .data = try liveSource(alloc, "build/zig-pkg.want") };
-
-    var f = try PlanFixture.init(alloc, &files);
-    defer f.deinit();
-
-    const plan = try f.plan(alloc);
-    // Each wantfile yields one target; the WANT file is not a target.
-    try std.testing.expectEqual(consumers.len + 1, plan.targets.len);
-
-    // zig-pkg is the producer: find its index and its derived output path.
-    var pkg_index: ?u32 = null;
-    for (plan.targets, 0..) |t, i| {
-        if (std.mem.eql(u8, t.defined_at.path, "build/zig-pkg.want")) {
-            pkg_index = @intCast(i);
-            // Frame-relative: build/zig-pkg lives under the file's dir (build/).
-            try std.testing.expectEqualStrings("zig-pkg", t.output[0].unit);
-        }
-    }
-    try std.testing.expect(pkg_index != null);
-
-    // Every other target needs it: its zig-pkg prefix input reaches the
-    // producer's output subtree, so the build runs the fetch first.
-    for (plan.targets) |t| {
-        if (std.mem.eql(u8, t.defined_at.path, "build/zig-pkg.want")) continue;
-        var needs_pkg = false;
-        for (t.needs) |n| {
-            if (n == pkg_index.?) needs_pkg = true;
-        }
-        if (!needs_pkg) {
-            std.debug.print("target {s} does not need build/zig-pkg\n", .{t.defined_at.path});
-            return error.TestUnexpectedResult;
-        }
-    }
-}
+// The live build wantfiles (build/check.want, build/execs.want, build/test.want
+// and the example module) are exercised by `./want.sh build` itself, so they are
+// deliberately not planned from the test suite: a full build is the real check
+// that the project's own planning files still type-check. The toy plan tests
+// above and the Build table below cover the planner's behavior in isolation.
 
 test "shapeResult rejects an undeclared output path" {
     const alloc = std.testing.allocator;

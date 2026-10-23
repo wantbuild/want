@@ -215,8 +215,15 @@ packageFailed = \(av: AnyValue) Unit {
 /// mounted read-only at /in; staging and the archive live on a scratch drive,
 /// so the output tree holds only the package.
 .package = \(jc: build.JobCtx, m: Meta) build.FS {
+	(packageWith jc (build.limits jc) m)
+}
+
+/// packageWith is package under an explicit ceiling for its packager
+/// container, so a smoke that limits itself does not hand it the whole
+/// machine.
+.packageWith = \(jc: build.JobCtx, lim: build.Limits, m: Meta) build.FS {
 	file = (filename m)
-	res  = (linux.run jc {
+	res  = (linux.runWith jc lim {
 		.init    = (linux.initPath "/usr/bin/bash")
 		.args    = ["bash", "-c", script]
 		.env     = (envFor m file)
@@ -224,7 +231,7 @@ packageFailed = \(av: AnyValue) Unit {
 		.mounts  = [
 			// The image root is writable: the cached snapshot is the
 			// read-only lower and a small tmpfs upper takes its writes.
-			(linux.mount "/" (linux.overlay (linux.snapshot (rootfs jc)) (linux.tmpfs 16777216))),
+			(linux.mount "/" (linux.overlay (linux.snapshot (rootfsWith jc lim)) (linux.tmpfs 16777216))),
 			(linux.mount "/in" (linux.snapshot m.files)),
 			(linux.mount "/work" (linux.drive 8589934592)),
 			(linux.mount "/out" (linux.output)),

@@ -104,10 +104,10 @@ fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p     = (#unwrapAnyValue Pin pin)
 	jc    = dc.jobs
 	ctx   = (new jc (b.limits jc) p.platform p.version)
-	deb   = (debian.rootfs jc)
+	deb   = (debian.rootfsWith jc ctx.limits)
 	roots = (debian.caRoots jc)
 	tool  = (dist ctx)
-	res   = (linux.run jc {
+	res   = (linux.runWith jc ctx.limits {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", pkgFetchScript]
 		.env     = [
@@ -169,7 +169,7 @@ fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.version   = ctx.version
 	})
 
-	(b.downloadChecked ctx.jc {
+	(b.downloadCheckedWith ctx.jc ctx.limits {
 		.fs    = fetchPkgs
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -211,11 +211,11 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 /// variable wins, so callers can override the fixed values. stdout/stderr
 /// stream to the job log.
 .cmd = \(ctx: Ctx, cwd: b.FS, args: (#List String)) linux.CSpawnResult {
-	deb  = (debian.rootfs ctx.jc)
+	deb  = (debian.rootfsWith ctx.jc ctx.limits)
 	tool = (dist ctx)
 	gitt = (git.tool ctx.jc)
 
-	(linux.run ctx.jc {
+	(linux.runWith ctx.jc ctx.limits {
 		.init    = (linux.initPath "/zig/zig")
 		.args    = args
 		.env     = (#concat ctx.env ((#List String) [
@@ -322,7 +322,7 @@ zigFailed = \(av: AnyValue) Unit {
 	jc   = (b.jobctx ctx)
 	zctx = (new jc (b.limits jc) x86_64_linux LATEST)
 	tool = (dist zctx)
-	res  = (linux.run jc {
+	res  = (linux.runWith jc zctx.limits {
 		.init    = (linux.initPath "/zig")
 		.args    = (#concat ((#List String) ["/zig"]) args)
 		.env     = ["PATH=/usr/bin", "HOME=/root"]
@@ -362,9 +362,9 @@ StdIO = (#Port Unit Unit)
 .watch = \(ctx: host.Ctx, stdin: StdIO, stdout: StdIO, stderr: StdIO) B8 {
 	jc   = (b.jobctx ctx)
 	zctx = (new jc (b.limits jc) x86_64_linux LATEST)
-	deb  = (debian.rootfs jc)
+	deb  = (debian.rootfsWith jc zctx.limits)
 	tool = (dist zctx)
-	res  = (linux.run jc {
+	res  = (linux.runWith jc zctx.limits {
 		.init    = (linux.initPath "/zig/zig")
 		.args    = ["/zig/zig", "build", "--watch", "-Draylib_display=headless"]
 		.env     = [

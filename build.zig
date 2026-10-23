@@ -725,22 +725,17 @@ pub fn build(b: *std.Build) void {
     const want_test_filters = [_][]const []const u8{
         // The stdlib descriptor test that dominated the suite's wall time.
         &.{"Struct/TaggedUnion"},
-        // Stdlib parse/compile/tool tests plus the planning tests.
+        // Stdlib parse/compile tests plus the planning tests.
         &.{
-            "embedded", "importable",     "packages compile",
-            "ctxPort",  "assembleCtx",    "tool/",
-            "plan",     "module config",  "shapeResult",
-            "PathSet",  "publish checks",
+            "embedded",       "importable",  "packages compile",
+            "ctxPort",        "assembleCtx", "plan",
+            "module config",  "shapeResult", "PathSet",
+            "publish checks",
         },
-        // The build-integration tests, one artifact each: the Build table
-        // internally runs its rows in batches, but the live-wiring plan
-        // tests are unrelated heavy tests that would otherwise serialize
-        // ahead of it. Naming these precisely keeps them disjoint from group
-        // 2 (e.g. the "build-context" test above).
+        // The Build table: a data table of toy modules run through the build
+        // executor. It gets its own artifact because the stdlib/planning tests
+        // in group 2 are unrelated and would otherwise serialize ahead of it.
         &.{"Build"},
-        &.{"build/execs.want"},
-        &.{"build/test.want"},
-        &.{"build/zig-pkg"},
         // A failing sink's error propagation: quick, but it spawns a whole
         // build, so it gets its own artifact rather than queueing behind the
         // Build table.

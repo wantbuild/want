@@ -139,11 +139,11 @@ fetchVenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p      = (#unwrapAnyValue Pin pin)
 	jc     = dc.jobs
 	ctx    = (new jc (b.limits jc) p.platform p.uv p.python)
-	deb    = (debian.rootfs jc)
+	deb    = (debian.rootfsWith jc ctx.limits)
 	roots  = (debian.caRoots jc)
 	uvTool = (uvDist ctx)
 	pyTool = (pythonDist ctx)
-	res    = (linux.run jc {
+	res    = (linux.runWith jc ctx.limits {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", fetchScript]
 		.env     = (#concat p.env fetchEnv)
@@ -198,7 +198,7 @@ fetchVenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.python   = ctx.python
 	})
 
-	(b.downloadChecked ctx.jc {
+	(b.downloadCheckedWith ctx.jc ctx.limits {
 		.fs    = fetchVenv
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -243,11 +243,11 @@ cmdEnv = ((#List String) [
 /// for a variable wins, so callers can override the fixed values. stdout/stderr
 /// stream to the job log.
 spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CSpawnResult {
-	deb    = (debian.rootfs ctx.jc)
+	deb    = (debian.rootfsWith ctx.jc ctx.limits)
 	uvTool = (uvDist ctx)
 	pyTool = (pythonDist ctx)
 
-	(linux.run ctx.jc {
+	(linux.runWith ctx.jc ctx.limits {
 		.init    = (linux.initPath init_path)
 		.args    = args
 		.env     = (#concat ctx.env cmdEnv)

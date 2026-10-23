@@ -25,8 +25,15 @@ umoci = \(jc: build.JobCtx) build.FS {
 /// OCI layout inside a fresh container: umoci raw-unpacks /image:latest into
 /// the writable /out mount, which is captured back as a wantfs tree.
 .rootfs = \(jc: build.JobCtx, img: build.FS) build.FS {
+	(rootfsWith jc (build.limits jc) img)
+}
+
+/// rootfsWith is rootfs under an explicit ceiling: unpacking an image is a
+/// serial, low-resource job, so a caller can hand it less than the whole
+/// machine.
+.rootfsWith = \(jc: build.JobCtx, lim: build.Limits, img: build.FS) build.FS {
 	umi = (umoci jc)
-	res = (linux.run jc {
+	res = (linux.runWith jc lim {
 		.init    = (linux.initMemfd umi)
 		.args    = ["umoci", "raw", "unpack", "--rootless", "--image", "/image:latest", "/out"]
 		.env     = ["PATH=/usr/bin"]

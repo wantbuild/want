@@ -1,0 +1,20 @@
+// smoke compiles the tool scripts under tool/ as part of the real build:
+// `./want.sh build` plans this file, and planning compiles every file-scope
+// import, so the tools are type-checked against the want stdlib without a
+// container or network. The smoke target's own do proc only produces an empty
+// tree, so it never runs the scripts.
+//
+// The tool tests in `zig build test` used to compile these files directly;
+// keeping the check here means it runs with `./want.sh build` (and CI) rather
+// than in every developer's test loop.
+build = (#import "want:build")
+bash = (#import "tool/bash.sp")
+netDemo = (#import "tool/net-demo.sp")
+zigWatch = (#import "tool/zig-watch.sp")
+
+.input = []
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc = ctx.jobs
+	(build.emptyDir jc)
+}

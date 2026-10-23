@@ -15,6 +15,15 @@ protobuf = (#import "want:codec/protobuf")
 // here.
 pkgHash = (B256 @7859b0134764461044277070d124527fc88b75a435cc9407a28fb07d22888c46)
 
+// smokeLimits is this smoke's container ceiling: one core and enough memory
+// for the fixture. The wantfile's VM session runs under the build's full
+// budget; only the containers it spawns get less.
+smokeLimits = (build.Limits {
+	.memory  = 2147483648
+	.cpu     = 1000000
+	.timeout = 0
+})
+
 .input = [
 	(paths.unit "./testdata/hello/hellopb/hello.proto"),
 	(paths.unit "./testdata/hello/go.mod"),
@@ -31,8 +40,8 @@ pkgHash = (B256 @7859b0134764461044277070d124527fc88b75a435cc9407a28fb07d22888c4
 	src = (build.pickRoot jc ctx.input "codec/protobuf/testdata/hello")
 	// One context per tool: protobuf.new selects protoc, go.new selects the
 	// toolchain that builds the plugins, and newGo combines them.
-	pb   = (protobuf.new jc (build.limits jc) protobuf.linux_amd64 protobuf.LATEST)
-	gtx  = (go.new jc (build.limits jc) go.linux_amd64 go.LATEST)
+	pb   = (protobuf.new jc smokeLimits protobuf.linux_amd64 protobuf.LATEST)
+	gtx  = (go.new jc smokeLimits go.linux_amd64 go.LATEST)
 	gctx = (protobuf.newGo pb gtx)
 	// Generate messages plus both service backends in one protoc run; the
 	// generated files keep their source-relative paths (hellopb/hello.pb.go,

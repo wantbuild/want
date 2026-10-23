@@ -127,10 +127,10 @@ fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p     = (#unwrapAnyValue InstallPin pin)
 	jc    = dc.jobs
 	gctx  = (go.new jc (b.limits jc) p.platform p.version)
-	deb   = (debian.rootfs jc)
+	deb   = (debian.rootfsWith jc gctx.limits)
 	roots = (debian.caRoots jc)
 	tool  = (go.dist gctx)
-	res   = (linux.run jc {
+	res   = (linux.runWith jc gctx.limits {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", (installScript p.plugin)]
 		.env     = (#concat p.env ((#List String) [
@@ -186,7 +186,7 @@ fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.env      = ctx.go.env
 	})
 
-	(b.downloadChecked ctx.pb.jc {
+	(b.downloadCheckedWith ctx.pb.jc ctx.pb.limits {
 		.fs    = fetchPlugin
 		.input = (#anyValue pin)
 		.hash  = p.hash

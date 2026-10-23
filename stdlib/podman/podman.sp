@@ -39,7 +39,13 @@ amd64Digest = \() B256 {@21ad5b3528312fb387a656e4446a2f7ecc5f2d39a973a6180ec8490
 /// toolchain pulls the pinned podman image and materializes its rootfs. It is
 /// the container root podman runs in.
 .toolchain = \(jc: bld.JobCtx) bld.FS {
-	(docker.rootfs jc (docker.pull jc {
+	(toolchainWith jc (bld.limits jc))
+}
+
+/// toolchainWith is toolchain under an explicit ceiling for the rootfs
+/// unpack, so a smoke that limits itself does not hand it the whole machine.
+.toolchainWith = \(jc: bld.JobCtx, lim: bld.Limits) bld.FS {
+	(docker.rootfsWith jc lim (docker.pull jc {
 		.url  = "https://quay.io/v2/"
 		.repo = "podman/stable"
 		.algo = "sha256"
@@ -77,8 +83,15 @@ runScript = \() String {
 
 /// buildImage runs `podman build` and returns the built image as an oci-dir.
 .buildImage = \(jc: bld.JobCtx, spec: BuildSpec) bld.FS {
-	tool = (toolchain jc)
-	res  = (linux.run jc {
+	(buildImageWith jc (bld.limits jc) spec)
+}
+
+/// buildImageWith is buildImage under an explicit ceiling for the podman
+/// container, so a smoke that limits itself does not hand it the whole
+/// machine.
+.buildImageWith = \(jc: bld.JobCtx, lim: bld.Limits, spec: BuildSpec) bld.FS {
+	tool = (toolchainWith jc lim)
+	res  = (linux.runWith jc lim {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", (buildScript)]
 		.env     = [
@@ -124,9 +137,15 @@ runScript = \() String {
 /// run loads spec.image, runs it with spec.cmd, and returns the result with
 /// the container's exit code and the captured output root.
 .run = \(jc: bld.JobCtx, spec: RunSpec) linux.CSpawnResult {
-	tool = (toolchain jc)
+	(runWith jc (bld.limits jc) spec)
+}
 
-	(linux.run jc {
+/// runWith is run under an explicit ceiling for the podman container, so a
+/// smoke that limits itself does not hand it the whole machine.
+.runWith = \(jc: bld.JobCtx, lim: bld.Limits, spec: RunSpec) linux.CSpawnResult {
+	tool = (toolchainWith jc lim)
+
+	(linux.runWith jc lim {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", (runScript)]
 		.env     = [

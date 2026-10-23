@@ -115,10 +115,10 @@ fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p     = (#unwrapAnyValue Pin pin)
 	jc    = dc.jobs
 	ctx   = (new jc (b.limits jc) p.platform p.version)
-	deb   = (debian.rootfs jc)
+	deb   = (debian.rootfsWith jc ctx.limits)
 	roots = (debian.caRoots jc)
 	tool  = (dist ctx)
-	res   = (linux.run jc {
+	res   = (linux.runWith jc ctx.limits {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", modFetchScript]
 		.env     = (#concat p.env ((#List String) [
@@ -183,7 +183,7 @@ fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.version  = ctx.version
 	})
 
-	(b.downloadChecked ctx.jc {
+	(b.downloadCheckedWith ctx.jc ctx.limits {
 		.fs    = fetchMods
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -211,10 +211,10 @@ fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// environment; the first entry for a variable wins, so callers can override
 /// the fixed values.
 spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CSpawnResult {
-	deb  = (debian.rootfs ctx.jc)
+	deb  = (debian.rootfsWith ctx.jc ctx.limits)
 	tool = (dist ctx)
 
-	(linux.run ctx.jc {
+	(linux.runWith ctx.jc ctx.limits {
 		.init    = (linux.initPath init_path)
 		.args    = args
 		.env     = (#concat ctx.env ((#List String) [

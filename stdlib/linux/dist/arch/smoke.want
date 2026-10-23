@@ -43,6 +43,15 @@ pacman -Qkk --root /it --dbpath /it/var/lib/pacman --config /tmp/pacman.conf arc
 echo smoke ok >> $out
 `)
 
+// smokeLimits is this smoke's container ceiling: one core and enough memory
+// for the fixture. The wantfile's VM session runs under the build's full
+// budget; only the containers it spawns get less.
+smokeLimits = (build.Limits {
+	.memory  = 2147483648
+	.cpu     = 1000000
+	.timeout = 0
+})
+
 .input = []
 
 .do = \(ctx: build.Ctx) build.FS {
@@ -71,8 +80,8 @@ echo smoke ok >> $out
 	m     = (arch.withInstall m installScript)
 	// Build the package, then validate it with pacman in a second Arch
 	// container.  A failure in either container faults the target.
-	pkg = (arch.package jc m)
-	res = (linux.run jc {
+	pkg = (arch.packageWith jc smokeLimits m)
+	res = (linux.runWith jc smokeLimits {
 		.init    = (linux.initPath "/usr/bin/bash")
 		.args    = ["bash", "-c", smokeScript]
 		.env     = [
@@ -84,7 +93,7 @@ echo smoke ok >> $out
 		]
 		.wd      = "/"
 		.mounts  = [
-			(linux.mount "/" (linux.overlay (linux.snapshot (arch.rootfs jc)) (linux.tmpfs 16777216))),
+			(linux.mount "/" (linux.overlay (linux.snapshot (arch.rootfsWith jc smokeLimits)) (linux.tmpfs 16777216))),
 			(linux.mount "/pkg" (linux.snapshot pkg)),
 			(linux.mount "/it" (linux.drive 1073741824)),
 			(linux.mount "/out" (linux.output)),
