@@ -25,7 +25,7 @@ pub const OP_SINK = "want.sink";
 /// in a way that could change a build's result without changing the embedded
 /// stdlib. It keys the build cache along with the stdlib sources (see
 /// buildEnvID), so a stale cached build is never returned for a new binary.
-const build_epoch: u32 = 2;
+const build_epoch: u32 = 3;
 
 /// env_id caches buildEnvID's digest for the process: it is constant for a
 /// given binary.

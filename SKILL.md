@@ -169,6 +169,15 @@ An optional `.secrets` export grants named secrets to planning files; see the
 unit-file section for its shape and the `--secret`/`--secrets` flags that
 supply them.
 
+An optional `.budget` export sets the total resource ceiling for a build of
+the module (`build.Limits`: `memory` in bytes, `cpu` in microseconds per
+second, `timeout` in seconds). The build job inspects its own ceiling and
+claims the difference, so the module's child jobs can only draw the budget in
+total; each child is also spawned with the budget as its ceiling. The export
+is optional: a WANT with no `.budget` has no module-level ceiling. When it is
+present its fields are literal, so a zero `memory` or `cpu` is a zero ceiling
+(not "unset"); a zero `timeout` keeps the job's own timeout.
+
 The `WANT` file is compiled with a preamble that binds `Ctx`
 (`build.Ctx`), `FS` (`build.FS`, a `wantfs.Segment`) and `LATEST` (the
 compiled-in want standard library as an FS), so a dep can produce the stdlib

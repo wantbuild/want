@@ -8,7 +8,7 @@ const Self = @This();
 /// is still polling-based. The walk is a stand-in for the per-job change
 /// notifications sys will eventually push, so subscribers see the same Change
 /// stream either way.
-const refresh_interval_ms = 100;
+const refresh_interval_ms = 10;
 
 /// Subscriber is one registered change callback and its opaque context.
 const Subscriber = struct {

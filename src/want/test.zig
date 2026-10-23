@@ -742,6 +742,217 @@ fn checkPlanNoSecrets() anyerror!void {
     try std.testing.expectEqual(@as(usize, 0), plan.secret_grants.len);
 }
 
+test "plan parses the WANT's budget" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // `.budget` is a plain export, seeded with an expected type and read back
+    // from the module namespace (like the config directory's `.budget`, see
+    // cmd/config.zig). Its fields are build.Limits (memory bytes, cpu
+    // microseconds per second, timeout seconds).
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data =
+        \\.deps = []
+        \\.budget = {
+        \\  .memory = 1048576
+        \\  .cpu = 2000000
+        \\  .timeout = 30
+        \\}
+        \\
+        },
+    });
+    defer f.deinit();
+
+    const plan = try f.plan(alloc);
+    const budget = plan.budget orelse return error.MissingBudget;
+    try std.testing.expectEqual(@as(u64, 1048576), budget.memory);
+    try std.testing.expectEqual(@as(u64, 2_000_000), budget.cpu);
+    try std.testing.expectEqual(@as(u64, 30), budget.timeout);
+}
+
+test "plan leaves an absent WANT budget unconstrained" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // `.budget` is not a ModuleConfig field, so a struct-literal WANT that
+    // predates it still compiles and has no budget.
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}\n" },
+    });
+    defer f.deinit();
+
+    const plan = try f.plan(alloc);
+    try std.testing.expect(plan.budget == null);
+}
+
+test "plan module budget caps child limits and claims the difference" {
+    const own = sys.Cost{
+        .memory = 1 << 30,
+        .cpu = 4 * sys.cpu_per_core,
+        .timeout = 3600,
+    };
+    const budget = sys.Cost{
+        .memory = 1 << 28,
+        .cpu = sys.cpu_per_core,
+        .timeout = 60,
+    };
+
+    // Under the budget: children get the budget and the job claims the
+    // difference, so their aggregate cannot exceed it.
+    const got = want.moduleLimits(own, budget);
+    try std.testing.expectEqual(budget.memory, got.child.memory);
+    try std.testing.expectEqual(budget.cpu, got.child.cpu);
+    try std.testing.expectEqual(budget.timeout, got.child.timeout);
+    try std.testing.expectEqual(own.memory - budget.memory, got.claim.memory);
+    try std.testing.expectEqual(own.cpu - budget.cpu, got.claim.cpu);
+
+    // Already under the budget: do nothing (children keep the job's own
+    // ceiling, nothing is claimed).
+    const small = sys.Cost{ .memory = 1 << 20, .cpu = 100_000, .timeout = 10 };
+    const under = want.moduleLimits(small, own);
+    try std.testing.expectEqual(small.memory, under.child.memory);
+    try std.testing.expectEqual(small.cpu, under.child.cpu);
+    try std.testing.expectEqual(small.timeout, under.child.timeout);
+    try std.testing.expectEqual(@as(u64, 0), under.claim.memory);
+    try std.testing.expectEqual(@as(u64, 0), under.claim.cpu);
+
+    // A zero memory or cpu is literal: the child ceiling is zero and the job
+    // claims its whole own ceiling for that resource, leaving nothing. A zero
+    // timeout means no module-level timeout, so own is kept.
+    const zeroed = want.moduleLimits(own, .{ .memory = 0, .cpu = 0, .timeout = 0 });
+    try std.testing.expectEqual(@as(u64, 0), zeroed.child.memory);
+    try std.testing.expectEqual(@as(u64, 0), zeroed.child.cpu);
+    try std.testing.expectEqual(own.timeout, zeroed.child.timeout);
+    try std.testing.expectEqual(own.memory, zeroed.claim.memory);
+    try std.testing.expectEqual(own.cpu, zeroed.claim.cpu);
+
+    // A zero field on an otherwise present budget is still literal: only the
+    // unset timeout keeps own.
+    const partial = want.moduleLimits(own, .{ .cpu = sys.cpu_per_core });
+    try std.testing.expectEqual(@as(u64, 0), partial.child.memory);
+    try std.testing.expectEqual(sys.cpu_per_core, partial.child.cpu);
+    try std.testing.expectEqual(own.timeout, partial.child.timeout);
+    try std.testing.expectEqual(own.memory, partial.claim.memory);
+    try std.testing.expectEqual(own.cpu - sys.cpu_per_core, partial.claim.cpu);
+}
+
+test "Build applies the module budget to child limits" {
+    const alloc = std.testing.allocator;
+    const io = sys.testIo();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    // The build job's own ceiling and the module budget that narrows it.
+    const own = sys.Cost{ .memory = 4 << 30, .cpu = 8 * sys.cpu_per_core, .timeout = 3600 };
+    const budget = sys.Cost{ .memory = 1 << 30, .cpu = 2 * sys.cpu_per_core, .timeout = 120 };
+
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{
+        .limits = own,
+        .db_sync = false,
+    });
+    defer system.deinit();
+
+    var fixtures = stores.Mem.init(alloc);
+    defer fixtures.deinit();
+    const fw = fixtures.rw();
+    const fro = fw.ro();
+
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644,
+        ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n" ++
+        ".budget = {.memory = 1073741824 .cpu = 2000000 .timeout = 120}\n");
+    const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "budget me\n");
+    const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
+    const srcfs = try segment(io, alloc, fw.wo(), &.{
+        want_file[0],  want_file[1],
+        unit_file[0],  unit_file[1],
+        input_file[0], input_file[1],
+    });
+
+    const rw = system.fsstore.rw();
+    try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
+
+    const md = try myccanon.makeNS(io, rw.wo(), &.{});
+    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, false, &.{}, md);
+    const root = spawned[1];
+    const res = try root.await();
+    const val = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.BuildFailed,
+    };
+    const out = try system.unwrapAnyValue(want.Output, io, aalloc, val);
+    try std.testing.expect(out.all_ok);
+
+    // The target's mvm.apply job is a direct child spawned with the budget
+    // ceiling, not the build job's own limit. The plan job (also a direct
+    // child) keeps the own limit: it runs before the budget is known.
+    const target = (try directJobByOp(io, aalloc, root, exec.mvm.OP_APPLY)) orelse return error.JobNotFound;
+    try std.testing.expectEqual(budget.memory, target.limit.memory);
+    try std.testing.expectEqual(budget.cpu, target.limit.cpu);
+    try std.testing.expectEqual(budget.timeout, target.limit.timeout);
+    const plan_job = (try directJobByOp(io, aalloc, root, exec.want_exec.OP_PLAN)) orelse return error.JobNotFound;
+    try std.testing.expectEqual(own.memory, plan_job.limit.memory);
+    try std.testing.expectEqual(own.cpu, plan_job.limit.cpu);
+}
+
+test "Build with a zero budget fails at child spawn" {
+    const alloc = std.testing.allocator;
+    const io = sys.testIo();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    // The build job has a real ceiling, but the module budget is a literal
+    // zero: the build must claim its whole ceiling, which its own allocations
+    // already make impossible, so the build breaks.
+    const own = sys.Cost{ .memory = 4 << 30, .cpu = 8 * sys.cpu_per_core, .timeout = 3600 };
+
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{
+        .limits = own,
+        .db_sync = false,
+    });
+    defer system.deinit();
+
+    var fixtures = stores.Mem.init(alloc);
+    defer fixtures.deinit();
+    const fw = fixtures.rw();
+    const fro = fw.ro();
+
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644,
+        ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n" ++
+        ".budget = {.memory = 0 .cpu = 0 .timeout = 0}\n");
+    const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "no budget\n");
+    const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
+    const srcfs = try segment(io, alloc, fw.wo(), &.{
+        want_file[0],  want_file[1],
+        unit_file[0],  unit_file[1],
+        input_file[0], input_file[1],
+    });
+
+    const rw = system.fsstore.rw();
+    try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
+
+    const md = try myccanon.makeNS(io, rw.wo(), &.{});
+    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, false, &.{}, md);
+    const res = try spawned[1].await();
+    // The build breaks: the zero budget leaves nothing for the build after
+    // its own allocations, so its claim (or the first child spawn) fails.
+    switch (res) {
+        .ok => return error.BudgetDidNotBreak,
+        .err => {},
+    }
+}
+
 /// FixtureFile is one file written into a PlanFixture's module tree.
 const FixtureFile = struct { path: []const u8, data: []const u8 };
 
@@ -1810,6 +2021,27 @@ fn findJobByOp(io: std.Io, alloc: std.mem.Allocator, root: *sys.Job, op: []const
         if (findJobByOp(io, alloc, kid, op) catch null) |found| return found;
     }
     return error.JobNotFound;
+}
+
+/// directJobByOp returns the direct child of `root` whose op name is `op`, or
+/// null. Unlike findJobByOp it does not descend, so it finds a build's own
+/// child (a target or a sub-build) rather than a dep or target descendant.
+fn directJobByOp(io: std.Io, alloc: std.mem.Allocator, root: *sys.Job, op: []const u8) !?*sys.Job {
+    root.children_lock.lockUncancelable(io);
+    const ch = root.children orelse {
+        root.children_lock.unlock(io);
+        return null;
+    };
+    const n = ch.jobs.items.len;
+    const kids = try alloc.alloc(*sys.Job, n);
+    @memcpy(kids, ch.jobs.items);
+    root.children_lock.unlock(io);
+    defer alloc.free(kids);
+
+    for (kids) |kid| {
+        if (std.mem.eql(u8, kid.info().opName(), op)) return kid;
+    }
+    return null;
 }
 
 /// runBuildOutputMeta is runBuildOutput with an optional metadata namespace:

@@ -25,6 +25,35 @@ library under `want:` without any imports.  The spore standard library
 (`core:`) is always implicit; a module that does not declare a `want` dep has
 no want stdlib.  `want init` writes the default config above.
 
+## `.budget`
+`.budget` optionally sets the total resource ceiling for a build of the
+module, including everything its child jobs claim.  It has the same shape as
+`build.Limits`: memory in bytes, cpu in microseconds per second (one core is
+`1000000`), and a wall-clock timeout in seconds.
+
+```spore
+.budget = {
+    .memory  = 1073741824  // bytes
+    .cpu     = 2000000     // microseconds per second (2 cores)
+    .timeout = 600         // seconds
+}
+```
+
+The export is optional: a WANT with no `.budget` has no module-level ceiling,
+and the root job's own limit (the config directory's `.budget`, or 75% of the
+host) applies.  When `.budget` is present its fields are literal ceilings: the
+build job inspects its own spawn-time ceiling and claims the difference
+between it and the budget, so the module's child jobs can only draw the budget
+in total, and each child is spawned with the budget as its ceiling.  A zero
+`memory` or `cpu` is therefore a zero ceiling, which leaves the build with no
+resources for that dimension (it will block or fail); it is not "unset".  If
+the build job's own ceiling is already below the budget, nothing is claimed
+and the child ceiling is unchanged.  A zero `.timeout` means no module-level
+timeout (the job's own timeout is kept).  `.timeout` is a per-job wall-clock
+ceiling, so it bounds each child job, not the build job itself.  `want init`
+does not write a `.budget` (a WANT with none builds unconstrained at the
+module level).
+
 ## `.secrets`
 `.secrets` grants named secrets to the module's planning files.  It is a list
 of `{paths, names}` tuples, where `paths` is a `paths.Set` matched against a

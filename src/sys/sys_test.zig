@@ -712,6 +712,27 @@ test "a failed job keeps its error and cancels its children" {
     try std.testing.expectError(error.Canceled, child.await());
 }
 
+test "spawning a child with a zero resource limit is rejected" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const started = try startParentJob(&system, "mvm.identity");
+    const parent = started[0];
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
+
+    // A child needs a positive memory and cpu ceiling: a zero on either is
+    // rejected at spawn, before the child is registered.
+    try std.testing.expectError(error.ZeroResourceLimit, parent.spawn(started[1], .{ .memory = 1 << 20 }));
+    try std.testing.expectError(error.ZeroResourceLimit, parent.spawn(started[1], .{ .cpu = resource.cpu_per_core }));
+    try std.testing.expectError(error.ZeroResourceLimit, parent.spawn(started[1], .{}));
+}
+
 test "job is cancelled after exceeding timeout" {
     const io = std.testing.io;
 

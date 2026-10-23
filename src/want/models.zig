@@ -293,6 +293,15 @@ pub const Plan = struct {
     /// is sometimes a struct literal, whose body must name every declared
     /// field; keeping it a separate export leaves existing WANTs valid.
     secret_grants: []const Secret = &.{},
+    /// budget is the root WANT's optional `.budget` export: the total resource
+    /// ceiling for this module's whole build, including everything its child
+    /// jobs claim. It is a `build.Limits` (`sys.Cost`). It is null when the
+    /// WANT exports no `.budget` (no module-level ceiling); when present every
+    /// field is a literal ceiling, so a zero memory or cpu is a zero ceiling.
+    /// Like secret_grants it lives outside ModuleConfig: the WANT is sometimes
+    /// a struct literal, whose body must name every declared field, so a
+    /// separate export leaves existing WANTs valid (see planner.parseConfig).
+    budget: ?sys.Cost = null,
     targets: []const Target,
     /// sinks holds the unit wantfiles' .sink procs, one per unit target that
     /// exported one, in planning-file order. Each Sink's `target` indexes

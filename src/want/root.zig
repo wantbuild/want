@@ -9,6 +9,8 @@ pub const PathSet = pathset.PathSet;
 
 const buildm = @import("build.zig");
 pub const Build = buildm.Build;
+pub const ModuleLimits = buildm.ModuleLimits;
+pub const moduleLimits = buildm.moduleLimits;
 pub const JobMetadata = buildm.JobMetadata;
 pub const Output = buildm.Output;
 pub const validatePlan = buildm.validatePlan;

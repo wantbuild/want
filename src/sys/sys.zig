@@ -362,8 +362,13 @@ pub const System = struct {
     }
 
     pub fn _spawn(self: *System, parent: ?*Job, ro: stores.RO, task: Task, limit: Cost) !struct { FQJobID, *Job } {
-        // A child may not exceed its parent's ceiling.
+        // A child may not exceed its parent's ceiling, and it must have a
+        // positive allowance on each claimable resource: a zero memory or cpu
+        // ceiling could never run (it could claim nothing), so it is rejected
+        // here rather than left to block forever.
         if (parent) |p| {
+            if (limit.memory == 0) return error.ZeroResourceLimit;
+            if (limit.cpu == 0) return error.ZeroResourceLimit;
             if (limit.memory > p.limit.memory) return error.ResourceLimitExceeded;
             if (limit.cpu > p.limit.cpu) return error.ResourceLimitExceeded;
         }

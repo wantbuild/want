@@ -104,6 +104,10 @@ modcfg: ?models.ModuleConfig = null,
 /// secret_grants is the root WANT's optional `.secrets` export: which files
 /// may access which named secrets. Empty when the WANT exports no `.secrets`.
 secret_grants: []const models.Secret = &.{},
+/// budget is the root WANT's optional `.budget` ceiling: the total resource
+/// ceiling for this module's build (see models.Plan.budget). Null when the
+/// WANT exports no `.budget`.
+budget: ?sys.Cost = null,
 /// diagnostics is the pass's diagnostics: one rendered line per compile
 /// error and per rejected path spec, in the order they were found. run
 /// collects them and fails once the sweep is done; callers read them when it
@@ -291,11 +295,12 @@ fn isPlanningFile(path: []const u8) bool {
         std.mem.endsWith(u8, path, models.WANTS_EXT);
 }
 
-/// Config is parseConfig's result: the parsed module config and the root
-/// WANT's optional `.secrets` grants.
+/// Config is parseConfig's result: the parsed module config, the root WANT's
+/// optional `.secrets` grants, and its optional `.budget` ceiling.
 const Config = struct {
     modcfg: models.ModuleConfig,
     secrets: []const models.Secret,
+    budget: ?sys.Cost = null,
 };
 
 /// parseConfig compiles the root WANT file alone, through the bootstrap
@@ -331,21 +336,29 @@ fn parseConfig(self: *Self) anyerror!Config {
 }
 
 /// evalConfig compiles and assembles the root WANT into its config and secret
-/// grants. The `.secrets` export is seeded with an expected type and read back
-/// from the module namespace even though it is not a ModuleConfig field: the
-/// WANT may be a struct literal, whose body must name every declared field, so
-/// keeping secrets a separate export leaves existing WANTs valid. `result_alloc`
-/// (the plan arena) owns the assembled config and grants; the module lives in
-/// the session's store.
+/// evalConfig compiles and assembles the root WANT into its config, secret
+/// grants, and budget ceiling. The `.secrets` and `.budget` exports are seeded
+/// with expected types and read back from the module namespace as plain
+/// exports (like the config directory's `.budget`, see cmd/config.zig), never
+/// as ModuleConfig fields: the WANT may be a struct literal, whose body must
+/// name every declared field, so separate exports leave existing WANTs valid.
+/// `result_alloc` (the plan arena) owns the assembled config, grants, and
+/// budget; the module lives in the session's store.
 fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, src: []const u8, diags: *spore.Diagnostics) !Config {
     const session = self.cfg_session;
     const ro = session.ro();
     const M = comptime zigcelium.marshallerOf(models.ModuleConfig);
     const SecretsWire = M.typeOfMarshal([]const models.Secret);
-    const extra = [_]spore.Expected.Entry{.{
-        .name = "secrets",
-        .ty = try zigcelium.deriveAnyType(SecretsWire, io, session.wo()),
-    }};
+    const extra = [_]spore.Expected.Entry{
+        .{
+            .name = "secrets",
+            .ty = try zigcelium.deriveAnyType(SecretsWire, io, session.wo()),
+        },
+        .{
+            .name = "budget",
+            .ty = try zigcelium.deriveAnyType(M.typeOfMarshal(sys.Cost), io, session.wo()),
+        },
+    };
 
     const mod = try session.buildScriptExtra(models.ModuleConfig, diags, io, scratch, src, &extra);
     const modcfg = if (try mod.hasMain(io, scratch, ro))
@@ -362,7 +375,16 @@ fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc:
             return error.CompileFailed;
         };
     }
-    return .{ .modcfg = modcfg, .secrets = secrets };
+    var budget: ?sys.Cost = null;
+    if (try myccanon.nsGet(io, scratch, ro, mod.ns, "budget")) |av| {
+        budget = M.unwrapAnyValue(sys.Cost, io, result_alloc, ro, av) catch |err| {
+            const msg = try std.fmt.allocPrint(scratch, "invalid .budget: {s}", .{@errorName(err)});
+            defer scratch.free(msg);
+            try diags.append(msg, 0, 0);
+            return error.CompileFailed;
+        };
+    }
+    return .{ .modcfg = modcfg, .secrets = secrets, .budget = budget };
 }
 
 /// parseScript is the plan-time evaluation of one planning input: the file's
@@ -483,6 +505,7 @@ pub fn run(self: *Self) !models.Plan {
     };
     self.modcfg = cfg.modcfg;
     self.secret_grants = cfg.secrets;
+    self.budget = cfg.budget;
 
     // Phase 2: run the deps and create the planning session over their
     // sources. Nothing else can compile until they have resolved.
@@ -610,6 +633,7 @@ pub fn run(self: *Self) !models.Plan {
     const plan = models.Plan{
         .modcfg = modcfg,
         .secret_grants = self.secret_grants,
+        .budget = self.budget,
         .targets = owned,
         .sinks = owned_sinks,
         .submods = self.submods,

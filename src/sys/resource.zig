@@ -26,12 +26,15 @@ pub const Cost = struct {
 
     /// min returns a new cost which is the dimension-wise minimum.
     pub fn min(a: Cost, b: Cost) Cost {
-        const timeout = switch (true) {
-            (a.timeout == 0 and b.timeout == 0) => 0,
-            (a.timeout == 0) => b.timeout,
-            (b.timeout == 0) => a.timeout,
-            else => @min(a.timeout, b.timeout),
-        };
+        // A zero timeout is no ceiling, so it must not win the minimum: only a
+        // nonzero timeout narrows the other. Memory and cpu have no "unset"
+        // value, so their zero is literal.
+        const timeout: u64 = if (a.timeout == 0)
+            b.timeout
+        else if (b.timeout == 0)
+            a.timeout
+        else
+            @min(a.timeout, b.timeout);
         return .{
             .memory = @min(a.memory, b.memory),
             .cpu = @min(a.cpu, b.cpu),
@@ -252,4 +255,21 @@ test "roundCpuQuota rounds up to whole percent" {
     try std.testing.expectEqual(@as(u64, 1_000_000), roundCpuQuota(1_000_000));
     try std.testing.expectEqual(@as(u64, 1_000_000), roundCpuQuota(999_999));
     try std.testing.expectEqual(@as(u64, 10_000), roundCpuQuota(1));
+}
+
+test "cost min narrows every dimension with zero timeout meaning no ceiling" {
+    const a = Cost{ .memory = 1 << 30, .cpu = 4 * cpu_per_core, .timeout = 60 };
+    const b = Cost{ .memory = 1 << 28, .cpu = cpu_per_core, .timeout = 30 };
+    try std.testing.expectEqual(Cost{ .memory = 1 << 28, .cpu = cpu_per_core, .timeout = 30 }, a.min(b));
+
+    // A zero timeout is no ceiling: it yields the other timeout, not zero.
+    const no_timeout = Cost{ .timeout = 0 };
+    try std.testing.expectEqual(@as(u64, 60), no_timeout.min(a).timeout);
+    try std.testing.expectEqual(@as(u64, 60), a.min(no_timeout).timeout);
+    try std.testing.expectEqual(@as(u64, 0), no_timeout.min(no_timeout).timeout);
+
+    // Memory and cpu zeros are literal.
+    const zeroed = Cost{ .memory = 0, .cpu = 0 };
+    try std.testing.expectEqual(@as(u64, 0), a.min(zeroed).memory);
+    try std.testing.expectEqual(@as(u64, 0), a.min(zeroed).cpu);
 }
