@@ -4,6 +4,12 @@ paths = (#import "want:build/paths")
 	{"want", \(_: Ctx) FS LATEST},
 ]
 
+.budget = {
+    .cpu = 16_000_000 // 16s/s
+    .memory = 16_000_000_000 // 16GB
+    .timeout = 600
+}
+
 // The docs and www sinks publish to Cloudflare Pages, so build/doc.want and
 // build/www.want may access the "cloudflare" secret. Supply it on a publish
 // run with `--secrets cloudflare:<path>`, a spore map carrying

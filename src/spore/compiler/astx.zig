@@ -463,12 +463,47 @@ fn nextElementSkipLayout(it: *ElementIterator) ?ast.Spore.Element {
     return null;
 }
 
+/// isNumeral reports whether `s` is a plain numeral: digits with optional `_`
+/// separators. Signs, radix prefixes, fractions, and exponents are excluded.
+pub fn isNumeral(s: []const u8) bool {
+    var saw_digit = false;
+    for (s) |ch| {
+        if (std.ascii.isDigit(ch)) {
+            saw_digit = true;
+        } else if (ch != '_') {
+            return false;
+        }
+    }
+    return saw_digit;
+}
+
+/// parseInt parses an integer literal, ignoring `_` digit separators. Number
+/// literals stay as raw source text in the AST, so the separators must be
+/// removed before std.fmt.parseInt sees the value.
+pub fn parseInt(comptime T: type, s: []const u8, base: u8) !T {
+    if (std.mem.indexOfScalar(u8, s, '_') == null) {
+        return std.fmt.parseInt(T, s, base);
+    }
+
+    const alloc = std.heap.page_allocator;
+    const buf = try alloc.alloc(u8, s.len);
+    defer alloc.free(buf);
+
+    var n: usize = 0;
+    for (s) |ch| {
+        if (ch == '_') continue;
+        buf[n] = ch;
+        n += 1;
+    }
+    return std.fmt.parseInt(T, buf[0..n], base);
+}
+
 /// numberEqual compares two Number literals by their integer value when both
 /// parse in base 0, falling back to text equality otherwise (fractions and
 /// malformed forms). This normalizes `1` and `01`.
 fn numberEqual(a: []const u8, b: []const u8) bool {
-    const va = std.fmt.parseInt(u64, a, 0) catch return std.mem.eql(u8, a, b);
-    const vb = std.fmt.parseInt(u64, b, 0) catch return std.mem.eql(u8, a, b);
+    const va = parseInt(u64, a, 0) catch return std.mem.eql(u8, a, b);
+    const vb = parseInt(u64, b, 0) catch return std.mem.eql(u8, a, b);
     return va == vb;
 }
 

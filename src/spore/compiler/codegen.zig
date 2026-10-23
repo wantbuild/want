@@ -1703,7 +1703,7 @@ fn compileBodyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
 /// otherwise CannotInfer.
 pub fn compileNumber(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, node: ast_mod.Node, s: []const u8, expected: ?myc.DynType) anyerror!Code {
     _ = .{ io, wo, diags, node };
-    const v = try std.fmt.parseInt(u64, s, 0);
+    const v = try astx.parseInt(u64, s, 0);
     if (expected) |exp| {
         switch (classifyExpected(exp)) {
             .any => {},
@@ -2772,11 +2772,12 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
 /// is compiled against the case's declared type. A zero-width case (Unit)
 /// contributes no payload.
 pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, pair: ast_mod.ColonPair, fields: []align(1) const myc.AnyType, expected: ?myc.DynType) anyerror!Code {
-    // The key is a plain numeral: digits only, no signs, hex, or decimals.
+    // The key is a plain numeral: digits and `_` separators only, no signs,
+    // hex, or decimals.
     const sel: usize = switch (gen.ab.tree().asUnion(pair[0])) {
         .Number => |s| blk: {
-            if (!sc.isAllDigits(s)) return error.SumKeyNumeral;
-            break :blk std.fmt.parseInt(usize, s, 10) catch return error.SumKeyNumeral;
+            if (!astx.isNumeral(s)) return error.SumKeyNumeral;
+            break :blk astx.parseInt(usize, s, 10) catch return error.SumKeyNumeral;
         },
         else => return error.SumKeyNumeral,
     };
@@ -3546,7 +3547,7 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             continue;
         }
         const v = switch (gen.ab.tree().asUnion(case[0])) {
-            .Number => |s| try std.fmt.parseInt(u16, s, 0),
+            .Number => |s| try astx.parseInt(u16, s, 0),
             else => return error.MatchValueNotConstant,
         };
         arms[n_arms] = arm;
@@ -5208,7 +5209,7 @@ pub fn compileContainerCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
             // the result's type is the indexed field's declared type. Sums
             // fault at runtime when the case is not active.
             const v = switch (gen.ab.tree().asUnion(children[1])) {
-                .Number => |n| try std.fmt.parseInt(u16, n, 0),
+                .Number => |n| try astx.parseInt(u16, n, 0),
                 else => return error.StaticIndexRequired,
             };
             const fields: []align(1) const myc.AnyType = switch (cont) {
@@ -5237,7 +5238,7 @@ pub fn compileContainerCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
             }
             if (children.len != 2) return error.UnsupportedBody;
             const si = switch (gen.ab.tree().asUnion(children[1])) {
-                .Number => |n| try std.fmt.parseInt(u16, n, 0),
+                .Number => |n| try astx.parseInt(u16, n, 0),
                 else => return error.StaticIndexRequired,
             };
             if (si >= fields.len) return error.FieldOutOfRange;

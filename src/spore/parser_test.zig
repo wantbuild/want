@@ -128,6 +128,9 @@ test "parser values" {
         .{ .source = "{\"want\", \\(_: Ctx) FS LATEST}", .expected = .{ .tag = .Tuple } },
         .{ .source = "@0000000000000000000000000000000000000000000000000000000000000000", .expected = .{ .tag = .CID } },
         .{ .source = "42", .expected = .{ .tag = .Number } },
+        // Underscores are digit separators in numbers.
+        .{ .source = "1_000_000", .expected = .{ .tag = .Number } },
+        .{ .source = "1_000.25e1_0", .expected = .{ .tag = .Number } },
         .{ .source = "alpha.beta", .expected = .{ .tag = .DotPair } },
         .{ .source = "alpha.beta.gamma", .expected = .{ .tag = .DotPair } },
         .{ .source = "alpha..beta", .expected = .{ .err = error.InvalidQSymbol } },

@@ -1137,7 +1137,7 @@ pub const Compiler = struct {
                 defer ht.deinit();
                 const size = ht.x.sizeOf(io, self.allocator, self.ro) catch return error.UnsupportedConst;
                 if (size == 0 or size > 64) return error.UnsupportedConst;
-                const v = std.fmt.parseInt(u64, s, 0) catch return error.UnsupportedConst;
+                const v = astx.parseInt(u64, s, 0) catch return error.UnsupportedConst;
                 const nbytes = (size + 7) / 8;
                 const buf = try std.heap.page_allocator.alloc(u8, nbytes);
                 defer std.heap.page_allocator.free(buf);

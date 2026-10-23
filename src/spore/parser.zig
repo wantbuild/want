@@ -1077,6 +1077,25 @@ fn expectBacktickString(source: []const u8, index: *usize) ParseError!void {
     return error.UnterminatedString;
 }
 
+/// consumeDigitRun consumes a run of digits and `_` separators. It reports
+/// whether the run contained at least one digit; a run of only underscores is
+/// not a number.
+fn consumeDigitRun(source: []const u8, index: *usize) bool {
+    var saw_digit = false;
+    while (index.* < source.len) {
+        const ch = source[index.*];
+        if (std.ascii.isDigit(ch)) {
+            saw_digit = true;
+            index.* += 1;
+        } else if (ch == '_') {
+            index.* += 1;
+        } else {
+            break;
+        }
+    }
+    return saw_digit;
+}
+
 fn consumeNumber(source: []const u8, index: *usize) ParseError!void {
     if (index.* >= source.len) return error.ExpectedNumber;
 
@@ -1084,18 +1103,11 @@ fn consumeNumber(source: []const u8, index: *usize) ParseError!void {
         index.* += 1;
     }
 
-    var saw_digit = false;
-    while (index.* < source.len and std.ascii.isDigit(source[index.*])) {
-        saw_digit = true;
-        index.* += 1;
-    }
+    var saw_digit = consumeDigitRun(source, index);
 
     if (index.* < source.len and source[index.*] == '.') {
         index.* += 1;
-        while (index.* < source.len and std.ascii.isDigit(source[index.*])) {
-            saw_digit = true;
-            index.* += 1;
-        }
+        if (consumeDigitRun(source, index)) saw_digit = true;
     }
 
     if (!saw_digit) return error.ExpectedNumber;
@@ -1106,12 +1118,6 @@ fn consumeNumber(source: []const u8, index: *usize) ParseError!void {
             index.* += 1;
         }
 
-        var saw_exp_digit = false;
-        while (index.* < source.len and std.ascii.isDigit(source[index.*])) {
-            saw_exp_digit = true;
-            index.* += 1;
-        }
-
-        if (!saw_exp_digit) return error.ExpectedNumber;
+        if (!consumeDigitRun(source, index)) return error.ExpectedNumber;
     }
 }

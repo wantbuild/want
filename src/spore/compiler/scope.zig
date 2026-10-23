@@ -584,7 +584,7 @@ fn appendEnumPair(allocator: std.mem.Allocator, tree: Tree, pair: ast_mod.ColonP
         else => return error.InvalidTypeExpr,
     };
     const value: u32 = switch (pair[1].asUnion(tree.buf, tree.nodes)) {
-        .Number => |s| std.fmt.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
+        .Number => |s| astx.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
         else => return error.InvalidTypeExpr,
     };
     try values.append(allocator, .{ .name = nm, .value = value });
@@ -1060,7 +1060,7 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
             if (children.len != 3) return error.InvalidTypeExpr;
             const elem = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[1], depth);
             const len: u32 = switch (children[2].asUnion(tree.buf, tree.nodes)) {
-                .Number => |s| std.fmt.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
+                .Number => |s| astx.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
                 else => return error.InvalidTypeExpr,
             };
             return .{ .array = .{ .elem = try anyTypeFor(io, wo, elem), .len = len } };
@@ -1128,7 +1128,7 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
             // mark is the EnumInfo.
             if (children.len != 3) return error.InvalidTypeExpr;
             const nbits: u32 = switch (children[1].asUnion(tree.buf, tree.nodes)) {
-                .Number => |s| std.fmt.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
+                .Number => |s| astx.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
                 else => return error.InvalidTypeExpr,
             };
             if (nbits > myccanon.enum_max_width) return error.InvalidTypeExpr;

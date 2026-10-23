@@ -772,6 +772,16 @@ test "B64 number literals above 32 bits compile" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
+test "number literals with underscores compile" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The AST keeps a number literal's source text, so the compiler must
+    // ignore `_` separators before parsing the integer value.
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() B32 {1_000_000}\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
 test "preamble macro is available globally" {
     var d = fresh();
     defer d.store.deinit();
