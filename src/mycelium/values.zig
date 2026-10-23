@@ -633,7 +633,18 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
     pub fn init(io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
         const av_size = @bitSizeOf(AnyValue) / 8;
         const total = av_size + nodes.len * @sizeOf(u32);
-        var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+        if (total > stores.MAX_BLOB_SIZE) return error.BlobTooLarge;
+        // Stage the blob in a bounded stack buffer for the common case; only
+        // pathologically large programs touch the heap. Reserving
+        // MAX_BLOB_SIZE on the stack makes Debug poison 4 MB per program.
+        var stack_buf: [4096]u8 = undefined;
+        var heap: ?[]u8 = null;
+        defer if (heap) |h| std.heap.page_allocator.free(h);
+        const buf: []u8 = if (total <= stack_buf.len) stack_buf[0..total] else blk: {
+            const h = try std.heap.page_allocator.alloc(u8, total);
+            heap = h;
+            break :blk h;
+        };
         @memcpy(buf[0..av_size], std.mem.asBytes(&data)[0..av_size]);
         for (nodes, 0..) |ins, k| {
             const c: u32 = Builder.encode(ins);
@@ -641,7 +652,7 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
         }
 
         const store_key = try progStoreKey(@intCast(nodes.len), io, wo);
-        const ref_cid = try wo.post(io, store_key, buf[0..total]);
+        const ref_cid = try wo.post(io, store_key, buf);
 
         return .{
             .ref = .{ .cid = ref_cid },

@@ -240,11 +240,20 @@ pub const Printer = struct {
     }
 
     fn loadBlob(self: *Printer, cid: stores.CID) anyerror![]u8 {
-        var stack: [stores.MAX_BLOB_SIZE]u8 = undefined;
+        // Read through a bounded stack buffer; a full read means the blob may
+        // be larger, so fall back to a MAX_BLOB_SIZE heap read (never reserve
+        // MAX_BLOB_SIZE on the stack).
+        var stack: [8192]u8 = undefined;
         const n = try self.s.get(self.io, cid, &stack);
-        const buf = try self.alloc.alloc(u8, n);
-        @memcpy(buf, stack[0..n]);
-        return buf;
+        if (n < stack.len) {
+            const buf = try self.alloc.alloc(u8, n);
+            @memcpy(buf, stack[0..n]);
+            return buf;
+        }
+        const big = try self.alloc.alloc(u8, stores.MAX_BLOB_SIZE);
+        defer self.alloc.free(big);
+        const m = try self.s.get(self.io, cid, big);
+        return self.alloc.dupe(u8, big[0..m]);
     }
 };
 

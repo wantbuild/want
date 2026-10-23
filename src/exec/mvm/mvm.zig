@@ -170,7 +170,7 @@ pub const Executor = struct {
         );
         return switch (taskUnion) {
             .apply => |t| apply(self, jc, t),
-            .eval => |t| evalOp(jc, t),
+            .eval => |t| evalOp(self, jc, t),
         };
     }
 
@@ -187,11 +187,21 @@ pub const Executor = struct {
 
 /// evalOp runs the VM on a type-erased Lazy and returns the value it produced
 /// as an AnyValue. Ports are not set up, so a lazy that interacts faults like
-/// doEval's IONotSetup.
-fn evalOp(jc: *sys.Ctx, t: EvalTask) !sys.Result {
+/// doEval's IONotSetup. It reuses the executor's shared Domain, so every eval
+/// (constant folds are the common case) shares one compiled-program cache;
+/// `mvm.doEvalAny` would build a fresh Translator for each one.
+fn evalOp(self: *Executor, jc: *sys.Ctx, t: EvalTask) !sys.Result {
     const lazy = myc.AnyLazy{ .prog = t.prog, .out = t.output_type };
-    const value = try mvm.doEvalAny(jc.io, jc.allocator, jc.store.ro(), jc.store.wo(), lazy);
-    return .{ .ok = .{ .value = value } };
+    const domain = try self.domainGet(jc);
+    var vm = mvm.VM.init(domain.*, jc.allocator, jc.store);
+    defer vm.deinit();
+    try vm.setEvalAny(lazy);
+
+    const budget = mvm.Cost{ .steps = std.math.maxInt(u64) };
+    while (vm.status == .RUNNING) try vm.run(jc.io, budget);
+    if (vm.status == .IO) return error.IONotSetup;
+    if (vm.status == .FAULT) return error.Faulted;
+    return .{ .ok = .{ .value = try vm.outputAny(jc.io, lazy.out) } };
 }
 
 /// apply runs the mycelium VM on `t.main` (a Proc given as an AnyValue) with

@@ -90,12 +90,24 @@ pub const Type = union(enum) {
     pub fn post(self: Type, io: std.Io, dst: stores.WO) !stores.CID {
         switch (self) {
             .sum, .product => |x| {
-                // AnyType carries alignment padding in memory, so the blob must
-                // be built from each element's bit-packed representation.
+                // AnyType is 288 bits in a 48-byte struct, so it carries 12
+                // bytes of alignment padding per element: the tight descriptor
+                // must be built element by element. Stage it in a bounded
+                // stack buffer rather than reserving MAX_BLOB_SIZE (Debug
+                // poisons the whole 4 MB on every call, which dominated the
+                // build's spore/mvm compile path). Only pathologically large
+                // sums/products touch the heap.
                 const tight = comptime (@bitSizeOf(values.AnyType) + 7) / 8;
-                var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
                 const total = x.len * tight;
-                if (total > buf.len) return error.BlobTooLarge;
+                if (total > stores.MAX_BLOB_SIZE) return error.BlobTooLarge;
+                var stack_buf: [4096]u8 = undefined;
+                var heap: ?[]u8 = null;
+                defer if (heap) |h| std.heap.page_allocator.free(h);
+                const buf: []u8 = if (total <= stack_buf.len) stack_buf[0..total] else blk: {
+                    const h = try std.heap.page_allocator.alloc(u8, total);
+                    heap = h;
+                    break :blk h;
+                };
                 for (x, 0..) |at, i| {
                     var a = at;
                     @memcpy(buf[i * tight ..][0..tight], values.asBytes(values.AnyType, &a));
@@ -106,7 +118,7 @@ pub const Type = union(enum) {
                     .product => try values.postCID(Type2, io, dst, Type2.Product(@intCast(x.len))),
                     else => unreachable,
                 };
-                return try dst.post(io, sk, buf[0..total]);
+                return try dst.post(io, sk, buf);
             },
             .type2 => |x| {
                 const ref = try values.post(Type2, io, dst, x);
