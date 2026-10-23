@@ -430,8 +430,16 @@ pub const System = struct {
         var dit = root_job_dir.iterate();
         while (try dit.next(self.io)) |entry| {
             if (entry.kind != .sym_link and entry.kind != .directory) continue;
-            const fqid = parseFQJobID(entry.name) catch continue;
+            const fqid = FQJobID.parse(entry.name) catch continue;
             if (self.root_job_cache.contains(fqid)) continue;
+            // A job linked to a parent is a child by construction
+            // (Job.setupDir links every child); a stale or malformed
+            // root_job entry must not surface a non-root in `want jobs`.
+            var parent_buf: [4 + 32 + 7 + 1]u8 = undefined;
+            const parent_path = std.fmt.bufPrint(&parent_buf, "job/{s}/parent", .{entry.name}) catch continue;
+            if (self.state_dir.access(self.io, parent_path, .{})) |_| {
+                continue;
+            } else |_| {}
             try list.append(alloc, fqid);
         }
 
@@ -607,13 +615,6 @@ pub const Capability = union(enum) {
     secrets: std.StringHashMap([]const u8),
 };
 
-fn parseFQJobID(name: []const u8) !FQJobID {
-    if (name.len != 32) return error.InvalidJobDirName;
-    const created_at = try std.fmt.parseInt(u64, name[0..16], 16);
-    const random = try std.fmt.parseInt(u64, name[16..32], 16);
-    return .{ .created_at = created_at, .random = random };
-}
-
 // RootJobs (no parent), have a distinct ID, which is the timestamp
 // and a random value.
 pub const FQJobID = packed struct {
@@ -626,6 +627,21 @@ pub const FQJobID = packed struct {
         return .{ .created_at = @intCast(created_at.toMilliseconds()), .random = r };
     }
 
+    /// parse accepts either the display form `{timestamp hex}-{random hex}`
+    /// (33 chars, with a dash) or the on-disk form (32 hex digits, no dash).
+    pub fn parse(text: []const u8) !FQJobID {
+        var joined: [32]u8 = undefined;
+        const hex = if (text.len == 33 and text[16] == '-') blk: {
+            @memcpy(joined[0..16], text[0..16]);
+            @memcpy(joined[16..32], text[17..33]);
+            break :blk joined[0..];
+        } else text;
+        if (hex.len != 32) return error.InvalidJobID;
+        const created_at = std.fmt.parseInt(u64, hex[0..16], 16) catch return error.InvalidJobID;
+        const random = std.fmt.parseInt(u64, hex[16..32], 16) catch return error.InvalidJobID;
+        return .{ .created_at = created_at, .random = random };
+    }
+
     pub fn toString(self: FQJobID) [32]u8 {
         var buf: [32]u8 = undefined;
         _ = std.fmt.bufPrint(&buf, "{x:0>16}{x:0>16}", .{ self.created_at, self.random }) catch unreachable;
@@ -633,7 +649,7 @@ pub const FQJobID = packed struct {
     }
 };
 
-fn compareFQJobIDs(a: FQJobID, b: FQJobID) std.math.Order {
+pub fn compareFQJobIDs(a: FQJobID, b: FQJobID) std.math.Order {
     const created_order = std.math.order(a.created_at, b.created_at);
     if (created_order != .eq) return created_order;
     return std.math.order(a.random, b.random);

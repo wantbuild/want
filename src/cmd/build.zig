@@ -23,6 +23,7 @@ const run_cmd = @import("run.zig");
 const secrets_cmd = @import("secrets.zig");
 const serve_http_cmd = @import("serve_http.zig");
 const jsonout = @import("jsonout.zig");
+const joblogs = @import("joblogs.zig");
 
 const want_exec = exec.want_exec;
 
@@ -848,7 +849,7 @@ fn dumpFailedLogs(io: std.Io, alloc: std.mem.Allocator, root: *sys.Job, w: *std.
     var origins: std.ArrayListUnmanaged(*sys.Job) = .empty;
     _ = try collectFailureOrigins(io, a, root, &origins);
 
-    for (origins.items) |job| try printSubtreeLogs(io, a, job, w);
+    for (origins.items) |job| try joblogs.printSubtree(io, a, job, null, w);
 }
 
 /// collectFailureOrigins appends every failed job with no failed descendant
@@ -874,21 +875,6 @@ fn collectFailureOrigins(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, ou
     return self_failed or child_failed;
 }
 
-/// printSubtreeLogs prints the log streams of `job` and every descendant that
-/// has any; one header per job, one name line per non-empty stream.
-fn printSubtreeLogs(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, w: *std.Io.Writer) !void {
-    try printJobLogs(io, alloc, job, w);
-
-    job.children_lock.lockUncancelable(io);
-    const ch = job.children;
-    const n = if (ch) |c| c.jobs.items.len else 0;
-    const kids = try alloc.alloc(*sys.Job, n);
-    if (ch) |c| @memcpy(kids, c.jobs.items);
-    job.children_lock.unlock(io);
-
-    for (kids) |kid| try printSubtreeLogs(io, alloc, kid, w);
-}
-
 /// jobFailed reports whether a job's outcome is a failure: an err Result (a
 /// marshalled application error) or a system error that faulted the job.
 fn jobFailed(job: *sys.Job) bool {
@@ -903,50 +889,6 @@ fn jobFailed(job: *sys.Job) bool {
             };
         },
     };
-}
-
-/// printJobLogs prints a job's non-empty log streams under a header naming the
-/// job. The header waits until a stream turns out to have bytes, so a failed
-/// job with only empty logs prints nothing. Streams are read positionally in
-/// chunks, so an arbitrarily large log costs no memory beyond the chunk.
-fn printJobLogs(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, w: *std.Io.Writer) !void {
-    const names = job.logNames(alloc) catch return;
-    defer {
-        for (names) |name| alloc.free(name);
-        alloc.free(names);
-    }
-    if (names.len == 0) return;
-
-    const info = job.info();
-    const short_id: u32 = @truncate(job.fqid.random);
-    var header_written = false;
-
-    for (names) |name| {
-        // Flush the in-memory writer so the job's last lines are on disk.
-        _ = job.flushLog(name);
-        const reader = job.openLogReader(name) orelse continue;
-
-        var chunk: [4096]u8 = undefined;
-        var offset: u64 = 0;
-        var wrote = false;
-        var last: u8 = '\n';
-        while (true) {
-            const got = reader.readPositional(io, &chunk, offset) catch break;
-            if (got == 0) break;
-            if (!wrote) {
-                wrote = true;
-                if (!header_written) {
-                    header_written = true;
-                    try w.print("--- logs for {s} (job {x:0>8}) ---\n", .{ info.opName(), short_id });
-                }
-                try w.print("{s}:\n", .{name});
-            }
-            try w.writeAll(chunk[0..got]);
-            last = chunk[got - 1];
-            offset += got;
-        }
-        if (wrote and last != '\n') try w.writeByte('\n');
-    }
 }
 
 /// GitSource is a Git revision imported as a build source: the source

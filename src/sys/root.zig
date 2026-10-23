@@ -6,6 +6,7 @@ pub const Config = sys.Config;
 pub const Executor = sys.Executor;
 pub const Capability = sys.Capability;
 pub const FQJobID = sys.FQJobID;
+pub const compareFQJobIDs = sys.compareFQJobIDs;
 
 const jobs = @import("job.zig");
 pub const LogReader = jobs.LogReader;

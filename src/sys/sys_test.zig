@@ -171,6 +171,46 @@ test "system spawns mvm.identity task and awaits result" {
     try std.testing.expectEqual(input._type.type2.data, got._type.type2.data);
 }
 
+test "listRootJobs lists roots and skips a child's stray root_job entry" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+    const io = system.io;
+    const rw = system.fsstore.rw();
+
+    const op_list = try myccanon.SmallString.init("mvm.identity");
+    const input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "hello"));
+
+    const spawned = try system.spawn(rw.ro(), .{ .op_name = op_list, .input = input });
+    const root = spawned[1];
+    _ = try root.await();
+
+    // A child job, which Job.setupDir links to its parent.
+    const child_id = try root.spawn(.{ .op_name = op_list, .input = input }, try hostCost());
+    const child = try root.getChild(child_id);
+    try child.start();
+    _ = try child.await();
+    // Force the child's setup so its `parent` link exists on disk.
+    _ = child.openLog("probe");
+
+    // Pollute root_job with the child, as a stale link would.
+    const child_hex = child.fqid.toString();
+    var link_buf: [9 + 32 + 1]u8 = undefined;
+    const link = try std.fmt.bufPrint(&link_buf, "root_job/{s}", .{child_hex[0..]});
+    var target_buf: [7 + 32 + 1]u8 = undefined;
+    const target = try std.fmt.bufPrint(&target_buf, "../job/{s}", .{child_hex[0..]});
+    try system.state_dir.symLink(io, target, link, .{ .is_directory = true });
+
+    const ids = try system.listRootJobs(std.testing.allocator);
+    defer std.testing.allocator.free(ids);
+
+    try std.testing.expectEqual(@as(usize, 1), ids.len);
+    try std.testing.expectEqual(spawned[0].created_at, ids[0].created_at);
+    try std.testing.expectEqual(spawned[0].random, ids[0].random);
+}
+
 /// startParentJob builds a job directly (without System.spawn, which starts
 /// root jobs immediately) and opens a state directory for it, so a test can
 /// spawn children before the parent's task runs.

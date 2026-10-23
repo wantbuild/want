@@ -52,6 +52,10 @@ pub const Node = struct {
     /// transfer state (the transfer-capable download.* ops). Null for every
     /// other job and until the task hooks its state.
     transfer: ?Transfer = null,
+    /// budget is the resource ceiling the job was spawned with: memory in
+    /// bytes, CPU in microseconds per second, timeout in seconds. The
+    /// renderer packs it into the job line.
+    budget: sys.Cost = .{},
     /// is_target marks a job that runs a planned target; only then do the
     /// target_* fields below describe it.
     is_target: bool = false,
@@ -92,6 +96,9 @@ pub const Snapshot = struct {
     started_ms: i128,
     now_ms: i128,
     roots: []const Node = &.{},
+    /// budget is the build root's resource ceiling, shown on the build bar:
+    /// memory in bytes, CPU in microseconds per second, timeout in seconds.
+    budget: sys.Cost = .{},
 
     pub const Counts = struct {
         ok: usize = 0,
@@ -140,7 +147,12 @@ pub fn buildSnapshot(
     for (roots, 0..) |job, i| {
         nodes[i] = try nodeFromJob(alloc, system, job, job.fqid, .{}, 0);
     }
-    return .{ .started_ms = started_ms, .now_ms = now_ms, .roots = nodes };
+    return .{
+        .started_ms = started_ms,
+        .now_ms = now_ms,
+        .roots = nodes,
+        .budget = if (roots.len > 0) roots[0].limit else .{},
+    };
 }
 
 /// max_depth bounds recursion so a pathological job tree cannot overflow the
@@ -190,6 +202,7 @@ fn nodeFromJob(
         .computed_by = computedBy(info.state),
         .label = meta.label,
         .transfer = try transferOf(job, op),
+        .budget = job.limit,
         .is_target = meta.is_target,
         .target_root = meta.target_root,
         .target_unit = meta.target_unit,

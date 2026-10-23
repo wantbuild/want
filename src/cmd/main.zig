@@ -15,6 +15,8 @@ const run_cmd = @import("run.zig");
 const secrets_cmd = @import("secrets.zig");
 const config = @import("config.zig");
 const build_cmd = @import("build.zig");
+const jobs_cmd = @import("jobs.zig");
+const logs_cmd = @import("logs.zig");
 
 const exec_linux = exec.linux;
 
@@ -195,6 +197,254 @@ pub fn main(init: std.process.Init) !void {
     try handle.join();
 }
 
+/// CmdContext is the state the dispatcher hands to a subcommand's run
+/// function. The workspace-only fields (`dir` and `system`) are null for
+/// commands flagged `needs_system = false`.
+pub const CmdContext = struct {
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    init: std.process.Init,
+    program_name: []const u8,
+    /// args is the command line following the command name.
+    args: []const [:0]const u8,
+    state_path: []const u8,
+    config_path: []const u8,
+    /// dir is the current directory, opened for workspace commands.
+    dir: ?std.Io.Dir = null,
+    /// system is the initialized build system for workspace commands.
+    system: ?*sys.System = null,
+};
+
+/// Cmd is a subcommand: its dispatch function along with the metadata used to
+/// describe it.
+pub const Cmd = struct {
+    name: []const u8,
+    usage: []const u8,
+    examples: []const []const u8 = &.{},
+    help: []const u8,
+    run: *const fn (ctx: *const CmdContext) anyerror!void,
+    /// needs_system marks the commands that require the current directory, the
+    /// state directory, the config budget, and a sys.System before run is
+    /// called.
+    needs_system: bool = true,
+};
+
+/// Cmds lists every top-level subcommand, in help-display order. The dispatcher
+/// indexes it by name (see buildCommandIndex); -h/--help are aliases for help.
+const Cmds = [_]Cmd{
+    .{
+        .name = "init",
+        .usage = "init",
+        .help = "Initialize the current directory as a want module (writes WANT and .wantignore)",
+        .run = cmdInit,
+        .needs_system = false,
+    },
+    .{
+        .name = "create",
+        .usage = "create <path>",
+        .examples = &.{"create hello_world.want"},
+        .help = "Create an empty templated .want or .wants planning file",
+        .run = cmdCreate,
+        .needs_system = false,
+    },
+    .{
+        .name = "build",
+        .usage = "build [path...] [--publish] [--json] [--secret NAME:PATH] [--secrets NAME:PATH]",
+        .examples = &.{"build --json"},
+        .help = "Import and build the workspace (default all targets; --no-tty disables the job tree)",
+        .run = cmdBuild,
+    },
+    .{
+        .name = "generate",
+        .usage = "generate <path...> [--json]",
+        .examples = &.{"generate --json"},
+        .help = "Build the workspace, then write the derived files matching the query into it",
+        .run = cmdGenerate,
+    },
+    .{
+        .name = "ls",
+        .usage = "ls [path]",
+        .help = "Build, then list the output filesystem",
+        .run = cmdLs,
+    },
+    .{
+        .name = "cat",
+        .usage = "cat <path>",
+        .help = "Build, then write an output file to stdout",
+        .run = cmdCat,
+    },
+    .{
+        .name = "serve-http",
+        .usage = "serve-http <addr>",
+        .examples = &.{"serve-http 127.0.0.1:8080"},
+        .help = "Build, then serve the output filesystem over HTTP",
+        .run = cmdServeHttp,
+    },
+    .{
+        .name = "run",
+        .usage = "run [--net [<name>:]<internet|private|stdout|loopback>] <path>",
+        .examples = &.{"run --net eth0:stdout build/net-demo.sp"},
+        .help = "Compile and run a spore program with a build context",
+        .run = cmdRun,
+    },
+    .{
+        .name = "sp",
+        .usage = "sp <build|run|test|fmt> ...",
+        .help = "Compile and run a spore module",
+        .run = cmdSp,
+    },
+    .{
+        .name = "fmt",
+        .usage = "fmt [-w] [path...]",
+        .help = "Check formatting of spore and config files; -w rewrites them",
+        .run = cmdFmt,
+    },
+    .{
+        .name = "build-git",
+        .usage = "build-git [ref] [path...] [--publish] [--json] [--secret NAME:PATH] [--secrets NAME:PATH]",
+        .examples = &.{"build-git HEAD --json"},
+        .help = "Build a WANT module loaded from Git (default ref: HEAD, all targets)",
+        .run = cmdBuildGit,
+    },
+    .{
+        .name = "jobs",
+        .usage = "jobs",
+        .help = "List the root jobs recorded in the state directory",
+        .run = cmdJobs,
+    },
+    .{
+        .name = "logs",
+        .usage = "logs [--logname NAME] [job-id]",
+        .examples = &.{"logs --logname stderr"},
+        .help = "Print a root job's logs and its children's logs (default: the last root job)",
+        .run = cmdLogs,
+    },
+    .{
+        .name = "config",
+        .usage = "config",
+        .help = "Print the resolved state and config directories and the config module's exports",
+        .run = cmdConfig,
+        .needs_system = false,
+    },
+    .{
+        .name = "help",
+        .usage = "help",
+        .help = "Show this help message",
+        .run = cmdHelp,
+        .needs_system = false,
+    },
+};
+
+/// buildCommandIndex maps every Cmds name (plus the -h/--help aliases) to its
+/// command. The keys borrow the static Cmds entries, so the index needs no
+/// ownership of them.
+fn buildCommandIndex(alloc: std.mem.Allocator) !std.StringHashMap(*const Cmd) {
+    var index = std.StringHashMap(*const Cmd).init(alloc);
+    errdefer index.deinit();
+    for (&Cmds) |*cmd| try index.put(cmd.name, cmd);
+    if (index.get("help")) |help| {
+        try index.put("-h", help);
+        try index.put("--help", help);
+    }
+    return index;
+}
+
+fn cmdHelp(ctx: *const CmdContext) !void {
+    try printHelp(ctx.io, ctx.program_name);
+}
+
+fn cmdJobs(ctx: *const CmdContext) !void {
+    try jobs_cmd.run(ctx.io, ctx.system.?, ctx.alloc);
+}
+
+fn cmdLogs(ctx: *const CmdContext) !void {
+    try logs_cmd.run(ctx.io, ctx.system.?, ctx.alloc, ctx.args, ctx.program_name);
+}
+
+fn cmdConfig(ctx: *const CmdContext) !void {
+    // A config module that fails to compile was already reported by
+    // loadModule; exit non-zero without an error trace.
+    config.printConfig(ctx.io, ctx.alloc, ctx.init.environ_map, ctx.state_path, ctx.config_path) catch |err| switch (err) {
+        error.CompileFailed => std.process.exit(1),
+        else => return err,
+    };
+}
+
+fn cmdInit(ctx: *const CmdContext) !void {
+    init_cmd.run(ctx.io, std.Io.Dir.cwd()) catch |err| switch (err) {
+        error.AlreadyAModule => {
+            std.log.err("init: a WANT file already exists; this directory is already a module", .{});
+            std.process.exit(1);
+        },
+        else => return err,
+    };
+}
+
+fn cmdCreate(ctx: *const CmdContext) !void {
+    const path = parseCreatePath(ctx.args) catch |err| {
+        try printCreateUsage(ctx.io, ctx.program_name, err);
+        std.process.exit(2);
+    };
+    create_cmd.run(ctx.io, std.Io.Dir.cwd(), path) catch |err| switch (err) {
+        error.EmptyPath, error.UnknownExtension => {
+            try printCreateUsage(ctx.io, ctx.program_name, err);
+            std.process.exit(2);
+        },
+        error.PathAlreadyExists => {
+            std.log.err("create: {s} already exists", .{path});
+            std.process.exit(1);
+        },
+        else => return err,
+    };
+}
+
+fn cmdBuild(ctx: *const CmdContext) !void {
+    try build_cmd.build(ctx.io, ctx.dir.?, ctx.system.?, ctx.alloc, ctx.args, ctx.init.environ_map, ctx.program_name, ctx.config_path);
+}
+
+fn cmdBuildGit(ctx: *const CmdContext) !void {
+    try build_cmd.buildGit(ctx.io, ctx.dir.?, ctx.system.?, ctx.alloc, ctx.args, ctx.init.environ_map, ctx.program_name, ctx.config_path);
+}
+
+fn cmdGenerate(ctx: *const CmdContext) !void {
+    try build_cmd.generate(ctx.io, ctx.dir.?, ctx.system.?, ctx.alloc, ctx.args, ctx.init.environ_map, ctx.program_name);
+}
+
+fn cmdLs(ctx: *const CmdContext) !void {
+    try build_cmd.ls(ctx.io, ctx.dir.?, ctx.system.?, ctx.alloc, ctx.args, ctx.init.environ_map);
+}
+
+fn cmdCat(ctx: *const CmdContext) !void {
+    try build_cmd.cat(ctx.io, ctx.dir.?, ctx.system.?, ctx.alloc, ctx.args, ctx.init.environ_map);
+}
+
+fn cmdServeHttp(ctx: *const CmdContext) !void {
+    try build_cmd.serveHttp(ctx.io, ctx.dir.?, ctx.system.?, ctx.alloc, ctx.args, ctx.init.environ_map, ctx.program_name);
+}
+
+fn cmdRun(ctx: *const CmdContext) !void {
+    const opts = parseRunArgs(ctx.args) catch |err| {
+        try printRunUsage(ctx.io, ctx.program_name, err);
+        std.process.exit(2);
+    };
+    var ws = try build_cmd.openWorkspace(ctx.io, ctx.dir.?, ctx.system.?);
+    defer ws.deinit(ctx.system.?.alloc);
+    try run_cmd.run(ctx.io, ctx.system.?, ws.source(), opts.path, opts.net);
+    // A ^C while the container ran kills it and unwinds here; report the
+    // interrupted status instead of success.
+    if (interrupted.load(.seq_cst)) std.process.exit(130);
+}
+
+fn cmdSp(ctx: *const CmdContext) !void {
+    if (ctx.args.len < 1) return error.MissingArgument;
+    try spore_cmd.main(ctx.io, ctx.system.?, ctx.args);
+}
+
+fn cmdFmt(ctx: *const CmdContext) !void {
+    const out = try fmt_cmd.run(ctx.io, ctx.alloc, ctx.args, .all, ".");
+    if (out.parse_errors or (out.changed and !out.write)) std.process.exit(1);
+}
+
 /// runCommand is the CLI body, running as one runtime task so every io handle
 /// it creates (reporter loops, pipeline workers, job tasks) can await within
 /// the runtime. It owns nothing the main thread needs after the join.
@@ -219,15 +469,6 @@ fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator
         try printHelp(io, program_name);
         return;
     }
-    const command = args[1];
-
-    if (std.mem.eql(u8, command, "help") or
-        std.mem.eql(u8, command, "-h") or
-        std.mem.eql(u8, command, "--help"))
-    {
-        try printHelp(io, program_name);
-        return;
-    }
 
     // The state store (blob cache, job dirs, LMDB task cache) lives under
     // WANT_STATE_DIR, defaulting to $HOME/.want. Point it at a roomier
@@ -241,48 +482,35 @@ fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator
     var config_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const config_path = try config.resolveConfigPath(init.environ_map, &config_path_buf);
 
-    if (std.mem.eql(u8, command, "config")) {
-        // A config module that fails to compile was already reported by
-        // loadModule; exit non-zero without an error trace.
-        config.printConfig(io, alloc, init.environ_map, state_path, config_path) catch |err| switch (err) {
-            error.CompileFailed => std.process.exit(1),
-            else => return err,
-        };
-        return;
-    }
+    // Index Cmds by name (with the -h/--help aliases) and dispatch. An
+    // unknown command falls back to the full help text.
+    var index = try buildCommandIndex(alloc);
+    defer index.deinit();
+    const cmd = index.get(args[1]) orelse {
+        try printHelp(io, program_name);
+        return error.UnknownCommand;
+    };
 
-    if (std.mem.eql(u8, command, "init")) {
-        init_cmd.run(io, std.Io.Dir.cwd()) catch |err| switch (err) {
-            error.AlreadyAModule => {
-                std.log.err("init: a WANT file already exists; this directory is already a module", .{});
-                std.process.exit(1);
-            },
-            else => return err,
-        };
-        return;
-    }
+    var ctx = CmdContext{
+        .io = io,
+        .alloc = alloc,
+        .init = init,
+        .program_name = program_name,
+        .args = args[2..],
+        .state_path = state_path,
+        .config_path = config_path,
+    };
 
-    if (std.mem.eql(u8, command, "create")) {
-        const path = parseCreatePath(args[2..]) catch |err| {
-            try printCreateUsage(io, program_name, err);
-            std.process.exit(2);
-        };
-        create_cmd.run(io, std.Io.Dir.cwd(), path) catch |err| switch (err) {
-            error.EmptyPath, error.UnknownExtension => {
-                try printCreateUsage(io, program_name, err);
-                std.process.exit(2);
-            },
-            error.PathAlreadyExists => {
-                std.log.err("create: {s} already exists", .{path});
-                std.process.exit(1);
-            },
-            else => return err,
-        };
+    // help/config/init/create do not need a workspace, state directory, or
+    // build system.
+    if (!cmd.needs_system) {
+        try cmd.run(&ctx);
         return;
     }
 
     var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
+    ctx.dir = dir;
 
     try std.Io.Dir.cwd().createDirPath(io, state_path);
     var state_dir = try std.Io.Dir.openDirAbsolute(io, state_path, .{ .iterate = true });
@@ -298,6 +526,7 @@ fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator
     };
     var system = try sys.System.init(alloc, io, rt, state_dir, try exec.Executor.create(io, alloc), .{ .limits = budget });
     defer system.deinit();
+    ctx.system = &system;
 
     // Ctrl-C: kill the active container (if any) and unwind; without a
     // container the signal exits directly from the handler.
@@ -309,64 +538,7 @@ fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator
     std.posix.sigaction(std.posix.SIG.INT, &sig_act, null);
     std.posix.sigaction(std.posix.SIG.TERM, &sig_act, null);
 
-    if (std.mem.eql(u8, command, "build-git")) {
-        try build_cmd.buildGit(io, dir, &system, alloc, args[2..], init.environ_map, program_name, config_path);
-        return;
-    }
-
-    if (std.mem.eql(u8, command, "build")) {
-        try build_cmd.build(io, dir, &system, alloc, args[2..], init.environ_map, program_name, config_path);
-        return;
-    }
-
-    if (std.mem.eql(u8, command, "generate")) {
-        try build_cmd.generate(io, dir, &system, alloc, args[2..], init.environ_map, program_name);
-        return;
-    }
-
-    if (std.mem.eql(u8, command, "ls")) {
-        try build_cmd.ls(io, dir, &system, alloc, args[2..], init.environ_map);
-        return;
-    }
-
-    if (std.mem.eql(u8, command, "cat")) {
-        try build_cmd.cat(io, dir, &system, alloc, args[2..], init.environ_map);
-        return;
-    }
-
-    if (std.mem.eql(u8, command, "serve-http")) {
-        try build_cmd.serveHttp(io, dir, &system, alloc, args[2..], init.environ_map, program_name);
-        return;
-    }
-
-    if (std.mem.eql(u8, command, "run")) {
-        const opts = parseRunArgs(args[2..]) catch |err| {
-            try printRunUsage(io, program_name, err);
-            std.process.exit(2);
-        };
-        var ws = try build_cmd.openWorkspace(io, dir, &system);
-        defer ws.deinit(system.alloc);
-        try run_cmd.run(io, &system, ws.source(), opts.path, opts.net);
-        // A ^C while the container ran kills it and unwinds here; report the
-        // interrupted status instead of success.
-        if (interrupted.load(.seq_cst)) std.process.exit(130);
-        return;
-    }
-
-    if (std.mem.eql(u8, command, "sp")) {
-        if (args.len < 3) return error.MissingArgument;
-        try spore_cmd.main(io, &system, args[2..]);
-        return;
-    }
-
-    if (std.mem.eql(u8, command, "fmt")) {
-        const out = try fmt_cmd.run(io, alloc, args[2..], .all, ".");
-        if (out.parse_errors or (out.changed and !out.write)) std.process.exit(1);
-        return;
-    }
-
-    try printHelp(io, program_name);
-    return error.UnknownCommand;
+    try cmd.run(&ctx);
 }
 
 const RunOptions = struct {
@@ -493,6 +665,8 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test | sp fmt)\n");
     try stdout_writer.writeAll("  fmt     Check formatting of spore and config files; -w rewrites them\n");
     try stdout_writer.writeAll("  build-git [ref] [path...] [--publish] [--json] [--secret NAME:PATH] [--secrets NAME:PATH]  Build a WANT module loaded from Git (default ref: HEAD, all targets)\n");
+    try stdout_writer.writeAll("  jobs    List the root jobs recorded in the state directory\n");
+    try stdout_writer.writeAll("  logs    Print a root job's logs and its children's logs (--logname NAME restricts the stream; default: the last root job)\n");
     try stdout_writer.writeAll("  config  Print the resolved state directory (WANT_STATE_DIR)\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
     try stdout_writer.writeAll("\nOn a tty, build/ls/cat/generate/serve-http/build-git render a live job tree on stdout.\n");
@@ -757,4 +931,7 @@ test {
     _ = @import("serve_http.zig");
     _ = @import("spore.zig");
     _ = @import("config.zig");
+    _ = @import("jobs.zig");
+    _ = @import("logs.zig");
+    _ = @import("joblogs.zig");
 }

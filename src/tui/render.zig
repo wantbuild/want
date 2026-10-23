@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const model = @import("model.zig");
+const sys = @import("sys");
 
 /// Glyphs for the left margin state column. Every completed job shows the same
 /// heavy check; the marker column immediately to its right says how the result
@@ -125,6 +126,10 @@ fn renderBar(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: *
     if (opts.color and counts.failed > 0) try bar.writer.writeAll(col_bold_red);
     try bar.writer.print("fail: {d}", .{counts.failed});
     if (opts.color) try bar.writer.writeAll(col_reset);
+
+    // The build's own budget, so the root ceiling is visible even though the
+    // root job's line is the bar rather than a tree node.
+    try writeBudget(&bar.writer, snap.budget);
 
     const bar_line = try truncateAnsi(alloc, bar.written(), opts.width);
     defer alloc.free(bar_line);
@@ -337,6 +342,7 @@ fn appendNodeLine(
     defer rest.deinit();
 
     try rest.writer.writeAll(node.op);
+    try writeBudget(&rest.writer, node.budget);
     if (node.transfer) |transfer| {
         try rest.writer.writeAll("  ");
         try writeTransfer(&rest.writer, transfer, now_ms);
@@ -417,6 +423,34 @@ fn appendNodeLine(
     try line.appendSlice(alloc, rest_trunc);
 
     try appendLine(out, alloc, line.items);
+}
+
+/// writeBudget renders a resource ceiling compactly so a per-job budget fits
+/// in a narrow tree line: `CPU=<µs/s>,MEM=<bytes>,TO=<seconds>`. CPU is shown
+/// in microseconds per second (one core is 1M), memory in bytes; each is
+/// scaled by a single-letter magnitude suffix (`1M`, `12M`, `5.7G`).
+fn writeBudget(w: *std.Io.Writer, budget: sys.Cost) !void {
+    var cpu_buf: [16]u8 = undefined;
+    var mem_buf: [16]u8 = undefined;
+    try w.print("  CPU={s},MEM={s},TO={d}", .{
+        formatMagnitude(&cpu_buf, budget.cpu, 1000),
+        formatMagnitude(&mem_buf, budget.memory, 1024),
+        budget.timeout,
+    });
+}
+
+/// formatMagnitude renders `n` scaled by `base` with a single-letter suffix
+/// (K/M/G/T/P) and at most one decimal place: `1G`, `12M`, `5.7G`, `812`.
+fn formatMagnitude(buf: []u8, n: u64, base: u64) []const u8 {
+    const units = [_][]const u8{ "", "K", "M", "G", "T", "P" };
+    if (n < base) return std.fmt.bufPrint(buf, "{d}", .{n}) catch "?";
+    var divisor: u64 = 1;
+    var unit: usize = 0;
+    while (n / divisor >= base and unit + 1 < units.len) : (unit += 1) divisor *= base;
+    const whole = n / divisor;
+    const frac = (n % divisor) * 10 / divisor;
+    if (frac == 0) return std.fmt.bufPrint(buf, "{d}{s}", .{ whole, units[unit] }) catch "?";
+    return std.fmt.bufPrint(buf, "{d}.{d}{s}", .{ whole, frac, units[unit] }) catch "?";
 }
 
 /// writeTransfer renders a download job's live progress: the bytes received
@@ -744,7 +778,7 @@ test "render shows a build step's planning file and target specs" {
     const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
     defer testing.allocator.free(text);
 
-    try testing.expect(std.mem.indexOf(u8, text, "mvm.apply  build/zig-pkg.want") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "mvm.apply  CPU=0,MEM=0,TO=0  build/zig-pkg.want") != null);
     try testing.expect(std.mem.indexOf(u8, text, "[unit]") != null);
     try testing.expect(std.mem.indexOf(u8, text, "root \"build\"") != null);
     try testing.expect(std.mem.indexOf(u8, text, "writes unit \"zig-pkg\"") != null);
@@ -761,7 +795,7 @@ test "render shows a labelled non-target without target specs" {
     const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
     defer testing.allocator.free(text);
 
-    try testing.expect(std.mem.indexOf(u8, text, "want.build  vendor/foo/WANT") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "want.build  CPU=0,MEM=0,TO=0  vendor/foo/WANT") != null);
     try testing.expect(std.mem.indexOf(u8, text, "[multi]") == null);
     try testing.expect(std.mem.indexOf(u8, text, "[unit]") == null);
 }
@@ -775,7 +809,7 @@ test "render shows download progress and its average rate" {
     defer testing.allocator.free(text);
 
     // 1 MiB in 2s averages 512 KiB/s.
-    try testing.expect(std.mem.indexOf(u8, text, "download.file  1.0 MiB/2.0 MiB  512.0 KiB/s") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "download.file  CPU=0,MEM=0,TO=0  1.0 MiB/2.0 MiB  512.0 KiB/s") != null);
 }
 
 test "render shows received bytes when the total is unknown" {
@@ -787,8 +821,42 @@ test "render shows received bytes when the total is unknown" {
     defer testing.allocator.free(text);
 
     // No total and no start time: just the bytes received.
-    try testing.expect(std.mem.indexOf(u8, text, "download.tree  812 B") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "download.tree  CPU=0,MEM=0,TO=0  812 B") != null);
     try testing.expect(std.mem.indexOf(u8, text, "/s") == null);
+}
+
+test "render shows the packed budget on the build bar and each job" {
+    var roots = [_]model.Node{testLeaf(.running, "mvm.apply")};
+    roots[0].budget = .{
+        .memory = 5 * 1024 * 1024 * 1024,
+        .cpu = 9 * sys.cpu_per_core,
+        .timeout = 600,
+    };
+    const snap = model.Snapshot{
+        .started_ms = 0,
+        .now_ms = 2000,
+        .roots = &roots,
+        .budget = roots[0].budget,
+    };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    const bar = lines.next().?;
+    try testing.expect(std.mem.indexOf(u8, bar, "CPU=9M,MEM=5G,TO=600") != null);
+    const job = lines.next().?;
+    try testing.expect(std.mem.indexOf(u8, job, "CPU=9M,MEM=5G,TO=600") != null);
+}
+
+test "formatMagnitude compacts counts with a suffix" {
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("812", formatMagnitude(&buf, 812, 1024));
+    try testing.expectEqualStrings("1K", formatMagnitude(&buf, 1024, 1024));
+    try testing.expectEqualStrings("1.5K", formatMagnitude(&buf, 1536, 1024));
+    try testing.expectEqualStrings("1G", formatMagnitude(&buf, 1_000_000_000, 1000));
+    try testing.expectEqualStrings("12G", formatMagnitude(&buf, 12_000_000_000, 1000));
+    try testing.expectEqualStrings("5.7G", formatMagnitude(&buf, 6_120_617_164, 1024));
 }
 
 test "formatBytes renders binary units" {
