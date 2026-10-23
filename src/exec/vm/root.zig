@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const linux = std.os.linux;
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
@@ -153,6 +154,12 @@ pub const Executor = struct {
         // The job's scratch dir is set up lazily; blocks until ready.
         const job_dir = try jc.dir();
 
+        // Resolve crosvm before claiming, staging, or forking. A binary that
+        // cannot be executed fails here, as CrosvmNotFound, with no child
+        // forked: the spawner forks first and reports the exec failure
+        // afterwards, leaving that child unreaped (a zombie until want exits).
+        const crosvm = try resolveCrosvm(alloc, io, self.crosvmPath());
+
         // Claim a slice of the job's budget for the guest; the rest stays
         // available for this executor's own Ctx.allocator scratch.
         const limits = sys.executorClaim(jc.limits);
@@ -220,7 +227,7 @@ pub const Executor = struct {
         const job_abs = try realDirPath(io, alloc, job_dir);
 
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.append(alloc, self.crosvmPath());
+        try argv.append(alloc, crosvm);
         try argv.append(alloc, "run");
         // crosvm's device sandbox is on by default: device emulation runs in
         // jailed child processes (minijail), pivoted into an empty root
@@ -270,16 +277,12 @@ pub const Executor = struct {
         try argv.append(alloc, try std.fs.path.join(alloc, &.{ job_abs, "kernel" }));
 
         // stdin is /dev/null: crosvm's default serial device also reads stdin
-        // for console input, and there is no console to feed a build.
-        var child = std.process.spawn(io, .{
-            .argv = argv.items,
-            .stdin = .ignore,
-            .stdout = .{ .file = jc.openLog("stdout").file_writer.file },
-            .stderr = .{ .file = jc.openLog("stderr").file_writer.file },
-            // A fresh process group makes the whole VM killable: the job
-            // system's cancellation path signals kill_pgid below.
-            .pgid = 0,
-        }) catch |err| switch (err) {
+        // for console input, and there is no console to feed a build. The
+        // child leads a fresh process group, so the job's cancellation path
+        // (kill_pgid below) kills the VM and everything crosvm spawned.
+        const child = spawnChild(io, alloc, argv.items, jc.openLog("stdout").file_writer.file, jc.openLog("stderr").file_writer.file) catch |err| switch (err) {
+            // The binary resolved above, but it can disappear (or stop being
+            // executable) before the fork.
             error.FileNotFound => return error.CrosvmNotFound,
             else => return err,
         };
@@ -287,18 +290,12 @@ pub const Executor = struct {
         // Register the VM's process group so cancellation (a cancelled job,
         // or the CLI's signal handler) can kill it: the wait below is a
         // blocking waitpid that future cancellation cannot interrupt.
-        jc.kill_pgid().store(@intCast(child.id.?), .seq_cst);
-        const term = child.wait(io) catch |err| {
+        jc.kill_pgid().store(child.pid, .seq_cst);
+        const exit_code = child.wait() catch |err| {
             jc.kill_pgid().store(0, .seq_cst);
             return err;
         };
         jc.kill_pgid().store(0, .seq_cst);
-
-        const exit_code: u8 = switch (term) {
-            .exited => |code| code,
-            .signal => 255,
-            else => return error.UnexpectedExit,
-        };
 
         // Only a clean stop is a result. Any other status is an application
         // failure carrying crosvm's status: the VMM or the host failed, so
@@ -322,8 +319,9 @@ pub const Executor = struct {
         return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(VmResult, io, wo, result) } };
     }
 
-    /// crosvmPath resolves the crosvm binary: the explicit override first,
-    /// then WANT_CROSVM, then "crosvm" resolved on PATH by the spawner.
+    /// crosvmPath names the crosvm binary to run: the explicit override
+    /// first, then WANT_CROSVM, then the bare name "crosvm", which
+    /// resolveCrosvm looks up on PATH.
     fn crosvmPath(self: *Executor) []const u8 {
         if (self.crosvm_path) |p| return p;
         if (std.c.getenv(ENV_CROSVM)) |p| return std.mem.span(p);
@@ -506,6 +504,192 @@ fn checkKvm(io: std.Io) !void {
         return error.KvmUnavailable;
     };
     f.close(io);
+}
+
+/// resolveCrosvm resolves the crosvm binary to run: a path with a directory
+/// component (an explicit override, or a WANT_CROSVM value) is used as-is,
+/// and a bare name (the default "crosvm") is searched on PATH. A binary that
+/// cannot be executed is reported as CrosvmNotFound here, without forking a
+/// child: the spawner forks first and reports the exec failure afterwards,
+/// and a child that fails before exec is left unreaped (a zombie until want
+/// exits). A file that exists but lacks execute permission is reported as
+/// AccessDenied, matching what an exec of it would return.
+fn resolveCrosvm(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, path, '/') != null) {
+        std.Io.Dir.cwd().access(io, path, .{ .execute = true }) catch |err| switch (err) {
+            error.FileNotFound => return error.CrosvmNotFound,
+            else => return err,
+        };
+        return path;
+    }
+
+    // No PATH to search: leave the name to the spawner, which has its own
+    // default. (The PATH environment is set on every host that runs want.)
+    const path_env = std.c.getenv("PATH") orelse return path;
+
+    var saw_denied = false;
+    var it = std.mem.tokenizeScalar(u8, std.mem.span(path_env), ':');
+    while (it.next()) |dir| {
+        const candidate = try std.fs.path.join(alloc, &.{ dir, path });
+        std.Io.Dir.cwd().access(io, candidate, .{ .execute = true }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            error.AccessDenied => {
+                saw_denied = true;
+                continue;
+            },
+            else => return err,
+        };
+        return candidate;
+    }
+    if (saw_denied) return error.AccessDenied;
+    return error.CrosvmNotFound;
+}
+
+/// Proc is a child process started by spawnChild: its pid is also its process
+/// group id, because the child leads its own group (so Ctx.kill_pgid can kill
+/// the child and everything it spawned).
+const Proc = struct {
+    pid: linux.pid_t,
+
+    /// wait blocks until the child exits and returns its status: the exit
+    /// code, 255 when it was killed by a signal, or error.UnexpectedExit for
+    /// anything else. The wait is a blocking waitpid, so cancellation cannot
+    /// interrupt it; a cancelled job unblocks it by killing the process group
+    /// (see Ctx.kill_pgid).
+    fn wait(self: Proc) !u8 {
+        var status: i32 = 0;
+        while (true) {
+            switch (linux.errno(linux.waitpid(self.pid, &status, 0))) {
+                .SUCCESS => break,
+                .INTR => continue,
+                else => return error.WaitFailed,
+            }
+        }
+        const word: u32 = @bitCast(status);
+        if (std.posix.W.IFEXITED(word)) return std.posix.W.EXITSTATUS(word);
+        if (std.posix.W.IFSIGNALED(word)) return 255;
+        return error.UnexpectedExit;
+    }
+};
+
+/// spawnChild starts `argv` as a child process whose stdin is /dev/null, whose
+/// stdout and stderr are the given files, and which leads its own process
+/// group. On any failure up to and including the exec, the child is reaped
+/// before the error is returned, so no zombie is left behind.
+///
+/// WORKAROUND(std-spawn-reap): this exists only because std.process.spawn
+/// (std.Io.Threaded.processSpawnPosix) forks the child and reports its
+/// pre-exec error without a waitpid, so a spawn that fails before exec — a
+/// missing crosvm, or an exec that fails under memory pressure — leaves a
+/// zombie until want exits. Delete this helper and go back to
+/// std.process.spawn once the runtime we spawn through reaps the child on a
+/// failed spawn: zio carries the fix (processSpawnImpl in
+/// zig-pkg/zio-*/src/io.zig has a TODO to implement its own fork+exec
+/// wrapper), and the std error path is the underlying bug.
+fn spawnChild(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    argv: []const []const u8,
+    stdout: std.Io.File,
+    stderr: std.Io.File,
+) !Proc {
+    // Marshal everything the child needs before the fork: between fork and
+    // exec the child may only run async-signal-safe code, and it must not
+    // allocate (the allocator may be a libc allocator).
+    const argv_z = try alloc.allocSentinel(?[*:0]const u8, argv.len, null);
+    for (argv, 0..) |arg, i| {
+        argv_z[i] = (try alloc.dupeSentinel(u8, arg, 0)).ptr;
+    }
+
+    const devnull = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .read_write });
+    defer devnull.close(io);
+
+    // The child writes its errno here when it fails before (or at) the exec.
+    // CLOEXEC makes a successful exec close the write end, which the parent
+    // reads as EOF.
+    var err_pipe: [2]linux.fd_t = undefined;
+    switch (linux.errno(linux.pipe2(&err_pipe, .{ .CLOEXEC = true }))) {
+        .SUCCESS => {},
+        else => |e| return errnoError(e),
+    }
+
+    const rc = linux.fork();
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        else => |e| {
+            _ = linux.close(err_pipe[0]);
+            _ = linux.close(err_pipe[1]);
+            return errnoError(e);
+        },
+    }
+    if (rc == 0) {
+        // Child: no allocation, no std.Io, and no cleanup that could run on
+        // the way out — just the stdio/exec sequence and an exit.
+        _ = linux.close(err_pipe[0]);
+        var err = dupStdio(devnull.handle, 0);
+        if (err == .SUCCESS) err = dupStdio(stdout.handle, 1);
+        if (err == .SUCCESS) err = dupStdio(stderr.handle, 2);
+        if (err == .SUCCESS) err = linux.errno(linux.setpgid(0, 0));
+        if (err == .SUCCESS) err = linux.errno(linux.execve(argv_z[0].?, @ptrCast(argv_z.ptr), @ptrCast(std.c.environ)));
+        const code: [2]u8 = @bitCast(@backingInt(err));
+        _ = linux.write(err_pipe[1], &code, code.len);
+        linux.exit(127);
+    }
+
+    _ = linux.close(err_pipe[1]);
+    const child_pid: linux.pid_t = @intCast(rc);
+    var err_buf: [2]u8 = undefined;
+    var got: usize = 0;
+    while (got < err_buf.len) {
+        const n = linux.read(err_pipe[0], err_buf[got..].ptr, err_buf.len - got);
+        switch (linux.errno(n)) {
+            .SUCCESS => {
+                if (n == 0) break; // Exec succeeded: the CLOEXEC write end closed.
+                got += n;
+            },
+            .INTR => continue,
+            // An unreadable pipe leaves the child's fate unknown; treat it as
+            // a successful exec (Proc.wait then reaps it) rather than guess.
+            else => break,
+        }
+    }
+    _ = linux.close(err_pipe[0]);
+    if (got == err_buf.len) {
+        // The child failed before exec: reap it, then report the errno it
+        // sent, under the name std.process.spawn would have used.
+        var status: i32 = 0;
+        _ = linux.waitpid(child_pid, &status, 0);
+        const err: u16 = @bitCast(err_buf);
+        return errnoError(@fromBackingInt(@intCast(err)));
+    }
+    return .{ .pid = child_pid };
+}
+
+/// dupStdio makes `new` a copy of `old`, clearing CLOEXEC on the copy so it
+/// survives the exec. dup2 is a no-op when the numbers already match (and
+/// would leave CLOEXEC set), so that case clears the flag directly.
+fn dupStdio(old: linux.fd_t, new: linux.fd_t) std.posix.E {
+    if (old == new) {
+        const rc = linux.fcntl(old, linux.F.GETFD, 0);
+        const err = linux.errno(rc);
+        if (err != .SUCCESS) return err;
+        return linux.errno(linux.fcntl(old, linux.F.SETFD, rc & ~@as(usize, linux.FD_CLOEXEC)));
+    }
+    return linux.errno(linux.dup2(old, new));
+}
+
+/// errnoError maps a raw syscall errno to the error it stands for, using the
+/// name std.process.SpawnError would have produced where one exists.
+fn errnoError(e: std.posix.E) anyerror {
+    return switch (e) {
+        .NOENT => error.FileNotFound,
+        .ACCES => error.AccessDenied,
+        .PERM => error.PermissionDenied,
+        .NOMEM, .AGAIN => error.SystemResources,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        else => error.Unexpected,
+    };
 }
 
 // realDirPath resolves `dir` to an absolute host filesystem path.

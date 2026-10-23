@@ -16,8 +16,8 @@ const model = @import("model.zig");
 /// color-emoji font, whose metrics do not match the tree's one-column margin.
 /// The triangle replaces the U+27A4 arrowhead, whose glyph advances two cells
 /// in some terminals. Pending and failed jobs leave the marker column blank. A
-/// spawned job shows a dim ○ until it is admitted, and a queued job a Q until a
-/// worker starts it.
+/// spawned job shows a dim ○ until it is started, and a job running while
+/// parked in a claim (queuing) a Q until it is admitted.
 const glyph_built = "▶ ";
 const glyph_cached = "⏭ ";
 const glyph_ok = "✔";
@@ -84,7 +84,7 @@ fn renderBar(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: *
     const dur = formatDurationMs(&dur_buf, buildElapsedMs(snap));
 
     // The build is running until every job has finished; a failure freezes
-    // the frame with the root marked failed. Spawned and queued jobs count as
+    // the frame with the root marked failed. Spawned and queuing jobs count as
     // in flight, like running ones.
     const in_flight = counts.spawned + counts.queued + counts.running;
     const root_state: model.State = if (counts.failed > 0)
@@ -116,7 +116,7 @@ fn renderBar(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: *
     try bar.writer.print("OK: {d}", .{counts.ok});
     if (opts.color) try bar.writer.writeAll(col_reset);
     try bar.writer.writeAll(" · ");
-    // run counts jobs still in flight: spawned, queued, and running (they
+    // run counts jobs still in flight: spawned, queuing, and running (they
     // are distinguished per line by the ○, the Q, and the spinner).
     if (opts.color and in_flight > 0) try bar.writer.writeAll(col_yellow);
     try bar.writer.print("run: {d}", .{in_flight});
@@ -132,8 +132,8 @@ fn renderBar(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: *
 }
 
 /// stateGlyph returns the left-margin glyph for a job state: a dim ○ before
-/// the job is admitted, a Q while it waits in the queue, a spinner frame while
-/// it runs, a check or x once done.
+/// the job is started, a Q while it is running but parked in a claim, a
+/// spinner frame while it executes, a check or x once done.
 fn stateGlyph(state: model.State, spinner: usize) []const u8 {
     return switch (state) {
         .spawned => glyph_spawned,
@@ -145,7 +145,7 @@ fn stateGlyph(state: model.State, spinner: usize) []const u8 {
 }
 
 /// stateColor returns the SGR sequence for a job state: dim while spawned,
-/// orange while queued, yellow while running, green once ok, bold red once
+/// orange while queuing, yellow while running, green once ok, bold red once
 /// failed.
 fn stateColor(state: model.State) []const u8 {
     return switch (state) {
@@ -317,7 +317,7 @@ fn flatten(
     const self_idx = entries.items.len - 1;
     // A finished job keeps its own line but collapses its descendants: they
     // stay in the entry list (for failure-path marking and hidden-job
-    // accounting) but are not rendered. Queued and running jobs stay open.
+    // accounting) but are not rendered. Queuing and running jobs stay open.
     const children_under_complete = under_complete or !node.isActive();
     for (node.children, 0..) |*child, i| {
         try flatten(entries, alloc, child, depth + 1, self_idx, i, children_under_complete);
@@ -373,10 +373,10 @@ fn appendNodeLine(
 
     // The left margin is the state glyph, the built/cached marker, and the
     // job's elapsed time in brackets: a completed job's check followed by the
-    // triangle or flag, a blank column otherwise, a dim ○ before admission, a
-    // Q while it waits in the queue, a spinner while it runs, and the duration
-    // either way. The number is right-aligned to the widest duration in the
-    // frame so the bodies line up.
+    // triangle or flag, a blank column otherwise, a dim ○ before the job is
+    // started, a Q while it runs parked in a claim, a spinner while it
+    // executes, and the duration either way. The number is right-aligned to
+    // the widest duration in the frame so the bodies line up.
     var dur_buf: [24]u8 = undefined;
     const dur = formatDurationMs(&dur_buf, node.elapsedMs(now_ms));
     var margin_buf: [64]u8 = undefined;

@@ -65,7 +65,7 @@ fn testExec(userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerr
     }
     if (std.mem.eql(u8, op, "test.heavy")) {
         // Claim the whole ceiling so a sibling requesting the same ceiling
-        // parks in claim (queued) until this one finishes and releases it.
+        // parks in a claim (queuing) until this one finishes and releases it.
         ctx.claim(ctx.limits) catch return error.Canceled;
         defer ctx.release(ctx.limits);
         std.Io.sleep(ctx.io, std.Io.Duration.fromMilliseconds(50), .awake) catch return error.Canceled;
@@ -73,7 +73,7 @@ fn testExec(userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerr
     }
     if (std.mem.eql(u8, op, "test.hold")) {
         // Sleep until the job is cancelled; its claim is held the whole time,
-        // so a sibling requesting the same ceiling stays queued.
+        // so a sibling requesting the same ceiling stays queuing.
         ctx.claim(ctx.limits) catch return error.Canceled;
         defer ctx.release(ctx.limits);
         std.Io.sleep(ctx.io, std.Io.Duration.fromSeconds(60), .awake) catch {};
@@ -102,7 +102,6 @@ fn readTestState(out: *TestState, state: *const TestState) anyerror!void {
     out.* = state.*;
 }
 
-
 /// initSystem builds a System for the sys module's tests, backed by
 /// test_executor. The executor is a copy with io patched to the shared test
 /// runtime's io, matching the System's.
@@ -112,17 +111,17 @@ fn initSystem(state_dir: std.Io.Dir) !System {
     return System.initTest(state_dir, execs);
 }
 
-/// waitQueued spins until `job` parks in a claim (queued) or records an
-/// outcome. A job runs until it first claims, so the state is only observable
-/// queued once its task reaches the claim.
+/// waitQueued spins until `job` parks in a claim (observable as a running job
+/// with queuing_since set) or records an outcome. A job runs until it first
+/// claims, so queuing is only observable once its task reaches the claim.
 fn waitQueued(job: *job_mod.Job) !void {
     const io = job.system.io;
     var i: usize = 0;
     while (i < 2000) : (i += 1) {
         switch (job.info().state) {
-            .queued => return,
+            .running => |r| if (r.queuing_since != null) return,
             .done => return error.JobDone,
-            .spawned, .running => {},
+            .spawned => {},
         }
         std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
     }
@@ -304,6 +303,8 @@ test "a finished job persists its done record for replay" {
     try std.testing.expect(rec.running_at.nanoseconds != 0);
     try std.testing.expect(rec.running_at.nanoseconds != 0);
     try std.testing.expect(rec.done_at.nanoseconds != 0);
+    // The identity job never parks in a claim, so it queued for no time.
+    try std.testing.expectEqual(@as(i96, 0), rec.queued_acc.nanoseconds);
     // The record carries the job's limits, so a replayed tree reports them.
     try std.testing.expectEqual(job.limit.memory, rec.limits.memory);
     switch (rec.outcome) {
@@ -455,7 +456,7 @@ test "a finished job releases its scratch-dir handle" {
     dir.close(io);
 }
 
-test "cancelling a queued job releases its scratch-dir handle" {
+test "cancelling a queuing job releases its scratch-dir handle" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -473,7 +474,7 @@ test "cancelling a queued job releases its scratch-dir handle" {
     try parent.start();
 
     // The holder claims the parent's whole ceiling and keeps it until it is
-    // cancelled, so the victim stays queued instead of being admitted.
+    // cancelled, so the victim stays queuing instead of being admitted.
     const limit = try hostCost();
     const hold = Task{ .op_name = try myccanon.SmallString.init("test.hold"), .input = started[1].input };
     const holder_id = try parent.spawn(hold, limit);
@@ -547,7 +548,7 @@ test "an unstarted job reports spawned" {
     const info = job.info();
     switch (info.state) {
         .spawned => {},
-        .queued, .running, .done => return error.JobNotSpawned,
+        .running, .done => return error.JobNotSpawned,
     }
 }
 
@@ -569,7 +570,7 @@ test "admission queues a job whose request does not fit" {
     try parent.start();
 
     // Each heavy child requests the parent's whole ceiling, so the first is
-    // admitted and the second stays queued instead of blocking in a claim.
+    // admitted and the second stays queuing instead of blocking in a claim.
     const limit = try hostCost();
     const heavy = Task{ .op_name = try myccanon.SmallString.init("test.heavy"), .input = started[1].input };
     const first_id = try parent.spawn(heavy, limit);
@@ -590,6 +591,13 @@ test "admission queues a job whose request does not fit" {
     switch (try second.await()) {
         .ok => {},
         .err => return error.Unexpected,
+    }
+
+    // The second child spent its wait parked in the claim, and its recorded
+    // outcome carries that time as queued_acc.
+    switch (second.info().state) {
+        .done => |d| try std.testing.expect(d.queued_acc.nanoseconds > 0),
+        else => return error.Unexpected,
     }
 
     parent.cancel();

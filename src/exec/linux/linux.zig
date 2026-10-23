@@ -466,21 +466,23 @@ pub const Executor = struct {
         const pgid: i32 = @intCast(child.id.?);
         jc.kill_pgid().store(pgid, .seq_cst);
         active_container_pgid.store(pgid, .seq_cst);
-        const term = try child.wait(io);
+        const term = child.wait(io) catch |err| {
+            // The wait failed rather than observing an exit: stop advertising
+            // the container for cancellation (the pgid must not outlive the
+            // wait, and could be reused) and join the proxy threads, which
+            // would otherwise keep polling sockets of a container nobody is
+            // reading.
+            jc.kill_pgid().store(0, .seq_cst);
+            active_container_pgid.store(0, .seq_cst);
+            stopProxyThreads(tuns.items);
+            return err;
+        };
         jc.kill_pgid().store(0, .seq_cst);
         active_container_pgid.store(0, .seq_cst);
 
         // The container is gone; stop and join each proxy thread so no work
         // outlives the run.
-        for (tuns.items) |*t| {
-            if (t.stop_fd >= 0) signalStop(t.stop_fd);
-        }
-        for (tuns.items) |*t| {
-            if (t.thread) |th| {
-                th.join();
-                t.thread = null;
-            }
-        }
+        stopProxyThreads(tuns.items);
 
         const exit_code: u8 = switch (term) {
             .exited => |code| code,
@@ -1015,6 +1017,23 @@ fn makeEventfd() !i32 {
 fn signalStop(fd: i32) void {
     var one: u64 = 1;
     _ = linux.write(fd, std.mem.asBytes(&one).ptr, @sizeOf(u64));
+}
+
+/// stopProxyThreads signals and joins every tun proxy thread, so no proxy
+/// outlives the container it served. Safe to call more than once: a joined
+/// thread is cleared, and signaling a stop twice is harmless. Used on the
+/// normal path (after the container's wait returns) and when that wait fails,
+/// where the threads would otherwise stay parked on a container that is gone.
+fn stopProxyThreads(tuns: []TunRuntime) void {
+    for (tuns) |*t| {
+        if (t.stop_fd >= 0) signalStop(t.stop_fd);
+    }
+    for (tuns) |*t| {
+        if (t.thread) |th| {
+            th.join();
+            t.thread = null;
+        }
+    }
 }
 
 // snapshotCacheDir returns an open directory holding the materialized contents

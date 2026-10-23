@@ -2,9 +2,9 @@
 //! per Job that has children, plus System.jobs for root jobs. A queue owns the
 //! ResourceSet that bounds its owner's subtree: a claim walks the parent chain,
 //! reserving on each queue root-first, and blocks on the first queue that is
-//! full. A Job parked in a claim sits in `ready` and is reported queued; an
-//! executing Job sits in `running`. Either list may be entered and left many
-//! times over one Job's life.
+//! full. A Job parked in a claim sits in `ready` and is reported as running
+//! with its queuing_since set; an executing Job sits in `running`. Either list
+//! may be entered and left many times over one Job's life.
 //!
 //! Claims fully replace admission: a Job is registered and its task spawned as
 //! soon as it starts, then it claims and releases resources from its parent
@@ -94,10 +94,13 @@ pub const JobQueue = struct {
         defer self.mutex.unlock(self.io);
         self.unlinkLocked(j);
         if (j.done == null) {
+            const now = std.Io.Timestamp.now(self.io, .real);
+            closeQueuing(j, now);
             j.done = .{
                 .spawned_at = j.spawned_at,
                 .running_at = j.running_at orelse .zero,
-                .done_at = std.Io.Timestamp.now(self.io, .real),
+                .done_at = now,
+                .queued_acc = j.queued_acc,
                 .result = result,
             };
         }
@@ -111,7 +114,7 @@ pub const JobQueue = struct {
         defer self.mutex.unlock(self.io);
         while (true) {
             if (j.done) |done| return done.result;
-            if (!j.queued and !j.running) return error.NotStarted;
+            if (!j.queuing and !j.running) return error.NotStarted;
             self.progress.wait(self.io, &self.mutex) catch {};
         }
     }
@@ -126,7 +129,7 @@ pub const JobQueue = struct {
             var started = false;
             for (watched) |j| {
                 if (j.done != null) return j;
-                if (j.queued or j.running) started = true;
+                if (j.queuing or j.running) started = true;
             }
             if (!started) return error.NotStarted;
             self.progress.wait(self.io, &self.mutex) catch {};
@@ -134,11 +137,13 @@ pub const JobQueue = struct {
     }
 
     pub const State = struct {
-        queued: bool,
         running: bool,
+        queuing: bool,
         done: ?JobDone,
         spawned_at: std.Io.Timestamp,
         running_at: ?std.Io.Timestamp,
+        queued_acc: std.Io.Duration,
+        queuing_since: ?std.Io.Timestamp,
     };
 
     /// state snapshots `j`'s lifecycle state under the queue mutex.
@@ -146,27 +151,33 @@ pub const JobQueue = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return .{
-            .queued = j.queued,
             .running = j.running,
+            .queuing = j.queuing,
             .done = j.done,
             .spawned_at = j.spawned_at,
             .running_at = j.running_at,
+            .queued_acc = j.queued_acc,
+            .queuing_since = j.queuing_since,
         };
     }
 
     /// cancel records a cancellation, unlinks `j`, cancels its task, and wakes
-    /// every waiter. It returns whether the Job was live (queued or running):
-    /// a live body owns its scratch-dir handle until runAsync finishes.
+    /// every waiter. It returns whether the Job was live (running, possibly
+    /// parked in a claim): a live body owns its scratch-dir handle until
+    /// runAsync finishes.
     pub fn cancel(self: *JobQueue, j: *Job) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const was_live = j.queued or j.running;
+        const was_live = j.queuing or j.running;
         self.unlinkLocked(j);
         if (j.done == null) {
+            const now = std.Io.Timestamp.now(self.io, .real);
+            closeQueuing(j, now);
             j.done = .{
                 .spawned_at = j.spawned_at,
                 .running_at = j.running_at orelse .zero,
-                .done_at = std.Io.Timestamp.now(self.io, .real),
+                .done_at = now,
+                .queued_acc = j.queued_acc,
                 .result = error.Canceled,
             };
         }
@@ -182,11 +193,22 @@ pub const JobQueue = struct {
         return was_live;
     }
 
+    /// closeQueuing folds an in-flight wait into `j.queued_acc`, so a
+    /// finished job's recorded queued time includes the wait it was in when
+    /// its outcome was recorded. Idempotent.
+    fn closeQueuing(j: *Job, now: std.Io.Timestamp) void {
+        const since = j.queuing_since orelse return;
+        if (now.nanoseconds > since.nanoseconds) {
+            j.queued_acc.nanoseconds += now.nanoseconds - since.nanoseconds;
+        }
+        j.queuing_since = null;
+    }
+
     /// unlinkLocked removes `j` from whichever of `ready`/`running` holds it.
     fn unlinkLocked(self: *JobQueue, j: *Job) void {
-        if (j.queued) {
+        if (j.queuing) {
             self.ready.remove(&j.queue_node);
-            j.queued = false;
+            j.queuing = false;
         }
         if (j.running) {
             self.running.remove(&j.run_node);

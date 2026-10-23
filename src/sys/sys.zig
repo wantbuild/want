@@ -85,7 +85,8 @@ pub const System = struct {
     /// can reach the configured defaults.
     limits: Cost,
     /// jobs is the admission queue every started job runs through: the pool is
-    /// bounded, jobs queue behind it, and waits run queued work (jobqueue.zig).
+    /// bounded, jobs wait in claims behind it, and waits run ready work
+    /// (jobqueue.zig).
     jobs: JobQueue,
     lock: std.Io.RwLock = .init,
     fsstore: *CachedFS,

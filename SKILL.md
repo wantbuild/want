@@ -84,12 +84,12 @@ rest. The root line reads
 `⠋[2.600s] want build · started <UTC> · OK: <n> · run: <n> · fail: <n>`, and
 each job spawned by this invocation (the `want.plan` root, one `mvm.apply` root
 per target, and their descendants) follows with its op, planning file, job ID,
-and input/result refs. The glyph is a dim `○` while the job has not been
-admitted to the queue yet, an orange `Q` while it waits in the job queue
-(`Q[0.041s]`), a spinner while it runs (`⠋[1.200s]`), and a check with the
-total duration once it finishes (`✔[30.001s]`; a red `x` for failures). The
-root line's `run:` counter counts jobs still in flight: spawned, queued, and
-running. Every completed job shows the same heavy check (`✔`); the marker
+and input/result refs. The glyph is a dim `○` while the job's task has not
+started yet, an orange `Q` while it runs but is parked waiting for queue
+resources (`Q[0.041s]`), a spinner while it executes (`⠋[1.200s]`), and a check
+with the total duration once it finishes (`✔[30.001s]`; a red `x` for
+failures). The root line's `run:` counter counts jobs still in flight:
+spawned, queuing, and running. Every completed job shows the same heavy check (`✔`); the marker
 column immediately to its right says how the result was obtained: a triangle
 (`▸`) when the job's op actually ran, and a flag (`⛳`) when the result was
 served from the task cache. Pending and failed jobs leave that column blank.
@@ -106,22 +106,26 @@ std.log lines keep streaming on stderr, scrolling above the tree. Pass
 **JSON output.** `build --json` and `build-git --json` replace the live job
 tree with one JSON object per line (JSON Lines) on stdout, for clients that
 consume the build programmatically. Each line is a job lifecycle event:
-`{"job_spawned":{...}}`, `job_queued`, `job_running`, `job_done` — a tagged
+`{"job_spawned":{...}}`, `job_running`, `job_done` — a tagged
 union is an object with exactly one variant field, and a client must reject
 objects with zero, two, or unknown variant fields. Spawned events carry the
 job's `fqid` (32 hex digits), `task`/`input` (raw packed bytes, base64),
 `op`, `limits`, and a `parent` relation (`fqid` plus the child's handle — its
 index in the parent's children list) for non-root jobs. Timestamps are
-ISO-8601 UTC with milliseconds; `job_done.outcome` is `ok`/`err`/`sys_error`,
+ISO-8601 UTC with milliseconds. Queuing is not an event of its own: a running
+job reports `queued_ms`, the total time it has spent waiting for queue
+resources so far, and `queuing_since`, the start of the wait in progress (null
+while the job executes). `job_done.outcome` is `ok`/`err`/`sys_error`,
 where `ok`/`err` carry the result as raw packed `AnyValue` bytes (base64:
 mycelium values are embedded in canonical form, never decomposed into JSON
 objects), plus `do_not_cache` and, for a task-cache hit, `cached_from`: the
-producing job's id and transition times. A cache hit also replays the producer's
-recorded subtree as ordinary events (the producer itself is represented only
-by `cached_from`, since its task is identical to the hitting job's), so a warm
-build that changed nothing still emits the complete event tree of the run that
-did the work. Diagnostics (import progress, `std.log`, and a failed build's
-log dump) go to stderr; stdout stays parseable JSONL.
+producing job's id, transition times, and total `queued_ms`. Every `job_done`
+also carries the finished job's total `queued_ms`. A cache hit replays the
+producer's recorded subtree as ordinary events (the producer itself is
+represented only by `cached_from`, since its task is identical to the hitting
+job's), so a warm build that changed nothing still emits the complete event
+tree of the run that did the work. Diagnostics (import progress, `std.log`,
+and a failed build's log dump) go to stderr; stdout stays parseable JSONL.
 
 **Import progress.** Importing the host tree (for `build`, `ls`, `cat`,
 `serve-http`, and `run`) or the git revision's tree (for `build-git`) happens

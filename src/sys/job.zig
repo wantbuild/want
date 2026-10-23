@@ -56,19 +56,20 @@ pub const Result = union(enum) {
 
 /// JobState is the position of a Job in the state machine.
 /// - A Job enters spawned when it is first spawned as a default.
-/// - After start is called, the Job enters queued.
-/// - When an executor has the Job, it enters running,
+/// - After start is called, the Job enters running.
 /// - When a Job has finished (either errored or OK), then it moves to done.
+///
+/// Waiting in the queue for resources is not a separate state: it is a subset
+/// of running, tracked by Job.queued_acc and Job.queuing_since.
 pub const JobState = enum(u2) {
     /// The job exists and is occupying memory
     spawned = 0,
-    /// The job is queued to run, but no resources other than it's spot in the queue have been allocated.
-    queued = 1,
-    /// The job has been picked up by an executor which has allocated resources for the job.
-    running = 2,
+    /// The job's task has started: it is executing, or waiting in a claim for
+    /// the resources its work asked for.
+    running = 1,
     /// The job has succeed or failed, an output is available.
     /// All resources allocated by the Executor have been released.
-    done = 3,
+    done = 2,
 };
 
 pub const JobID = Ctx.JobHandle;
@@ -147,9 +148,9 @@ pub const Job = struct {
     /// queue_node links this job in its parent queue's ready list while it is
     /// parked in a claim (intrusive; see jobqueue.zig).
     queue_node: std.DoublyLinkedList.Node = .{},
-    /// queued is true while the job is parked in a claim. Guarded by the
+    /// queuing is true while the job is parked in a claim. Guarded by the
     /// parent queue's mutex.
-    queued: bool = false,
+    queuing: bool = false,
     /// running is true while the job executes. Guarded by the parent queue's
     /// mutex.
     running: bool = false,
@@ -159,6 +160,14 @@ pub const Job = struct {
     /// queue's mutex, and are copied into JobInfo.Done when the job finishes.
     spawned_at: std.Io.Timestamp,
     running_at: ?std.Io.Timestamp = null,
+    /// queued_acc is the cumulative time this job has spent parked in claims
+    /// (waiting for queue resources), and queuing_since is when the current
+    /// wait started, or null when the job is not waiting. Together they give
+    /// the total time spent queuing: queued_acc while not queuing, plus
+    /// now - queuing_since while queuing. Both are guarded by the parent
+    /// queue's mutex, and are copied into JobInfo.Done when the job finishes.
+    queued_acc: std.Io.Duration = .zero,
+    queuing_since: ?std.Io.Timestamp = null,
     /// output is the out-of-band result slot (see Ctx.output): an executor
     /// whose program hands its result back through a syscall deposits it here,
     /// and the executor returns it once the program finishes.
@@ -306,6 +315,7 @@ pub const Job = struct {
 
         const spawned_at = if (rec) |r| r.spawned_at else std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(fqid.created_at)) * std.time.ns_per_ms);
         const job_limit = if (rec) |r| r.limits else limit;
+        const queued_acc = if (rec) |r| r.queued_acc else std.Io.Duration.zero;
         // Restored jobs are history and are never scheduled, but they carry a
         // queue so the Children shape is uniform and deinit is simple.
         const ch = try alloc.create(Children);
@@ -324,12 +334,14 @@ pub const Job = struct {
             .task = task,
             .children = ch,
             .spawned_at = spawned_at,
+            .queued_acc = queued_acc,
             .restored = true,
             .done_record = rec,
             .done = .{
                 .spawned_at = spawned_at,
                 .running_at = .zero,
                 .done_at = stat.mtime,
+                .queued_acc = queued_acc,
                 .result = error.AlreadyDone,
             },
         };
@@ -506,11 +518,11 @@ pub const Job = struct {
         return self.queue().await(self);
     }
 
-    /// started reports whether the job was admitted: it is queued, running, or
-    /// already has a recorded outcome.
+    /// started reports whether the job was admitted: it is running (possibly
+    /// waiting in a claim) or already has a recorded outcome.
     pub fn started(self: *Job) bool {
         const state = self.queue().state(self);
-        return state.queued or state.running or state.done != null;
+        return state.running or state.queuing or state.done != null;
     }
 
     /// finished reports whether the job has a recorded outcome.
@@ -582,9 +594,9 @@ pub const Job = struct {
 
         // runAsync records completion as soon as the body finishes, so a job
         // has no recorded outcome only while it is still in flight: spawned
-        // before start, queued while parked in a claim, and running while it
-        // executes. Checking done first lets awaitAny observe completion
-        // without an explicit await().
+        // before start, and running while it executes (or waits in a claim).
+        // Checking done first lets awaitAny observe completion without an
+        // explicit await().
         const state = self.queue().state(self);
         if (state.done) |done| {
             return .{
@@ -594,23 +606,17 @@ pub const Job = struct {
             };
         }
 
-        if (state.running) {
+        // A job parked in a claim is still running: queuing is a subset of
+        // running, reported through running.queuing_since.
+        if (state.running or state.queuing) {
             return .{
                 .task = self.task,
                 .fqid = self.fqid,
                 .state = .{ .running = .{
                     .spawned_at = state.spawned_at,
                     .running_at = state.running_at orelse state.spawned_at,
-                } },
-            };
-        }
-
-        if (state.queued) {
-            return .{
-                .task = self.task,
-                .fqid = self.fqid,
-                .state = .{ .queued = .{
-                    .spawned_at = state.spawned_at,
+                    .queued_acc = state.queued_acc,
+                    .queuing_since = state.queuing_since,
                 } },
             };
         }
@@ -888,15 +894,15 @@ pub const Job = struct {
     /// ResourceLimitExceeded when the addition would pass this Job's limit and
     /// with ResourceDeadlock when an ancestor could never grant it. Otherwise
     /// it blocks until every queue on the parent chain has room, reported as
-    /// queued while it waits.
+    /// running with queuing_since set while it waits.
     pub fn claim(self: *Job, resources: Cost) ClaimError!void {
         if (self.limit.memory != 0 and self.claimed.memory + resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
         if (self.limit.cpu != 0 and self.claimed.cpu + resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
         try self.checkDeadlock(resources);
-        self.setQueued(true);
-        errdefer self.setQueued(false);
+        self.setQueuing(true);
+        errdefer self.setQueuing(false);
         try self.acquireUp(resources);
-        self.setQueued(false);
+        self.setQueuing(false);
         self.claimed = .{
             .memory = self.claimed.memory + resources.memory,
             .cpu = self.claimed.cpu + resources.cpu,
@@ -998,28 +1004,38 @@ pub const Job = struct {
         }
     }
 
-    /// setQueued moves this Job between its queue's executing and parked
-    /// lists, so a Job blocked in a claim is observably queued.
-    fn setQueued(self: *Job, queued: bool) void {
+    /// setQueuing moves this Job between its queue's executing and parked
+    /// lists, so a Job blocked in a claim is observably running with a set
+    /// queuing_since. The wait's elapsed time is folded into queued_acc each
+    /// time the job leaves the parked list.
+    fn setQueuing(self: *Job, queuing: bool) void {
         const q = self.queue();
         q.mutex.lockUncancelable(self.system.io);
         defer q.mutex.unlock(self.system.io);
-        if (self.queued == queued) return;
+        if (self.queuing == queuing) return;
         // A cancellation may have already recorded the outcome and unlinked
         // this Job while it was parked; do not put it back.
         if (self.done != null) return;
-        if (queued) {
+        const now = std.Io.Timestamp.now(self.system.io, .real);
+        if (queuing) {
             if (self.running) {
                 q.running.remove(&self.run_node);
                 self.running = false;
                 q.running_count -= 1;
             }
             q.ready.append(&self.queue_node);
-            self.queued = true;
+            self.queuing = true;
+            self.queuing_since = now;
         } else {
-            if (self.queued) {
+            if (self.queuing) {
                 q.ready.remove(&self.queue_node);
-                self.queued = false;
+                self.queuing = false;
+            }
+            if (self.queuing_since) |since| {
+                if (now.nanoseconds > since.nanoseconds) {
+                    self.queued_acc.nanoseconds += now.nanoseconds - since.nanoseconds;
+                }
+                self.queuing_since = null;
             }
             q.running.append(&self.run_node);
             self.running = true;
@@ -1432,7 +1448,7 @@ fn CtxLookupPort(self: *Job, port: System.MycPort) ?Capability {
 /// CtxAwaitAny blocks until at least one of the watched child jobs is done,
 /// then returns the id of the first watched job that has completed. A job
 /// that is already done is returned immediately. While it waits it runs
-/// queued jobs on this thread (see JobQueue.awaitAny), so a waiter never
+/// ready jobs on this thread (see JobQueue.awaitAny), so a waiter never
 /// starves the pool its own children need.
 fn CtxAwaitAny(self: *Job, watching: []const JobID) anyerror!JobID {
     if (watching.len == 0) return error.InvalidArgs;
@@ -1597,6 +1613,9 @@ pub const DoneRecord = struct {
     spawned_at: std.Io.Timestamp,
     running_at: std.Io.Timestamp,
     done_at: std.Io.Timestamp,
+    /// queued_acc is the total time the job spent waiting in claims over its
+    /// life.
+    queued_acc: std.Io.Duration,
     outcome: Outcome,
 
     pub const Outcome = union(enum) {
@@ -1626,7 +1645,7 @@ pub const DoneRecord = struct {
 /// done_record_magic/version identify the record layout on disk. A record
 /// with a different magic or version is treated as absent.
 const done_record_magic: u32 = 0x4a4f4244; // "JOBD"
-const done_record_version: u16 = 2;
+const done_record_version: u16 = 3;
 
 /// DoneRecordDisk is DoneRecord's fixed on-disk layout. Encoding is explicit
 /// (rather than the in-memory struct's bytes) so the union tag is validated
@@ -1639,6 +1658,7 @@ const DoneRecordDisk = packed struct {
     spawned_at: i96,
     running_at: i96,
     done_at: i96,
+    queued_acc: i96,
     limit_memory: u64,
     limit_cpu: u64,
     limit_max_duration: u64,
@@ -1659,6 +1679,7 @@ fn doneRecordToDisk(rec: DoneRecord) DoneRecordDisk {
         .spawned_at = rec.spawned_at.nanoseconds,
         .running_at = rec.running_at.nanoseconds,
         .done_at = rec.done_at.nanoseconds,
+        .queued_acc = rec.queued_acc.nanoseconds,
         .limit_memory = rec.limits.memory,
         .limit_cpu = rec.limits.cpu,
         .limit_max_duration = rec.limits.timeout,
@@ -1708,6 +1729,7 @@ fn doneRecordFromDisk(disk: DoneRecordDisk) ?DoneRecord {
         .spawned_at = .fromNanoseconds(disk.spawned_at),
         .running_at = .fromNanoseconds(disk.running_at),
         .done_at = .fromNanoseconds(disk.done_at),
+        .queued_acc = .fromNanoseconds(disk.queued_acc),
         .outcome = outcome,
     };
 }
@@ -1733,6 +1755,7 @@ fn doneRecordFromState(done: Ctx.JobInfo.Done, limit: Cost) DoneRecord {
         .spawned_at = done.spawned_at,
         .running_at = done.running_at,
         .done_at = done.done_at,
+        .queued_acc = done.queued_acc,
         .outcome = outcome,
     };
 }

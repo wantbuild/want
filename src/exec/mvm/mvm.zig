@@ -534,10 +534,10 @@ fn askSys(ctx: *anyopaque, motor: MarshaledJobReq) anyerror!MarshaledJobResp {
         },
         .inspect => |id| blk: {
             const info = try jc.inspect(id);
-            // A queued child is not done yet, so VM programs see it as
-            // running: the wasm guest protocol has no queued state.
+            // A child waiting in a claim is not done yet, so VM programs see
+            // it as running: the wasm guest protocol has no queuing state.
             const state: JobState = switch (info.state) {
-                .spawned, .queued, .running => .running,
+                .spawned, .running => .running,
                 .done => |d| done_blk: {
                     const res = d.result catch |e| return e;
                     const result: JobResult = switch (res) {

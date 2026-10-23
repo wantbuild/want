@@ -894,7 +894,7 @@ fn printSubtreeLogs(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, w: *std
 fn jobFailed(job: *sys.Job) bool {
     const info = job.info();
     return switch (info.state) {
-        .spawned, .queued, .running => false,
+        .spawned, .running => false,
         .done => |d| {
             const res = d.result catch return true;
             return switch (res) {

@@ -32,10 +32,11 @@ const std = @import("std");
 const sys = @import("sys");
 const myc = @import("mycelium");
 
-/// Event is one line in the JSON output: a job lifecycle transition.
+/// Event is one line in the JSON output: a job lifecycle transition. Queuing
+/// is not a state of its own: a running job reports it through queued_ms and
+/// queuing_since.
 pub const Event = union(enum) {
     job_spawned: JobSpawned,
-    job_queued: JobQueued,
     job_running: JobRunning,
     job_done: JobDone,
 
@@ -64,18 +65,24 @@ pub const Event = union(enum) {
         limits: sys.Cost,
     };
 
-    pub const JobQueued = struct {
-        fqid: JobID,
-    };
-
     pub const JobRunning = struct {
         fqid: JobID,
         running_at: Timestamp,
+        /// queued_ms is the total time the job has spent queuing (parked in
+        /// claims) before now, in milliseconds.
+        queued_ms: u64,
+        /// queuing_since is when the current wait in a claim began, or null
+        /// while the job executes. Total time spent queuing = queued_ms plus
+        /// the current wait, when one is in progress.
+        queuing_since: ?Timestamp,
     };
 
     pub const JobDone = struct {
         fqid: JobID,
         done_at: Timestamp,
+        /// queued_ms is the job's total time spent queuing over its life, in
+        /// milliseconds.
+        queued_ms: u64,
         outcome: Outcome,
 
         /// Outcome is the job's result. ok/err carry the result as its
@@ -101,10 +108,12 @@ pub const Event = union(enum) {
         pub const CachedFrom = struct {
             fqid: JobID,
             spawned_at: Timestamp,
-            /// The producer's run/finish times, from its persisted done record.
-            /// Null when the record is absent (a state dir written before
-            /// records existed); spawned_at always comes from the id itself.
+            /// The producer's run/finish times and total queue wait, from its
+            /// persisted done record. Null when the record is absent (a state
+            /// dir written before records existed); spawned_at always comes
+            /// from the id itself.
             running_at: ?Timestamp,
+            queued_ms: ?u64,
             done_at: ?Timestamp,
         };
     };
@@ -190,9 +199,8 @@ pub fn readEvent(alloc: std.mem.Allocator, line: []const u8) !std.json.Parsed(Ev
 /// Status is a job's position in the lifecycle, in order.
 const Status = enum(u2) {
     spawned = 0,
-    queued = 1,
-    running = 2,
-    done = 3,
+    running = 1,
+    done = 2,
 };
 
 /// Reporter writes the build's JSONL event stream to one file (stdout in
@@ -322,37 +330,53 @@ pub const Reporter = struct {
 
     /// emitLive writes the transitions of one live job that have not been
     /// written yet: on the first sighting every status reached so far (so a
-    /// job already finished replays spawned -> queued -> running -> done),
-    /// later sightings only the transitions crossed since.
+    /// job already finished replays spawned -> running -> done), later
+    /// sightings only the transitions crossed since. A running job that is
+    /// parked in a claim is still running; its wait is carried by the running
+    /// event's queuing_since.
     fn emitLive(self: *Reporter, arena: std.mem.Allocator, job: *sys.Job, info: sys.JobInfo, parent: ?sys.FQJobID) void {
         const current = statusOf(info.state);
         const last: ?Status = self.seen.get(info.fqid);
         if (last == null) {
             self.emitSpawned(job, info, parent);
             // A first sighting reveals only the current state. For a done job,
-            // running_at says whether it ran; there is no queued history.
+            // running_at says whether it ran; its total queue wait comes from
+            // the recorded outcome.
             switch (info.state) {
                 .spawned => {},
-                .queued => self.write(.{ .job_queued = .{ .fqid = .{ .id = info.fqid } } }),
-                .running => |r| self.write(.{ .job_running = .{ .fqid = .{ .id = info.fqid }, .running_at = .{ .ts = r.running_at } } }),
+                .running => |r| self.emitRunning(info, r),
                 .done => |d| {
                     if (d.running_at.nanoseconds != 0) {
-                        self.write(.{ .job_running = .{ .fqid = .{ .id = info.fqid }, .running_at = .{ .ts = d.running_at } } });
+                        self.write(.{ .job_running = .{
+                            .fqid = .{ .id = info.fqid },
+                            .running_at = .{ .ts = d.running_at },
+                            .queued_ms = msOf(d.queued_acc),
+                            .queuing_since = null,
+                        } });
                     }
                     self.emitLiveDone(arena, info);
                 },
             }
         } else if (last.? != current) {
-            // RUNNING->QUEUED is a loop, so emit on every change rather than
-            // only on a monotonic increase.
             switch (info.state) {
                 .spawned => {},
-                .queued => self.write(.{ .job_queued = .{ .fqid = .{ .id = info.fqid } } }),
-                .running => |r| self.write(.{ .job_running = .{ .fqid = .{ .id = info.fqid }, .running_at = .{ .ts = r.running_at } } }),
+                .running => |r| self.emitRunning(info, r),
                 .done => self.emitLiveDone(arena, info),
             }
         }
         self.seen.put(self.alloc, info.fqid, current) catch {};
+    }
+
+    /// emitRunning writes a live job's job_running event. queuing_since is
+    /// set while the job is parked in a claim, so a client can follow the
+    /// current wait; queued_ms is everything queued before it.
+    fn emitRunning(self: *Reporter, info: sys.JobInfo, r: sys.JobInfo.Running) void {
+        self.write(.{ .job_running = .{
+            .fqid = .{ .id = info.fqid },
+            .running_at = .{ .ts = r.running_at },
+            .queued_ms = msOf(r.queued_acc),
+            .queuing_since = if (r.queuing_since) |ts| Timestamp{ .ts = ts } else null,
+        } });
     }
 
     /// emitSpawned writes a live job's job_spawned event from its task, its
@@ -406,6 +430,7 @@ pub const Reporter = struct {
         self.write(.{ .job_done = .{
             .fqid = .{ .id = info.fqid },
             .done_at = .{ .ts = done.done_at },
+            .queued_ms = msOf(done.queued_acc),
             .outcome = outcome,
         } });
         if (producer) |p| self.replayProducer(arena, p);
@@ -468,7 +493,12 @@ pub const Reporter = struct {
             .limits = job.limit,
         } });
         if (rec.running_at.nanoseconds != 0) {
-            self.write(.{ .job_running = .{ .fqid = .{ .id = job.fqid }, .running_at = .{ .ts = rec.running_at } } });
+            self.write(.{ .job_running = .{
+                .fqid = .{ .id = job.fqid },
+                .running_at = .{ .ts = rec.running_at },
+                .queued_ms = msOf(rec.queued_acc),
+                .queuing_since = null,
+            } });
         }
 
         // Resolve the outcome's cached_from link before writing the line that
@@ -498,6 +528,7 @@ pub const Reporter = struct {
         self.write(.{ .job_done = .{
             .fqid = .{ .id = job.fqid },
             .done_at = .{ .ts = rec.done_at },
+            .queued_ms = msOf(rec.queued_acc),
             .outcome = outcome,
         } });
         self.seen.put(self.alloc, job.fqid, .done) catch {};
@@ -545,7 +576,6 @@ const JobState = @TypeOf(@as(sys.JobInfo, undefined).state);
 fn statusOf(state: JobState) Status {
     return switch (state) {
         .spawned => .spawned,
-        .queued => .queued,
         .running => .running,
         .done => .done,
     };
@@ -554,18 +584,17 @@ fn statusOf(state: JobState) Status {
 fn spawnedAt(state: JobState) std.Io.Timestamp {
     return switch (state) {
         .spawned => |s| s.spawned_at,
-        .queued => |q| q.spawned_at,
         .running => |r| r.spawned_at,
         .done => |d| d.spawned_at,
     };
 }
 
-fn runningAt(state: JobState) std.Io.Timestamp {
-    return switch (state) {
-        .spawned, .queued => .zero,
-        .running => |r| r.running_at,
-        .done => |d| d.running_at,
-    };
+/// msOf converts an accumulated queuing duration to whole milliseconds (the
+/// wire's timestamp precision). A negative delta (a clock going backwards) is
+/// clamped to zero.
+fn msOf(d: std.Io.Duration) u64 {
+    if (d.nanoseconds <= 0) return 0;
+    return @intCast(@divTrunc(d.nanoseconds, std.time.ns_per_ms));
 }
 
 /// optTimestamp drops the zero timestamps a never-reached transition carries,
@@ -576,12 +605,13 @@ fn optTimestamp(ts: std.Io.Timestamp) ?Timestamp {
 
 /// fallbackLink links a cache producer whose record is not loadable: the id
 /// is the producer's identity, and it encodes the spawn time; the later
-/// transitions are unknown and stay null.
+/// transitions and the queue wait are unknown and stay null.
 fn fallbackLink(producer: sys.FQJobID) Event.JobDone.CachedFrom {
     return .{
         .fqid = .{ .id = producer },
         .spawned_at = .{ .ts = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(producer.created_at)) * std.time.ns_per_ms) },
         .running_at = null,
+        .queued_ms = null,
         .done_at = null,
     };
 }
@@ -591,6 +621,7 @@ fn linkFromRecord(producer: sys.FQJobID, rec: sys.DoneRecord) Event.JobDone.Cach
         .fqid = .{ .id = producer },
         .spawned_at = .{ .ts = rec.spawned_at },
         .running_at = optTimestamp(rec.running_at),
+        .queued_ms = msOf(rec.queued_acc),
         .done_at = optTimestamp(rec.done_at),
     };
 }
@@ -677,16 +708,21 @@ test "timestamps format and parse as ISO-8601 milliseconds" {
     try testing.expectError(error.InvalidTimestamp, parseIso8601(""));
 }
 
-test "a queued event serializes to one single-field JSON line" {
+test "a running event serializes to one single-field JSON line" {
     const alloc = testing.allocator;
-    const event = Event{ .job_queued = .{
+    const event = Event{ .job_running = .{
         .fqid = .{ .id = .{ .created_at = 0x12, .random = 0x34 } },
+        .running_at = .{ .ts = std.Io.Timestamp.fromNanoseconds(1000 * std.time.ns_per_ms) },
+        .queued_ms = 5,
+        .queuing_since = .{ .ts = std.Io.Timestamp.fromNanoseconds(2000 * std.time.ns_per_ms) },
     } };
     var out = std.Io.Writer.Allocating.init(alloc);
     defer out.deinit();
     try writeEvent(&out.writer, event);
     try testing.expectEqualStrings(
-        "{\"job_queued\":{\"fqid\":\"00000000000000120000000000000034\"}}\n",
+        "{\"job_running\":{\"fqid\":\"00000000000000120000000000000034\"," ++
+            "\"running_at\":\"1970-01-01T00:00:01.000Z\",\"queued_ms\":5," ++
+            "\"queuing_since\":\"1970-01-01T00:00:02.000Z\"}}\n",
         out.written(),
     );
 }
@@ -714,22 +750,23 @@ test "events round-trip through the reference client" {
             .parent = .{ .fqid = .{ .id = parent }, .handle = 3 },
             .limits = .{ .memory = 1 << 30, .cpu = 2_000_000, .timeout = 60 },
         } },
-        .{ .job_queued = .{
-            .fqid = .{ .id = fqid },
-        } },
         .{ .job_running = .{
             .fqid = .{ .id = fqid },
             .running_at = .{ .ts = .fromNanoseconds(3000 * std.time.ns_per_ms) },
+            .queued_ms = 250,
+            .queuing_since = .{ .ts = .fromNanoseconds(3200 * std.time.ns_per_ms) },
         } },
         .{ .job_done = .{
             .fqid = .{ .id = fqid },
             .done_at = .{ .ts = .fromNanoseconds(4000 * std.time.ns_per_ms) },
+            .queued_ms = 300,
             .outcome = .{ .ok = .{
                 .value = .{ .data = myc.asBytes(myc.AnyValue, &result_value) },
                 .cached_from = .{
                     .fqid = .{ .id = parent },
                     .spawned_at = .{ .ts = .fromNanoseconds(500 * std.time.ns_per_ms) },
                     .running_at = .{ .ts = .fromNanoseconds(700 * std.time.ns_per_ms) },
+                    .queued_ms = 120,
                     .done_at = .{ .ts = .fromNanoseconds(900 * std.time.ns_per_ms) },
                 },
                 .do_not_cache = true,
@@ -738,6 +775,7 @@ test "events round-trip through the reference client" {
         .{ .job_done = .{
             .fqid = .{ .id = fqid },
             .done_at = .{ .ts = .fromNanoseconds(5000 * std.time.ns_per_ms) },
+            .queued_ms = 0,
             .outcome = .{ .sys_error = "Canceled" },
         } },
     };
@@ -764,11 +802,10 @@ test "events round-trip through the reference client" {
                 try testing.expectEqual(@as(u64, 60), got.limits.timeout);
                 try testing.expectEqual(@as(i64, 1000), got.spawned_at.ts.toMilliseconds());
             },
-            .job_queued => |got| {
-                try testing.expectEqual(fqid, got.fqid.id);
-            },
             .job_running => |got| {
                 try testing.expectEqual(@as(i64, 3000), got.running_at.ts.toMilliseconds());
+                try testing.expectEqual(@as(u64, 250), got.queued_ms);
+                try testing.expectEqual(@as(i64, 3200), got.queuing_since.?.ts.toMilliseconds());
             },
             .job_done => |got| switch (got.outcome) {
                 .ok => |ok| {
@@ -779,10 +816,12 @@ test "events round-trip through the reference client" {
                     try testing.expectEqual(@as(u256, 0xe1), av._type.ref.cid);
                     try testing.expectEqual(myc.TypeCode.ANY, av._type.type2.code);
                     try testing.expect(ok.do_not_cache);
+                    try testing.expectEqual(@as(u64, 300), got.queued_ms);
                     const link = ok.cached_from.?;
                     try testing.expectEqual(parent, link.fqid.id);
                     try testing.expectEqual(@as(i64, 500), link.spawned_at.ts.toMilliseconds());
                     try testing.expectEqual(@as(i64, 700), link.running_at.?.ts.toMilliseconds());
+                    try testing.expectEqual(@as(u64, 120), link.queued_ms.?);
                     try testing.expectEqual(@as(i64, 900), link.done_at.?.ts.toMilliseconds());
                 },
                 .sys_error => |name| try testing.expectEqualStrings("Canceled", name),
@@ -801,8 +840,10 @@ test "the reference client rejects invalid unions" {
     // Two variant fields.
     try testing.expectError(error.UnexpectedToken, readEvent(
         alloc,
-        "{\"job_queued\":{\"fqid\":\"00000000000000000000000000000000\"}," ++
-            "\"job_running\":{\"fqid\":\"00000000000000000000000000000000\",\"running_at\":\"1970-01-01T00:00:00.000Z\"}}",
+        "{\"job_running\":{\"fqid\":\"00000000000000000000000000000000\"," ++
+            "\"running_at\":\"1970-01-01T00:00:00.000Z\",\"queued_ms\":0,\"queuing_since\":null}," ++
+            "\"job_done\":{\"fqid\":\"00000000000000000000000000000000\"," ++
+            "\"done_at\":\"1970-01-01T00:00:00.000Z\",\"queued_ms\":0,\"outcome\":{\"sys_error\":\"Canceled\"}}}",
     ));
 
     // Unknown variant.
@@ -811,19 +852,25 @@ test "the reference client rejects invalid unions" {
     // A valid line with an invalid nested outcome union: no field, then two.
     try testing.expectError(error.UnexpectedToken, readEvent(
         alloc,
-        "{\"job_done\":{\"fqid\":\"00000000000000000000000000000000\",\"done_at\":\"1970-01-01T00:00:00.000Z\",\"outcome\":{}}}",
+        "{\"job_done\":{\"fqid\":\"00000000000000000000000000000000\"," ++
+            "\"done_at\":\"1970-01-01T00:00:00.000Z\",\"queued_ms\":0,\"outcome\":{}}}",
     ));
     try testing.expectError(error.UnexpectedToken, readEvent(
         alloc,
-        "{\"job_done\":{\"fqid\":\"00000000000000000000000000000000\",\"done_at\":\"1970-01-01T00:00:00.000Z\"," ++
+        "{\"job_done\":{\"fqid\":\"00000000000000000000000000000000\"," ++
+            "\"done_at\":\"1970-01-01T00:00:00.000Z\",\"queued_ms\":0," ++
             "\"outcome\":{\"sys_error\":\"Canceled\",\"err\":\"AA==\"}}}",
     ));
 
     // A valid line parses.
-    var parsed = try readEvent(alloc, "{\"job_running\":{\"fqid\":\"00000000000000000000000000000000\",\"running_at\":\"1970-01-01T00:00:00.000Z\"}}");
+    var parsed = try readEvent(alloc, "{\"job_running\":{\"fqid\":\"00000000000000000000000000000000\"," ++
+        "\"running_at\":\"1970-01-01T00:00:00.000Z\",\"queued_ms\":0,\"queuing_since\":null}}");
     defer parsed.deinit();
     switch (parsed.value) {
-        .job_running => |got| try testing.expectEqual(@as(i64, 0), got.running_at.ts.toMilliseconds()),
+        .job_running => |got| {
+            try testing.expectEqual(@as(i64, 0), got.running_at.ts.toMilliseconds());
+            try testing.expectEqual(@as(?Timestamp, null), got.queuing_since);
+        },
         else => return error.UnexpectedEvent,
     }
 }
@@ -881,7 +928,7 @@ test "the reporter replays a job that finished before its first sweep" {
     try parseLines(alloc, &parsed, data);
 
     // A done job seen for the first time replays spawned -> running -> done;
-    // queued history is not reconstructible without a timestamp.
+    // queuing history is only the total the done event carries.
     try testing.expectEqual(@as(usize, 3), parsed.items.len);
     try testing.expect(std.meta.activeTag(parsed.items[0].value) == .job_spawned);
     try testing.expect(std.meta.activeTag(parsed.items[1].value) == .job_running);
@@ -889,7 +936,6 @@ test "the reporter replays a job that finished before its first sweep" {
     for (parsed.items) |p| {
         const got_fqid = switch (p.value) {
             .job_spawned => |e| e.fqid.id,
-            .job_queued => |e| e.fqid.id,
             .job_running => |e| e.fqid.id,
             .job_done => |e| e.fqid.id,
         };
@@ -987,11 +1033,10 @@ test "a cache hit links its producer and replays the producer's tree" {
     try testing.expect(!producer_spawned);
 
     // The replayed child has its recorded lifecycle: spawned, running, done.
-    var child_statuses: [4]bool = @splat(false);
+    var child_statuses: [3]bool = @splat(false);
     for (parsed.items) |p| {
         const fqid = switch (p.value) {
             .job_spawned => |e| e.fqid.id,
-            .job_queued => |e| e.fqid.id,
             .job_running => |e| e.fqid.id,
             .job_done => |e| e.fqid.id,
         };
@@ -999,7 +1044,6 @@ test "a cache hit links its producer and replays the producer's tree" {
         child_statuses[
             @backingInt(switch (p.value) {
                 .job_spawned => Status.spawned,
-                .job_queued => Status.queued,
                 .job_running => Status.running,
                 .job_done => Status.done,
             })

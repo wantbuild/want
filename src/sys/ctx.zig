@@ -50,12 +50,11 @@ pub const JobInfo = struct {
     task: Task,
     /// fqid is the fully-qualified id of the root job this job belongs to.
     fqid: sys.FQJobID,
-    /// state is the job's lifecycle: spawned until the job is admitted,
-    /// queued while it waits for a worker, running once a worker has picked it
-    /// up, done once it has an outcome.
+    /// state is the job's lifecycle: spawned until the job's task is started,
+    /// running from then on (including while it waits in a claim for queue
+    /// resources), done once it has an outcome.
     state: union(jobs.JobState) {
         spawned: Spawned,
-        queued: Queued,
         running: Running,
         done: Done,
     },
@@ -64,13 +63,15 @@ pub const JobInfo = struct {
         spawned_at: std.Io.Timestamp,
     };
 
-    pub const Queued = struct {
-        spawned_at: std.Io.Timestamp,
-    };
-
     pub const Running = struct {
         spawned_at: std.Io.Timestamp,
         running_at: std.Io.Timestamp,
+        /// queued_acc is the cumulative time this job has spent queuing
+        /// (parked in claims) before now, and queuing_since is when the
+        /// current wait started, or null when the job is not waiting. Total
+        /// time spent queuing = queued_acc + (now - queuing_since when set).
+        queued_acc: std.Io.Duration,
+        queuing_since: ?std.Io.Timestamp,
     };
 
     // Done is information only available when the job is done.
@@ -78,6 +79,8 @@ pub const JobInfo = struct {
         spawned_at: std.Io.Timestamp,
         running_at: std.Io.Timestamp,
         done_at: std.Io.Timestamp,
+        /// queued_acc is the total time the job spent queuing over its life.
+        queued_acc: std.Io.Duration,
 
         result: anyerror!Result,
     };
@@ -208,7 +211,7 @@ pub fn cancel(self: Ctx, id: JobHandle) !void {
 /// awaitAny blocks until at least one of the watched child jobs is done,
 /// then returns the id of the first watched job that has completed. A job
 /// that is already done is returned immediately. While it waits it runs
-/// queued jobs on this thread, so a waiter never starves the pool its own
+/// ready jobs on this thread, so a waiter never starves the pool its own
 /// children need.
 pub fn awaitAny(self: Ctx, watching: []const JobHandle) !JobHandle {
     return try self.vtable.await_any(self.userdata, watching);

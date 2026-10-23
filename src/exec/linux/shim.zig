@@ -94,8 +94,19 @@ pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig
         .SUCCESS => {
             const child_pid: linux.pid_t = @intCast(pid);
             if (child_pid > 0) {
+                // Reap the init before exiting. A signal may interrupt the
+                // wait (EINTR); without the retry the shim would exit while
+                // its container init still runs, orphaning the namespace it
+                // owns. Any other wait failure is treated like today: exit
+                // with a failure code (the default below).
                 var status: i32 = 0;
-                _ = linux.waitpid(child_pid, &status, 0);
+                while (true) {
+                    switch (linux.errno(linux.waitpid(child_pid, &status, 0))) {
+                        .SUCCESS => break,
+                        .INTR => continue,
+                        else => break,
+                    }
+                }
                 const status_u32: u32 = @bitCast(status);
                 var exit_code: u8 = 1;
                 if (std.posix.W.IFEXITED(status_u32)) {

@@ -770,7 +770,7 @@ fn telemReadLoop(ctx: *TelemReadCtx) void {
 fn telemJobDone(job: *sys.Job) bool {
     const info = job.info();
     return switch (info.state) {
-        .spawned, .queued, .running => false,
+        .spawned, .running => false,
         .done => true,
     };
 }
@@ -1049,18 +1049,20 @@ fn formatTimeAgo(buf: []u8, ago_seconds: u64) []const u8 {
     return std.fmt.bufPrint(buf, "{d} minutes ago", .{minutes}) catch "time ago";
 }
 
+/// stateLabel names a job's state for the card's header line. A running job
+/// that is currently parked in a claim reads as queued: queuing is a subset
+/// of running (see JobInfo.Running.queuing_since).
 fn stateLabel(state: JobState) []const u8 {
     return switch (state) {
         .spawned => "spawned",
-        .queued => "queued",
-        .running => "running",
+        .running => |r| if (r.queuing_since != null) "queued" else "running",
         .done => "done",
     };
 }
 
 fn rootDoneValue(info: sys.JobInfo) ?myc.AnyValue {
     return switch (info.state) {
-        .spawned, .queued, .running => null,
+        .spawned, .running => null,
         .done => |d| if (d.result) |res| switch (res) {
             .ok => |v| v.value,
             .err => |v| v,
@@ -1097,11 +1099,11 @@ fn nodeLayout(ctx: framectx.FrameCtx) NodeLayout {
     };
 }
 
-/// isRunning reports whether the job is still in flight (spawned, queued, or
-/// running), so its card keeps animating until it has an outcome.
+/// isRunning reports whether the job is still in flight (spawned or running),
+/// so its card keeps animating until it has an outcome.
 fn isRunning(state: JobState) bool {
     return switch (state) {
-        .spawned, .queued, .running => true,
+        .spawned, .running => true,
         .done => false,
     };
 }

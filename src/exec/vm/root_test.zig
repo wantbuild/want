@@ -293,8 +293,10 @@ test "vm.amd64 reports a missing crosvm as an application error" {
     try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "vmlinuz");
 
-    // An explicit path that cannot be spawned: the failure is the host's, so
-    // it is an application error and is never cached.
+    // An explicit path that does not exist: the failure is the host's, so it
+    // is an application error (CrosvmNotFound) and is never cached. The
+    // executor reports it before forking; the spawner forks first and does
+    // not reap a child that failed its exec.
     exec_root.Executor.concrete(system.execs).vm.crosvm_path = "/nonexistent/crosvm";
 
     const vtask = vm.AMD64Task{
@@ -307,6 +309,11 @@ test "vm.amd64 reports a missing crosvm as an application error" {
     const task = try makeTask(io, wo, vtask);
     const spawned = try system.spawnWithLimit(rw.ro(), task, .{});
     try expectFailureCode(io, rw.ro(), spawned[1], "CrosvmNotFound");
+
+    // The same for a bare name that resolves nowhere on PATH.
+    exec_root.Executor.concrete(system.execs).vm.crosvm_path = "want-test-no-such-crosvm";
+    const unresolved = try system.spawnWithLimit(rw.ro(), task, .{});
+    try expectFailureCode(io, rw.ro(), unresolved[1], "CrosvmNotFound");
 }
 
 test "vm.amd64 runs the resolved crosvm and surfaces its diagnostics" {

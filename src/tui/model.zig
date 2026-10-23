@@ -178,12 +178,11 @@ fn nodeFromJob(
         .state = stateOf(info.state),
         .created_ms = switch (info.state) {
             .spawned => |s| s.spawned_at.toMilliseconds(),
-            .queued => |s| s.spawned_at.toMilliseconds(),
             .running => |s| s.spawned_at.toMilliseconds(),
             .done => |d| d.spawned_at.toMilliseconds(),
         },
         .done_ms = switch (info.state) {
-            .spawned, .queued, .running => null,
+            .spawned, .running => null,
             .done => |d| d.done_at.toMilliseconds(),
         },
         .input_cid = info.task.input.ref.cid,
@@ -251,7 +250,7 @@ const BuildView = struct {
 
 /// transferOf reads a job's download progress, when its op hooks one. The
 /// state is copied under the job's task-state read lock; a job that has not
-/// hooked (queued, not a download op, finished) reports none.
+/// hooked (not yet started, not a download op, finished) reports none.
 fn transferOf(job: *sys.Job, op: []const u8) !?Transfer {
     if (!isTransferOp(op)) return null;
     var out: Transfer = undefined;
@@ -296,18 +295,19 @@ fn childrenOf(alloc: std.mem.Allocator, system: *sys.System, job: *sys.Job) ![]*
     return kids;
 }
 
-/// JobState is the state union of a sys.JobInfo (spawned, queued, running, or
-/// done with a result). Naming it lets the state classifier and its tests avoid
+/// JobState is the state union of a sys.JobInfo (spawned, running, or done
+/// with a result). Naming it lets the state classifier and its tests avoid
 /// constructing a whole JobInfo.
 const JobState = @TypeOf(@as(sys.JobInfo, undefined).state);
 
-/// stateOf reduces a job's state to the tree's state. A done job is failed
+/// stateOf reduces a job's state to the tree's state. A job that is running
+/// but currently parked in a claim (queuing_since set) is shown as queued:
+/// queuing is a subset of running in the job system. A done job is failed
 /// when its future errored or its Result is an application error.
 fn stateOf(job_state: JobState) State {
     switch (job_state) {
         .spawned => return .spawned,
-        .queued => return .queued,
-        .running => return .running,
+        .running => |r| return if (r.queuing_since != null) .queued else .running,
         .done => |d| {
             const res = d.result catch return .failed;
             return switch (res) {
@@ -320,7 +320,7 @@ fn stateOf(job_state: JobState) State {
 
 fn resultCid(info: sys.JobInfo) ?u256 {
     switch (info.state) {
-        .spawned, .queued, .running => return null,
+        .spawned, .running => return null,
         .done => |d| {
             const res = d.result catch return null;
             return switch (res) {
@@ -338,11 +338,11 @@ fn fileDir(path: []const u8) []const u8 {
 }
 
 /// computedBy reports the job that computed a finished job's successful result
-/// when it came from the task cache; null while spawned, queued, or running, on
+/// when it came from the task cache; null while spawned or running, on
 /// failure, or when the job's own op produced the value.
 fn computedBy(state: JobState) ?sys.FQJobID {
     switch (state) {
-        .spawned, .queued, .running => return null,
+        .spawned, .running => return null,
         .done => |d| {
             const res = d.result catch return null;
             return switch (res) {
@@ -435,24 +435,39 @@ test "stateOf classifies spawned, queued, running, ok, application errors, and f
     const done_at = std.Io.Timestamp.fromNanoseconds(0);
 
     try testing.expectEqual(State.spawned, stateOf(.{ .spawned = .{ .spawned_at = done_at } }));
-    try testing.expectEqual(State.queued, stateOf(.{ .queued = .{ .spawned_at = done_at } }));
-    try testing.expectEqual(State.running, stateOf(.{ .running = .{ .spawned_at = done_at, .running_at = done_at } }));
+    // A running job that is not parked in a claim is running...
+    try testing.expectEqual(State.running, stateOf(.{ .running = .{
+        .spawned_at = done_at,
+        .running_at = done_at,
+        .queued_acc = std.Io.Duration.zero,
+        .queuing_since = null,
+    } }));
+    // ...and one parked in a claim reads as queued.
+    try testing.expectEqual(State.queued, stateOf(.{ .running = .{
+        .spawned_at = done_at,
+        .running_at = done_at,
+        .queued_acc = std.Io.Duration.zero,
+        .queuing_since = done_at,
+    } }));
 
     try testing.expectEqual(State.ok, stateOf(.{ .done = .{
         .spawned_at = done_at,
         .running_at = done_at,
+        .queued_acc = std.Io.Duration.zero,
         .result = .{ .ok = .{ .value = std.mem.zeroes(AnyValue) } },
         .done_at = done_at,
     } }));
     try testing.expectEqual(State.failed, stateOf(.{ .done = .{
         .spawned_at = done_at,
         .running_at = done_at,
+        .queued_acc = std.Io.Duration.zero,
         .result = .{ .err = std.mem.zeroes(AnyValue) },
         .done_at = done_at,
     } }));
     try testing.expectEqual(State.failed, stateOf(.{ .done = .{
         .spawned_at = done_at,
         .running_at = done_at,
+        .queued_acc = std.Io.Duration.zero,
         .result = error.Canceled,
         .done_at = done_at,
     } }));
@@ -464,12 +479,18 @@ test "computedBy reports the cached producer and nothing otherwise" {
     const producer = sys.FQJobID{ .created_at = 3, .random = 4 };
 
     try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.{ .spawned = .{ .spawned_at = done_at } }));
-    try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.{ .running = .{ .spawned_at = done_at, .running_at = done_at } }));
+    try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.{ .running = .{
+        .spawned_at = done_at,
+        .running_at = done_at,
+        .queued_acc = std.Io.Duration.zero,
+        .queuing_since = null,
+    } }));
 
     // A value served from the cache names the job that computed it.
     try testing.expectEqual(producer, computedBy(.{ .done = .{
         .spawned_at = done_at,
         .running_at = done_at,
+        .queued_acc = std.Io.Duration.zero,
         .result = .{ .ok = .{
             .value = std.mem.zeroes(AnyValue),
             .computed_by = producer,
@@ -481,12 +502,14 @@ test "computedBy reports the cached producer and nothing otherwise" {
     try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.{ .done = .{
         .spawned_at = done_at,
         .running_at = done_at,
+        .queued_acc = std.Io.Duration.zero,
         .result = .{ .ok = .{ .value = std.mem.zeroes(AnyValue) } },
         .done_at = done_at,
     } }));
     try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.{ .done = .{
         .spawned_at = done_at,
         .running_at = done_at,
+        .queued_acc = std.Io.Duration.zero,
         .result = .{ .err = std.mem.zeroes(AnyValue) },
         .done_at = done_at,
     } }));

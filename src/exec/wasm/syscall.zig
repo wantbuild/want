@@ -48,7 +48,7 @@ fn hostInspect(caller: *zwasm.Caller, job_id: u32, out_ptr: u32) u32 {
     const info = jc.inspect(job_id) catch return 1;
     const is_done: u8 = switch (info.state) {
         .done => 1,
-        .spawned, .queued, .running => 0,
+        .spawned, .running => 0,
     };
     mem.write(out_ptr, @as(u8, is_done)) catch return 1;
     return 0;

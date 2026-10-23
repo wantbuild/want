@@ -36,8 +36,11 @@ skipped.
 
 *Jobs* are created to compute *Tasks*.  A Job carries active state, like whether
 it has completed and when it started and finished: it is spawned when created,
-queued when admitted, running once a worker picks it up, and done (with an ok
-value or an error) once it has an outcome.
+running once its task is started, and done (with an ok value or an error) once it
+has an outcome.  While a running Job waits for its queue resources it is
+reported as running with a non-null `queuing_since`, and the time it has spent
+waiting accumulates in `queued_acc`, so queuing is a subset of running rather
+than a state of its own.
 
 Jobs are organized into a hierarchical tree.  All the major operations in Want
 create a new root Job; that Job may spawn additional child Jobs.
