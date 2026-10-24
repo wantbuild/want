@@ -13,7 +13,7 @@ pub const FDConfig = union(enum) {
     /// fd (inherit if the number equals the slot, dup2 otherwise). For slots
     /// >=3 the fd survives at its own host number (no remap to the slot index).
     host: i32,
-    closed, // TODO: remove this
+    closed,
     file: std.Io.File,
     /// empty is an open, empty stream (/dev/null), for runtimes that require
     /// standard descriptors to be open rather than closed.
