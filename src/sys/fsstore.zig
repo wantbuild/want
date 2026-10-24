@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const stores = @import("stores");
 
 pub const FSStore = struct {
@@ -34,14 +35,43 @@ pub const FSStore = struct {
         };
     }
 
+    /// fileName is the on-disk name of a blob: the low 128 bits of its CID as
+    /// 32 lowercase hex digits. It runs on every store get/post/exists, so it
+    /// encodes with vector bytes rather than the generic formatter.
     fn fileName(cid: stores.CID) [32]u8 {
-        const truncated: u128 = @truncate(cid);
-        var buf: [33]u8 = undefined;
-        const name = std.fmt.bufPrint(&buf, "{x:0>32}", .{truncated}) catch unreachable;
-        var out: [32]u8 = undefined;
-        @memcpy(&out, name);
-        return out;
+        const v: u128 = @truncate(cid);
+        const b: @Vector(16, u8) = @bitCast(v);
+        // Most-significant byte first. On little-endian the u128's low byte is
+        // element 0, so reverse; big-endian memory order is already MSB-first.
+        const rev = if (comptime builtin.cpu.arch.endian() == .little)
+            @shuffle(u8, b, undefined, reverse_mask)
+        else
+            b;
+        const hi = hexChars((rev >> @as(@Vector(16, u3), @splat(4))) & @as(@Vector(16, u8), @splat(0x0f)));
+        const lo = hexChars(rev & @as(@Vector(16, u8), @splat(0x0f)));
+        return @bitCast(@shuffle(u8, hi, lo, interleave_mask));
     }
+
+    inline fn hexChars(n: @Vector(16, u8)) @Vector(16, u8) {
+        const gt9 = n > @as(@Vector(16, u8), @splat(9));
+        const add = @select(u8, gt9, @as(@Vector(16, u8), @splat(39)), @as(@Vector(16, u8), @splat(0)));
+        return n + @as(@Vector(16, u8), @splat('0')) + add;
+    }
+
+    const reverse_mask = blk: {
+        var m: [16]i32 = undefined;
+        for (0..16) |i| m[i] = @intCast(15 - i);
+        break :blk m;
+    };
+
+    const interleave_mask = blk: {
+        var m: [32]i32 = undefined;
+        for (0..16) |j| {
+            m[2 * j] = @intCast(j);
+            m[2 * j + 1] = ~@as(i32, @intCast(j));
+        }
+        break :blk m;
+    };
 
     /// isKnown reports whether this process has confirmed `cid` present.
     fn isKnown(self: *FSStore, io: std.Io, cid: stores.CID) bool {
@@ -134,3 +164,16 @@ pub const FSStore = struct {
         return stores.hash(salt, data);
     }
 };
+
+test "fileName encodes the low 128 bits as 32 hex digits" {
+    const cases = [_]struct { cid: stores.CID, want: []const u8 }{
+        .{ .cid = 0, .want = "00000000000000000000000000000000" },
+        .{ .cid = 0x00112233445566778899aabbccddeeff, .want = "00112233445566778899aabbccddeeff" },
+        .{ .cid = std.math.maxInt(u256), .want = "ffffffffffffffffffffffffffffffff" },
+        .{ .cid = 0xdeadbeefcafebabe_deadbeefcafebabe_1122334455667788, .want = "deadbeefcafebabe1122334455667788" },
+    };
+    for (cases) |c| {
+        const got = FSStore.fileName(c.cid);
+        try std.testing.expectEqualStrings(c.want, &got);
+    }
+}

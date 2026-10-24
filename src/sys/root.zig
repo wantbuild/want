@@ -93,4 +93,5 @@ test {
     _ = @import("test.zig");
     _ = @import("resource.zig");
     _ = @import("jobqueue.zig");
+    _ = @import("fsstore.zig");
 }
