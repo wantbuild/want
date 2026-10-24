@@ -231,6 +231,21 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    // `nnc` is the container spawn layer (src/nnc/root.zig): the config shared
+    // by the host spawner and the in-container shim, the libc-free shim, and
+    // the host-side spawn() helper. It embeds the shim binary and is consumed
+    // by the `exec` linux executor.
+    const nnc_mod = b.addModule("nnc", .{
+        .root_source_file = b.path("src/nnc/root.zig"),
+        .target = target,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "embedded", .module = embedded_mod },
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+        },
+    });
+
     // `sys` is the core system module. It must NOT depend on the UI (raylib);
     // only the `want_ui` entry point pulls in the UI.
     const sys_mod = b.addModule("sys", .{
@@ -306,6 +321,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "lmdb", .module = lmdb_module },
             .{ .name = "want", .module = want_mod },
             .{ .name = "embedded", .module = embedded_mod },
+            .{ .name = "nnc", .module = nnc_mod },
             .{ .name = "oci", .module = oci_mod },
         },
         .error_tracing = is_native,
@@ -433,7 +449,7 @@ pub fn build(b: *std.Build) void {
     const shim_exe = b.addExecutable(.{
         .name = "want-shim",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/exec/linux/shim.zig"),
+            .root_source_file = b.path("src/nnc/shim.zig"),
             .target = linuxTarget,
             .optimize = .ReleaseSmall,
             .link_libc = false,
@@ -446,7 +462,7 @@ pub fn build(b: *std.Build) void {
     const payload_test_exe = b.addExecutable(.{
         .name = "want-payload-test",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/exec/linux/payload_test_main.zig"),
+            .root_source_file = b.path("src/nnc/payload_test_main.zig"),
             .target = linuxTarget,
             .optimize = optimize,
         }),
@@ -624,6 +640,13 @@ pub fn build(b: *std.Build) void {
     const oci_tests = b.addTest(.{
         .root_module = oci_mod,
     });
+    // `nnc` tests cover the standalone container spawn layer
+    // (src/nnc/spawn_test.zig): the shim/spawn boundary, mounts, and fd
+    // handling. Executor-level cspawn tests live in src/exec/linux/linux_test.zig.
+    const nnc_tests = b.addTest(.{
+        .root_module = nnc_mod,
+    });
+    nnc_tests.step.dependOn(&embedded_bins.step);
     // `zio` tests exercise the async runtime dependency itself (task
     // scheduling, the blocking path for plain threads, child processes, and
     // loopback HTTP). The artifact is self-contained: it imports only zio, so
@@ -648,7 +671,7 @@ pub fn build(b: *std.Build) void {
 
     // `exec` runs the tests declared inside the exec module itself in one
     // artifact (src/exec/root.zig pulls in every executor's test file, e.g.
-    // linux/spawn_test.zig and want/want_test.zig). It embeds the
+    // linux/linux_test.zig and want/want_test.zig). It embeds the
     // shim/payload binaries, so it depends on `embedded_bins` first.
     //
     // Every executor subsystem is also exposed as its own step and filtered
@@ -808,6 +831,9 @@ pub fn build(b: *std.Build) void {
     const sys_step = b.step("sys", "Build and test the sys module");
     sys_step.dependOn(&b.addRunArtifact(sys_tests).step);
 
+    const nnc_step = b.step("nnc", "Build and test the nnc container module");
+    nnc_step.dependOn(&b.addRunArtifact(nnc_tests).step);
+
     // `exec` is the aggregate step. Each executor subsystem also gets its own
     // `exec-<name>` step (see exec_test_groups above), so e.g.
     // `zig build exec-mvm` rebuilds and runs only the mvm executor's tests.
@@ -848,6 +874,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(wantignore_step);
     test_step.dependOn(tui_step);
     test_step.dependOn(sys_step);
+    test_step.dependOn(nnc_step);
     test_step.dependOn(exec_step);
     test_step.dependOn(pipeline_step);
     test_step.dependOn(want_step);
@@ -916,6 +943,7 @@ pub fn build(b: *std.Build) void {
         tui_tests.root_module,
         pipeline_tests.root_module,
         sys_tests.root_module,
+        nnc_tests.root_module,
         exec_tests.root_module,
         want_test_mod,
         exe_tests.root_module,
@@ -1007,7 +1035,7 @@ const ExecTestFilters = struct {
 /// execTestFilterGuard panics at configure time if any named test declared
 /// under src/exec matches none of `groups`, or matches more than one. Exec
 /// test names are qualified with the declaring file's path relative to the
-/// module root ("linux.spawn_test.test.<name>"), so the filters can partition
+/// module root ("linux.linux_test.test.<name>"), so the filters can partition
 /// by executor file even though every file's import graph reaches the whole
 /// module. Bare `test {` blocks are collected into every artifact (the
 /// compiler only filters named tests), so they are not part of the partition.

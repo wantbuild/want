@@ -9,11 +9,11 @@ const myccanon = @import("myccanon");
 const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
 
-const config = @import("config.zig");
-const MountConfig = @import("config.zig").MountConfig;
-const ContainerConfig = @import("config.zig").ContainerConfig;
-const SpawnConfig = @import("spawn.zig").SpawnConfig;
-const spawn_mod = @import("spawn.zig");
+const nnc = @import("nnc");
+const MountConfig = nnc.MountConfig;
+const ContainerConfig = nnc.ContainerConfig;
+const SpawnConfig = nnc.SpawnConfig;
+
 const net = @import("net.zig");
 
 /// active_container_pgid is the process group of the most recently started
@@ -126,7 +126,7 @@ pub const Executor = struct {
         // Resolve the main payload: the memfd variant reads the executable's
         // bytes out of the wantfs root (spawn copies them into a memfd); the
         // path variant is passed through and exec'd inside the container root.
-        const main: spawn_mod.Main = switch (task.init) {
+        const main: nnc.Main = switch (task.init) {
             .memfd => |root| blk: {
                 const binary = try wantfs.readFileAlloc(io, alloc, ro, root, "");
                 break :blk .{ .memfd = binary };
@@ -144,7 +144,7 @@ pub const Executor = struct {
         defer mounts.deinit(alloc);
 
         // Sync fds passed to the shim, and the staging dirs they reference.
-        var fds: std.ArrayList(spawn_mod.FDConfig) = .empty;
+        var fds: std.ArrayList(nnc.FDConfig) = .empty;
         defer fds.deinit(alloc);
 
         // Overlay layer dirs (cached snapshot lowers, drive uppers, ...) opened
@@ -288,7 +288,7 @@ pub const Executor = struct {
         // socketpair: the shim inherits one end and sends the TUN device fd
         // back over it; this process keeps the other end and runs the userspace
         // proxy on the resulting fd.
-        var networks: std.ArrayList(config.NetworkConfig) = .empty;
+        var networks: std.ArrayList(nnc.NetworkConfig) = .empty;
         defer networks.deinit(alloc);
         var tuns: std.ArrayList(TunRuntime) = .empty;
         defer tuns.deinit(alloc);
@@ -354,7 +354,7 @@ pub const Executor = struct {
         // port carries the actual stream the capability resolves to (the
         // caller's fd 0 in the common case), so the container reads exactly
         // that file.
-        const stdin_fd: spawn_mod.FDConfig = switch (task.stdin) {
+        const stdin_fd: nnc.FDConfig = switch (task.stdin) {
             .closed => .closed,
             .empty => .empty,
             .attach => |p| blk: {
@@ -374,7 +374,7 @@ pub const Executor = struct {
         };
         try fds.append(alloc, stdin_fd);
 
-        const stdout_fd: spawn_mod.FDConfig = switch (task.stdout) {
+        const stdout_fd: nnc.FDConfig = switch (task.stdout) {
             .closed => .closed,
             .log => .{ .file = jc.openLog("stdout").file_writer.file },
             .port => |p| blk: {
@@ -387,7 +387,7 @@ pub const Executor = struct {
         };
         try fds.append(alloc, stdout_fd);
 
-        const stderr_fd: spawn_mod.FDConfig = switch (task.stderr) {
+        const stderr_fd: nnc.FDConfig = switch (task.stderr) {
             .closed => .closed,
             .log => .{ .file = jc.openLog("stderr").file_writer.file },
             .port => |p| blk: {
@@ -429,7 +429,7 @@ pub const Executor = struct {
 
         // spawn() closes the read end in this process once the shim holds a
         // copy. On spawn failure, close both ends here.
-        var child = spawn_mod.spawn(io, alloc, cfg) catch |err| {
+        var child = nnc.spawn(io, alloc, cfg) catch |err| {
             if (gate) |g| {
                 _ = linux.close(g[0]);
                 _ = linux.close(g[1]);
@@ -770,7 +770,7 @@ fn resolveUpperLayer(
     src: CSpawnTask.Mount.Src,
     keep: *std.ArrayList(std.Io.Dir),
     drive_count: *u32,
-) !config.OverlayUpper {
+) !nnc.OverlayUpper {
     switch (src) {
         .drive => {
             const dir = try createDriveDir(io, try jc.dir(), drive_count.*);
@@ -855,7 +855,7 @@ fn cleanupScratch(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, dri
     // Second pass: hand the leftovers to a shim in cleanup mode, which enters
     // the container's id mapping and removes them as mapped root. If this
     // still fails, name what is left so it can be removed by hand.
-    spawn_mod.cleanup(io, alloc, stuck.items) catch |err| {
+    nnc.cleanup(io, alloc, stuck.items) catch |err| {
         warn("warning: container scratch not fully removed: {s}\n", .{@errorName(err)});
         for (stuck.items) |path| warn("  left behind: {s}\n", .{path});
     };
@@ -921,7 +921,7 @@ const TunRuntime = struct {
 // packet summaries.
 fn setupTun(
     alloc: std.mem.Allocator,
-    networks: *std.ArrayList(config.NetworkConfig),
+    networks: *std.ArrayList(nnc.NetworkConfig),
     tuns: *std.ArrayList(TunRuntime),
     name: []const u8,
     forward: bool,
@@ -1281,7 +1281,7 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
 
 test {
     std.testing.refAllDecls(@This());
-    _ = @import("spawn_test.zig");
+    _ = @import("linux_test.zig");
 }
 
 test "validateCacheName accepts safe names and rejects path escapes" {

@@ -1,10 +1,4 @@
-# Linux Executor
-
-The linux executor runs a process inside a container. `linux.cspawn` builds a
-`ContainerConfig`, forks a small re-exec shim (`want-shim`) into new namespaces,
-and the shim sets up the root filesystem and mounts before exec'ing the payload.
-This document covers the containerization model, the mount types, and the
-security implications — particularly around user namespaces and `/dev`.
+# No Nonsense Containers
 
 ## Namespaces and credentials
 
