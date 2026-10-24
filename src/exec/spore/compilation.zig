@@ -89,10 +89,10 @@ pub const JobCompilation = struct {
         const task_expected = try alloc.alloc(exec_spore.CompileExpected, expected.entries.len);
         defer alloc.free(task_expected);
         for (expected.entries, 0..) |e, i| {
-            try e.ty.sync(io, alloc, ro, jc.store.wo());
+            try jc.mycelium.pull(io, ro, myc.AnyType, e.ty);
             task_expected[i] = .{ .name = e.name, .ty = e.ty };
         }
-        const task_bindings = try toCompileBindings(io, alloc, ro, jc.store.wo(), bindings);
+        const task_bindings = try toCompileBindings(io, alloc, ro, jc.mycelium, bindings);
         defer alloc.free(task_bindings);
 
         const ct = exec_spore.CompileTask{
@@ -102,7 +102,7 @@ pub const JobCompilation = struct {
             .bindings = task_bindings,
         };
         const av = try runCompileRaw(jc, io, alloc, exec_spore.OP_COMPILE, exec_spore.CompileTask, ct, diags);
-        try exec_root.task_marshaller.sync(myc.AnyValue, io, alloc, jc.store.ro(), wo, av);
+        try jc.mycelium.push(io, wo, myc.AnyValue, av);
         return exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, ro, av);
     }
 
@@ -204,6 +204,8 @@ fn toCompileImports(
     const out = try alloc.alloc(exec_spore.CompileImport, imports.entries.len);
     errdefer alloc.free(out);
     for (imports.entries, 0..) |e, i| {
+        // spore.Module is a marshaller type, not a mycelium value, so it goes
+        // through the marshaller's sync rather than Ctx.pull.
         try exec_root.task_marshaller.sync(spore.Module, io, alloc, ro, dst, e.module);
         out[i] = .{ .raw_path = e.raw_path, .module = e.module };
     }
@@ -217,13 +219,13 @@ fn toCompileBindings(
     io: std.Io,
     alloc: std.mem.Allocator,
     ro: stores.RO,
-    dst: stores.WO,
+    ctx: *myc.Ctx,
     bindings: []const spore.Binding,
 ) ![]exec_spore.CompileBinding {
     const out = try alloc.alloc(exec_spore.CompileBinding, bindings.len);
     errdefer alloc.free(out);
     for (bindings, 0..) |b, i| {
-        try b.value.sync(io, alloc, ro, dst);
+        try ctx.pull(io, ro, @TypeOf(b.value), b.value);
         out[i] = .{ .name = b.name, .value = b.value };
     }
     return out;

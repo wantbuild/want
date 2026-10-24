@@ -560,6 +560,7 @@ pub const Job = struct {
             .io = self.system.io,
             .allocator = self.allocator(),
             .store = self.system.fsstore.rw(),
+            .mycelium = self.system.fsstore.mycelium(),
             .limits = self.limit,
         };
     }

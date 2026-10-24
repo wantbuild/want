@@ -146,6 +146,8 @@ pub const print = @import("print.zig");
 
 const std = @import("std");
 
+pub const Ctx = @import("ctx.zig").Ctx;
+
 pub fn readString(io: std.Io, ro: stores.RO, list: String, buf: []u8) !u32 {
     if (list.len > buf.len) return error.BufferTooSmall;
     if (list.len == 0) return 0;
@@ -183,6 +185,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("mycelium_test.zig");
     _ = @import("print_test.zig");
+    _ = @import("ctx.zig");
     // _ = @import("zigcelium_test.zig");
     // Force semantic analysis of dyn.Type / dyn.Value method bodies
     // (functions are otherwise analyzed lazily only when called).

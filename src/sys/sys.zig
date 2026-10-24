@@ -335,6 +335,13 @@ pub const System = struct {
         return wantfs.GitImporter.init(repo, &self.git_import_cache, self.fsstore.rw().wo());
     }
 
+    /// mycelium returns the System's trusted Mycelium context, shared by
+    /// every job. Callers use it to `pull` values out of untrusted stores into
+    /// the System's store without re-posting subtrees it already holds.
+    pub fn mycelium(self: *System) *myc.Ctx {
+        return self.fsstore.mycelium();
+    }
+
     /// makeAnyValue marshals `x` and wraps it in an AnyValue, using the
     /// System's shared type-descriptor cache: a type's descriptor closure is
     /// derived and posted once per process instead of once per value. The
@@ -352,7 +359,7 @@ pub const System = struct {
     // spawn spawns a root job under the system's default limits (System.limits)
     // and returns it.
     pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
-        try task.input.sync(self.io, self.alloc, ro, self.fsstore.rw().wo());
+        try self.fsstore.mycelium().pull(self.io, ro, myc.AnyValue, task.input);
         return _spawn(self, null, self.fsstore.rw().ro(), task, self.limits);
     }
 
@@ -360,7 +367,7 @@ pub const System = struct {
     // overriding the system default. Tests that need a tighter ceiling than
     // the host's use it; production callers should spawn under System.limits.
     pub fn spawnWithLimit(self: *System, ro: stores.RO, task: Task, limit: Cost) !struct { FQJobID, *Job } {
-        try task.input.sync(self.io, self.alloc, ro, self.fsstore.rw().wo());
+        try self.fsstore.mycelium().pull(self.io, ro, myc.AnyValue, task.input);
         return _spawn(self, null, self.fsstore.rw().ro(), task, limit);
     }
 

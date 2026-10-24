@@ -1,5 +1,6 @@
 const std = @import("std");
 const stores = @import("stores");
+const myc = @import("mycelium");
 const resource = @import("resource.zig");
 const jobs = @import("job.zig");
 const sys = @import("sys.zig");
@@ -21,6 +22,10 @@ vtable: *const VTable(anyopaque),
 io: std.Io,
 allocator: std.mem.Allocator,
 store: stores.RW,
+/// mycelium is the System's trusted Mycelium context (borrowed; it outlives
+/// the job). It shares a post cache across every job, so a value repeated
+/// across jobs is hashed once.
+mycelium: *myc.Ctx,
 /// limits is the job's spawn-time resource ceiling.
 limits: Cost,
 
