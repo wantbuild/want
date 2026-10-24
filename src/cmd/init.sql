@@ -62,8 +62,84 @@ CREATE TABLE jobs_jobs (
     PRIMARY KEY (parent, slot)
 ) STRICT, WITHOUT ROWID;
 
+-- holds completed log streams for a job
+CREATE TABLE job_logs_done (
+    job BLOB NOT NULL REFERENCES jobs(id),
+    name TEXT NOT NULL,
+
+    compress TEXT NOT NULL, -- "" is no compression
+    data BLOB NOT NULL, -- data is the (potentially compressed) log stream
+
+    PRIMARY KEY (job, name)
+) STRICT, WITHOUT ROWID;
+
 -- cache is an index from task inputs to their computed outputs
 CREATE TABLE cache (
     input BLOB NOT NULL PRIMARY KEY REFERENCES mycelium_store(cid),
     output BLOB NOT NULL REFERENCES mycelium_store(cid)
+) STRICT, WITHOUT ROWID;
+
+-- wantfs_segs identifies mycelium values as wantfs segments.
+-- id is a synthetic row key; cid is the segment's opaque-ref content address.
+CREATE TABLE wantfs_segs (
+    id INTEGER NOT NULL PRIMARY KEY,
+    cid BLOB NOT NULL REFERENCES mycelium_store(cid),
+    UNIQUE(cid)
+) STRICT;
+
+-- wantfs_infos is indexed information about a wantfs filesystem.
+CREATE TABLE wantfs_infos (
+    seg INTEGER NOT NULL REFERENCES wantfs_segs(id),
+    path TEXT NOT NULL,
+    mode INTEGER NOT NULL,
+
+    PRIMARY KEY(seg, path)
+) STRICT, WITHOUT ROWID;
+
+-- wantfs_exts is indexed information about a wantfs filesystem.
+CREATE TABLE wantfs_exts (
+    seg INTEGER NOT NULL REFERENCES wantfs_segs(id),
+    path TEXT NOT NULL,
+    end_at INTEGER NOT NULL,
+    len INTEGER NOT NULL,
+    cid BLOB NOT NULL REFERENCES mycelium_store(cid),
+
+    PRIMARY KEY(seg, path, end_at)
+) STRICT, WITHOUT ROWID;
+
+-- builds is indexed information about a build
+CREATE TABLE builds (
+    id INTEGER NOT NULL PRIMARY KEY,
+
+    -- srcfs is a ref to root passed to want.build.
+    -- srcfs should contain a WANT file at the root
+    srcfs BLOB NOT NULL REFERENCES mycelium_store(cid),
+    UNIQUE(srcfs)
+) STRICT;
+
+-- build_subs indexes information about a build
+CREATE TABLE build_subs (
+    super INTEGER NOT NULL REFERENCES builds(id),
+    sub INTEGER NOT NULL REFERENCES builds(id),
+    PRIMARY KEY(super, sub)
+) STRICT, WITHOUT ROWID;
+
+-- build_targets indexes information about a build
+CREATE TABLE build_targets (
+    build INTEGER NOT NULL REFERENCES builds(id),
+    -- slot is the position in the targets list output by the build.
+    slot INTEGER NOT NULL,
+    -- path is the path within the module to the wantfile.
+    path TEXT NOT NULL,
+
+    PRIMARY KEY (build, slot)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE build_target_outputs (
+    target_build INTEGER NOT NULL,
+    target_slot INTEGER NOT NULL,
+    outfs BLOB NOT NULL REFERENCES mycelium_store(cid),
+
+    PRIMARY KEY (target_build, target_slot),
+    FOREIGN KEY (target_build, target_slot) REFERENCES build_targets(build, slot)
 ) STRICT, WITHOUT ROWID;

@@ -937,8 +937,20 @@ pub const Build = struct {
         // results) and runs its mvm.apply child job to completion. The futures
         // are all started before the first is awaited, so a target only ever
         // waits on its needs, not on unrelated targets.
+        //
+        // results is parallel to planned: one entry per plan target, in plan
+        // order. Every slot starts as skipped and is overwritten in place when
+        // its target runs, so a caller can look up a target's result by its
+        // plan slot even when the query selected only some targets.
+        var results = try self.state.alloc(Result, planned.len);
+        for (results) |*r| r.* = .{ .skipped = {} };
+
         var spawning = std.array_list.Managed(std.Io.Future(anyerror!sys.Ctx.JobHandle)).init(alloc);
         defer spawning.deinit();
+        // spawn_slots[i] is the plan slot of the target whose future is
+        // spawning.items[i], so a finished job's result lands at its slot.
+        var spawn_slots = std.array_list.Managed(usize).init(alloc);
+        defer spawn_slots.deinit();
         var selected_count: usize = 0;
         if (planned.len > 0) {
             self.target_states = try self.state.alloc(TargetState, planned.len);
@@ -946,6 +958,9 @@ pub const Build = struct {
             for (planned, 0..) |t, i| {
                 if (!selected[i]) continue;
                 selected_count += 1;
+                // Record the slot before the future: if the future append
+                // fails, the zip below still covers every live future.
+                try spawn_slots.append(i);
                 try spawning.append(io.async(makeTarget, .{ self, @intCast(i), t }));
             }
         }
@@ -954,32 +969,31 @@ pub const Build = struct {
         // owns a child job and borrows this Build, so none may outlive run.
         // The first error is remembered and returned once the target phase has
         // wound down.
-        var target_jobs = std.array_list.Managed(sys.Ctx.JobHandle).init(alloc);
+        var target_jobs = std.array_list.Managed(TargetJob).init(alloc);
         defer target_jobs.deinit();
         var phase_err: ?anyerror = null;
-        for (spawning.items) |*fut| {
+        for (spawning.items, spawn_slots.items) |*fut, slot| {
             const id = fut.await(io) catch |err| {
                 if (phase_err == null) phase_err = err;
                 continue;
             };
-            target_jobs.append(id) catch |err| {
+            target_jobs.append(.{ .id = id, .slot = slot }) catch |err| {
                 if (phase_err == null) phase_err = err;
             };
         }
         if (phase_err) |err| return err;
 
-        // Collect every target's finished result, in plan order. Each job is
-        // already done (makeTarget waited for it), so this reads its recorded
-        // result. A failed target is an err result; a job-level fault (or an
-        // unreadable result) is logged and leaves no entry. Either way the
-        // build reports it in all_ok instead of failing.
-        var results = std.array_list.Managed(Result).init(self.state);
-        defer results.deinit();
+        // Collect every target's finished result, writing it into its plan
+        // slot. Each job is already done (makeTarget waited for it), so this
+        // reads its recorded result. A failed target is an err result; a
+        // job-level fault (or an unreadable result) is logged and leaves the
+        // slot skipped. Either way the build reports it in all_ok instead of
+        // failing.
         var all_ok: bool = true;
-        for (target_jobs.items) |id| {
-            const fut = try self.jc.future(id);
+        for (target_jobs.items) |tj| {
+            const fut = try self.jc.future(tj.id);
             const res = fut.await(io) catch |err| {
-                logErr("build: target job {d} failed: {s}", .{ id, @errorName(err) });
+                logErr("build: target job {d} failed: {s}", .{ tj.id, @errorName(err) });
                 all_ok = false;
                 continue;
             };
@@ -987,16 +1001,16 @@ pub const Build = struct {
                 .ok => |ok| {
                     if (ok.do_not_cache) self.do_not_cache = true;
                     const produced = self.system.unwrapAnyValue(wantfs.Segment, io, alloc, ok.value) catch |err| {
-                        logErr("build: target job {d}: unreadable result: {s}", .{ id, @errorName(err) });
+                        logErr("build: target job {d}: unreadable result: {s}", .{ tj.id, @errorName(err) });
                         all_ok = false;
                         continue;
                     };
-                    try results.append(.{ .ok = produced });
+                    results[tj.slot] = .{ .ok = produced };
                 },
                 .err => |val| {
                     all_ok = false;
-                    self.logFailure("target", id, val);
-                    try results.append(.{ .err = val });
+                    self.logFailure("target", tj.id, val);
+                    results[tj.slot] = .{ .err = val };
                 },
             }
         }
@@ -1034,7 +1048,7 @@ pub const Build = struct {
             .outfs = outfs,
             .modcfg = modcfg,
             .targets = self.targets orelse &.{},
-            .results = try results.toOwnedSlice(),
+            .results = results,
             .all_ok = all_ok,
             .do_not_cache = self.do_not_cache,
         };
@@ -1947,12 +1961,19 @@ pub const Build = struct {
     }
 };
 
-/// Result is one finished target's outcome: the FS its do proc produced (ok),
-/// or the Failure value from its mvm.apply job (err).
+/// Result is one planned target's outcome: the FS its do proc produced (ok),
+/// the Failure value from its mvm.apply job (err), or skipped when the build
+/// query did not select the target. Output.results holds one entry per plan
+/// target, in plan order.
 pub const Result = union(enum) {
     ok: wantfs.Segment,
     err: myc.AnyValue, // can change this to whatever comes back from a failed Job.
+    skipped: void,
 };
+
+/// TargetJob pairs a finished target's child job id with its plan slot, so the
+/// collected result is written to the target's index in Output.results.
+const TargetJob = struct { id: sys.Ctx.JobHandle, slot: usize };
 
 /// Output is the build output.
 /// It does not necessarily mean the build was successful.
@@ -1970,9 +1991,9 @@ pub const Output = struct {
     modcfg: ModuleConfig,
     /// targets is the module's planned targets, in path order.
     targets: []const Target,
-    /// results holds one finished result per target the build query selected,
-    /// in plan order. A target whose job faulted (rather than returning an
-    /// err result) leaves no entry.
+    /// results is parallel to `targets`: one entry per planned target, in plan
+    /// order. A target the build query did not select stays skipped; a target
+    /// whose job faulted (rather than returning an err result) does too.
     results: []Result,
     /// all_ok is true when every target succeeded; want_exec passes the
     /// Output as the job's err when it is false.

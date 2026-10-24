@@ -6,6 +6,9 @@
 const std = @import("std");
 const sqlite = @import("sqlite");
 const sys = @import("sys");
+const exec = @import("exec");
+const want = @import("want");
+const wantfs = @import("wantfs");
 const myc = @import("mycelium");
 const stores = @import("stores");
 const myccanon = @import("myccanon");
@@ -29,6 +32,16 @@ stmts: struct {
     insert_jobs_jobs: ?sqlite.DynamicStatement = null,
     insert_job_runs: ?sqlite.DynamicStatement = null,
     insert_job_results: ?sqlite.DynamicStatement = null,
+    insert_job_log: ?sqlite.DynamicStatement = null,
+    insert_wantfs_seg: ?sqlite.DynamicStatement = null,
+    select_wantfs_seg: ?sqlite.DynamicStatement = null,
+    insert_wantfs_info: ?sqlite.DynamicStatement = null,
+    insert_wantfs_ext: ?sqlite.DynamicStatement = null,
+    insert_build: ?sqlite.DynamicStatement = null,
+    select_build: ?sqlite.DynamicStatement = null,
+    insert_build_sub: ?sqlite.DynamicStatement = null,
+    insert_build_target: ?sqlite.DynamicStatement = null,
+    insert_build_target_output: ?sqlite.DynamicStatement = null,
 } = .{},
 
 pub fn init(db: *sqlite.Db) !Self {
@@ -51,6 +64,16 @@ pub fn deinit(self: *Self) void {
     if (self.stmts.insert_jobs_jobs) |*stmt| stmt.deinit();
     if (self.stmts.insert_job_runs) |*stmt| stmt.deinit();
     if (self.stmts.insert_job_results) |*stmt| stmt.deinit();
+    if (self.stmts.insert_job_log) |*stmt| stmt.deinit();
+    if (self.stmts.insert_wantfs_seg) |*stmt| stmt.deinit();
+    if (self.stmts.select_wantfs_seg) |*stmt| stmt.deinit();
+    if (self.stmts.insert_wantfs_info) |*stmt| stmt.deinit();
+    if (self.stmts.insert_wantfs_ext) |*stmt| stmt.deinit();
+    if (self.stmts.insert_build) |*stmt| stmt.deinit();
+    if (self.stmts.select_build) |*stmt| stmt.deinit();
+    if (self.stmts.insert_build_sub) |*stmt| stmt.deinit();
+    if (self.stmts.insert_build_target) |*stmt| stmt.deinit();
+    if (self.stmts.insert_build_target_output) |*stmt| stmt.deinit();
 }
 
 /// prepared returns the cached statement for `slot`, preparing it on first
@@ -214,6 +237,11 @@ pub fn jobCreated(self: *Self, info: sys.JobInfo, job: *sys.Job) !void {
             sqlite.Blob{ .data = &id },
         });
     }
+    // A build job also records the build itself (its srcfs) and, when it is a
+    // submodule, its edge from the parent build.
+    if (std.mem.eql(u8, info.opName(), exec.want_exec.OP_BUILD)) {
+        try self.buildCreated(info, job);
+    }
     if (owned_tx) try self.commit();
 }
 
@@ -268,7 +296,9 @@ pub fn jobRunning(self: *Self, info: sys.JobInfo) !void {
 /// jobDone inserts the row for a finished job. A successful or
 /// application-error result stores its AnyValue payload
 /// in mycelium_store; a system error stores its name as an untyped value.
-pub fn jobDone(self: *Self, io: std.Io, store: stores.RO, info: sys.JobInfo) !void {
+/// When `job` is supplied, a finished build job also records its targets and
+/// per-target outputs, and every finished job records its log streams.
+pub fn jobDone(self: *Self, io: std.Io, store: stores.RO, info: sys.JobInfo, job: ?*sys.Job) !void {
     const done = switch (info.state) {
         .done => |d| d,
         else => return error.JobNotDone,
@@ -313,7 +343,192 @@ pub fn jobDone(self: *Self, io: std.Io, store: stores.RO, info: sys.JobInfo) !vo
         done_at.sec,
         done_at.ns,
     });
+
+    if (job) |finished| {
+        if (std.mem.eql(u8, info.opName(), exec.want_exec.OP_BUILD)) {
+            try self.buildDone(io, store, info, finished);
+        }
+        try self.jobLogsDone(io, finished);
+    }
     if (owned_tx) try self.commit();
+}
+
+/// WantfsRow is a wantfs_segs row: its synthetic id and the segment's opaque
+/// ref content address.
+const WantfsRow = struct { id: i64, cid: stores.CID };
+
+/// insertWantfs copies `seg` into mycelium_store (the segment's opaque-ref
+/// index and every extent blob it references), inserts its wantfs_segs row,
+/// and indexes every info and extent entry. Repeated calls for the same
+/// segment are idempotent, so a segment shared by many builds has one row.
+fn insertWantfs(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, seg: wantfs.Segment) !WantfsRow {
+    // The segment's identity is the opaque ref its marshalling produces; that
+    // is the same cid the build task and Output carry.
+    const ref = try seg.myceliumMarshal(io, wo);
+    const cid = ref.cid;
+    const cid_bytes = cidBlob(cid);
+    try self.putStored(io, ro, cid, null);
+
+    const insert_seg = try self.prepared(&self.stmts.insert_wantfs_seg, "INSERT OR IGNORE INTO wantfs_segs(cid) VALUES (?)");
+    try insert_seg.exec(.{}, .{sqlite.Blob{ .data = &cid_bytes }});
+    const select_seg = try self.prepared(&self.stmts.select_wantfs_seg, "SELECT id FROM wantfs_segs WHERE cid = ?");
+    const seg_id = (try select_seg.one(i64, .{}, .{sqlite.Blob{ .data = &cid_bytes }})).?;
+
+    const alloc = std.heap.page_allocator;
+    var it = try wantfs.Iter.init(io, alloc, ro, seg, .{});
+    defer it.deinit();
+    while (try it.next(io)) |entry| {
+        switch (entry.value) {
+            .info => |info| {
+                const insert_info = try self.prepared(&self.stmts.insert_wantfs_info, "INSERT OR IGNORE INTO wantfs_infos(seg, path, mode) VALUES (?, ?, ?)");
+                try insert_info.exec(.{}, .{ seg_id, entry.key.path, info.mode });
+            },
+            .extent => |ext| {
+                try self.putStored(io, ro, ext.ref.cid, null);
+                const ext_bytes = cidBlob(ext.ref.cid);
+                const insert_ext = try self.prepared(&self.stmts.insert_wantfs_ext, "INSERT OR IGNORE INTO wantfs_exts(seg, path, end_at, len, cid) VALUES (?, ?, ?, ?, ?)");
+                try insert_ext.exec(.{}, .{
+                    seg_id,
+                    entry.key.path,
+                    entry.key.end_at,
+                    ext.len,
+                    sqlite.Blob{ .data = &ext_bytes },
+                });
+            },
+        }
+    }
+    return .{ .id = seg_id, .cid = cid };
+}
+
+/// insertBuild inserts the build identified by its srcfs (indexing the srcfs
+/// wantfs segment) and returns its builds row. Repeated calls for the same
+/// srcfs return the existing row.
+fn insertBuild(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment) !WantfsRow {
+    const seg = try self.insertWantfs(io, ro, wo, srcfs);
+    const srcfs_bytes = cidBlob(seg.cid);
+    const insert = try self.prepared(&self.stmts.insert_build, "INSERT OR IGNORE INTO builds(srcfs) VALUES (?)");
+    try insert.exec(.{}, .{sqlite.Blob{ .data = &srcfs_bytes }});
+    const select = try self.prepared(&self.stmts.select_build, "SELECT id FROM builds WHERE srcfs = ?");
+    const id = (try select.one(i64, .{}, .{sqlite.Blob{ .data = &srcfs_bytes }})).?;
+    return .{ .id = id, .cid = seg.cid };
+}
+
+/// buildCreated records a newly seen `want.build` job: its build row and, when
+/// its parent is also a build, the build_subs edge between them.
+fn buildCreated(self: *Self, info: sys.JobInfo, job: *sys.Job) !void {
+    const io = job.system.io;
+    const rw = job.system.fsstore.rw();
+    var arena = std.heap.ArenaAllocator.init(job.system.alloc);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const task = try exec.task_marshaller.unwrapAnyValue(
+        exec.want_exec.BuildTask,
+        io,
+        alloc,
+        rw.ro(),
+        info.task.input,
+    );
+    const build = try self.insertBuild(io, rw.ro(), rw.wo(), task.srcfs);
+
+    const parent = job.parent orelse return;
+    const parent_task = exec.task_marshaller.unwrapAnyValue(
+        exec.want_exec.BuildTask,
+        io,
+        alloc,
+        rw.ro(),
+        parent.task.input,
+    ) catch return;
+    const super = try self.insertBuild(io, rw.ro(), rw.wo(), parent_task.srcfs);
+    if (super.id == build.id) return;
+    const insert = try self.prepared(&self.stmts.insert_build_sub, "INSERT OR IGNORE INTO build_subs(super, sub) VALUES (?, ?)");
+    try insert.exec(.{}, .{ super.id, build.id });
+}
+
+/// buildDone records a finished `want.build` job's targets and per-target
+/// outputs. Output.results is parallel to Output.targets: an ok result's FS is
+/// indexed and linked to its build_targets slot. A system-error build (no
+/// Output payload) records nothing here.
+fn buildDone(self: *Self, io: std.Io, store: stores.RO, info: sys.JobInfo, job: *sys.Job) !void {
+    const done = switch (info.state) {
+        .done => |d| d,
+        else => return,
+    };
+    const result = done.result catch return;
+    const value = switch (result) {
+        .ok => |ok| ok.value,
+        .err => |val| val,
+    };
+    const rw = job.system.fsstore.rw();
+    var arena = std.heap.ArenaAllocator.init(job.system.alloc);
+    defer arena.deinit();
+    const out = try exec.task_marshaller.unwrapAnyValue(
+        want.Output,
+        io,
+        arena.allocator(),
+        store,
+        value,
+    );
+
+    const build = try self.insertBuild(io, rw.ro(), rw.wo(), out.srcfs);
+    _ = try self.insertWantfs(io, rw.ro(), rw.wo(), out.outfs);
+
+    for (out.targets, 0..) |target, slot| {
+        const insert_target = try self.prepared(&self.stmts.insert_build_target, "INSERT OR IGNORE INTO build_targets(build, slot, path) VALUES (?, ?, ?)");
+        try insert_target.exec(.{}, .{ build.id, slot, target.defined_at.path });
+
+        if (slot >= out.results.len) continue;
+        switch (out.results[slot]) {
+            .ok => |outfs| {
+                const row = try self.insertWantfs(io, rw.ro(), rw.wo(), outfs);
+                const outfs_bytes = cidBlob(row.cid);
+                const insert_output = try self.prepared(&self.stmts.insert_build_target_output, "INSERT OR IGNORE INTO build_target_outputs(target_build, target_slot, outfs) VALUES (?, ?, ?)");
+                try insert_output.exec(.{}, .{
+                    build.id,
+                    slot,
+                    sqlite.Blob{ .data = &outfs_bytes },
+                });
+            },
+            .err, .skipped => {},
+        }
+    }
+}
+
+/// jobLogsDone records every completed log stream of `job` in job_logs_done,
+/// uncompressed (`compress = ""`). A job with no logs records nothing.
+fn jobLogsDone(self: *Self, io: std.Io, job: *sys.Job) !void {
+    const alloc = std.heap.page_allocator;
+    const names = job.logNames(alloc) catch return;
+    defer {
+        for (names) |name| alloc.free(name);
+        alloc.free(names);
+    }
+    if (names.len == 0) return;
+
+    const id = jobIDBlob(job.fqid);
+    for (names) |name| {
+        _ = job.flushLog(name);
+        const reader = job.openLogReader(name) orelse continue;
+
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(alloc);
+        var chunk: [16 * 1024]u8 = undefined;
+        var offset: u64 = 0;
+        while (true) {
+            const got = reader.readPositional(io, &chunk, offset) catch break;
+            if (got == 0) break;
+            try buf.appendSlice(alloc, chunk[0..got]);
+            offset += got;
+        }
+
+        const insert = try self.prepared(&self.stmts.insert_job_log, "INSERT OR REPLACE INTO job_logs_done(job, name, compress, data) VALUES (?, ?, ?, ?)");
+        try insert.exec(.{}, .{
+            sqlite.Blob{ .data = &id },
+            name,
+            "",
+            sqlite.Blob{ .data = buf.items },
+        });
+    }
 }
 
 const Running = struct {
@@ -531,7 +746,7 @@ pub const Reporter = struct {
     fn writeDone(self: *Reporter, job: *sys.Job, info: sys.JobInfo) void {
         if (self.failed) return;
         const writer = self.writer orelse return;
-        writer.jobDone(self.io, job.system.fsstore.rw().ro(), info) catch |err| self.fail(err);
+        writer.jobDone(self.io, job.system.fsstore.rw().ro(), info, job) catch |err| self.fail(err);
     }
 
     fn fail(self: *Reporter, err: anyerror) void {
@@ -619,7 +834,7 @@ test "lifecycle methods populate their tables" {
             .queued_acc = queued_acc,
             .result = done_result,
         } },
-    });
+    }, null);
     try out.commit();
 
     try std.testing.expectEqual(@as(?i64, 1), try db.one(i64, "SELECT count(*) FROM job_runs", .{}, .{}));
@@ -691,4 +906,106 @@ test "initTables creates the export schema" {
     _ = try init(&db);
     const foreign_keys = (try db.one(i64, "PRAGMA foreign_keys", .{}, .{})).?;
     try std.testing.expectEqual(@as(i64, 1), foreign_keys);
+}
+
+test "insertWantfs indexes a segment's infos and extents" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var db = try open(alloc, ":memory:");
+    defer db.deinit();
+    var out = try init(&db);
+    defer out.deinit();
+    try out.initTables(io);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
+    defer system.deinit();
+    const rw = system.fsstore.rw();
+
+    var w = wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    try w.putFile(io, "b.txt", 0o100644, "world");
+    try w.putFile(io, "dir/", 0o040000 | 0o755, "");
+    try w.putFile(io, "dir/a.txt", 0o100644, "hello");
+    const seg = try w.flush(io);
+
+    try out.begin();
+    const row = try out.insertWantfs(io, rw.ro(), rw.wo(), seg);
+    try out.commit();
+    try std.testing.expect(row.id > 0);
+
+    // One row each for the directory, two files; one extent per file.
+    try std.testing.expectEqual(@as(?i64, 3), try db.one(i64, "SELECT count(*) FROM wantfs_infos", .{}, .{}));
+    try std.testing.expectEqual(@as(?i64, 2), try db.one(i64, "SELECT count(*) FROM wantfs_exts", .{}, .{}));
+    try std.testing.expectEqual(@as(?i64, 1), try db.one(i64, "SELECT count(*) FROM wantfs_segs", .{}, .{}));
+
+    // Every extent's data is copied into the export's mycelium_store, and the
+    // segment's own opaque-ref index too.
+    const data_rows = try db.one(i64,
+        \\SELECT count(*)
+        \\FROM wantfs_exts JOIN mycelium_store ON wantfs_exts.cid = mycelium_store.cid
+    , .{}, .{});
+    try std.testing.expectEqual(@as(?i64, 2), data_rows);
+    const seg_rows = try db.one(i64,
+        \\SELECT count(*)
+        \\FROM wantfs_segs JOIN mycelium_store ON wantfs_segs.cid = mycelium_store.cid
+    , .{}, .{});
+    try std.testing.expectEqual(@as(?i64, 1), seg_rows);
+
+    // Indexing the same segment again is idempotent.
+    try out.begin();
+    const again = try out.insertWantfs(io, rw.ro(), rw.wo(), seg);
+    try out.commit();
+    try std.testing.expectEqual(row.id, again.id);
+    try std.testing.expectEqual(@as(?i64, 1), try db.one(i64, "SELECT count(*) FROM wantfs_segs", .{}, .{}));
+}
+
+test "insertBuild records a build row and jobDone records logs" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var db = try open(alloc, ":memory:");
+    defer db.deinit();
+    var out = try init(&db);
+    defer out.deinit();
+    try out.initTables(io);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
+    defer system.deinit();
+    const rw = system.fsstore.rw();
+
+    // A build row is keyed by its srcfs segment and is idempotent.
+    const empty = blk: {
+        var w = wantfs.Writer.init(alloc, rw.wo());
+        defer w.deinit();
+        break :blk try w.flush(io);
+    };
+    try out.begin();
+    const build = try out.insertBuild(io, rw.ro(), rw.wo(), empty);
+    const same = try out.insertBuild(io, rw.ro(), rw.wo(), empty);
+    try out.commit();
+    try std.testing.expectEqual(build.id, same.id);
+    try std.testing.expectEqual(@as(?i64, 1), try db.one(i64, "SELECT count(*) FROM builds", .{}, .{}));
+
+    // A real finished job's log streams are captured by jobDone.
+    const op = try myccanon.SmallString.init("no.such.op");
+    const input = try myc.AnyValue.init(u32, io, rw.wo(), 7);
+    const spawned = try system.spawn(rw.ro(), .{ .op_name = op, .input = input });
+    const job = spawned[1];
+    _ = job.await() catch {};
+    try job.openLog("stdout").file_writer.interface.writeAll("hello log\n");
+
+    try out.begin();
+    try out.jobCreated(job.info(), job);
+    try out.jobDone(io, rw.ro(), job.info(), job);
+    try out.commit();
+
+    try std.testing.expectEqual(@as(?i64, 1), try db.one(i64, "SELECT count(*) FROM job_logs_done", .{}, .{}));
+    const data = (try db.oneAlloc([]const u8, alloc, "SELECT data FROM job_logs_done WHERE name = 'stdout'", .{}, .{})).?;
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("hello log\n", data);
 }
