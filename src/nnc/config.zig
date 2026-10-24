@@ -1,8 +1,8 @@
 pub const Mount = struct {
     dst: []const u8,
-    src: Src,
+    src: Backend,
 
-    pub const Src = union(enum) {
+    pub const Backend = union(enum) {
         host_rw: []const u8,
         host_ro: []const u8,
         tmpfs: TmpFS,
