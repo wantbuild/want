@@ -6,6 +6,7 @@ const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myccanon = @import("myccanon");
 const wantfs = @import("wantfs");
+const crosvm = @import("crosvm");
 
 /// AMD64Task is the input to the vm.amd64 operator: the kernel and optional
 /// initrd to boot, extra kernel command line arguments, the block devices to
@@ -71,7 +72,7 @@ pub const OP_AMD64 = "vm.amd64";
 
 /// ENV_CROSVM names the crosvm binary the vm executor runs, overriding the
 /// PATH lookup. `want config` reports the resolved value.
-pub const ENV_CROSVM = "WANT_CROSVM";
+pub const ENV_CROSVM = crosvm.ENV_CROSVM;
 
 /// Output is what a run produced: nothing, a disk image the guest wrote (a
 /// flat single-file Segment), or a directory the guest wrote (a tree
@@ -210,79 +211,43 @@ pub const Executor = struct {
             try fs_names.append(alloc, name);
         }
 
+        // Absolute paths: the child inherits want's working directory, not
+        // the job dir, so relative names would resolve somewhere else.
+        const job_abs = try realDirPath(io, alloc, job_dir);
+
+        // The guest's ceilings come from the claimed slice: guest RAM maps to
+        // the memory claim and the CPU bandwidth to the vCPU count. Zero means
+        // no ceiling was set, so crosvm's defaults stand.
+        const cpus: u64 = if (limits.cpu == 0) 0 else @max(@as(u64, 1), limits.cpu / sys.cpu_per_core);
+
+        var block_specs: std.ArrayList(crosvm.Block) = .empty;
+        for (block_names.items, task.block) |name, dev| {
+            try block_specs.append(alloc, .{ .name = name, .read_only = dev.read_only });
+        }
+
         // Resolve crosvm now that the task is known to be well-formed. A
         // malformed task (a tree handed in as a file, two outputs, ...) must
         // fail as such on every host, whether or not a crosvm exists: the
         // host's missing VMM cannot mask a task bug. The binary is resolved
         // before the fork so a missing one fails as CrosvmNotFound without
         // leaving a child unreaped.
-        const crosvm = try resolveCrosvm(alloc, io, self.crosvmPath());
-
-        // crosvm runs VMs through KVM. Without it crosvm fails on its own (an
-        // application failure, never cached), but the check turns the most
-        // common host problem into a clear error before forking. An explicit
-        // binary skips it (see crosvm_path).
-        if (self.crosvm_path == null) try checkKvm(io);
-
-        // Absolute paths: the child inherits want's working directory, not
-        // the job dir, so relative names would resolve somewhere else.
-        const job_abs = try realDirPath(io, alloc, job_dir);
-
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.append(alloc, crosvm);
-        try argv.append(alloc, "run");
-        // crosvm's device sandbox is on by default: device emulation runs in
-        // jailed child processes (minijail), pivoted into an empty root
-        // directory. crosvm refuses to start when that root is missing, and
-        // the default (/var/empty) is absent on many hosts, so the job
-        // carries its own under its scratch dir.
-        try job_dir.createDirPath(io, "pivot");
-        try argv.append(alloc, "--pivot-root");
-        try argv.append(alloc, try std.fs.path.join(alloc, &.{ job_abs, "pivot" }));
-        // The guest's ceilings come from the claimed slice: guest RAM maps to
-        // the memory claim and the CPU bandwidth to the vCPU count. Zero means
-        // no ceiling was set, so crosvm's defaults stand.
-        if (limits.memory > 0) {
-            const mib = std.math.divCeil(u64, limits.memory, 1 << 20) catch unreachable;
-            try argv.append(alloc, "--mem");
-            try argv.append(alloc, try std.fmt.allocPrint(alloc, "size={d}", .{mib}));
-        }
-        const cpus: u64 = if (limits.cpu == 0) 0 else @max(@as(u64, 1), limits.cpu / sys.cpu_per_core);
-        if (cpus > 0) {
-            try argv.append(alloc, "--cpus");
-            try argv.append(alloc, try std.fmt.allocPrint(alloc, "num-cores={d}", .{cpus}));
-        }
-        for (task.kargs) |karg| {
-            try argv.append(alloc, "-p");
-            try argv.append(alloc, karg);
-        }
-        if (initrd) |name| {
-            try argv.append(alloc, "--initrd");
-            try argv.append(alloc, try std.fs.path.join(alloc, &.{ job_abs, name }));
-        }
-        for (block_names.items, task.block) |name, dev| {
-            const path = try std.fs.path.join(alloc, &.{ job_abs, name });
-            try argv.append(alloc, "--block");
-            try argv.append(alloc, if (dev.read_only)
-                try std.fmt.allocPrint(alloc, "{s},ro=true", .{path})
-            else
-                path);
-        }
-        // Shares are tagged by position (fs0, fs1, ...): the task author's
-        // guest mounts the tag it means, and the names are stable because the
-        // list order is the task. crosvm's --shared-dir defaults to a 9p
-        // device, so the type is pinned: these shares are virtio-fs.
-        for (fs_names.items, 0..) |name, i| {
-            try argv.append(alloc, "--shared-dir");
-            try argv.append(alloc, try std.fmt.allocPrint(alloc, "{s}/{s}:fs{d}:type=fs", .{ job_abs, name, i }));
-        }
-        try argv.append(alloc, try std.fs.path.join(alloc, &.{ job_abs, "kernel" }));
+        const command = try crosvm.command(alloc, io, .{
+            .explicit_path = self.crosvm_path,
+            .job_dir = job_abs,
+            .kernel = "kernel",
+            .initrd = initrd,
+            .blocks = block_specs.items,
+            .shares = fs_names.items,
+            .kargs = task.kargs,
+            .memory_bytes = limits.memory,
+            .cpus = cpus,
+        });
 
         // stdin is /dev/null: crosvm's default serial device also reads stdin
         // for console input, and there is no console to feed a build. The
         // child leads a fresh process group, so the job's cancellation path
         // (kill_pgid below) kills the VM and everything crosvm spawned.
-        const child = spawnChild(io, alloc, argv.items, jc.openLog("stdout").file_writer.file, jc.openLog("stderr").file_writer.file) catch |err| switch (err) {
+        const child = spawnChild(io, alloc, command.argv, jc.openLog("stdout").file_writer.file, jc.openLog("stderr").file_writer.file) catch |err| switch (err) {
             // The binary resolved above, but it can disappear (or stop being
             // executable) before the fork.
             error.FileNotFound => return error.CrosvmNotFound,
@@ -319,15 +284,6 @@ pub const Executor = struct {
 
         const result = VmResult{ .exit_code = exit_code, .output = output };
         return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(VmResult, io, wo, result) } };
-    }
-
-    /// crosvmPath names the crosvm binary to run: the explicit override
-    /// first, then WANT_CROSVM, then the bare name "crosvm", which
-    /// resolveCrosvm looks up on PATH.
-    fn crosvmPath(self: *Executor) []const u8 {
-        if (self.crosvm_path) |p| return p;
-        if (std.c.getenv(ENV_CROSVM)) |p| return std.mem.span(p);
-        return "crosvm";
     }
 };
 
@@ -494,57 +450,6 @@ fn cleanupStaged(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, stag
             job_dir.deleteFile(io, s.name) catch {};
         }
     }
-}
-
-/// checkKvm reports an explicit error when /dev/kvm cannot be opened. crosvm
-/// fails with a nonzero status either way (an application failure, never
-/// cached), but the check turns the most common host problem into a clear
-/// error before anything is staged. An explicit binary skips it (see
-/// crosvm_path).
-fn checkKvm(io: std.Io) !void {
-    const f = std.Io.Dir.openFileAbsolute(io, "/dev/kvm", .{ .mode = .read_write }) catch {
-        return error.KvmUnavailable;
-    };
-    f.close(io);
-}
-
-/// resolveCrosvm resolves the crosvm binary to run: a path with a directory
-/// component (an explicit override, or a WANT_CROSVM value) is used as-is,
-/// and a bare name (the default "crosvm") is searched on PATH. A binary that
-/// cannot be executed is reported as CrosvmNotFound here, without forking a
-/// child: the spawner forks first and reports the exec failure afterwards,
-/// and a child that fails before exec is left unreaped (a zombie until want
-/// exits). A file that exists but lacks execute permission is reported as
-/// AccessDenied, matching what an exec of it would return.
-fn resolveCrosvm(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
-    if (std.mem.indexOfScalar(u8, path, '/') != null) {
-        std.Io.Dir.cwd().access(io, path, .{ .execute = true }) catch |err| switch (err) {
-            error.FileNotFound => return error.CrosvmNotFound,
-            else => return err,
-        };
-        return path;
-    }
-
-    // No PATH to search: leave the name to the spawner, which has its own
-    // default. (The PATH environment is set on every host that runs want.)
-    const path_env = std.c.getenv("PATH") orelse return path;
-
-    var saw_denied = false;
-    var it = std.mem.tokenizeScalar(u8, std.mem.span(path_env), ':');
-    while (it.next()) |dir| {
-        const candidate = try std.fs.path.join(alloc, &.{ dir, path });
-        std.Io.Dir.cwd().access(io, candidate, .{ .execute = true }) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            error.AccessDenied => {
-                saw_denied = true;
-                continue;
-            },
-            else => return err,
-        };
-        return candidate;
-    }
-    if (saw_denied) return error.AccessDenied;
-    return error.CrosvmNotFound;
 }
 
 /// Proc is a child process started by spawnChild: its pid is also its process
