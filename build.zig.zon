@@ -3,21 +3,19 @@
     // `raylib_zig` points at the Zig 0.17 port branch on the miker2049 fork
     // (upstream raylib-zig PR #347 not yet merged); it pulls in the 0.17-ported
     // `raylib` (miker2049/raylib#zig-17) and `zemscripten`
-    // (Yinameah/zemscripten#0.17) transitively. `ordered` and `zwasm` are
-    // vendored under `vendor/` as path deps: the only 0.17-ported ordered fork
-    // (husam-ebish) exposes a different (v0.1.1) API than the v0.2.0 this
-    // project uses, so ordered v0.2.0 is vendored with its build.zig patched
-    // for the new Build API (b.root, dropped unserializable EnsureDirStep,
-    // @splat for the removed `**` operator); no zwasm upstream (main repo or
-    // any fork) has a 0.17 branch, so its build.zig is patched for the new
-    // Build API and stripped to exposing the `zwasm` module only. `lmdb`
+    // (Yinameah/zemscripten#0.17) transitively. `ordered` is the upstream
+    // v0.3.1 release, the first with a Zig 0.17 build. `zwasm` and `lmdb` are
+    // still vendored under `vendor/` as path deps: no zwasm upstream (main
+    // repo or any fork) has a 0.17 branch, so its build.zig is patched for the
+    // new Build API and stripped to exposing the `zwasm` module only; `lmdb`
     // (nDimensional/zig-lmdb) is vendored with its build.zig stripped to the
     // `lmdb` module only (the upstream test/example/benchmark steps reference
     // files outside its `.paths` and use the removed `.ReleaseFast` enum
     // literal).
     .dependencies = .{
         .ordered = .{
-            .path = "vendor/ordered",
+            .url = "git+https://github.com/CogitatorTech/ordered#v0.3.1",
+            .hash = "ordered-0.3.1-Gy41sLuaAgAXViYYrL307WTMx5Jg3iukiVAOlQvATkZe",
         },
         .raylib_zig = .{
             .url = "git+https://github.com/miker2049/raylib-zig#b12e8b61e28781aebf9b6e15da20395f363aba8b",
