@@ -38,6 +38,15 @@ const Entry = struct {
     compiled: Compiled,
 };
 
+/// BodyOutKey identifies a `bodyOut` probe: the program whose body is typed
+/// and the input/fallback descriptors it is typed against. All three are
+/// content-addressed, so the result is a pure function of the key.
+const BodyOutKey = struct {
+    prog: stores.CID,
+    in: stores.CID,
+    fallback: stores.CID,
+};
+
 /// Flight is the single-flight record for one compile key: the first caller
 /// compiles, later callers wait and reuse the result. A failed compile leaves
 /// the flight reusable so the next caller retries (as an uncached compile
@@ -81,6 +90,12 @@ shard_cursor: std.atomic.Value(usize) = .init(0),
 /// its result instead of repeating the analysis.
 in_flight: std.AutoHashMapUnmanaged(myc.ProgKey, *Flight) = .empty,
 cache: std.AutoHashMap(myc.ProgKey, Entry),
+/// body_out_cache memoizes `bodyOut` per BodyOutKey. bodyOut deliberately
+/// avoids the analyzer's cache, because recording the body under the
+/// permissive fallback output would poison the real compile, but it is
+/// deterministic: the same apply can reuse the probe's result. Guarded by
+/// `mutex`; computed outside the lock so it does not serialize compiles.
+body_out_cache: std.AutoHashMapUnmanaged(BodyOutKey, myc.AnyType) = .empty,
 
 pub fn init(io: std.Io, a: std.mem.Allocator, store: stores.RW) !Self {
     const shared_mem = try a.create(stores.Mem);
@@ -130,6 +145,8 @@ pub fn deinit(self: *Self) void {
     self.in_flight.deinit(self.allocator);
 
     self.accels.deinit();
+
+    self.body_out_cache.deinit(self.allocator);
 
     for (self.shards) |s| {
         s.deinit();
@@ -217,6 +234,30 @@ pub fn bodyOut(self: *Self, prog: myc.AnyProg, in_at: myc.AnyType, fallback: myc
     try myc.analyze(self.io, a, reads.rw(), .{ .proc = .{ .in = in_at, .out = fallback } }, data, nodes, infos);
     if (infos.len == 0) return error.NoResult;
     return myc.AnyType.initDyn(self.io, wo, infos[infos.len - 1].type_);
+}
+
+/// bodyOutCached is bodyOut with a memo keyed by the exact (program, input,
+/// fallback) descriptor set. bodyOut is uncached analysis by design, but a
+/// repeat apply of the same proc reuses the probe's result instead of
+/// re-running it. The probe runs outside the bookkeeping lock; a race simply
+/// computes the same value twice.
+pub fn bodyOutCached(self: *Self, prog: myc.AnyProg, in_at: myc.AnyType, fallback: myc.AnyType, wo: stores.WO) !myc.AnyType {
+    const key = BodyOutKey{ .prog = prog.ref.cid, .in = in_at.ref.cid, .fallback = fallback.ref.cid };
+    self.mutex.lockUncancelable(self.io);
+    if (self.body_out_cache.get(key)) |at| {
+        self.mutex.unlock(self.io);
+        return at;
+    }
+    self.mutex.unlock(self.io);
+
+    const at = try self.bodyOut(prog, in_at, fallback, wo);
+
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const gop = self.body_out_cache.getOrPut(self.allocator, key) catch return at;
+    if (gop.found_existing) return gop.value_ptr.*;
+    gop.value_ptr.* = at;
+    return at;
 }
 
 fn keyOf(prog: myc.AnyProg, ctx: myc.ProgCtx) myc.ProgKey {
@@ -580,6 +621,26 @@ const Lowerer = struct {
         self.uses[abs] = result;
         self.computed[abs] = true;
         return result;
+    }
+
+    /// ownedFresh reports whether lowering `abs` produces a fresh pool entry
+    /// that this instruction stream uniquely owns, so its single consumer may
+    /// mutate it in place. The value must have exactly one static consumer,
+    /// must not read the frame input (whose base stack slot holds a second
+    /// reference to the same pool entry), and must not be the shared
+    /// program-data value. Multi-use nodes are re-lowered at each use, so a
+    /// node with one consumer executes once; aliased values (INPUT/DATA) are
+    /// conservatively excluded.
+    fn ownedFresh(self: *Lowerer, abs: usize) bool {
+        const c = self.canon(abs);
+        if (self.info.nodes[c].out_degree != 1) return false;
+        if (self.usesInput(c)) return false;
+        return switch (self.info.input.nodes[c]) {
+            // SPECIAL covers INPUT, DATA, and SELF, each of which aliases a
+            // value the VM holds elsewhere; inline literals are safe.
+            .i0 => |ix| ix.class != .SPECIAL,
+            else => true,
+        };
     }
 
     fn emit(self: *Lowerer, ix: bc.IX) !void {
@@ -1156,7 +1217,7 @@ const Lowerer = struct {
         try self.node(arr_abs);
         try self.node(idx_abs);
         try self.node(x_abs);
-        try self.emit(.{ .opcode = .set_slot, .data = @bitCast(bc.IX.SetSlot{
+        try self.emit(.{ .opcode = if (self.ownedFresh(arr_abs)) .set_slot_owned else .set_slot, .data = @bitCast(bc.IX.SetSlot{
             .pool_code = bc.codeFor(arr_ty, arr_bits),
             .value_code = try self.codeOfAny(arr.elem, elem_bits),
             .elem_bits = std.math.cast(u24, elem_bits) orelse return error.NotImplemented,
@@ -1185,7 +1246,7 @@ const Lowerer = struct {
         const prod_bits = try self.sizeOfType(prod_ty);
         try self.node(p_abs);
         try self.node(x_abs);
-        try self.emit(.{ .opcode = .set_field, .data = @bitCast(bc.IX.SetField{
+        try self.emit(.{ .opcode = if (self.ownedFresh(p_abs)) .set_field_owned else .set_field, .data = @bitCast(bc.IX.SetField{
             .pool_code = bc.codeFor(prod_ty, prod_bits),
             .value_code = try self.codeOfAny(fields[idx], bits),
             .off = std.math.cast(u24, off) orelse return error.NotImplemented,

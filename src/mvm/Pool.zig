@@ -232,8 +232,15 @@ pub fn getT(self: *Self, comptime T: type, raw: u32) !T {
             const bytes = self.misc.get(raw);
             var y: T = undefined;
             const dst = myc.asBytes(T, &y);
-            @memset(dst, 0);
-            @memcpy(dst[0..@min(dst.len, bytes.len)], bytes[0..@min(dst.len, bytes.len)]);
+            // A MISC entry is exactly the tight byte image of a value, so the
+            // source usually covers the destination; only zero the tail when
+            // it does not.
+            if (bytes.len >= dst.len) {
+                @memcpy(dst, bytes[0..dst.len]);
+            } else {
+                @memset(dst, 0);
+                @memcpy(dst[0..bytes.len], bytes);
+            }
             return y;
         },
         .NO_POOL => unreachable,

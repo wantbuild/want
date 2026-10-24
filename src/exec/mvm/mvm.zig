@@ -110,6 +110,12 @@ pub const Executor = struct {
     /// unguarded `if (domain == null)` would let two jobs build a domain and
     /// drop one.
     domain_lock: std.Io.Mutex = .init,
+    /// adapter_cache memoizes the generated Proc[AnyValue, AnyValue] adapter
+    /// for a (proc, in, out) descriptor set: the adapter program is content-
+    /// addressed, so reapplying the same proc across jobs reuses it instead of
+    /// rebuilding and re-posting the program. adapter_lock guards the map.
+    adapter_cache: std.AutoHashMapUnmanaged(AdapterKey, myc.Proc(myc.AnyValue, myc.AnyValue)) = .empty,
+    adapter_lock: std.Io.Mutex = .init,
 
     pub fn init(state_dir: std.Io.Dir, alloc: std.mem.Allocator) Executor {
         return .{ .state_dir = state_dir, .alloc = alloc };
@@ -130,6 +136,7 @@ pub const Executor = struct {
     pub fn deinit(self: *Executor) void {
         if (self.domain) |*d| d.deinit();
         self.domain = null;
+        self.adapter_cache.deinit(self.alloc);
     }
 
     pub const op_names = [_][]const u8{
@@ -307,6 +314,14 @@ fn writeBitsAt(dst: []u8, bit_off: u64, len: u64, src: []const u8) void {
     }
 }
 
+/// AdapterKey identifies a generated adapter: the proc it wraps and the
+/// input/output descriptors it compiles under, all content-addressed.
+const AdapterKey = struct {
+    proc: stores.CID,
+    in: stores.CID,
+    out: stores.CID,
+};
+
 /// buildAdapter generates a Proc[AnyValue, AnyValue] adapter around `proc`:
 /// it unwraps the AnyValue input to the proc's input type `in_at`, applies
 /// the proc, and returns the result as an AnyValue (boxing a concretely typed
@@ -367,6 +382,29 @@ fn buildAdapter(io: std.Io, reads: stores.RO, wo: stores.WO, alloc: std.mem.Allo
     return pb.flushProc(myc.AnyValue, myc.AnyValue, io, wo);
 }
 
+/// adapterGet returns the cached adapter for (proc, in_at, out_at), building
+/// and posting it on first use. The adapter program is content-addressed, so
+/// the cached value is valid wherever the trusted store is. Building runs
+/// outside the lock; a race computes the same adapter twice.
+fn adapterGet(self: *Executor, jc: *sys.Ctx, reads: stores.RO, proc: myc.AnyValue, in_at: myc.AnyType, out_at: myc.AnyType) !myc.Proc(myc.AnyValue, myc.AnyValue) {
+    const key = AdapterKey{ .proc = proc.ref.cid, .in = in_at.ref.cid, .out = out_at.ref.cid };
+    self.adapter_lock.lockUncancelable(jc.io);
+    if (self.adapter_cache.get(key)) |a| {
+        self.adapter_lock.unlock(jc.io);
+        return a;
+    }
+    self.adapter_lock.unlock(jc.io);
+
+    const a = try buildAdapter(jc.io, reads, jc.store.wo(), jc.allocator, proc, in_at, out_at);
+
+    self.adapter_lock.lockUncancelable(jc.io);
+    defer self.adapter_lock.unlock(jc.io);
+    const gop = self.adapter_cache.getOrPut(self.alloc, key) catch return a;
+    if (gop.found_existing) return gop.value_ptr.*;
+    gop.value_ptr.* = a;
+    return a;
+}
+
 /// runProc boots the VM on `proc` (a Proc AnyValue whose In/Out have already
 /// been type-checked by the caller) with `input` as its argument and runs it
 /// to halt. While the program waits on a port, serveIO resolves the request
@@ -394,16 +432,16 @@ fn runProc(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValu
         else => return error.NotAProc,
     };
     const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = proc.ref.cid });
-    // The body-output probe deliberately avoids the cached analysis (see
-    // Translator.bodyOut); it returns the body's concrete result type.
-    const out_at = tr.bodyOut(prog, pd.in, pd.out, jc.store.wo()) catch pd.out;
+    // The body-output probe is memoized per (prog, in, fallback): repeated
+    // applies of the same proc reuse it (see Translator.bodyOutCached).
+    const out_at = tr.bodyOutCached(prog, pd.in, pd.out, jc.store.wo()) catch pd.out;
 
     // Descriptors found by analysis live in the translator's shared analyzer
     // store; read through it and the job store while building the adapter.
     var read_chain = [2]stores.RO{ ro, tr.memRO() };
     const chain: []const stores.RO = &read_chain;
     const reads = stores.unionRO(&chain);
-    const adapter = try buildAdapter(io, reads, jc.store.wo(), jc.allocator, proc, pd.in, out_at);
+    const adapter = try adapterGet(self, jc, reads, proc, pd.in, out_at);
 
     var vm = mvm.VM.init(domain.*, jc.allocator, jc.store);
     defer vm.deinit();

@@ -525,17 +525,31 @@ fn unmarshalBase(comptime self: Marshaller, comptime T: type, allocator: std.mem
 
 /// sliceElem extracts the `i`th element from a bit-packed list blob: `bits`
 /// bits starting at `i * bits`, LSB-first, matching values.List(T).init.
+/// sliceElem extracts the `i`th element from a bit-packed list blob. Elements
+/// are packed with no padding, so element `i` starts at bit `i * bits`. The
+/// extraction shifts whole bytes; only an unaligned or sub-byte element needs
+/// the general path, and even that is O(bytes) rather than O(bits).
 fn sliceElem(comptime MT: type, blob: []const u8, i: usize) MT {
     const bits = @bitSizeOf(MT);
     const n_bytes = (bits + 7) / 8;
     var elem: MT = undefined;
     const eb: *[n_bytes]u8 = @ptrCast(&elem);
-    @memset(eb, 0);
-    for (0..bits) |j| {
-        const g = i * bits + j;
-        if ((blob[g / 8] >> @intCast(g % 8)) & 1 == 1) {
-            eb[j / 8] |= @as(u8, 1) << @intCast(j % 8);
+    const beg = i * bits;
+    const byte_off = beg / 8;
+    const bit_off: u3 = @intCast(beg % 8);
+    if (bit_off == 0) {
+        @memcpy(eb, blob[byte_off..][0..n_bytes]);
+    } else {
+        const shift_up: u3 = @intCast(8 - @as(u4, bit_off));
+        var j: usize = 0;
+        while (j < n_bytes) : (j += 1) {
+            const lo: u8 = if (byte_off + j < blob.len) blob[byte_off + j] else 0;
+            const hi: u8 = if (byte_off + j + 1 < blob.len) blob[byte_off + j + 1] else 0;
+            eb[j] = (lo >> bit_off) | (hi << shift_up);
         }
+    }
+    if (bits % 8 != 0) {
+        eb[n_bytes - 1] &= (@as(u8, 1) << @intCast(bits % 8)) - 1;
     }
     return elem;
 }

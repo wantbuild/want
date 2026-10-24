@@ -1,6 +1,8 @@
 pub const Mount = struct {
     dst: []const u8,
-    src: union(enum) {
+    src: Src,
+
+    pub const Src = union(enum) {
         host_rw: []const u8,
         host_ro: []const u8,
         tmpfs: TmpFS,
@@ -30,7 +32,7 @@ pub const Mount = struct {
         /// pair, either on a bounded tmpfs or on the caller's host directory
         /// (e.g. a drive).
         overlay: Overlay,
-    },
+    };
 };
 
 /// OverlayConfig is the payload of an overlay mount: the read-only lower

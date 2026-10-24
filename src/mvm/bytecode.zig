@@ -123,11 +123,17 @@ pub const OpCode = enum(u8) {
     /// pops x and a runtime index, and pushes a copy of the array with slot
     /// replaced by x.
     set_slot,
+    /// set_slot_owned is SET_SLOT for an array the lowerer proved single-use:
+    /// the array's pooled slot is mutated in place instead of copied.
+    set_slot_owned,
     /// (product, static idx, x: T) => product
     /// params: pool_code, value_code, off, bits
     /// pops x and pushes a copy of the product with the field at bit offset
     /// `off` replaced by x. The index is a compile-time constant.
     set_field,
+    /// set_field_owned is SET_FIELD for a product the lowerer proved
+    /// single-use: the product's pooled slot is mutated in place.
+    set_field_owned,
     /// (sum, static idx) => field
     /// params: typeidx, tag, tag_bits
     /// extracts the payload of case `tag` (the low bits of the sum). Errors
@@ -336,7 +342,9 @@ pub const IX = packed struct(u72) {
             .eq => try doEq(vm, @bitCast(ix.data)),
             .array_slot => try doArraySlot(vm, @bitCast(ix.data)),
             .set_slot => try doSetSlot(vm, @bitCast(ix.data)),
+            .set_slot_owned => try doSetSlotOwned(vm, @bitCast(ix.data)),
             .set_field => try doSetField(vm, @bitCast(ix.data)),
+            .set_field_owned => try doSetFieldOwned(vm, @bitCast(ix.data)),
             .field_sum => try doFieldSum(vm, func, @bitCast(ix.data)),
             .list_slot => try doListSlot(vm, @bitCast(ix.data)),
             .list_append => try doListAppend(vm, func, @bitCast(ix.data)),
@@ -419,6 +427,14 @@ pub const IX = packed struct(u72) {
     /// pickBits copies len bits starting at bit beg of src into dst, packed
     /// least-significant-first. dst is zeroed and must be large enough.
     fn pickBits(src: []const u8, beg: u64, len: u64, dst: []u8) void {
+        // Byte-aligned spans (the common case for elements of whole bytes)
+        // copy directly; only sub-byte or unaligned spans need the bit loop.
+        if (beg % 8 == 0 and len % 8 == 0) {
+            const n = @as(usize, @intCast(len / 8));
+            if (dst.len > n) @memset(dst, 0);
+            @memcpy(dst[0..n], src[@intCast(beg / 8)..][0..n]);
+            return;
+        }
         @memset(dst, 0);
         var i: u64 = 0;
         while (i < len) : (i += 1) {
@@ -430,6 +446,11 @@ pub const IX = packed struct(u72) {
 
     /// writeBitsAt replaces len bits at bit_off in dst with src's low bits.
     fn writeBitsAt(dst: []u8, bit_off: u64, len: u64, src: []const u8) void {
+        if (bit_off % 8 == 0 and len % 8 == 0) {
+            const n = @as(usize, @intCast(len / 8));
+            @memcpy(dst[@intCast(bit_off / 8)..][0..n], src[0..n]);
+            return;
+        }
         var i: u64 = 0;
         while (i < len) : (i += 1) {
             const d = bit_off + i;
@@ -1119,6 +1140,36 @@ pub const IX = packed struct(u72) {
         try pushValueOwned(vm, data.pool_code, buf);
     }
 
+    /// doSetSlotOwned is doSetSlot for an array the lowerer proved single-use:
+    /// the array's pooled slot is mutated in place and pushed, so no copy or
+    /// alloc/free is needed. The ownership predicate guarantees the stack
+    /// holds the only reference; the assert documents the invariant.
+    fn doSetSlotOwned(vm: *VM, data: SetSlot) !void {
+        const vraw = try vm.pop();
+        defer dropValue(vm, data.value_code, vraw);
+        const idx = try vm.pop();
+        const araw = try vm.pop();
+        if (idx >= data.len) return error.IndexOutOfBounds;
+
+        const total_bits: u64 = @as(u64, data.elem_bits) * data.len;
+        const vbytes = try readBits(vm, data.value_code, vraw, data.elem_bits);
+        defer vm.alloc.free(vbytes);
+
+        if (data.pool_code == .NO_POOL) {
+            var out = wordBytes(araw);
+            writeBitsAt(&out, @as(u64, idx) * data.elem_bits, data.elem_bits, vbytes);
+            try vm.push(wordFromBytes(&out));
+            return;
+        }
+        if (data.pool_code != .MISC) return error.NotImplemented;
+        const total_bytes = nbytesOf(total_bits);
+        std.debug.assert(vm.values.misc.values.items[araw].ref_count == 1);
+        const entry = vm.values.misc.getPtr(araw);
+        if (entry.*.len != total_bytes) return error.BadInstruction;
+        writeBitsAt(@constCast(entry.*), @as(u64, idx) * data.elem_bits, data.elem_bits, vbytes);
+        try vm.push(araw);
+    }
+
     /// doSetField pops x and the product, and pushes a copy of the product
     /// with the field at bit offset `off` replaced by x.
     fn doSetField(vm: *VM, data: SetField) !void {
@@ -1142,6 +1193,31 @@ pub const IX = packed struct(u72) {
         @memcpy(buf, src);
         writeBitsAt(buf, data.off, data.bits, vbytes);
         try pushValueOwned(vm, data.pool_code, buf);
+    }
+
+    /// doSetFieldOwned is doSetField for a product the lowerer proved
+    /// single-use: the product's pooled slot is mutated in place and pushed.
+    fn doSetFieldOwned(vm: *VM, data: SetField) !void {
+        const vraw = try vm.pop();
+        defer dropValue(vm, data.value_code, vraw);
+        const praw = try vm.pop();
+
+        const vbytes = try readBits(vm, data.value_code, vraw, data.bits);
+        defer vm.alloc.free(vbytes);
+
+        if (data.pool_code == .NO_POOL) {
+            var out = wordBytes(praw);
+            writeBitsAt(&out, data.off, data.bits, vbytes);
+            try vm.push(wordFromBytes(&out));
+            return;
+        }
+        if (data.pool_code != .MISC) return error.NotImplemented;
+        const need = nbytesOf(@as(u64, data.off) + data.bits);
+        std.debug.assert(vm.values.misc.values.items[praw].ref_count == 1);
+        const entry = vm.values.misc.getPtr(praw);
+        if (entry.*.len < need) return error.BadInstruction;
+        writeBitsAt(@constCast(entry.*), data.off, data.bits, vbytes);
+        try vm.push(praw);
     }
 
     /// pushBits pushes `bits` bits at bit `beg` of src, in the pool `code`

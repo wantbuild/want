@@ -112,6 +112,7 @@ test "apply" {
         try ApplyCase(myc.Array(u32, 3), myc.Array(u32, 3)).init(.{ .slots = @as(u96, 0x0DEADBEE) << 32 }, std.mem.zeroes(myc.Array(u32, 3)), buildSetSlotWide),
         try ApplyCase(Pair, Pair).init(.{ .data = .{ .@"0" = 0, .@"1" = 0xCAFE } }, std.mem.zeroes(Pair), buildSetField),
         try ApplyCase(WidePair, WidePair).init(.{ .data = .{ .@"0" = 0, .@"1" = 0x0222222201111111 } }, std.mem.zeroes(WidePair), buildSetFieldWide),
+        try ApplyCase(u8, u64).init(@as(u64, 1) << 33, 0, buildSetSlotFresh),
         try ApplyCase(Pair, u24).init(0xCAFEAB, .{ .data = .{ .@"0" = 0xAB, .@"1" = 0xCAFE } }, buildHalves),
         try ApplyCase(Sum2, u16).init(0xBEEF, Sum2.init(u16, 1, 0xBEEF), buildSumField),
         try ApplyCase(myc.Ref(L), u8).init(0xBB, lr0, buildListSlot),
@@ -641,6 +642,14 @@ fn buildSetField(b: *myc.Builder, _: stores.WO) !void {
 fn buildSetFieldWide(b: *myc.Builder, _: stores.WO) !void {
     const v = try b.concat(try b.sizeConst(0x01111111), try b.sizeConst(0x02222222));
     _ = try b.setField(try b.input(), try b.sizeConst(1), v);
+}
+
+/// buildSetSlotFresh replaces an element of a fresh 64-bit array. The array
+/// has one consumer, so the translator emits the in-place opcode; this
+/// exercises the owned MISC path (the array does not fit in a word).
+fn buildSetSlotFresh(b: *myc.Builder, _: stores.WO) !void {
+    const arr = try b.concat(try b.sizeConst(0), try b.sizeConst(0));
+    _ = try b.setSlot(arr, try b.sizeConst(33), try b.one());
 }
 
 /// buildHalves concatenates both input fields, so INPUT is read twice.
