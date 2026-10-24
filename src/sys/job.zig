@@ -403,6 +403,19 @@ pub const Job = struct {
         }
     }
 
+    /// joinSubtree waits for this job's task and every descendant's task to
+    /// exit. Job.deinit joins the tree too, but it runs from
+    /// System.deinitLocked under `System.lock`; a cancelled job spawning a
+    /// child takes that lock in System._spawn, so System joins the whole tree
+    /// before taking it. Safe to call once the tree is cancelled:
+    /// spawn_closed stops new children.
+    pub fn joinSubtree(self: *Job) void {
+        self.joinTask();
+        if (self.children) |ch| {
+            for (ch.jobs.items) |child| child.joinSubtree();
+        }
+    }
+
     /// start spawns the job's task. The Job is registered with its parent
     /// queue first, so it is live before the body can run.
     pub fn start(self: *Job) !void {

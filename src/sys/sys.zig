@@ -270,6 +270,14 @@ pub const System = struct {
 
         self.jobs.deinit();
 
+        // Join every remaining task before taking the lock again. A cancelled
+        // job body can still need `lock` while it unwinds (every child spawn
+        // goes through System._spawn under it), and deinitLocked joins under
+        // the lock, so joining there would deadlock. Root jobs and their
+        // descendants are all cancelled by now, so no new tasks or children
+        // can appear.
+        self.joinRootSubtrees();
+
         self.lock.lockUncancelable(self.io);
         self.deinitLocked();
         self.lock.unlock(self.io);
@@ -285,6 +293,18 @@ pub const System = struct {
         var jit = self.root_job_cache.iterator() catch return;
         defer jit.deinit();
         while (jit.next() catch null) |entry| entry.value.cancel();
+    }
+
+    /// joinRootSubtrees waits for every root job's task and every descendant
+    /// task to exit. It runs without `lock` on purpose: a job body spawning a
+    /// child takes the lock in System._spawn, so joining a cancelled body
+    /// under the lock deadlocks it. Once cancelRootJobsLocked and jobs.deinit
+    /// have run, all tasks are cancelled and no root can be added, so the
+    /// cache is quiescent and safe to read here.
+    fn joinRootSubtrees(self: *System) void {
+        var jit = self.root_job_cache.iterator() catch return;
+        defer jit.deinit();
+        while (jit.next() catch null) |entry| entry.value.joinSubtree();
     }
 
     /// deinitLocked destroys the root jobs and frees the system's maps and

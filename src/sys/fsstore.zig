@@ -105,7 +105,14 @@ pub const FSStore = struct {
         var stat_fut = std.Io.async(io, std.Io.File.stat, .{ file, io });
         const bufs: []const []u8 = &.{buf};
         var read_fut = std.Io.async(io, std.Io.File.readStreaming, .{ file, io, bufs });
-        const st = stat_fut.await(io) catch |err| return err;
+        const st = stat_fut.await(io) catch |err| {
+            // The read is already in flight into `buf`; cancellation (or any
+            // stat failure) must reap it before returning or the future leaks
+            // with a live io_uring read writing into a buffer the caller is
+            // free to reuse, and the runtime has a task that never completes.
+            _ = read_fut.cancel(io) catch {};
+            return err;
+        };
         // readStreaming signals end-of-stream with error.EndOfStream, including
         // on the first read of a zero-length blob. A blob that is present but
         // empty is a successful 0-byte read, not a miss: get's contract is to
