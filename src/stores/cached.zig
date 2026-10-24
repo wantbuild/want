@@ -45,14 +45,10 @@ pub fn Cached(comptime Slow: type, comptime Fast: type) type {
             const n = try self.slow.get(io, cid, buf);
             self.lock.lockUncancelable(io);
             defer self.lock.unlock(io);
-            // Warm the fast layer only when the read was complete. A get whose
-            // buffer filled up may have read just a prefix of the blob: caching
-            // that prefix under the blob's CID would then serve short reads to
-            // every later caller (a full-buffer read silently truncated). The
-            // one caller that reads prefixes is the compiler loading a prog's
-            // data prefix (mycelium AnyProg.sync), and a truncated warm turned
-            // its subsequent full read into a bogus CID (error.CIDChanged).
-            if (n > 0 and n < buf.len) {
+            // A successful read is always the whole blob (stores.RO.get
+            // reports ShortBuffer for a partial read), so it can be warmed
+            // as-is; `n` is the blob's length.
+            if (n > 0) {
                 try self.fast.put(io, cid, buf[0..@intCast(n)]);
             }
             return n;
@@ -219,7 +215,7 @@ test "fast put stores a blob at an arbitrary CID without hash validation" {
     try std.testing.expectEqualStrings("hello", buf[0..n]);
 }
 
-test "a partial read does not warm the fast layer with a truncated blob" {
+test "a short buffer is ShortBuffer and does not warm the fast layer" {
     const alloc = std.testing.allocator;
     var slow = stores.Mem.init(alloc);
     defer slow.deinit();
@@ -229,12 +225,10 @@ test "a partial read does not warm the fast layer with a truncated blob" {
     var cached = stores.Cached(stores.RW, *stores.Mem).init(slow.rw(), &fast);
     const cid = try cached.post(std.testing.io, 0, "0123456789");
 
-    // A read whose buffer fills up may have seen only the blob's prefix; the
-    // fast layer must not cache that prefix under the full CID, or every later
-    // full-buffer read of the blob would be silently truncated.
+    // A buffer smaller than the blob is an error, and the fast layer must not
+    // cache a truncated prefix under the full CID.
     var small: [4]u8 = undefined;
-    try std.testing.expectEqual(@as(u32, 4), try cached.get(std.testing.io, cid, &small));
-    try std.testing.expectEqualStrings("0123", small[0..]);
+    try std.testing.expectError(error.ShortBuffer, cached.get(std.testing.io, cid, &small));
     var cids = [_]stores.CID{cid};
     try std.testing.expect(!try fast.exists(std.testing.io, &cids));
 
@@ -242,8 +236,8 @@ test "a partial read does not warm the fast layer with a truncated blob" {
     const n = try cached.get(std.testing.io, cid, &full);
     try std.testing.expectEqual(@as(u32, 10), n);
     try std.testing.expectEqualStrings("0123456789", full[0..n]);
-    // The complete read warms it, so a later partial read is served the same
-    // prefix (this time a true prefix of the cached blob).
+    // The complete read warms it; a later short read is still ShortBuffer, now
+    // served from the fast layer.
     try std.testing.expect(try fast.exists(std.testing.io, &cids));
-    try std.testing.expectEqual(@as(u32, 4), try cached.get(std.testing.io, cid, &small));
+    try std.testing.expectError(error.ShortBuffer, cached.get(std.testing.io, cid, &small));
 }

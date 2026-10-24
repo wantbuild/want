@@ -890,7 +890,7 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
                 const t = try argType(infos, i, inst.arg0);
                 if (t != .array) return error.SlotNonArray;
                 try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
-                if (constIndex(io, rw, data, prog, try rel(i, inst.arg1))) |idx| {
+                if (constIndex(io, a, rw, data, prog, try rel(i, inst.arg1))) |idx| {
                     if (idx >= t.array.len) return error.OutOfRange;
                 }
             },
@@ -964,7 +964,7 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
                 const t = try argType(infos, i, inst.arg0);
                 if (t != .array) return error.SetSlotNonArray;
                 try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
-                if (constIndex(io, rw, data, prog, try rel(i, inst.arg1))) |idx| {
+                if (constIndex(io, a, rw, data, prog, try rel(i, inst.arg1))) |idx| {
                     if (idx >= t.array.len) return error.OutOfRange;
                 }
             },
@@ -974,7 +974,7 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
                 const t = try argType(infos, i, inst.arg0);
                 if (t != .product) return error.SetFieldNonProduct;
                 try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
-                if (constIndex(io, rw, data, prog, try rel(i, inst.arg1))) |idx| {
+                if (constIndex(io, a, rw, data, prog, try rel(i, inst.arg1))) |idx| {
                     if (idx >= t.product.len) return error.OutOfRange;
                 }
             },
@@ -1444,7 +1444,7 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
                     .sum => |cs| cs,
                     else => return error.FieldNonProductSum,
                 };
-                const idx = constIndex(io, rw, maybe_data, nodes, try rel(i, inst.arg1)) orelse return error.IndexNotConstant;
+                const idx = constIndex(io, a, rw, maybe_data, nodes, try rel(i, inst.arg1)) orelse return error.IndexNotConstant;
                 if (idx >= fields.len) return error.OutOfRange;
                 break :blk try loadType(io, a, rw, fields[@intCast(idx)]);
             },
@@ -1517,16 +1517,16 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
             .SECTION => blk: {
                 const t = try argType(infos, i, inst.arg0);
                 if (t != .array) return error.SectionNonArray;
-                const beg = constIndex(io, rw, maybe_data, nodes, try rel(i, inst.arg1)) orelse return error.SectionNotConstant;
-                const end = constIndex(io, rw, maybe_data, nodes, try rel(i, inst.arg2)) orelse return error.SectionNotConstant;
+                const beg = constIndex(io, a, rw, maybe_data, nodes, try rel(i, inst.arg1)) orelse return error.SectionNotConstant;
+                const end = constIndex(io, a, rw, maybe_data, nodes, try rel(i, inst.arg2)) orelse return error.SectionNotConstant;
                 if (beg > end or end > t.array.len) return error.OutOfRange;
                 break :blk myc.DynType{ .array = .{ .elem = t.array.elem, .len = end - beg } };
             },
             .LIST_SECTION => blk: {
                 const t = try argType(infos, i, inst.arg0);
                 if (t != .list) return error.SectionNonList;
-                const beg = constIndex(io, rw, maybe_data, nodes, try rel(i, inst.arg1)) orelse return error.SectionNotConstant;
-                const end = constIndex(io, rw, maybe_data, nodes, try rel(i, inst.arg2)) orelse return error.SectionNotConstant;
+                const beg = constIndex(io, a, rw, maybe_data, nodes, try rel(i, inst.arg1)) orelse return error.SectionNotConstant;
+                const end = constIndex(io, a, rw, maybe_data, nodes, try rel(i, inst.arg2)) orelse return error.SectionNotConstant;
                 if (beg > end) return error.OutOfRange;
                 break :blk myc.DynType{ .array = .{ .elem = t.list.elem, .len = end - beg } };
             },
@@ -1871,12 +1871,30 @@ const StaticIndex = struct {
 /// SIZE_LITERAL, ZERO/ONE), the DATA constant (its value bytes read as a
 /// u32), or the least-significant-first CONCAT chain of 4-bit literals that
 /// Builder.indexConst emits, following IDENTITY aliases.
-pub fn constIndex(io: std.Io, rw: stores.RW, data: ?myc.AnyValue, prog: []const myc.I, abs: usize) ?u32 {
-    const idx = constIndexBits(io, rw, data, prog, abs) orelse return null;
+pub fn constIndex(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue, prog: []const myc.I, abs: usize) ?u32 {
+    const idx = constIndexBits(io, a, rw, data, prog, abs) orelse return null;
     return idx.value;
 }
 
-fn constIndexBits(io: std.Io, rw: stores.RW, maybe_data: ?myc.AnyValue, prog: []const myc.I, abs: usize) ?StaticIndex {
+/// readDataBlob reads the whole program data value into a fresh buffer. The
+/// data blob's size comes from its declared type; stores.RO.get reports
+/// ShortBuffer for a partial read, so callers that only want a prefix must
+/// still ask for the whole value.
+fn readDataBlob(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: myc.AnyValue) ?[]u8 {
+    var mt = myc.ManagedType.init(io, a, rw.ro(), data._type) catch return null;
+    defer mt.deinit();
+    const bits = mt.x.sizeOf(io, a, rw.ro()) catch return null;
+    const nbytes: usize = @intCast((@as(u64, bits) + 7) / 8);
+    const buf = a.alloc(u8, nbytes) catch return null;
+    @memset(buf, 0);
+    _ = rw.ro().get(io, data.ref.cid, buf) catch {
+        a.free(buf);
+        return null;
+    };
+    return buf;
+}
+
+fn constIndexBits(io: std.Io, a: std.mem.Allocator, rw: stores.RW, maybe_data: ?myc.AnyValue, prog: []const myc.I, abs: usize) ?StaticIndex {
     const ix = prog[abs];
     return switch (ix) {
         .i0 => |inst| switch (inst.class) {
@@ -1887,9 +1905,10 @@ fn constIndexBits(io: std.Io, rw: stores.RW, maybe_data: ?myc.AnyValue, prog: []
                 // at bit 0 (mirroring mvm's own static-index folding).
                 .DATA => blk: {
                     const data = maybe_data orelse break :blk null;
-                    var buf: [4]u8 = .{ 0, 0, 0, 0 };
-                    _ = rw.ro().get(io, data.ref.cid, &buf) catch break :blk null;
-                    break :blk .{ .value = std.mem.readInt(u32, &buf, .little), .bits = 32 };
+                    const buf = readDataBlob(io, a, rw, data) orelse break :blk null;
+                    defer a.free(buf);
+                    if (buf.len < 4) break :blk null;
+                    break :blk .{ .value = std.mem.readInt(u32, buf[0..4], .little), .bits = 32 };
                 },
                 else => null,
             },
@@ -1901,13 +1920,13 @@ fn constIndexBits(io: std.Io, rw: stores.RW, maybe_data: ?myc.AnyValue, prog: []
             .BUNDLE => null,
         },
         .i1 => |inst| switch (inst.op) {
-            .IDENTITY => constIndexBits(io, rw, maybe_data, prog, abs - 1 - inst.arg0),
+            .IDENTITY => constIndexBits(io, a, rw, maybe_data, prog, abs - 1 - inst.arg0),
             else => null,
         },
         .i2 => |inst| switch (inst.op) {
             .CONCAT => blk: {
-                const lo = constIndexBits(io, rw, maybe_data, prog, abs - 1 - inst.arg0) orelse break :blk null;
-                const hi = constIndexBits(io, rw, maybe_data, prog, abs - 1 - inst.arg1) orelse break :blk null;
+                const lo = constIndexBits(io, a, rw, maybe_data, prog, abs - 1 - inst.arg0) orelse break :blk null;
+                const hi = constIndexBits(io, a, rw, maybe_data, prog, abs - 1 - inst.arg1) orelse break :blk null;
                 if (lo.bits + hi.bits > 32) break :blk null;
                 break :blk .{
                     .value = lo.value | (hi.value << @intCast(lo.bits)),
@@ -1938,16 +1957,19 @@ pub fn staticType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.An
     }
     var nbits: usize = 0;
     const bits = if (isDataNode(prog[abs])) blk: {
-        // The whole program data is the descriptor value.
+        // The whole program data begins with the descriptor value.
         const data_av = data orelse return error.TypeNotStatic;
         const size: usize = switch (ty) {
             .type2 => |t2| t2.sizeOf(),
             .any_type => myc.ANY_TYPE_BITS,
             else => unreachable,
         };
-        const out = try a.alloc(u8, (size + 7) / 8);
-        @memset(out, 0);
-        _ = rw.ro().get(io, data_av.ref.cid, out) catch return error.TypeNotStatic;
+        const want = (size + 7) / 8;
+        const full = readDataBlob(io, a, rw, data_av) orelse return error.TypeNotStatic;
+        defer a.free(full);
+        if (full.len < want) return error.TypeNotStatic;
+        const out = try a.alloc(u8, want);
+        @memcpy(out, full[0..want]);
         nbits = size;
         break :blk out;
     } else constBits(io, a, rw, data, prog, abs, &nbits) orelse return error.TypeNotStatic;
@@ -2013,7 +2035,7 @@ fn constBits(io: std.Io, a: std.mem.Allocator, rw: stores.RW, maybe_data: ?myc.A
                 const prod_abs = abs - 1 - inst.arg0;
                 if (!isDataNode(prog[prod_abs])) return null;
                 const data = maybe_data orelse return null;
-                const idx = constIndex(io, rw, maybe_data, prog, abs - 1 - inst.arg1) orelse return null;
+                const idx = constIndex(io, a, rw, maybe_data, prog, abs - 1 - inst.arg1) orelse return null;
                 return dataFieldBits(io, a, rw, data, idx, out_bits);
             },
             else => return null,
@@ -2058,13 +2080,12 @@ fn dataFieldBits(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: myc.AnyV
     const last = loadType(io, a, rw, fields[idx]) catch return null;
     const size = knownSize(io, a, rw, last) catch return null;
     const need = (off + size + 7) / 8;
-    const buf = a.alloc(u8, need) catch return null;
-    defer a.free(buf);
-    @memset(buf, 0);
-    if (need != 0) _ = rw.ro().get(io, data.ref.cid, buf) catch return null;
+    const full = readDataBlob(io, a, rw, data) orelse return null;
+    defer a.free(full);
+    if (full.len < need) return null;
     const out = a.alloc(u8, (size + 7) / 8) catch return null;
     @memset(out, 0);
-    copyBits(out, 0, buf, off, size);
+    copyBits(out, 0, full, off, size);
     out_bits.* = size;
     return out;
 }

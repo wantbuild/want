@@ -98,6 +98,14 @@ pub const FSStore = struct {
             return err;
         };
         defer file.close(io);
+
+        // Enforce the read contract: a blob larger than `buf` is
+        // error.ShortBuffer, not a silent truncation. The size probe is issued
+        // alongside the read so the check adds no round trip.
+        var stat_fut = std.Io.async(io, std.Io.File.stat, .{ file, io });
+        const bufs: []const []u8 = &.{buf};
+        var read_fut = std.Io.async(io, std.Io.File.readStreaming, .{ file, io, bufs });
+        const st = stat_fut.await(io) catch |err| return err;
         // readStreaming signals end-of-stream with error.EndOfStream, including
         // on the first read of a zero-length blob. A blob that is present but
         // empty is a successful 0-byte read, not a miss: get's contract is to
@@ -105,10 +113,11 @@ pub const FSStore = struct {
         // error.BlobNotFound (from the open above). Without this an empty blob
         // (an empty list's data, Bit's descriptor, a data-less prog) reads as
         // missing.
-        const n = file.readStreaming(io, &.{buf}) catch |err| switch (err) {
+        const n = read_fut.await(io) catch |err| switch (err) {
             error.EndOfStream => 0,
             else => return err,
         };
+        if (st.size > buf.len) return error.ShortBuffer;
         self.remember(io, cid);
         return @intCast(n);
     }

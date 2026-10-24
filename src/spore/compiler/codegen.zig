@@ -1244,7 +1244,7 @@ pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: st
     // cid (storeKey of a Lazy value), which is the key AnyValue.sync uses.
     const at = try (myc.DynType{ .lazy = .{ .out = out_at } }).toAnyType(io, wo);
     var prog = anyprog;
-    const cid = try wo.post(io, at.ref.cid, std.mem.asBytes(&prog));
+    const cid = try wo.post(io, at.ref.cid, myc.asBytes(myc.AnyProg, &prog));
     return .{ .ref = .{ .cid = cid }, ._type = at };
 }
 

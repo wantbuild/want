@@ -678,13 +678,15 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
         if (self.has_data) {
             // The blob begins with the prog's data AnyValue; sync its
             // dependencies (type descriptor closure + data blobs) before
-            // copying the prog blob itself. The instruction slots that follow
-            // reference only nearby nodes, so they carry no blob refs of
-            // their own.
-            var av_bytes: [@import("mycelium.zig").ANY_VALUE_BYTES]u8 = undefined;
-            if (try src.get(io, self.ref.cid, &av_bytes) != av_bytes.len) return error.ShortRead;
+            // copying the prog blob itself. The whole payload is read to
+            // satisfy the store's length contract (a partial read is
+            // error.ShortBuffer, not a prefix), then the leading AnyValue is
+            // decoded.
+            const payload = try alloc.alloc(u8, self.payloadBytes());
+            defer alloc.free(payload);
+            if (try src.get(io, self.ref.cid, payload) != payload.len) return error.ShortRead;
             var av: AnyValue = undefined;
-            @memcpy(asBytes(AnyValue, &av), &av_bytes);
+            @memcpy(asBytes(AnyValue, &av), payload[0..@import("mycelium.zig").ANY_VALUE_BYTES]);
             try av.sync(io, alloc, src, dst);
         }
         // The prog blob is keyed by the cid of posting its Product type when

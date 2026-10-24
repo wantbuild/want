@@ -484,7 +484,7 @@ fn bitData(rw: stores.RW) !mycelium.AnyValue {
 /// type operand form CAST/PROC/ANY*_UNWRAP require).
 fn typeBoxData(rw: stores.RW, at: mycelium.AnyType) !mycelium.AnyValue {
     var boxed = at;
-    const cid = try rw.wo().post(std.testing.io, 0, std.mem.asBytes(&boxed));
+    const cid = try rw.wo().post(std.testing.io, 0, mycelium.asBytes(mycelium.AnyType, &boxed));
     const box_ty = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_type = .{} });
     return .{ .ref = .{ .cid = cid }, ._type = box_ty };
 }

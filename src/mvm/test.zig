@@ -259,7 +259,7 @@ fn anyTypeOfValue(comptime T: type, wo: stores.WO) !myc.AnyType {
 /// type operand form CAST/MAKE_SUM/ANY*_UNWRAP require).
 fn typeBoxData(wo: stores.WO, at: myc.AnyType) !myc.AnyValue {
     var boxed = at;
-    const cid = try wo.post(std.testing.io, 0, std.mem.asBytes(&boxed));
+    const cid = try wo.post(std.testing.io, 0, myc.asBytes(myc.AnyType, &boxed));
     const box_ty = try myc.AnyType.initDyn(std.testing.io, wo, .{ .any_type = .{} });
     return .{ .ref = .{ .cid = cid }, ._type = box_ty };
 }

@@ -67,10 +67,12 @@ pub const Mem = struct {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
         if (self.blobs.get(cid)) |blob| {
-            const n = @min(buf.len, blob.len);
+            // Enforce the read contract: a blob larger than `buf` is an error,
+            // not a silent truncation.
+            if (blob.len > buf.len) return error.ShortBuffer;
             // Copy under the lock: a concurrent delete frees the blob's bytes.
-            @memcpy(buf[0..n], blob[0..n]);
-            return @intCast(n);
+            @memcpy(buf[0..blob.len], blob);
+            return @intCast(blob.len);
         }
         return error.BlobNotFound;
     }

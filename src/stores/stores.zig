@@ -29,9 +29,11 @@ pub const RO = struct {
     hashFn: HashFn,
     existsFn: ExistsFn,
 
-    /// get returns the blob's bytes into `buf`, returning the number of
-    /// bytes read. Implementations must return BlobNotFound when the blob
-    /// is absent (see stores.BlobNotFound).
+    /// get returns the blob's bytes into `buf`. On success it returns the
+    /// blob's length, which is at most `buf.len`; a blob larger than `buf`
+    /// is error.ShortBuffer rather than a silent truncation. Implementations
+    /// must return BlobNotFound when the blob is absent (see
+    /// stores.BlobNotFound).
     pub fn get(self: RO, io: std.Io, cid: CID, buf: []u8) !u32 {
         return self.getFn(self.ptr, io, cid, buf);
     }

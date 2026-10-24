@@ -757,7 +757,7 @@ const Lowerer = struct {
     }
 
     fn constIndex(self: *Lowerer, abs: usize) ?u32 {
-        return myc.constIndex(self.io, self.rw, self.info.input.data, self.info.input.nodes, abs);
+        return myc.constIndex(self.io, self.alloc, self.rw, self.info.input.data, self.info.input.nodes, abs);
     }
 
     fn sizeOfType(self: *Lowerer, ty: myc.DynType) !myc.Size {
