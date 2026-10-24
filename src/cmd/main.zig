@@ -215,18 +215,43 @@ pub const CmdContext = struct {
     system: ?*sys.System = null,
 };
 
+/// Flag is a command-line option rendered beneath its command in the
+/// top-level help. `value` is the metavariable following the flag name, or
+/// null for a boolean flag.
+pub const Flag = struct {
+    name: []const u8,
+    value: ?[]const u8 = null,
+    help: []const u8,
+};
+
 /// Cmd is a subcommand: its dispatch function along with the metadata used to
 /// describe it.
 pub const Cmd = struct {
     name: []const u8,
     usage: []const u8,
     examples: []const []const u8 = &.{},
+    /// flags are the command's options, rendered under its usage line.
+    flags: []const Flag = &.{},
     help: []const u8,
     run: *const fn (ctx: *const CmdContext) anyerror!void,
     /// needs_system marks the commands that require the current directory, the
     /// state directory, the config budget, and a sys.System before run is
     /// called.
     needs_system: bool = true,
+};
+
+const build_flags = [_]Flag{
+    .{ .name = "--publish", .help = "Run the unit wantfiles' .sink procs once the build is green" },
+    .{ .name = "--json", .help = "Write JSON Lines job events on stdout instead of the live job tree (mutually exclusive with --no-tty)" },
+    .{ .name = "--no-tty", .help = "Print one changed job id per line instead of the live job tree (mutually exclusive with --json)" },
+    .{ .name = "--sqlite", .value = "DSN", .help = "Open and initialize a SQLite database for the build's job events" },
+    .{ .name = "--secret", .value = "NAME:PATH", .help = "Supply a raw secret for a --publish build" },
+    .{ .name = "--secrets", .value = "NAME:PATH", .help = "Supply a spore map of named values for a --publish build" },
+};
+
+const generate_flags = [_]Flag{
+    .{ .name = "--json", .help = "Write JSON Lines job events on stdout instead of the live job tree (mutually exclusive with --no-tty)" },
+    .{ .name = "--no-tty", .help = "Print one changed job id per line instead of the live job tree (mutually exclusive with --json)" },
 };
 
 /// Cmds lists every top-level subcommand, in help-display order. The dispatcher
@@ -249,16 +274,18 @@ const Cmds = [_]Cmd{
     },
     .{
         .name = "build",
-        .usage = "build [path...] [--publish] [--json|--no-tty] [--sqlite DSN] [--secret NAME:PATH] [--secrets NAME:PATH]",
+        .usage = "build [path...]",
         .examples = &.{"build --json"},
-        .help = "Import and build the workspace (default all targets; --no-tty prints changed job ids)",
+        .flags = &build_flags,
+        .help = "Import and build the workspace (default all targets)",
         .run = cmdBuild,
     },
     .{
         .name = "generate",
-        .usage = "generate <path...> [--json]",
+        .usage = "generate <path...>",
         .examples = &.{"generate --json"},
-        .help = "Build the workspace, then write the derived files matching the query into it",
+        .flags = &generate_flags,
+        .help = "Build the workspace, then write the derived files matching the query into it (refuses to overwrite source-tree files unless they are in .wantignore)",
         .run = cmdGenerate,
     },
     .{
@@ -282,8 +309,11 @@ const Cmds = [_]Cmd{
     },
     .{
         .name = "run",
-        .usage = "run [--net [<name>:]<internet|private|stdout|loopback>] <path>",
+        .usage = "run <path>",
         .examples = &.{"run --net eth0:stdout build/net-demo.sp"},
+        .flags = &.{
+            .{ .name = "--net", .value = "[<name>:]<internet|private|stdout|loopback>", .help = "Attach a network backend to the program's container (loopback may omit the name)" },
+        },
         .help = "Compile and run a spore program with a build context",
         .run = cmdRun,
     },
@@ -295,14 +325,18 @@ const Cmds = [_]Cmd{
     },
     .{
         .name = "fmt",
-        .usage = "fmt [-w] [path...]",
-        .help = "Check formatting of spore and config files; -w rewrites them",
+        .usage = "fmt [path...]",
+        .flags = &.{
+            .{ .name = "-w", .help = "Rewrite files in place (alias: --write)" },
+        },
+        .help = "Check formatting of spore and config files",
         .run = cmdFmt,
     },
     .{
         .name = "build-git",
-        .usage = "build-git [ref] [path...] [--publish] [--json|--no-tty] [--sqlite DSN] [--secret NAME:PATH] [--secrets NAME:PATH]",
+        .usage = "build-git [ref] [path...]",
         .examples = &.{"build-git HEAD --json"},
+        .flags = &build_flags,
         .help = "Build a WANT module loaded from Git (default ref: HEAD, all targets)",
         .run = cmdBuildGit,
     },
@@ -314,8 +348,11 @@ const Cmds = [_]Cmd{
     },
     .{
         .name = "logs",
-        .usage = "logs [--logname NAME] [job-id]",
+        .usage = "logs [job-id]",
         .examples = &.{"logs --logname stderr"},
+        .flags = &.{
+            .{ .name = "--logname", .value = "NAME", .help = "Restrict the output to a single stream (for example stderr)" },
+        },
         .help = "Print a root job's logs and its children's logs (default: the last root job)",
         .run = cmdLogs,
     },
@@ -654,29 +691,19 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
 
     try stdout_writer.print("Usage: {s} <command>\n\n", .{program_name});
     try stdout_writer.writeAll("Commands:\n");
-    try stdout_writer.writeAll("  init    Initialize the current directory as a want module (writes WANT and .wantignore)\n");
-    try stdout_writer.writeAll("  create  Create an empty templated .want or .wants planning file (create <path>)\n");
-    try stdout_writer.writeAll("  build   Import and build the workspace (build [path...] [--publish] [--json|--no-tty] [--sqlite DSN] [--secret NAME:PATH] [--secrets NAME:PATH]; default all, --no-tty prints changed job ids)\n");
-    try stdout_writer.writeAll("  generate Build the workspace, then write the derived files matching the query into it (generate <path...> [--json])\n");
-    try stdout_writer.writeAll("  ls      Build, then list the output filesystem (ls [path])\n");
-    try stdout_writer.writeAll("  cat     Build, then write an output file to stdout (cat <path>)\n");
-    try stdout_writer.writeAll("  serve-http <addr>  Build, then serve the output filesystem over HTTP (e.g. serve-http 127.0.0.1:8080)\n");
-    try stdout_writer.writeAll("  run     Compile and run a spore program with a build context (--net <name>:<internet|private|stdout>)\n");
-    try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test | sp fmt)\n");
-    try stdout_writer.writeAll("  fmt     Check formatting of spore and config files; -w rewrites them\n");
-    try stdout_writer.writeAll("  build-git [ref] [path...] [--publish] [--json|--no-tty] [--sqlite DSN] [--secret NAME:PATH] [--secrets NAME:PATH]  Build a WANT module loaded from Git (default ref: HEAD, all targets)\n");
-    try stdout_writer.writeAll("  jobs    List the root jobs recorded in the state directory\n");
-    try stdout_writer.writeAll("  logs    Print a root job's logs and its children's logs (--logname NAME restricts the stream; default: the last root job)\n");
-    try stdout_writer.writeAll("  config  Print the resolved state directory (WANT_STATE_DIR)\n");
-    try stdout_writer.writeAll("  help    Show this help message\n");
-    try stdout_writer.writeAll("\nOn a tty, build/ls/cat/generate/serve-http/build-git render a live job tree on stdout.\n");
-    try stdout_writer.writeAll("--json (build/build-git/generate) writes JSON Lines job events on stdout instead, replaying cached trees.\n");
-    try stdout_writer.writeAll("--no-tty (build/build-git/generate) prints one changed job id per line on stdout. --json and --no-tty are mutually exclusive.\n");
-    try stdout_writer.writeAll("--sqlite DSN (build/build-git) opens and initializes a SQLite database for the build's job events.\n");
-    try stdout_writer.writeAll("--publish runs the unit wantfiles' .sink procs once the build is green.\n");
-    try stdout_writer.writeAll("--secret NAME:PATH supplies a raw secret; --secrets NAME:PATH a spore map of named values.\n");
-    try stdout_writer.writeAll("Secrets are matched against the WANT's .secrets grants and used by --publish builds.\n");
-    try stdout_writer.writeAll("generate refuses to overwrite files that are part of the source tree; add generated paths to .wantignore to allow it.\n");
+    for (Cmds) |cmd| {
+        try stdout_writer.print("  {s}  {s}\n", .{ cmd.usage, cmd.help });
+        for (cmd.flags) |flag| {
+            if (flag.value) |value| {
+                try stdout_writer.print("    {s} {s}  {s}\n", .{ flag.name, value, flag.help });
+            } else {
+                try stdout_writer.print("    {s}  {s}\n", .{ flag.name, flag.help });
+            }
+        }
+        for (cmd.examples) |example| {
+            try stdout_writer.print("    example: {s} {s}\n", .{ program_name, example });
+        }
+    }
     try stdout_writer.flush();
 }
 
