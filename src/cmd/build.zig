@@ -23,6 +23,7 @@ const run_cmd = @import("run.zig");
 const secrets_cmd = @import("secrets.zig");
 const serve_http_cmd = @import("serve_http.zig");
 const jsonout = @import("jsonout.zig");
+const sqliteout = @import("sqliteout.zig");
 const joblogs = @import("joblogs.zig");
 
 const want_exec = exec.want_exec;
@@ -51,12 +52,17 @@ pub fn build(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Al
         std.process.exit(2);
     };
     applyJson(&output, bargs.json);
+    output.job_ids = bargs.no_tty;
+    const sqlite_out = openSqliteExport(io, aalloc, bargs.sqlite_dsn) catch {
+        std.process.exit(1);
+    };
+    defer if (sqlite_out) |exporter| exporter.deinit();
     const query = try parseQuery(aalloc, bargs.positionals);
     var ws = try openWorkspace(io, dir, system);
     defer ws.deinit(system.alloc);
     const named = loadSecrets(system, aalloc, bargs.publish, bargs.secret_specs, config_path);
     defer secrets_cmd.unload(system, named);
-    var out = try runBuild(system, aalloc, ws.source(), query, bargs.publish, named, output, null);
+    var out = try runBuild(system, aalloc, ws.source(), query, bargs.publish, named, output, null, sqlite_out);
     out.modcfg.deinit(aalloc);
 }
 
@@ -76,6 +82,11 @@ pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
         std.process.exit(2);
     };
     applyJson(&output, bargs.json);
+    output.job_ids = bargs.no_tty;
+    const sqlite_out = openSqliteExport(io, aalloc, bargs.sqlite_dsn) catch {
+        std.process.exit(1);
+    };
+    defer if (sqlite_out) |exporter| exporter.deinit();
     const positionals = bargs.positionals;
     const ref: []const u8 = if (positionals.len > 0) positionals[0] else "HEAD";
     const rest: []const []const u8 = if (positionals.len > 0) positionals[1..] else positionals;
@@ -98,7 +109,7 @@ pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     // reads it from ctx.metadata under the key "git".
     const rw = system.fsstore.rw();
     const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
-    var out = try runBuild(system, aalloc, git_src.source, query, bargs.publish, named, output, metadata);
+    var out = try runBuild(system, aalloc, git_src.source, query, bargs.publish, named, output, metadata, sqlite_out);
     out.modcfg.deinit(aalloc);
 }
 
@@ -152,6 +163,7 @@ pub fn generate(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
         std.process.exit(2);
     };
     applyJson(&output, gargs.json);
+    output.job_ids = gargs.no_tty;
     const query = parseQuery(aalloc, gargs.positionals) catch |err| {
         try printGenerateUsage(io, program_name, err);
         std.process.exit(2);
@@ -159,7 +171,7 @@ pub fn generate(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
 
     var ws = try openWorkspace(io, dir, system);
     defer ws.deinit(system.alloc);
-    var out = try runBuild(system, aalloc, ws.source(), query, false, &.{}, output, null);
+    var out = try runBuild(system, aalloc, ws.source(), query, false, &.{}, output, null, null);
     defer out.modcfg.deinit(aalloc);
 
     const rw = system.fsstore.rw();
@@ -196,6 +208,7 @@ pub fn generate(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
 /// allocator passed to parseGenerateArgs.
 const GenerateArgs = struct {
     json: bool = false,
+    no_tty: bool = false,
     positionals: []const []const u8 = &.{},
 };
 
@@ -212,10 +225,14 @@ fn parseGenerateArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !Gene
             out.json = true;
             continue;
         }
-        if (std.mem.eql(u8, arg, "--no-tty")) continue;
+        if (std.mem.eql(u8, arg, "--no-tty")) {
+            out.no_tty = true;
+            continue;
+        }
         if (arg.len > 1 and arg[0] == '-') return error.UnknownFlag;
         try positionals.append(arg);
     }
+    if (out.json and out.no_tty) return error.ConflictingOutputFlags;
     if (positionals.items.len == 0) return error.MissingQuery;
     out.positionals = try positionals.toOwnedSlice();
     return out;
@@ -227,6 +244,7 @@ fn printGenerateUsage(io: std.Io, program_name: []const u8, err: anyerror) !void
     var fw = std.Io.File.Writer.init(.stderr(), io, &buf);
     const w = &fw.interface;
     const reason = switch (err) {
+        error.ConflictingOutputFlags => "--json and --no-tty are mutually exclusive",
         error.MissingQuery => "generate needs at least one query pattern naming the files to write",
         error.UnknownFlag => "unknown flag; generate accepts --json and --no-tty",
         error.EmptyPattern => "empty query pattern",
@@ -497,12 +515,14 @@ fn eraseImportLines(io: std.Io) void {
 /// OutputOpts is the per-command decision on how a build reports itself: the
 /// live tty job tree (stdout must be a tty, the terminal must not be dumb, and
 /// `--no-tty` must be absent; colors additionally require NO_COLOR to be
-/// unset), or JSON Lines events on stdout (`--json`, which suppresses the
-/// tree).
+/// unset), JSON Lines events on stdout (`--json`, which suppresses the tree),
+/// or one changed job id per line (`job_ids`, set by commands that accept
+/// `--no-tty`).
 const OutputOpts = struct {
     enabled: bool,
     color: bool,
     json: bool = false,
+    job_ids: bool = false,
 };
 
 /// outputOptions decides whether a command should render the live job tree.
@@ -521,6 +541,18 @@ fn outputOptions(io: std.Io, environ_map: anytype, args: []const [:0]const u8) O
 fn applyJson(output: *OutputOpts, json: bool) void {
     output.json = json;
     if (json) output.enabled = false;
+}
+
+/// openSqliteExport opens and initializes the `--sqlite` export database, if
+/// one was requested. A requested export that cannot be opened or initialized
+/// is fatal: silently skipping it would leave the user with a build but no
+/// export.
+fn openSqliteExport(io: std.Io, alloc: std.mem.Allocator, dsn: ?[]const u8) !?*sqliteout.Exporter {
+    const value = dsn orelse return null;
+    return sqliteout.Exporter.init(alloc, io, value) catch |err| {
+        std.log.err("--sqlite: cannot open or initialize \"{s}\": {s}", .{ value, @errorName(err) });
+        return err;
+    };
 }
 
 fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
@@ -546,15 +578,18 @@ fn commandArg(args: []const [:0]const u8) ?[]const u8 {
 const BuildArgs = struct {
     publish: bool = false,
     json: bool = false,
+    no_tty: bool = false,
+    sqlite_dsn: ?[]const u8 = null,
     secret_specs: []const secrets_cmd.Spec = &.{},
     positionals: []const []const u8 = &.{},
 };
 
 /// parseBuildArgs parses `build`/`build-git`'s arguments: the flags
-/// (`--publish`, `--json`, `--no-tty`, `--secret NAME:PATH`,
+/// (`--publish`, `--json`, `--sqlite DSN`, `--no-tty`, `--secret NAME:PATH`,
 /// `--secrets NAME:PATH`) and every other argument as a positional, in order.
 /// `--flag=value` is accepted too. Secret flags may be repeated and mixed; a
-/// name supplied twice is error.DuplicateSecretName.
+/// name supplied twice is error.DuplicateSecretName. `--sqlite` takes exactly
+/// one DSN.
 fn parseBuildArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !BuildArgs {
     var out = BuildArgs{};
     var specs = std.array_list.Managed(secrets_cmd.Spec).init(alloc);
@@ -573,7 +608,25 @@ fn parseBuildArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !BuildAr
             out.json = true;
             continue;
         }
-        if (std.mem.eql(u8, arg, "--no-tty")) continue;
+        if (std.mem.eql(u8, arg, "--sqlite")) {
+            i += 1;
+            if (i >= args.len) return error.MissingSqliteDsn;
+            if (args[i].len == 0) return error.EmptySqliteDsn;
+            if (out.sqlite_dsn != null) return error.DuplicateSqliteDsn;
+            out.sqlite_dsn = args[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--sqlite=")) {
+            const dsn = arg["--sqlite=".len..];
+            if (dsn.len == 0) return error.EmptySqliteDsn;
+            if (out.sqlite_dsn != null) return error.DuplicateSqliteDsn;
+            out.sqlite_dsn = dsn;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--no-tty")) {
+            out.no_tty = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--secret") or std.mem.eql(u8, arg, "--secrets")) {
             const map = std.mem.eql(u8, arg, "--secrets");
             i += 1;
@@ -591,6 +644,7 @@ fn parseBuildArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !BuildAr
         }
         try positionals.append(arg);
     }
+    if (out.json and out.no_tty) return error.ConflictingOutputFlags;
     // A name may be supplied once: a WANT grant resolves to one port, so a
     // duplicate would make the attachment ambiguous.
     for (specs.items, 0..) |spec, si| {
@@ -625,6 +679,10 @@ fn printBuildUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
     var fw = std.Io.File.Writer.init(.stderr(), io, &buf);
     const w = &fw.interface;
     const reason = switch (err) {
+        error.ConflictingOutputFlags => "--json and --no-tty are mutually exclusive",
+        error.MissingSqliteDsn => "--sqlite needs a DSN: a database path, file: URI, or :memory:",
+        error.EmptySqliteDsn => "--sqlite DSN must not be empty",
+        error.DuplicateSqliteDsn => "--sqlite may only be supplied once",
         error.MissingSecretValue => "--secret/--secrets need a value: NAME:PATH",
         error.SecretSpecMissingColon => "secret flags take NAME:PATH",
         error.SecretNameEmpty => "the secret name before ':' must not be empty",
@@ -633,8 +691,8 @@ fn printBuildUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
         else => "invalid arguments",
     };
     try w.print("error: {s}\n\n", .{reason});
-    try w.print("usage: {s} build [path...] [--publish] [--json] [--secret NAME:PATH] [--secrets NAME:PATH]\n", .{program_name});
-    try w.print("       {s} build-git [ref] [path...] [--publish] [--json] [--secret NAME:PATH] [--secrets NAME:PATH]\n", .{program_name});
+    try w.print("usage: {s} build [path...] [--publish] [--json|--no-tty] [--sqlite DSN] [--secret NAME:PATH] [--secrets NAME:PATH]\n", .{program_name});
+    try w.print("       {s} build-git [ref] [path...] [--publish] [--json|--no-tty] [--sqlite DSN] [--secret NAME:PATH] [--secrets NAME:PATH]\n", .{program_name});
     try fw.interface.flush();
 }
 
@@ -694,7 +752,7 @@ fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sy
     var ws = try openWorkspace(io, dir, bys);
     defer ws.deinit(bys.alloc);
 
-    var out = try runBuild(bys, alloc, ws.source(), query, false, &.{}, output, null);
+    var out = try runBuild(bys, alloc, ws.source(), query, false, &.{}, output, null, null);
     defer out.modcfg.deinit(alloc);
     // A query sees the whole built module: the original files overlaid with
     // the files the build produced (the two are disjoint).
@@ -746,8 +804,9 @@ fn isBuildFailure(err: anyerror) bool {
 /// source revision's GitInfo). Build failures the builder has already reported
 /// exit non-zero with the frozen tree left on screen; any other error
 /// propagates to the caller. Outputs stay in the store; nothing is
-/// materialized on disk.
-fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, secrets: []const secrets_cmd.NamedSecret, output: OutputOpts, metadata: ?myccanon.NS) !want.Output {
+/// materialized on disk. When `sqlite` is set, job transitions are also
+/// recorded in its database.
+fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, secrets: []const secrets_cmd.NamedSecret, output: OutputOpts, metadata: ?myccanon.NS, sqlite: ?*sqliteout.Exporter) !want.Output {
     const io = system.io;
     const rw = system.fsstore.rw();
     const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
@@ -763,10 +822,18 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
         std.process.exit(1);
     } else null;
     defer deinitJsonReporter(jrep);
+    const sqlite_writer: ?*sqliteout.Writer = if (sqlite) |exporter| &exporter.writer else null;
+    const id_file: ?std.Io.File = if (output.job_ids) .stdout() else null;
+    const srep: ?*sqliteout.Reporter = if (sqlite_writer != null or id_file != null) sqliteout.Reporter.start(system.alloc, io, sqlite_writer, id_file, job) catch |err| {
+        std.log.err("build: progress output unavailable: {s}", .{@errorName(err)});
+        std.process.exit(1);
+    } else null;
+    defer deinitSqliteReporter(srep);
 
     const res = job.await() catch |err| {
         finishReporter(rep, .failed);
         finishJsonReporter(jrep);
+        finishSqliteReporter(srep);
         printFailedLogs(system, job, logFile(output));
         if (isBuildFailure(err)) std.process.exit(1);
         return err;
@@ -778,6 +845,7 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
             // never saw (e.g. a whole-tree cache hit): it must run before the
             // command returns, and before stdout is used for anything else.
             finishJsonReporter(jrep);
+            finishSqliteReporter(srep);
             // The job tree is erased on success; its import lines sit directly
             // above the erased region, so take them with it.
             if (rep != null) eraseImportLines(io);
@@ -786,6 +854,7 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
         .err => |val| {
             finishReporter(rep, .failed);
             finishJsonReporter(jrep);
+            finishSqliteReporter(srep);
             printFailedLogs(system, job, logFile(output));
             logJobFailure(system, val);
             std.process.exit(1);
@@ -807,6 +876,14 @@ fn finishJsonReporter(jrep: ?*jsonout.Reporter) void {
 
 fn deinitJsonReporter(jrep: ?*jsonout.Reporter) void {
     if (jrep) |r| r.deinit();
+}
+
+fn finishSqliteReporter(rep: ?*sqliteout.Reporter) void {
+    if (rep) |r| r.finish();
+}
+
+fn deinitSqliteReporter(rep: ?*sqliteout.Reporter) void {
+    if (rep) |r| r.deinit();
 }
 
 /// logJobFailure logs a failed build's err payload: its marshalled Failure
@@ -1220,7 +1297,6 @@ test "parseBuildArgs parses flags, secrets, and positionals" {
         "build/*",
         "--publish",
         "--json",
-        "--no-tty",
         "--secret",
         "CLOUDFLARE_API_TOKEN:~/.cf/token",
         "--secrets=cloudflare:/secrets/cloudflare.sp",
@@ -1245,6 +1321,40 @@ test "parseBuildArgs parses flags, secrets, and positionals" {
     try std.testing.expect(parsed.secret_specs[1].map);
 }
 
+test "parseBuildArgs accepts --sqlite with a DSN in both forms" {
+    const alloc = std.testing.allocator;
+
+    const separated = [_][:0]const u8{ "--sqlite", "file:/tmp/export.db", "build/*" };
+    const parsed_separated = try parseBuildArgs(alloc, &separated);
+    defer alloc.free(parsed_separated.positionals);
+    try std.testing.expectEqualStrings("file:/tmp/export.db", parsed_separated.sqlite_dsn.?);
+    try std.testing.expectEqual(@as(usize, 1), parsed_separated.positionals.len);
+
+    const joined = [_][:0]const u8{"--sqlite=:memory:"};
+    const parsed_joined = try parseBuildArgs(alloc, &joined);
+    defer alloc.free(parsed_joined.positionals);
+    try std.testing.expectEqualStrings(":memory:", parsed_joined.sqlite_dsn.?);
+
+    try std.testing.expectError(error.MissingSqliteDsn, parseBuildArgs(alloc, &[_][:0]const u8{"--sqlite"}));
+    try std.testing.expectError(error.EmptySqliteDsn, parseBuildArgs(alloc, &[_][:0]const u8{"--sqlite="}));
+    try std.testing.expectError(error.DuplicateSqliteDsn, parseBuildArgs(alloc, &[_][:0]const u8{ "--sqlite=a", "--sqlite=b" }));
+}
+
+test "parseBuildArgs parses --no-tty and rejects it with --json" {
+    const alloc = std.testing.allocator;
+    const args = [_][:0]const u8{"--no-tty"};
+    const parsed = try parseBuildArgs(alloc, &args);
+    defer alloc.free(parsed.secret_specs);
+    defer alloc.free(parsed.positionals);
+    try std.testing.expect(parsed.no_tty);
+    try std.testing.expect(!parsed.json);
+
+    try std.testing.expectError(
+        error.ConflictingOutputFlags,
+        parseBuildArgs(alloc, &[_][:0]const u8{ "--json", "--no-tty" }),
+    );
+}
+
 test "parseBuildArgs rejects a secret flag without a value" {
     const alloc = std.testing.allocator;
     const args = [_][:0]const u8{"--secret"};
@@ -1261,11 +1371,12 @@ test "parseBuildArgs rejects a duplicate secret name" {
 
 test "parseGenerateArgs requires a pattern and parses flags" {
     const alloc = std.testing.allocator;
-    const args = [_][:0]const u8{ "--no-tty", "*.pb.go", "--json", "build/*" };
+    const args = [_][:0]const u8{ "*.pb.go", "--json", "build/*" };
     const parsed = try parseGenerateArgs(alloc, &args);
     defer alloc.free(parsed.positionals);
 
     try std.testing.expect(parsed.json);
+    try std.testing.expect(!parsed.no_tty);
     try std.testing.expectEqual(@as(usize, 2), parsed.positionals.len);
     try std.testing.expectEqualStrings("*.pb.go", parsed.positionals[0]);
     try std.testing.expectEqualStrings("build/*", parsed.positionals[1]);
@@ -1274,6 +1385,10 @@ test "parseGenerateArgs requires a pattern and parses flags" {
     // flags.
     try std.testing.expectError(error.MissingQuery, parseGenerateArgs(alloc, &[_][:0]const u8{}));
     try std.testing.expectError(error.UnknownFlag, parseGenerateArgs(alloc, &[_][:0]const u8{"--publish"}));
+    try std.testing.expectError(
+        error.ConflictingOutputFlags,
+        parseGenerateArgs(alloc, &[_][:0]const u8{ "--json", "--no-tty", "*.pb.go" }),
+    );
 }
 
 test "generatedPathUnsafe rejects absolute and parent-relative paths" {
@@ -1415,7 +1530,7 @@ test "generate writes a built file into the worktree" {
     defer ws.deinit(system.alloc);
 
     const query = try parseQuery(alloc, &.{"hello.txt"});
-    var out = try runBuild(&system, alloc, ws.source(), query, false, &.{}, .{ .enabled = false, .color = false }, null);
+    var out = try runBuild(&system, alloc, ws.source(), query, false, &.{}, .{ .enabled = false, .color = false }, null, null);
     defer out.modcfg.deinit(alloc);
 
     const rw = system.fsstore.rw();

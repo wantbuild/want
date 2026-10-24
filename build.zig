@@ -481,6 +481,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "tui", .module = tui_mod },
             .{ .name = "exec", .module = exec_mod },
             .{ .name = "zio", .module = zio_module },
+            .{ .name = "sqlite", .module = sqlite_module },
         },
         .error_tracing = is_native,
     });
