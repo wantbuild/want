@@ -289,7 +289,7 @@ pub fn build(b: *std.Build) void {
     // pulls images by digest and pushes (uploads) OCI image layouts read from
     // a wantfs tree.
     const oci_mod = b.addModule("oci", .{
-        .root_source_file = b.path("src/oci/root.zig"),
+        .root_source_file = b.path("src/3p/oci/root.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "stores", .module = stores_mod },
@@ -353,7 +353,7 @@ pub fn build(b: *std.Build) void {
     // `git` is the git worktree discovery helper used by `cmd`, `ui`, and
     // `wantfs`.
     const git_mod = b.addModule("git", .{
-        .root_source_file = b.path("src/git/git.zig"),
+        .root_source_file = b.path("src/3p/git/git.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "stores", .module = stores_mod },
@@ -367,6 +367,49 @@ pub fn build(b: *std.Build) void {
     // The io executor (src/exec/io/download.zig) uses the git module; wire it
     // after the fact since git is declared below the exec module.
     exec_mod.addImport("git", git_mod);
+
+    // `mime` maps file paths to the content types the third-party upload
+    // clients send. It is shared by the github and cloudflare modules.
+    const mime_mod = b.addModule("mime", .{
+        .root_source_file = b.path("src/3p/mime.zig"),
+        .target = target,
+    });
+    // `github` wraps GitHub's Releases REST API and the io.push_github_release
+    // operator; `cloudflare` wraps Cloudflare's Pages Direct Upload API and the
+    // upload.cloudflare_pages_deploy operator. Both live under src/3p because
+    // they exist to talk to a specific third-party service. They need `exec`
+    // for task marshalling, and the io executor imports them back, forming a
+    // module cycle Zig's lazy analysis handles.
+    const github_mod = b.addModule("github", .{
+        .root_source_file = b.path("src/3p/github/github.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "exec", .module = exec_mod },
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "myccanon", .module = myccanon_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "mime", .module = mime_mod },
+        },
+    });
+    const cloudflare_mod = b.addModule("cloudflare", .{
+        .root_source_file = b.path("src/3p/cloudflare/cloudflare.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "exec", .module = exec_mod },
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "myccanon", .module = myccanon_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "mime", .module = mime_mod },
+        },
+    });
+    exec_mod.addImport("github", github_mod);
+    exec_mod.addImport("cloudflare", cloudflare_mod);
 
     // `ui` is the interactive UI library. It depends on `sys`, `want`,
     // `pipeline`, `git`, and raylib. It must not be referenced by `cmd`, so the
@@ -640,6 +683,17 @@ pub fn build(b: *std.Build) void {
     const oci_tests = b.addTest(.{
         .root_module = oci_mod,
     });
+    // `github` and `cloudflare` tests exercise their third-party clients and
+    // the corresponding io executor ops. They build the full System (and thus
+    // the embedded shim/payload binaries), so they depend on `embedded_bins`.
+    const github_tests = b.addTest(.{
+        .root_module = github_mod,
+    });
+    github_tests.step.dependOn(&embedded_bins.step);
+    const cloudflare_tests = b.addTest(.{
+        .root_module = cloudflare_mod,
+    });
+    cloudflare_tests.step.dependOn(&embedded_bins.step);
     // `nnc` tests cover the standalone container spawn layer
     // (src/nnc/spawn_test.zig): the shim/spawn boundary, mounts, and fd
     // handling. Executor-level cspawn tests live in src/exec/linux/linux_test.zig.
@@ -804,6 +858,12 @@ pub fn build(b: *std.Build) void {
     const oci_step = b.step("oci", "build and test the oci module");
     oci_step.dependOn(&b.addRunArtifact(oci_tests).step);
 
+    const github_step = b.step("github", "Build and test the GitHub Releases client");
+    github_step.dependOn(&b.addRunArtifact(github_tests).step);
+
+    const cloudflare_step = b.step("cloudflare", "Build and test the Cloudflare Pages client");
+    cloudflare_step.dependOn(&b.addRunArtifact(cloudflare_tests).step);
+
     const zio_step = b.step("zio", "Build and test the zio runtime dependency");
     zio_step.dependOn(&b.addRunArtifact(zio_tests).step);
 
@@ -866,6 +926,8 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(stores_step);
     test_step.dependOn(git_step);
+    test_step.dependOn(github_step);
+    test_step.dependOn(cloudflare_step);
     test_step.dependOn(mycelium_step);
     test_step.dependOn(mvm_step);
     test_step.dependOn(spore_step);
@@ -934,6 +996,8 @@ pub fn build(b: *std.Build) void {
     // generated shim/payload binaries, hence the `embedded_bins` dependency.
     const check_test_modules = [_]*std.Build.Module{
         stores_tests.root_module,
+        github_tests.root_module,
+        cloudflare_tests.root_module,
         mycelium_tests.root_module,
         mvm_tests.root_module,
         spore_tests.root_module,

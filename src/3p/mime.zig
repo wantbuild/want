@@ -1,7 +1,7 @@
 //! mime.zig maps file paths to the MIME types HTTP uploads carry. It is
-//! shared by the upload ops that send files with a content type (the
-//! cloudflare Pages deploy and the GitHub release upload); it knows nothing
-//! about either API.
+//! shared by the third-party upload clients that send files with a content
+//! type (the Cloudflare Pages deploy and the GitHub release upload); it knows
+//! nothing about either API.
 const std = @import("std");
 
 /// contentTypeFor maps an asset path's extension to the MIME type its upload

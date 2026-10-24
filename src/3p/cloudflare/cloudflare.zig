@@ -14,12 +14,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("sys");
-const exec_root = @import("../root.zig");
+const exec_root = @import("exec");
 const myc = @import("mycelium");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
-const mime = @import("mime.zig");
+const mime = @import("mime");
 
 pub const OP_PAGES_DEPLOY = "upload.cloudflare_pages_deploy";
 
@@ -605,4 +605,8 @@ fn jsonField(value: std.json.Value, key: []const u8) ?std.json.Value {
         else => return null,
     };
     return obj.get(key);
+}
+
+test {
+    _ = @import("cloudflare_test.zig");
 }

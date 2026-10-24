@@ -3,9 +3,11 @@
 //! the upload.* op (pushing a commit to a remote ref), the io.push_oci_image
 //! op (pushing an OCI image layout to a registry), and the
 //! io.push_github_release and upload.cloudflare_pages_deploy ops (publishing
-//! an asset tree to a GitHub release or to Cloudflare Pages). They used to be
-//! separate executors under src/exec/download and src/exec/upload; they share
-//! one op table, one dispatch point, and one state directory here.
+//! an asset tree to a GitHub release or to Cloudflare Pages). The GitHub and
+//! Cloudflare clients themselves live under src/3p; this package wires them
+//! into the executor. The ops used to be separate executors under
+//! src/exec/download and src/exec/upload; they share one op table, one dispatch
+//! point, and one state directory here.
 //!
 //! The download/upload op names are unchanged: a spore program still asks for
 //! download.file, download.tree, download.oci_image, download.checked,
@@ -24,8 +26,8 @@ const linux_exec = @import("../linux/linux.zig");
 
 pub const download = @import("download.zig");
 pub const upload = @import("upload.zig");
-pub const github = @import("github.zig");
-pub const cloudflare = @import("cloudflare.zig");
+pub const github = @import("github");
+pub const cloudflare = @import("cloudflare");
 pub const push_oci_image = @import("push_oci_image.zig");
 
 /// Executor runs every download.*, upload.*, github, io.push_oci_image, and
@@ -137,7 +139,5 @@ test "io executor advertises its ops" {
 test {
     _ = @import("download_test.zig");
     _ = @import("upload_test.zig");
-    _ = @import("github_test.zig");
     _ = @import("push_oci_image_test.zig");
-    _ = @import("cloudflare_test.zig");
 }

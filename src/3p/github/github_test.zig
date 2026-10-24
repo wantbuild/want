@@ -1,6 +1,6 @@
 const std = @import("std");
 const sys = @import("sys");
-const exec_root = @import("../root.zig");
+const exec_root = @import("exec");
 const stores = @import("stores");
 const myc = @import("mycelium");
 const myccanon = @import("myccanon");
