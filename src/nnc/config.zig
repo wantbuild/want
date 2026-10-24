@@ -1,9 +1,9 @@
-pub const MountConfig = struct {
+pub const Mount = struct {
     dst: []const u8,
     src: union(enum) {
         host_rw: []const u8,
         host_ro: []const u8,
-        tmpfs: TmpFSConfig,
+        tmpfs: TmpFS,
         empty_dir,
         devnull,
         procfs,
@@ -29,35 +29,34 @@ pub const MountConfig = struct {
         /// layer. The lower base stays read-only; the shim owns the upper/work
         /// pair, either on a bounded tmpfs or on the caller's host directory
         /// (e.g. a drive).
-        overlay: OverlayConfig,
+        overlay: Overlay,
     },
 };
 
 /// OverlayConfig is the payload of an overlay mount: the read-only lower
 /// directory, named by an inherited ShimFD, plus the writable upper.
-pub const OverlayConfig = struct {
+pub const Overlay = struct {
     lower: ShimFD,
-    upper: OverlayUpper,
+    upper: Upper,
+    /// Overlay is where an overlay's additions go.
+    pub const Upper = union(enum) {
+        /// tmpfs is a fresh tmpfs of this many bytes, mounted at the overlay's
+        /// destination (the root tmpfs when the destination is "/"). TMPFS IS RAM,
+        /// so this is for genuinely small scratch; use dir for real scratch.
+        tmpfs: u32,
+        /// dir is a host directory, named by an inherited ShimFD, that holds the
+        /// overlay's upper/work pair (e.g. a drive).
+        dir: ShimFD,
+    };
 };
 
-/// OverlayUpper is where an overlay's additions go.
-pub const OverlayUpper = union(enum) {
-    /// tmpfs is a fresh tmpfs of this many bytes, mounted at the overlay's
-    /// destination (the root tmpfs when the destination is "/"). TMPFS IS RAM,
-    /// so this is for genuinely small scratch; use dir for real scratch.
-    tmpfs: u32,
-    /// dir is a host directory, named by an inherited ShimFD, that holds the
-    /// overlay's upper/work pair (e.g. a drive).
-    dir: ShimFD,
-};
-
-pub const TmpFSConfig = struct {
+pub const TmpFS = struct {
     max_size: i64,
 };
 
 /// NetworkConfig describes one network interface to set up inside the
 /// container's (freshly unshared) network namespace before the payload runs.
-pub const NetworkConfig = union(enum) {
+pub const Network = union(enum) {
     /// loopback brings the container's `lo` interface up.
     loopback,
     /// tun creates a point-to-point TUN interface in the container netns and
@@ -65,11 +64,11 @@ pub const NetworkConfig = union(enum) {
     /// inherited socketpair fd. The host then speaks raw IPv4 to the container
     /// through that fd: it is the userspace peer at `peer`, and is responsible
     /// for proxying any traffic the container sends.
-    tun: TUNConfig,
+    tun: TUN,
 };
 
 /// TUNConfig is the name/addressing of a point-to-point TUN interface.
-pub const TUNConfig = struct {
+pub const TUN = struct {
     /// name is the interface name inside the container netns. It must be
     /// non-empty and shorter than IFNAMESIZE (16).
     name: []const u8,
@@ -104,7 +103,7 @@ pub const Main = union(enum) {
 };
 
 /// ContainerConfig is what is passed to the shim, json-encoded, as an argument.
-pub const ContainerConfig = struct {
+pub const Container = struct {
     /// main is what should be used to exec the main/init process.
     /// In the memfd case it refers to a file descriptor passed to shim, not
     /// the contained program. In the path case it is resolved within the
@@ -116,8 +115,8 @@ pub const ContainerConfig = struct {
     args: []const []const u8,
     env: []const []const u8,
     /// mounts are the mounts set up before the container's init process execs.
-    mounts: []const MountConfig,
-    network: []const NetworkConfig,
+    mounts: []const Mount,
+    network: []const Network,
     /// wd is the container's working directory, applied by the shim after
     /// chroot and all mounts, before exec'ing the main process.
     wd: []const u8,

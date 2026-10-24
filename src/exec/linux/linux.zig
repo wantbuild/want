@@ -770,7 +770,7 @@ fn resolveUpperLayer(
     src: CSpawnTask.Mount.Src,
     keep: *std.ArrayList(std.Io.Dir),
     drive_count: *u32,
-) !nnc.OverlayUpper {
+) !nnc.OverlayConfig.Upper {
     switch (src) {
         .drive => {
             const dir = try createDriveDir(io, try jc.dir(), drive_count.*);

@@ -29,10 +29,10 @@ test "spawn runs payload in shim container" {
     defer alloc.free(out_file);
 
     var argv = [_][]const u8{ "payload", "/rw/spawn.txt" };
-    const mounts = [_]linux_cfg.MountConfig{
+    const mounts = [_]linux_cfg.Mount{
         .{ .dst = "/rw", .src = .{ .host_rw = host_out } },
     };
-    const networks = [_]linux_cfg.NetworkConfig{};
+    const networks = [_]linux_cfg.Network{};
     var tmpRoot = std.testing.tmpDir(.{ .iterate = true });
     defer tmpRoot.cleanup();
 
@@ -74,7 +74,7 @@ test "spawn combinations" {
 
     const Scenario = struct {
         name: []const u8,
-        mounts: []const linux_cfg.MountConfig,
+        mounts: []const linux_cfg.Mount,
         arg: []const u8,
     };
 
@@ -200,7 +200,7 @@ test "spawn seeded mount copies staging dir into container" {
     defer alloc.free(out_file);
 
     var argv = [_][]const u8{ "payload", "cat", "/ci/file.txt", "/rw/cat.txt" };
-    const mounts = [_]linux_cfg.MountConfig{
+    const mounts = [_]linux_cfg.Mount{
         .{ .dst = "/rw", .src = .{ .host_rw = host_out } },
         .{ .dst = "/ci", .src = .{ .seeded = @intCast(staging.dir.handle) } },
     };
@@ -258,7 +258,7 @@ test "spawn overlay mount serves a read-only lower and isolates writes" {
     // Read a file through the overlay into a host_rw mount.
     {
         var argv = [_][]const u8{ "payload", "cat", "/ov/src.txt", "/rw/copied.txt" };
-        const mounts = [_]linux_cfg.MountConfig{
+        const mounts = [_]linux_cfg.Mount{
             .{ .dst = "/rw", .src = .{ .host_rw = host_out } },
             .{ .dst = "/ov", .src = .{ .overlay = .{ .lower = @intCast(lower.dir.handle), .upper = .{ .tmpfs = 10 * 1024 * 1024 } } } },
         };
@@ -288,7 +288,7 @@ test "spawn overlay mount serves a read-only lower and isolates writes" {
     // layer (copy-up), not in the read-only lower.
     {
         var argv = [_][]const u8{ "payload", "/ov/new.txt" };
-        const mounts = [_]linux_cfg.MountConfig{
+        const mounts = [_]linux_cfg.Mount{
             .{ .dst = "/ov", .src = .{ .overlay = .{ .lower = @intCast(lower.dir.handle), .upper = .{ .tmpfs = 10 * 1024 * 1024 } } } },
         };
         const cfg = spawn_mod.SpawnConfig{
@@ -341,7 +341,7 @@ test "spawn outputs into host_rw mount" {
 
     // The payload's default mode writes "spawn-ok\n" to args[1].
     var argv = [_][]const u8{ "payload", "/out/foo.txt" };
-    const mounts = [_]linux_cfg.MountConfig{
+    const mounts = [_]linux_cfg.Mount{
         .{ .dst = "/out", .src = .{ .host_rw = host_out } },
     };
 
@@ -435,7 +435,7 @@ test "spawn execs a payload by path within the container root" {
     defer alloc.free(out_file);
 
     var argv = [_][]const u8{ "/bin/payload", "/rw/path.txt" };
-    const mounts = [_]linux_cfg.MountConfig{
+    const mounts = [_]linux_cfg.Mount{
         .{ .dst = "/rw", .src = .{ .host_rw = host_out } },
         .{ .dst = "/bin", .src = .{ .host_ro = staging_abs } },
     };
@@ -476,7 +476,7 @@ test "spawn brings up the loopback interface" {
     defer rootfs.cleanup();
 
     var argv = [_][]const u8{ "payload", "iface", "lo" };
-    const networks = [_]linux_cfg.NetworkConfig{.loopback};
+    const networks = [_]linux_cfg.Network{.loopback};
     const cfg = spawn_mod.SpawnConfig{
         .main = .{ .memfd = payload_binary },
         .args = argv[0..],

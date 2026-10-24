@@ -2,10 +2,10 @@ const std = @import("std");
 const linux = std.os.linux;
 const config = @import("config.zig");
 
-const ContainerConfig = config.ContainerConfig;
-const MountConfig = config.MountConfig;
-const NetworkConfig = config.NetworkConfig;
-const TUNConfig = config.TUNConfig;
+const ContainerConfig = config.Container;
+const MountConfig = config.Mount;
+const NetworkConfig = config.Network;
+const TUNConfig = config.TUN;
 
 // this is the entrypoint for the container shim, that set's up
 // namespaces and then execs the user process.
@@ -771,7 +771,7 @@ fn applyOverlayMounts(io: std.Io, alloc: std.mem.Allocator, root: []const u8, ab
     defer root_tmpfs.close(io);
 
     for (mounts) |mount_cfg| {
-        const oc: config.OverlayConfig = switch (mount_cfg.src) {
+        const oc: config.Overlay = switch (mount_cfg.src) {
             .overlay => |o| o,
             else => continue,
         };
@@ -1125,7 +1125,7 @@ fn closeExtraFds(io: std.Io, cfg: ContainerConfig) !void {
     dir.close(io);
 }
 
-fn seedSeededMounts(io: std.Io, mounts: []const config.MountConfig) !void {
+fn seedSeededMounts(io: std.Io, mounts: []const config.Mount) !void {
     for (mounts) |mc| {
         switch (mc.src) {
             .seeded => |fd| {

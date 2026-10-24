@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const config = @import("config.zig");
 
-const ContainerConfig = config.ContainerConfig;
+const ContainerConfig = config.Container;
 
 const shim_binary = @import("embedded").want_shim;
 
@@ -38,8 +38,8 @@ pub const SpawnConfig = struct {
     /// root is where the containers rootfs will go.
     /// it must be empty, when the shim reads it.
     root: std.Io.Dir,
-    mounts: []const config.MountConfig,
-    network: []const config.NetworkConfig,
+    mounts: []const config.Mount,
+    network: []const config.Network,
     /// wd is the container's working directory, applied by the shim after
     /// chroot and all mounts, before exec'ing the main process.
     wd: []const u8,
@@ -132,7 +132,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         try shim_fds.append(alloc, shim_fd);
     }
 
-    var mounts = std.ArrayList(config.MountConfig).empty;
+    var mounts = std.ArrayList(config.Mount).empty;
     defer mounts.deinit(alloc);
     for (cfg.mounts) |mc| {
         switch (mc.src) {
@@ -146,7 +146,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
             .overlay => |oc| {
                 const lower = try shimFdFor(&relocated, @intCast(oc.lower), main_fd);
                 try shim_fds.append(alloc, lower);
-                const upper: config.OverlayUpper = switch (oc.upper) {
+                const upper: config.Overlay.Upper = switch (oc.upper) {
                     .tmpfs => |n| .{ .tmpfs = n },
                     .dir => |fd| blk: {
                         const u = try shimFdFor(&relocated, @intCast(fd), main_fd);
@@ -165,7 +165,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         }
     }
 
-    var networks = std.ArrayList(config.NetworkConfig).empty;
+    var networks = std.ArrayList(config.Network).empty;
     defer networks.deinit(alloc);
     for (cfg.network) |net| {
         switch (net) {
@@ -413,7 +413,7 @@ fn dupFd(fd: i32) !i32 {
 fn syscallErrno(rc: usize) std.posix.E {
     if (rc <= std.math.maxInt(usize) - 4095) return .SUCCESS;
     const e: u16 = @intCast(-@as(isize, @bitCast(rc)));
-    return @enumFromInt(e);
+    return @fromBackingInt(@intCast(e));
 }
 
 fn checkSyscall(rc: usize) !void {
