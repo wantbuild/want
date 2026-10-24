@@ -1,0 +1,31 @@
+.{
+    .name = .sqlite,
+    .fingerprint = 0xb8bb86826b7f6417,
+    .version = "3.49.2",
+    .minimum_zig_version = "0.17.0",
+    // The SQLite amalgamation, fetched from sqlite.org and pinned by hash. It
+    // carries the session-extension implementation (guarded by
+    // SQLITE_ENABLE_SESSION + SQLITE_ENABLE_PREUPDATE_HOOK) and its
+    // declarations in sqlite3.h, so no extra C files are vendored.
+    .dependencies = .{
+        .sqlite = .{
+            .url = "https://www.sqlite.org/2025/sqlite-amalgamation-3490200.zip",
+            .hash = "N-V-__8AAH-mpwB7g3MnqYU-ooUBF1t99RP27dZ9addtMVXD",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "sqlite.zig",
+        "session.zig",
+        "query.zig",
+        "errors.zig",
+        "helpers.zig",
+        "vtab.zig",
+        "c.zig",
+        "test.zig",
+        "c",
+        "LICENSE",
+        "README.md",
+    },
+}

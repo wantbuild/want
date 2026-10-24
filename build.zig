@@ -81,6 +81,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const lmdb_module = lmdb_dep.module("lmdb");
+    // sqlite is the vendored zig-sqlite + session bindings; it fetches the
+    // SQLite amalgamation from sqlite.org (pinned in vendor/sqlite/build.zig.zon).
+    const sqlite_dep = b.dependency("sqlite", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const sqlite_module = sqlite_dep.module("sqlite");
     // zio is the async I/O runtime (a full std.Io implementation with
     // networking); see DEV.md. It is a declared remote dependency fetched and
     // hash-checked by `zig build` / build/zig-pkg.want, not vendored.
@@ -725,6 +732,11 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    // The vendored sqlite package runs its own tests (the upstream suite plus
+    // src/session.zig's create/attach/changeset/apply test) as one artifact.
+    const sqlite_tests = b.addTest(.{
+        .root_module = sqlite_module,
+    });
     // `sys` tests run the tests declared inside the sys library module itself
     // (src/sys/root.zig pulls in src/sys/test.zig -> sys_test.zig and
     // resource.zig). sys sits at the bottom of the dependency graph, so its
@@ -877,6 +889,9 @@ pub fn build(b: *std.Build) void {
     const zio_step = b.step("zio", "Build and test the zio runtime dependency");
     zio_step.dependOn(&b.addRunArtifact(zio_tests).step);
 
+    const sqlite_step = b.step("sqlite", "Build and test the vendored sqlite and session bindings");
+    sqlite_step.dependOn(&b.addRunArtifact(sqlite_tests).step);
+
     const mycelium_step = b.step("mycelium", "Build and test the mycelium module");
     mycelium_step.dependOn(&b.addRunArtifact(mycelium_tests).step);
 
@@ -951,6 +966,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(pipeline_step);
     test_step.dependOn(want_step);
     test_step.dependOn(zio_step);
+    test_step.dependOn(sqlite_step);
 
     // The suites exercise the embedded standard libraries: `spore`/`mvm` embed
     // the spore stdlib (src/spore/stdlib) and `want`/`cmd` embed the want stdlib

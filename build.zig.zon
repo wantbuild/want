@@ -11,7 +11,10 @@
     // (nDimensional/zig-lmdb) is vendored with its build.zig stripped to the
     // `lmdb` module only (the upstream test/example/benchmark steps reference
     // files outside its `.paths` and use the removed `.ReleaseFast` enum
-    // literal).
+    // literal). `sqlite` is vendored zig-sqlite with a wholesale-rewritten
+    // build.zig for the 0.17 Build API and translate-c; it fetches the SQLite
+    // amalgamation from sqlite.org (hash-pinned in its own zon) and enables the
+    // session extension.
     .dependencies = .{
         .ordered = .{
             .url = "git+https://github.com/CogitatorTech/ordered#v0.3.1",
@@ -26,6 +29,9 @@
         },
         .lmdb = .{
             .path = "vendor/lmdb",
+        },
+        .sqlite = .{
+            .path = "vendor/sqlite",
         },
         .zio = .{
             .url = "git+https://github.com/lalinsky/zio#714f644d1f0c5820c84b58e7b6f811ec907f32c3",
