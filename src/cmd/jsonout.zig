@@ -559,8 +559,7 @@ fn childrenOf(alloc: std.mem.Allocator, job: *sys.Job, io: std.Io) ![]*sys.Job {
 
 /// taskBytes exposes a Task's canonical bytes: the op name followed by the
 /// AnyValue input, with no struct padding (see myc.asBytes). This is the
-/// serialized task the events embed; the job system's on-disk task file is a
-/// padded copy of the same layout.
+/// serialized task the events embed.
 fn taskBytes(task: *sys.Task) []const u8 {
     return myc.asBytes(sys.Task, task);
 }
@@ -965,17 +964,30 @@ test "a cache hit links its producer and replays the producer's tree" {
     const op_name = try myccanon.SmallString.init("mvm.identity");
     const input = try zigcelium.makeAnyValue([]const u8, system.io, rw.wo(), @as([]const u8, "cached"));
     const task = sys.Task{ .op_name = op_name, .input = input };
+    // A distinct task for the child, so it does not populate the producer's
+    // cache entry: the producer must be the one the hit links to.
+    const child_input = try zigcelium.makeAnyValue([]const u8, system.io, rw.wo(), @as([]const u8, "child"));
+    const child_task = sys.Task{ .op_name = op_name, .input = child_input };
 
-    // The producer: a root job whose result the task cache stores.
-    const producer = (try system.spawn(rw.ro(), task))[1];
-    _ = try producer.await();
+    // The producer: a root job whose result the task cache stores. It is
+    // created unstarted so its child can be spawned and finished first (a done
+    // job accepts no children), then run so it records its own outcome too.
+    const producer = try system.alloc.create(sys.Job);
+    producer.* = try sys.Job.init(&system, null, .init(producer, sys.Job.setupDir), rw.ro(), task, sys.FQJobID.init(system.io), try sys.hostCost());
+    defer {
+        producer.deinit();
+        system.alloc.destroy(producer);
+    }
 
-    // A child of the producer, so the replay has a tree to walk. The producer
-    // is done; spawning into it just appends the record the replay reads.
-    const child_id = try producer.spawn(task, try sys.hostCost());
+    // A child of the producer, so the replay has a tree to walk. It finishes
+    // before the producer does, so the producer's finish does not cancel it.
+    const child_id = try producer.spawn(child_task, try sys.hostCost());
     const child = try producer.getChild(child_id);
     try child.start();
     _ = try child.await();
+
+    try producer.start();
+    _ = try producer.await();
 
     // A second identical job is served from the cache: its computed_by names
     // the producer.

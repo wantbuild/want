@@ -171,7 +171,50 @@ test "system spawns mvm.identity task and awaits result" {
     try std.testing.expectEqual(input._type.type2.data, got._type.type2.data);
 }
 
-test "listRootJobs lists roots and skips a child's stray root_job entry" {
+test "listRootJobs lists roots and never a child" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+    const io = system.io;
+    const rw = system.fsstore.rw();
+
+    const identity_op = try myccanon.SmallString.init("mvm.identity");
+    const input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "hello"));
+
+    // A real root, recorded in job_roots.
+    const spawned = try system.spawn(rw.ro(), .{ .op_name = identity_op, .input = input });
+    _ = try spawned[1].await();
+
+    // A parent that never runs, with a child: the child is recorded in
+    // job_children, never in job_roots, so it can never surface as a root.
+    const started = try startParentJob(&system, "mvm.identity");
+    const parent = started[0];
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
+    const child_id = try parent.spawn(started[1], try hostCost());
+    const child = try parent.getChild(child_id);
+    try child.start();
+    _ = try child.await();
+
+    // The root index holds exactly the root.
+    const roots = try system.jobdb.listRoots(io, std.testing.allocator);
+    defer std.testing.allocator.free(roots);
+    try std.testing.expectEqual(@as(usize, 1), roots.len);
+    try std.testing.expectEqual(spawned[0].created_at, roots[0].created_at);
+    try std.testing.expectEqual(spawned[0].random, roots[0].random);
+
+    const ids = try system.listRootJobs(std.testing.allocator);
+    defer std.testing.allocator.free(ids);
+    try std.testing.expectEqual(@as(usize, 1), ids.len);
+    try std.testing.expectEqual(spawned[0].created_at, ids[0].created_at);
+    try std.testing.expectEqual(spawned[0].random, ids[0].random);
+}
+
+test "spawning into a done job fails" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -182,33 +225,15 @@ test "listRootJobs lists roots and skips a child's stray root_job entry" {
 
     const op_list = try myccanon.SmallString.init("mvm.identity");
     const input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "hello"));
+    const task = Task{ .op_name = op_list, .input = input };
 
-    const spawned = try system.spawn(rw.ro(), .{ .op_name = op_list, .input = input });
-    const root = spawned[1];
-    _ = try root.await();
+    const spawned = try system.spawn(rw.ro(), task);
+    const job = spawned[1];
+    _ = try job.await();
 
-    // A child job, which Job.setupDir links to its parent.
-    const child_id = try root.spawn(.{ .op_name = op_list, .input = input }, try hostCost());
-    const child = try root.getChild(child_id);
-    try child.start();
-    _ = try child.await();
-    // Force the child's setup so its `parent` link exists on disk.
-    _ = child.openLog("probe");
-
-    // Pollute root_job with the child, as a stale link would.
-    const child_hex = child.fqid.toString();
-    var link_buf: [9 + 32 + 1]u8 = undefined;
-    const link = try std.fmt.bufPrint(&link_buf, "root_job/{s}", .{child_hex[0..]});
-    var target_buf: [7 + 32 + 1]u8 = undefined;
-    const target = try std.fmt.bufPrint(&target_buf, "../job/{s}", .{child_hex[0..]});
-    try system.state_dir.symLink(io, target, link, .{ .is_directory = true });
-
-    const ids = try system.listRootJobs(std.testing.allocator);
-    defer std.testing.allocator.free(ids);
-
-    try std.testing.expectEqual(@as(usize, 1), ids.len);
-    try std.testing.expectEqual(spawned[0].created_at, ids[0].created_at);
-    try std.testing.expectEqual(spawned[0].random, ids[0].random);
+    // A job that has an outcome accepts no children: it has already cancelled
+    // whatever children it had and can never await a new one.
+    try std.testing.expectError(error.JobDone, job.spawn(task, try hostCost()));
 }
 
 /// startParentJob builds a job directly (without System.spawn, which starts
@@ -228,6 +253,14 @@ fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, 
     const dir = try system.state_dir.openDir(io, path, .{ .iterate = true });
     const parent = try system.alloc.create(job_mod.Job);
     parent.* = try job_mod.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try hostCost());
+    // A real spawn records the job before it runs; doing it here lets
+    // loadJob restore the tree this test builds.
+    try system.jobdb.putJob(io, fqid, .{
+        .task = task,
+        .limit = parent.limit,
+        .spawned_at = parent.spawned_at,
+        .done = null,
+    });
     return .{ parent, task };
 }
 
@@ -255,29 +288,19 @@ test "the children record is the handle table and restores with its handles" {
     try std.testing.expectEqual(@as(JobID, 1), ids[1]);
     try std.testing.expectEqual(@as(JobID, 2), ids[2]);
 
-    // ...and the same records, in the same order, in the on-disk file.
-    const parent_hex = parent.fqid.toString();
-    var dir_path_buf: [4 + 32 + 1]u8 = undefined;
-    const dir_path = try std.fmt.bufPrint(&dir_path_buf, "job/{s}", .{parent_hex[0..]});
-    const dir = try system.state_dir.openDir(io, dir_path, .{});
-    defer dir.close(io);
-    // The synthetic parent never ran its setup, so give it the task record a
-    // real job dir would have (initDone reads it back).
-    var parent_task = started[1];
-    try dir.writeFile(io, .{ .sub_path = "task", .data = std.mem.asBytes(&parent_task) });
-    var children_buf: [3 * @sizeOf(FQJobID)]u8 = undefined;
-    const children_data = try dir.readFile(io, "children", &children_buf);
-    try std.testing.expectEqual(@as(usize, 3 * @sizeOf(FQJobID)), children_data.len);
+    // ...and the same relations in JobDB, in the same order.
+    const refs = try system.jobdb.children(io, system.alloc, parent.fqid);
+    defer system.alloc.free(refs);
+    try std.testing.expectEqual(@as(usize, 3), refs.len);
     for (ids, 0..) |id, i| {
         const child = try parent.getChild(id);
         try std.testing.expectEqual(@as(JobID, @intCast(i)), child.parent_handle);
-        var fqid: FQJobID = undefined;
-        @memcpy(std.mem.asBytes(&fqid), children_data[i * @sizeOf(FQJobID) ..][0..@sizeOf(FQJobID)]);
-        try std.testing.expectEqual(child.fqid, fqid);
+        try std.testing.expectEqual(@as(u32, @intCast(i)), refs[i].handle);
+        try std.testing.expectEqual(child.fqid, refs[i].child);
     }
 
-    // Start the children so their scratch dirs (and done records) exist, then
-    // load the tree back: every restored child keeps its original handle.
+    // Start the children so their done records exist, then load the tree back:
+    // every restored child keeps its original handle.
     for (ids) |id| {
         const child = try parent.getChild(id);
         try child.start();
@@ -295,12 +318,10 @@ test "the children record is the handle table and restores with its handles" {
         }
     }
 
-    // A child whose dir is gone is skipped, and the ones after it keep the
-    // handles recorded in the file.
-    const missing_hex = (try parent.getChild(ids[1])).fqid.toString();
-    var missing_path_buf: [4 + 32 + 1]u8 = undefined;
-    const missing_path = try std.fmt.bufPrint(&missing_path_buf, "job/{s}", .{missing_hex[0..]});
-    try system.state_dir.deleteTree(io, missing_path);
+    // A child whose record is gone is skipped, and the ones after it keep
+    // their recorded handles.
+    const missing = FQJobID{ .created_at = 1, .random = 0xdead_beef };
+    try system.jobdb.putChild(io, parent.fqid, 1, missing);
 
     const tree = try system.loadJob(parent.fqid, system.alloc);
     defer {
@@ -310,6 +331,42 @@ test "the children record is the handle table and restores with its handles" {
     try std.testing.expectEqual(@as(usize, 2), tree.children.?.jobs.items.len);
     try std.testing.expectEqual(@as(JobID, 0), tree.children.?.jobs.items[0].parent_handle);
     try std.testing.expectEqual(@as(JobID, 2), tree.children.?.jobs.items[1].parent_handle);
+}
+
+test "root jobs are recorded and listed chronologically from JobDB" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const io = system.io;
+    const rw = system.fsstore.rw();
+    const op = try myccanon.SmallString.init("mvm.identity");
+    const t1 = Task{ .op_name = op, .input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "a")) };
+    const t2 = Task{ .op_name = op, .input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "b")) };
+    const r1 = try system.spawn(rw.ro(), t1);
+    const r2 = try system.spawn(rw.ro(), t2);
+    _ = try r1[1].await();
+    _ = try r2[1].await();
+
+    // The store's root index holds both, chronologically.
+    const roots = try system.jobdb.listRoots(io, system.alloc);
+    defer system.alloc.free(roots);
+    try std.testing.expectEqual(@as(usize, 2), roots.len);
+    try std.testing.expect(roots[0].created_at <= roots[1].created_at);
+    var found1 = false;
+    var found2 = false;
+    for (roots) |id| {
+        if (std.meta.eql(id, r1[0])) found1 = true;
+        if (std.meta.eql(id, r2[0])) found2 = true;
+    }
+    try std.testing.expect(found1 and found2);
+
+    // listRootJobs includes both (cache plus store), deduped.
+    const listed = try system.listRootJobs(system.alloc);
+    defer system.alloc.free(listed);
+    try std.testing.expectEqual(@as(usize, 2), listed.len);
 }
 
 test "a finished job persists its done record for replay" {
@@ -371,17 +428,6 @@ test "a cancelled running job persists a sys_error record" {
     const result = try system.spawn(rw.ro(), Task{ .op_name = op_list, .input = input });
     const job = result[1];
 
-    // Wait for the background task-file setup to finish before cancelling:
-    // the record is written into the job's scratch dir, and a cancellation
-    // that aborts setup mid-flight would (correctly) have nothing to write.
-    const job_hex = job.fqid.toString();
-    while (true) {
-        var task_path_buf: [4 + 32 + 5 + 1]u8 = undefined;
-        const task_path = try std.fmt.bufPrint(&task_path_buf, "job/{s}/task", .{job_hex[0..]});
-        if (system.state_dir.statFile(io, task_path, .{})) |_| break else |_| {}
-        try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake);
-    }
-
     // The body blocks in sleep until the cancellation arrives; runAsync then
     // records the Canceled outcome and persists it.
     job.cancel();
@@ -400,16 +446,15 @@ test "a cancelled running job persists a sys_error record" {
     }
 }
 
-/// waitDoneRecord blocks until `id`'s done record exists in the state dir.
-/// The record is written after the job's outcome is published (await returns
+/// waitDoneRecord blocks until `id`'s done record is recorded in JobDB. The
+/// record is written after the job's outcome is published (await returns
 /// first), so a test that loads the record right after await must wait.
 fn waitDoneRecord(system: *System, id: FQJobID) !void {
     const io = system.io;
-    const hex = id.toString();
-    var path_buf: [4 + 32 + 5 + 1]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "job/{s}/done", .{hex[0..]});
     for (0..1000) |_| {
-        if (system.state_dir.statFile(io, path, .{})) |_| return else |_| {}
+        if (try system.jobdb.getJob(io, id)) |rec| {
+            if (rec.done != null) return;
+        }
         try std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake);
     }
     return error.DoneRecordTimeout;

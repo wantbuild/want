@@ -1152,15 +1152,26 @@ test "dumpFailedLogs prints a failed job's successful child's logs" {
     const rw = system.fsstore.rw();
     const bad_op = try myccanon.SmallString.init("no.such.op");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
-    const spawned = try system.spawn(rw.ro(), .{ .op_name = bad_op, .input = input });
-    const parent = spawned[1];
-    _ = parent.await() catch {};
+
+    // The parent is not started until its child is done: a job that has an
+    // outcome accepts no children, and the child must succeed before the
+    // parent fails.
+    const parent = try system.alloc.create(sys.Job);
+    parent.* = try sys.Job.init(&system, null, .init(parent, sys.Job.setupDir), rw.ro(), .{ .op_name = bad_op, .input = input }, sys.FQJobID.init(io), try sys.hostCost());
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
 
     const ok_op = try myccanon.SmallString.init("mvm.identity");
     const child_id = try parent.spawn(.{ .op_name = ok_op, .input = input }, try sys.hostCost());
     const child = try parent.getChild(child_id);
     try child.start();
     _ = try child.await();
+
+    // Record the parent as failed; a system error (cancellation) faults it the
+    // same way an op that never ran would.
+    parent.cancel();
 
     const lw = child.openLog("stderr");
     try lw.file_writer.interface.writeAll("compiler error\n");

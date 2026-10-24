@@ -97,8 +97,16 @@ test "printSubtree prints parent and child logs and honors the filter" {
     const rw = system.fsstore.rw();
     const op_name = try myccanon.SmallString.init("no.such.op");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
-    const spawned = try system.spawn(rw.ro(), .{ .op_name = op_name, .input = input });
-    const parent = spawned[1];
+
+    // The parent never runs: a job with an outcome accepts no children, and
+    // the test only needs the parent's and child's logs, not their outcomes.
+    const parent = try system.alloc.create(sys.Job);
+    parent.* = try sys.Job.init(&system, null, .init(parent, sys.Job.setupDir), rw.ro(), .{ .op_name = op_name, .input = input }, sys.FQJobID.init(io), try sys.hostCost());
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
+
     const child_id = try parent.spawn(.{ .op_name = op_name, .input = input }, try sys.hostCost());
     const child = try parent.getChild(child_id);
 

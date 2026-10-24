@@ -16,6 +16,10 @@ pub const JobInfo = Ctx.JobInfo;
 pub const Result = jobs.Result;
 pub const DoneRecord = jobs.DoneRecord;
 
+const jobdb = @import("jobdb.zig");
+pub const JobDB = jobdb.JobDB;
+pub const JobRecord = jobdb.JobRecord;
+
 const rsc = @import("resource.zig");
 pub const Resource = rsc.Resource;
 pub const Cost = rsc.Cost;

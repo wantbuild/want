@@ -270,12 +270,19 @@ test "JobCompilation compiles a module and a script through jobs" {
     try w.putFile(io, "mod/a.sp", 0o100644, ".x = 1\n");
     const root = try w.flush(io);
 
-    // A parent job to own the Ctx the compilation service spawns from.
+    // A parent job to own the Ctx the compilation service spawns from. It is
+    // never started: a job that ends refuses new children and cancels the ones
+    // it has, so the parent must stay open for the build's compile jobs.
     const parent_task = sys.Task{
         .op_name = try myccanon.SmallString.init("mvm.identity"),
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
     };
-    const parent = (try system.spawn(rw.ro(), parent_task))[1];
+    const parent = try system.alloc.create(sys.Job);
+    parent.* = try sys.Job.init(&system, null, .init(parent, sys.Job.setupDir), rw.ro(), parent_task, sys.FQJobID.init(io), try sys.hostCost());
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
 
     const jc = parent.ctx();
     var jobc = JobCompilation.init(jc);

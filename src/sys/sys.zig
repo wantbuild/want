@@ -10,6 +10,7 @@ const git = @import("git");
 
 const jobm = @import("job.zig");
 const Job = jobm.Job;
+const JobDB = @import("jobdb.zig").JobDB;
 const Task = jobm.Task;
 const Result = jobm.Result;
 
@@ -60,9 +61,6 @@ pub const Executor = struct {
 
 /// Config tunes a System's behavior.
 pub const Config = struct {
-    /// db_sync forces each LMDB commit to be fsynced to disk. initTest turns
-    /// it off: test caches need not survive a crash.
-    db_sync: bool = true,
     /// limits are the defaults for root jobs and the root queue's ceiling. A
     /// root job spawned without an explicit ceiling gets its resource set from
     /// `limits` (see spawn). Required: the caller decides the machine budget.
@@ -91,6 +89,8 @@ pub const System = struct {
     lock: std.Io.RwLock = .init,
     fsstore: *CachedFS,
     lmdb_env: lmdb.Environment,
+    /// jobdb is the Job metadata store, sharing lmdb_env with the caches.
+    jobdb: JobDB,
     /// import_cache is the shared, persistent importer cache. It lives in a
     /// named LMDB database (a second table) in the same environment as the
     /// executor cache, so imported file extents survive across sessions.
@@ -110,11 +110,9 @@ pub const System = struct {
     pub const MycPort = myc.Port(void, void);
     const PortHM = std.AutoHashMap(MycPort, Capability);
 
-    /// initTest initializes a System for tests: unlike `init`, LMDB commits
-    /// are not fsynced (cfg.db_sync false). Tests create many short-lived
-    /// Systems whose cache writes need not survive a crash, so the per-commit
-    /// fsync is pure overhead. The limits default to the host's full capacity;
-    /// a test that needs a tighter ceiling spawns with spawnWithLimit.
+    /// initTest initializes a System for tests. The limits default to the
+    /// host's full capacity; a test that needs a tighter ceiling spawns with
+    /// spawnWithLimit.
     ///
     /// The System gets the shared test runtime's regular io, the same handle
     /// production uses; the test thread is executor 0 (see testingRuntime), so
@@ -122,7 +120,6 @@ pub const System = struct {
     pub fn initTest(state_dir: std.Io.Dir, execs: Executor) !System {
         const rt = try testingRuntime();
         return init(std.testing.allocator, rt.io(), rt, state_dir, execs, .{
-            .db_sync = false,
             .limits = try hostCost(),
         });
     }
@@ -224,19 +221,25 @@ pub const System = struct {
         // importer caches (blob extents, commit roots, and parsed trees)
         // together. LMDB cannot grow it on its own, and a full map makes a
         // write transaction's commit fail with MDB_MAP_FULL.
+        // MDB_NOSYNC: a commit must not wait on a disk flush. Spawning a job
+        // writes a record, and the write only needs to reach the page cache;
+        // a crash may lose recent commits but LMDB keeps the database
+        // consistent (no MDB_WRITEMAP). This applies to every writer in the
+        // shared environment; the caches are reconstructible.
         const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{
-            .max_dbs = 4,
+            .max_dbs = 8,
             .map_size = 1 << 30,
-            .no_sync = !cfg.db_sync,
+            .no_sync = true,
         });
         try execs.init(execs.userdata, exec_dir, lmdb_env);
         errdefer execs.deinit(execs.userdata);
         const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
+        const jobdb = try JobDB.init(lmdb_env);
         const type_ctx = zigcelium.Ctx.init(allocator, fsstore.rw().wo());
         var jobs = JobQueue.init(io, null, cfg.limits);
         errdefer jobs.deinit();
-        var self = System{
+        const self = System{
             .io = io,
             .runtime = rt,
             .alloc = allocator,
@@ -247,13 +250,13 @@ pub const System = struct {
             .jobs = jobs,
             .fsstore = fsstore,
             .lmdb_env = lmdb_env,
+            .jobdb = jobdb,
             .import_cache = import_cache,
             .git_import_cache = git_import_cache,
             .type_ctx = type_ctx,
             .root_job_cache = RootJobMap.init(allocator),
             .ports = PortHM.init(allocator),
         };
-        try self.state_dir.createDirPath(self.io, "root_job");
         return self;
     }
 
@@ -378,26 +381,24 @@ pub const System = struct {
 
         const fqid = FQJobID.init(self.io);
 
-        const hex_name = fqid.toString();
-
-        if (parent == null) {
-            var link_path_buf: [9 + 32 + 1]u8 = undefined;
-            const link_path = try std.fmt.bufPrint(&link_path_buf, "root_job/{s}", .{hex_name[0..]});
-            var target_buf: [7 + 32 + 1]u8 = undefined;
-            const target = try std.fmt.bufPrint(&target_buf, "../job/{s}", .{hex_name[0..]});
-            try self.state_dir.symLink(self.io, target, link_path, .{ .is_directory = true });
-        }
-        // A child's record in the parent's on-disk `children` file is written
-        // by Job.spawn, under the parent's children_lock: the record offset is
-        // the child's handle, so it must be written in the same critical
-        // section as the in-memory list append (see Job.spawn).
-
         const root_job = try self.alloc.create(Job);
-        // The scratch dir is set up lazily: Job.setupDir runs on the job's
-        // background setup task (see Job.start), not here.
+        // The scratch dir is set up lazily: Job.setupDir runs on the first
+        // unwrap, not here (see Job.setupDir).
         root_job.* = try Job.init(self, parent, .init(root_job, Job.setupDir), ro, task, fqid, limit);
         errdefer root_job.deinit();
+
+        // Persist the job before it can run anywhere. For a root job this
+        // also records it in the root index; a child's relation is written by
+        // Job.spawn under the parent's children_lock (its handle is the index
+        // there).
+        try self.jobdb.putJob(self.io, fqid, .{
+            .task = task,
+            .limit = limit,
+            .spawned_at = root_job.spawned_at,
+            .done = null,
+        });
         if (parent == null) {
+            try self.jobdb.addRoot(self.io, fqid);
             try self.root_job_cache.put(fqid, root_job);
             try root_job.start();
         }
@@ -420,26 +421,13 @@ pub const System = struct {
             try list.append(alloc, entry.key);
         }
 
-        // Scan the on-disk root_job directory for jobs not yet cached.
-        const root_job_dir = self.state_dir.openDir(self.io, "root_job", .{ .iterate = true }) catch |err| {
-            if (err == error.FileNotFound) return list.toOwnedSlice(alloc);
-            return err;
-        };
-        defer root_job_dir.close(self.io);
-
-        var dit = root_job_dir.iterate();
-        while (try dit.next(self.io)) |entry| {
-            if (entry.kind != .sym_link and entry.kind != .directory) continue;
-            const fqid = FQJobID.parse(entry.name) catch continue;
+        // Root jobs recorded in previous sessions. The job_roots table only
+        // ever holds roots (the root key is written only when parent == null),
+        // so no on-disk parent check is needed.
+        const roots = try self.jobdb.listRoots(self.io, alloc);
+        defer alloc.free(roots);
+        for (roots) |fqid| {
             if (self.root_job_cache.contains(fqid)) continue;
-            // A job linked to a parent is a child by construction
-            // (Job.setupDir links every child); a stale or malformed
-            // root_job entry must not surface a non-root in `want jobs`.
-            var parent_buf: [4 + 32 + 7 + 1]u8 = undefined;
-            const parent_path = std.fmt.bufPrint(&parent_buf, "job/{s}/parent", .{entry.name}) catch continue;
-            if (self.state_dir.access(self.io, parent_path, .{})) |_| {
-                continue;
-            } else |_| {}
             try list.append(alloc, fqid);
         }
 
@@ -454,46 +442,32 @@ pub const System = struct {
         return try self.loadRootJob(id);
     }
 
-    /// loadJob loads any job's recorded tree from the state dir: the job's
-    /// task, its done record, and recursively the children recorded at spawn
-    /// time (with their handles). It is for reading history — the JSON
-    /// reporter replays a cached job tree through it — and never caches.
-    /// `alloc` owns the returned tree (see Job.initDone): pass an arena to
-    /// reclaim a whole replay in one deinit. The caller releases the tree
-    /// with `job.deinit()` (which closes its scratch dirs), then frees the
-    /// root job itself with `alloc.destroy(job)` unless `alloc` is an arena.
+    /// loadJob loads any job's recorded tree from JobDB: the job's task, its
+    /// done record, and recursively the children recorded at spawn time (with
+    /// their handles). It is for reading history — the JSON reporter replays a
+    /// cached job tree through it — and never caches. `alloc` owns the
+    /// returned tree (see Job.initDone): pass an arena to reclaim a whole
+    /// replay in one deinit. The caller releases the tree with `job.deinit()`
+    /// (which closes any scratch dir handle), then frees the root job itself
+    /// with `alloc.destroy(job)` unless `alloc` is an arena.
     pub fn loadJob(self: *System, id: FQJobID, alloc: std.mem.Allocator) !*Job {
-        const hex = id.toString();
-        var path_buf: [4 + 32 + 1]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buf, "job/{s}", .{hex[0..]});
-        const dir = self.state_dir.openDir(self.io, path, .{ .iterate = true }) catch |err| {
-            if (err == error.FileNotFound) return error.JobNotFound;
-            return err;
-        };
-        errdefer dir.close(self.io);
+        const rec = (try self.jobdb.getJob(self.io, id)) orelse return error.JobNotFound;
 
         const job = try alloc.create(Job);
         errdefer alloc.destroy(job);
 
-        job.* = try Job.initDone(self, alloc, dir, id, self.limits);
+        job.* = try Job.initDone(self, alloc, job, id, rec);
         return job;
     }
 
-    // loadRootJob loads a single root job from disk into the cache on demand.
+    // loadRootJob loads a single root job from JobDB into the cache on demand.
     fn loadRootJob(self: *System, id: FQJobID) !*Job {
-        const hex = id.toString();
-        var root_path_buf: [9 + 32 + 1]u8 = undefined;
-        const root_path = try std.fmt.bufPrint(&root_path_buf, "root_job/{s}", .{hex[0..]});
-        const sub_dir = self.state_dir.openDir(self.io, root_path, .{ .iterate = true }) catch |err| {
-            if (err == error.FileNotFound) return error.RootJobNotFound;
-            return err;
-        };
-        errdefer sub_dir.close(self.io);
+        const rec = (try self.jobdb.getJob(self.io, id)) orelse return error.RootJobNotFound;
 
         const root_job = try self.alloc.create(Job);
         errdefer self.alloc.destroy(root_job);
 
-        root_job.* = try Job.initDone(self, self.alloc, sub_dir, id, self.limits);
+        root_job.* = try Job.initDone(self, self.alloc, root_job, id, rec);
         try self.root_job_cache.put(id, root_job);
         return root_job;
     }

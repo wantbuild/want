@@ -855,7 +855,6 @@ test "Build applies the module budget to child limits" {
 
     var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{
         .limits = own,
-        .db_sync = false,
     });
     defer system.deinit();
 
@@ -919,7 +918,6 @@ test "Build with a zero budget fails at child spawn" {
 
     var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{
         .limits = own,
-        .db_sync = false,
     });
     defer system.deinit();
 
@@ -2084,7 +2082,6 @@ test "Build caches the root task and keys it by build environment" {
     const aalloc = arena.allocator();
     var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{
         .limits = try sys.hostCost(),
-        .db_sync = false,
     });
     defer system.deinit();
 
