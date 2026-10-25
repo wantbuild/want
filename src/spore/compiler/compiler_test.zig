@@ -4974,3 +4974,87 @@ test "a #AST return annotation carries through calls" {
     const same = try r.compileSymbol(".f = \\() #AST { '(B32 1) }\n.same = (#eq (#TypeOf (f)) (#anyType #AST))\n", "same");
     try expectValue(&r, same, u1, 1);
 }
+
+test "a #cast of an imported Distinct struct body resolves its fields" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+
+    const mod_p = try compileSource(&d.store, &d.diags, ".P = (#Struct {.x = B8 .y = B8})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+
+    var imports = compiler_mod.ImportMap.init(std.testing.allocator);
+    defer imports.deinit();
+    try imports.put("p", mod_p);
+
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports, testMvm());
+    defer compiler.deinit();
+    // The operand of #cast is a composite literal body. It has no statically
+    // known type of its own: the cast target names its fields, so the body
+    // must be compiled against the target Distinct. Before the fix it was
+    // compiled with no expected type and failed with EmptyBody.
+    const files = [_]spore.File{.{ .name = "a.sp", .contents =
+        \\p = (#import "p")
+        \\.f = \() p.P { (#cast p.P {.x = 3 .y = 4}) }
+        \\
+    }};
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &diags);
+    if (diags.count() > 0) {
+        const rendered = try diags.render(std.testing.allocator);
+        defer std.testing.allocator.free(rendered);
+        std.debug.print("CAST DIAGS:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+}
+
+test "imported Distinct struct bodies compile in return position" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+
+    const mod_vm = try compileSource(&d.store, &d.diags, ".Net = (#Struct {.n = B8})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+
+    var imports = compiler_mod.ImportMap.init(std.testing.allocator);
+    defer imports.deinit();
+    try imports.put("vm", mod_vm);
+
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports, testMvm());
+    defer compiler.deinit();
+    const files = [_]spore.File{.{ .name = "a.sp", .contents =
+        \\vm = (#import "vm")
+        \\.Local = (#Struct {.n = B8})
+        \\.Body = \(n: Local) vm.Net { .n = n.n }
+        \\.Cast = \(n: Local) vm.Net { (#cast vm.Net {.n = n.n}) }
+        \\.Match = \(b: B8, n: Local) vm.Net {
+        \\    (#match b {
+        \\        0 => {.n = n.n},
+        \\        _ => {.n = 0},
+        \\    })
+        \\}
+        \\.MapBody = \(xs: (#List Local)) (#List vm.Net) {
+        \\    (#map xs \(n: Local) vm.Net { .n = n.n })
+        \\}
+        \\.LitBody = \(n: Local) (#List vm.Net) {
+        \\    [(Body n)]
+        \\}
+        \\.MatchList = \(b: B8, n: Local) (#List vm.Net) {
+        \\    (#match b {
+        \\        0 => [(Body n)],
+        \\        _ => [],
+        \\    })
+        \\}
+        \\
+    }};
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &diags);
+    if (diags.count() > 0) {
+        const rendered = try diags.render(std.testing.allocator);
+        defer std.testing.allocator.free(rendered);
+        std.debug.print("IMPORT-DISTINCT DIAGS:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+}

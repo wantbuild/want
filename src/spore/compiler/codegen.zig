@@ -3035,7 +3035,12 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 const ty_node = expanded orelse kids[1];
                 const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), ty_node);
                 const type_node = try gen.typeNode(io, wo, try anyTypeFor(io, wo, ty));
-                const x = try compileAST(io, wo, gen, scope, diags, kids[2], null);
+                // A composite literal operand (e.g. `#cast D {.field = v}`)
+                // needs the target type to resolve its shape: a Struct body
+                // only knows its fields against the Distinct it casts to.
+                // Non-literals (a symbol or call) keep their natural type, so
+                // `#cast` still retypes an existing value.
+                const x = try compileArgSoft(io, wo, gen, scope, diags, kids[2], ty);
                 const result: Code = .{ .node = try gen.pb.cast(type_node, x.node), .bits = dynTypeBits(ty), .ty = ty };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
