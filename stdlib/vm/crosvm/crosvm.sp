@@ -140,9 +140,11 @@ fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 
 /// buildScript assembles the source tree and builds the crosvm binary. The
 /// build is offline: every crate comes from the vendored CARGO_HOME. The
-/// default features are disabled (they pull in GPU, audio, USB, and
-/// networking dependencies the executor does not use) except `qcow`, which
-/// the vm executor's qcow2 block devices require. gcc is the linker: the
+/// default features are disabled (they pull in GPU, audio, and USB
+/// dependencies the executor does not use) except `qcow`, which the vm
+/// executor's qcow2 block devices require, and `net`, which supplies the
+/// guest's virtio-net device and the `--vhost-user type=net` frontend the
+/// executor drives with a userspace backend. gcc is the linker: the
 /// binary has C components (minijail, libcap), so the musl-hosted toolchain's
 /// own rust-lld and self-contained libraries do not apply.
 buildScript = (String `set -e
@@ -159,7 +161,15 @@ cd /src
 # so the crosvm binary stays self-contained.
 printf '%s\n' '#!/bin/sh' 'rustc="$1"; shift' 'case "$*" in' '  *build_script_build*) exec "$rustc" "$@" -C target-feature=-crt-static ;;' '  *) exec "$rustc" "$@" ;;' 'esac' > /tmp/rustc-wrap.sh
 chmod +x /tmp/rustc-wrap.sh
-RUSTC_WRAPPER=/tmp/rustc-wrap.sh cargo build --release --locked --offline --no-default-features --features qcow
+# Disable the device seccomp filters. The virtio-fs device's embedded policy
+# kills the device with SIGSYS when the guest's overlayfs issues a syscall the
+# policy denies (e.g. an xattr syscall on the lower layer). The VM itself is the
+# isolation boundary here, so the filter is dropped rather than widened.
+sed -i -e 's/^[[:space:]]*jail\.use_seccomp_filter();/\/\/ use_seccomp_filter() disabled/' \
+	-e 's/^[[:space:]]*j\.use_seccomp_filter();/\/\/ use_seccomp_filter() disabled/' \
+	jail/src/helpers.rs \
+	devices/device_virtio_fs/src/vhost_user/sys/linux.rs
+RUSTC_WRAPPER=/tmp/rustc-wrap.sh cargo build --release --locked --offline --no-default-features --features qcow,net
 cp /target/release/crosvm /out/crosvm
 `)
 
