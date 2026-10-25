@@ -11,7 +11,8 @@ Tasks directly related to planning, building, or manipulating files are executed
 
 Here are a few examples:
 - `want.pick` extracts a subpath from a WantFS instance and returns a new instance containing just the subpath shifted to the root.
-- `want.place` is the opposite of pick.
+- `want.place` is the inverse of pick: it mounts a segment under a path, prefixing every entry's path.
+- `want.assemblefs` assembles named single-file segments into one tree.
 - `want.build` builds a want module provided as a WantFS instance.
 - `want.plan` is the planning portion of the build, separated so that it can be cached separately.
 

@@ -274,9 +274,9 @@ pub fn freeSpan(a: std.mem.Allocator, span: KeySpan) void {
     }
 }
 
-/// Placement is one mount for `Segment.place`: a name and the single-file
-/// Segment placed at it.
-pub const Placement = struct {
+/// AssembleEnt is one entry for `Segment.assemble`: a name and the
+/// single-file Segment placed at it.
+pub const AssembleEnt = struct {
     name: Path,
     file: Segment,
 };
@@ -730,17 +730,17 @@ pub const Segment = packed struct {
         };
     }
 
-    /// place mounts each placement's single-file `file` at its `name` and
+    /// assemble mounts each entry's single-file `file` at its `name` and
     /// merges them into one Segment, in name order. Placing one file is just a
     /// prefix addition on that file (O(1), sharing its entries and extent
     /// references); placing several re-bases only each file's first key on the
     /// previous file's last key and copies the rest of the entries verbatim, so
     /// no file data and no per-entry append blobs are read or re-posted. The
     /// fast-path/merge decision lives here rather than in each caller.
-    pub fn place(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, placements: []const Placement) !Segment {
-        const sorted = try alloc.dupe(Placement, placements);
+    pub fn assemble(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, ents: []const AssembleEnt) !Segment {
+        const sorted = try alloc.dupe(AssembleEnt, ents);
         defer alloc.free(sorted);
-        std.mem.sort(Placement, sorted, {}, lessPlacement);
+        std.mem.sort(AssembleEnt, sorted, {}, lessAssembleEnt);
 
         // The common case: one file is just its own prefix addition.
         if (sorted.len == 1) {
@@ -813,9 +813,9 @@ pub const Segment = packed struct {
     }
 };
 
-/// lessPlacement orders placements by name, the order the merged entries
+/// lessAssembleEnt orders entries by name, the order the merged entries
 /// require after each file is mounted at its name (see comparePaths).
-fn lessPlacement(_: void, a: Placement, b: Placement) bool {
+fn lessAssembleEnt(_: void, a: AssembleEnt, b: AssembleEnt) bool {
     return comparePaths(a.name, b.name) == .lt;
 }
 

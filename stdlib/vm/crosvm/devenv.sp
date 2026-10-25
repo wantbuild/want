@@ -38,7 +38,7 @@ fetch = \(jc: b.JobCtx, p: ApkPin) b.FS {
 /// packagesTree fetches every pinned .apk into one tree, each under its file
 /// name, so the install mounts one snapshot and installs its files.
 packagesTree = \(jc: b.JobCtx) b.FS {
-	(b.place jc (#map pins \(p: ApkPin) b.PlaceEnt {
+	(b.fsAssemble jc (#map pins \(p: ApkPin) b.AssembleEnt {
 		(b.ent (fileName p) (fetch jc p))
 	}))
 }

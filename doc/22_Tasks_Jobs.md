@@ -17,6 +17,7 @@ The operation names one of a small number of built-in operators, for example:
 
 - `want.pick`
 - `want.place`
+- `want.assemblefs`
 - `download.tree`
 - `linux.cspawn`
 - `wasm.run`

@@ -51,7 +51,7 @@ smokeLimits = (build.Limits {
 		(protobuf.twirpBackend gctx),
 	] ["hellopb/hello.proto"])
 	// Assemble the module: the fixture files plus the generated Go sources.
-	mod = (build.place jc [
+	mod = (build.fsAssemble jc [
 		(build.ent "go.mod" (build.pick jc src "go.mod")),
 		(build.ent "go.sum" (build.pick jc src "go.sum")),
 		(build.ent "main.go" (build.pick jc src "main.go")),

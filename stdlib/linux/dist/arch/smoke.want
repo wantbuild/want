@@ -60,7 +60,7 @@ smokeLimits = (build.Limits {
 	// /, assembled from generated files.  33261 is 0o100755, 33188 is
 	// 0o100644, and 40960 is 0o120000 (a symlink whose contents are its
 	// target).
-	files = (build.place jc [
+	files = (build.fsAssemble jc [
 		(build.ent "usr/bin/hello" (build.file jc helloScript 33261)),
 		(build.ent "usr/bin/hi" (build.file jc "hello" 40960)),
 		(build.ent "usr/share/doc/arch-smoke/README" (build.file jc "arch smoke fixture" 33188)),

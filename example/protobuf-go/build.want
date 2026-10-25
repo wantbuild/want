@@ -44,7 +44,7 @@ pkgHash = (B256 @7859b0134764461044277070d124527fc88b75a435cc9407a28fb07d22888c4
 	// example directory before assembling the module.
 	src = (build.pickRoot jc ctx.input "protobuf-go")
 	// Assemble the module: the hand-written sources plus the generated stubs.
-	mod = (build.place jc [
+	mod = (build.fsAssemble jc [
 		(build.ent "go.mod" (build.pick jc src "go.mod")),
 		(build.ent "go.sum" (build.pick jc src "go.sum")),
 		(build.ent "main.go" (build.pick jc src "main.go")),

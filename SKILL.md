@@ -264,7 +264,7 @@ paths = (#import "build/paths")
 ]
 .do = \(ctx: build.Ctx) build.FS {
     jc = ctx.jobs
-    (build.place jc [
+    (build.fsAssemble jc [
         (build.ent "path1" ctx.input),
     ])
 }
@@ -436,8 +436,9 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 | `build.input` | `(input ctx)` → the target's filtered input tree. |
 | `build.pick` / `build.fileAt` | Pick a path (file or subtree) out of an FS and re-root it. |
 | `build.pickRoot` | Same as `pick`, named for stripping a tree's top-level dir. |
-| `build.place` | `(place jc ents)` mount single-file FSs at names. |
-| `build.ent` | `(ent name file)` → one placement entry (`PlaceEnt`). |
+| `build.place` | `(place jc segment path)` mount a segment at a path; the inverse of `pick`. |
+| `build.fsAssemble` | `(fsAssemble jc ents)` mount single-file FSs at names. |
+| `build.ent` | `(ent name file)` → one assemble entry (`AssembleEnt`). |
 | `build.ls` | `(ls jc root path)` → immediate child names of a directory. |
 | `build.filterPaths` | `(filterPaths jc root set)` → FS with only the entries the PathSet contains. |
 | `build.emptyDir` | An empty FS (use where a cache is required but empty). |

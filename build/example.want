@@ -7,7 +7,7 @@ paths = (#import "want:build/paths")
 .do    = \(ctx: build.Ctx) build.FS {
 	jc = ctx.jobs
 
-	(build.place jc [
+	(build.fsAssemble jc [
 		(build.ent "path1" ctx.input),
 	])
 }

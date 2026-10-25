@@ -15,6 +15,7 @@ pub const OP_PLAN = "want.plan";
 
 pub const OP_PICK = "want.pick";
 pub const OP_PLACE = "want.place";
+pub const OP_ASSEMBLEFS = "want.assemblefs";
 pub const OP_LS = "want.ls";
 pub const OP_EMPTY_DIR = "want.emptyDir";
 pub const OP_FILTER_PATHS = "want.filterPaths";
@@ -148,15 +149,25 @@ pub const PickTask = struct {
     path: []const u8,
 };
 
-/// PlaceEnt is one entry of a PlaceTask: a name and the single-file Segment
-/// mounted at it. It is wantfs.Placement, so the field names match the want
-/// stdlib's build.PlaceEnt and the spore-constructed task unwraps against it.
-pub const PlaceEnt = wantfs.Placement;
-
-/// PlaceTask is the input to the want.place operator: single-file Segments
-/// mounted at names. Segment.place does the mounting and merging.
+/// PlaceTask is the input to the want.place operator: the single-file Segment
+/// `segment` placed at `path`, the exact inverse of PickTask. Every entry's
+/// path gains the `path` prefix (Segment.addPrefix), so placing is O(1) in the
+/// number of entries.
 pub const PlaceTask = struct {
-    ents: []const PlaceEnt,
+    segment: wantfs.Segment,
+    path: []const u8,
+};
+
+/// AssembleEnt is one entry of an AssembleFSTask: a name and the single-file
+/// Segment mounted at it. It is wantfs.AssembleEnt, so the field names match
+/// the want stdlib's build.AssembleEnt and the spore-constructed task unwraps
+/// against it.
+pub const AssembleEnt = wantfs.AssembleEnt;
+
+/// AssembleFSTask is the input to the want.assemblefs operator: single-file
+/// Segments mounted at names. Segment.assemble does the mounting and merging.
+pub const AssembleFSTask = struct {
+    ents: []const AssembleEnt,
 };
 
 /// LsTask lists the immediate children of `path` within `root`. An empty path
@@ -234,6 +245,7 @@ pub const Executor = struct {
     pub const op_names = [_][]const u8{
         OP_PICK,
         OP_PLACE,
+        OP_ASSEMBLEFS,
         OP_PLAN,
         OP_LS,
         OP_EMPTY_DIR,
@@ -260,6 +272,7 @@ pub const Executor = struct {
             .{
                 .{ "pick", OP_PICK, PickTask },
                 .{ "place", OP_PLACE, PlaceTask },
+                .{ "assemblefs", OP_ASSEMBLEFS, AssembleFSTask },
                 .{ "plan", OP_PLAN, PlanTask },
                 .{ "ls", OP_LS, LsTask },
                 .{ "empty_dir", OP_EMPTY_DIR, EmptyDirTask },
@@ -277,6 +290,7 @@ pub const Executor = struct {
         return switch (taskUnion) {
             .pick => |t| try execPick(system, jc, alloc, t),
             .place => |t| try execPlace(system, jc, alloc, t),
+            .assemblefs => |t| try execAssembleFS(system, jc, alloc, t),
             .plan => |t| try execPlan(system, jc, alloc, t),
             .ls => |t| try execLs(system, jc, alloc, t),
             .empty_dir => |t| try execEmptyDir(system, jc, alloc, t),
@@ -357,11 +371,21 @@ pub const Executor = struct {
         return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 
-    /// execPlace mounts each entry's single-file Segment at its name.
-    /// wantfs.Segment.place owns the fast-path/merge decision and the wire
-    /// work; the op just marshals the result.
+    /// execPlace prepends `path` to every entry's path in the Segment, the
+    /// exact inverse of execPick: pick re-roots a subtree, place re-mounts one
+    /// under a path. wantfs.Segment.addPrefix changes only the index's first
+    /// key, so no entry or extent blob is read or re-posted.
     pub fn execPlace(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: PlaceTask) !sys.Result {
-        const seg = try wantfs.Segment.place(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.ents);
+        _ = alloc;
+        const seg = try task.segment.addPrefix(jc.io, jc.store.ro(), jc.store.wo(), task.path);
+        return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
+    }
+
+    /// execAssembleFS mounts each entry's single-file Segment at its name.
+    /// wantfs.Segment.assemble owns the fast-path/merge decision and the wire
+    /// work; the op just marshals the result.
+    pub fn execAssembleFS(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: AssembleFSTask) !sys.Result {
+        const seg = try wantfs.Segment.assemble(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.ents);
         return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 

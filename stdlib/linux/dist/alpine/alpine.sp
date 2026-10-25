@@ -76,7 +76,7 @@ libgccApk = \(jc: build.JobCtx) build.FS {
 /// low-resource job, so a smoke that limits itself passes a smaller Limits.
 .libgccWith = \(jc: build.JobCtx, lim: build.Limits) build.FS {
 	rootfs = (rootfs jc)
-	in     = (build.place jc [(build.ent "libgcc.apk" (libgccApk jc))])
+	in     = (build.fsAssemble jc [(build.ent "libgcc.apk" (libgccApk jc))])
 	res    = (linux.runWith jc lim {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", "set -e; mkdir -p /out; tar -xzf /in/libgcc.apk -C /out"]

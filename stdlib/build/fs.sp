@@ -43,6 +43,28 @@ mkPickTask = \(root: FS, path: String) PickTask {
 	(pick jc root path)
 }
 
+/// PlaceTask is the input to the want.place operator: the segment to mount and
+/// the path to mount it at, the inverse of PickTask. The field order mirrors
+/// the host's want.PlaceTask.
+.PlaceTask = (#Struct {
+	.segment = FS
+	.path    = String
+})
+
+/// mkPlaceTask builds a place task from a segment and a path.
+mkPlaceTask = \(segment: FS, path: String) PlaceTask {
+	{.segment = segment .path = path}
+}
+
+/// place mounts a segment at a path through the host want.place op: every
+/// entry's path gains the path prefix, so a flat single-file FS becomes a file
+/// at the path and a directory subtree lands under it. It is the inverse of
+/// pick.
+.place = \(jc: JobCtx, segment: FS, path: String) FS {
+	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "want.place")
+		(#anyValue (mkPlaceTask segment path)))))
+}
+
 /// FileTask is the input to the want.file operator: the bytes and mode of a
 /// single-file filesystem. The field order mirrors want_exec.FileTask.
 .FileTask = (#Struct {
@@ -71,34 +93,35 @@ mkFileTask = \(data: String, mode: B32) FileTask {
 	ctx.input
 }
 
-/// PlaceEnt is one entry of a placement: a name and the single-file FS
-/// mounted at it. The field order mirrors the want.place op's PlaceEnt wire
-/// shape.
-.PlaceEnt = (#Struct {
+/// AssembleEnt is one entry of an AssembleFSTask: a name and the single-file
+/// FS mounted at it. The field order mirrors the want.assemblefs op's
+/// AssembleEnt wire shape.
+.AssembleEnt = (#Struct {
 	.name = String
 	.file = FS
 })
 
-/// ent constructs one placement entry: the file FS lands at `name`.
-.ent = \(name: String, file: FS) PlaceEnt {
+/// ent constructs one entry: the file FS lands at `name`.
+.ent = \(name: String, file: FS) AssembleEnt {
 	{.name = name .file = file}
 }
 
-/// PlaceTask is the input to the want.place operator: the entries to mount,
-/// in order. The field order mirrors the wire PlaceTask.
-.PlaceTask = (#Struct {.ents = (#List PlaceEnt)})
+/// AssembleFSTask is the input to the want.assemblefs operator: the entries to
+/// mount, in order. The field order mirrors the wire AssembleFSTask.
+.AssembleFSTask = (#Struct {.ents = (#List AssembleEnt)})
 
-/// mkPlaceTask builds a place task from its entries.
-mkPlaceTask = \(ents: (#List PlaceEnt)) PlaceTask {
+/// mkAssembleFSTask builds an assemblefs task from its entries.
+mkAssembleFSTask = \(ents: (#List AssembleEnt)) AssembleFSTask {
 	{.ents = ents}
 }
 
-/// place mounts named single-file filesystems at their names through the host
-/// want.place op: each entry's file becomes a file at its name. Mounting a
-/// file adds the name to its index prefix, so no file data is copied.
-.place = \(jc: JobCtx, ents: (#List PlaceEnt)) FS {
-	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "want.place")
-		(#anyValue (mkPlaceTask ents)))))
+/// fsAssemble mounts named single-file filesystems at their names through the
+/// host want.assemblefs op: each entry's file becomes a file at its name.
+/// Mounting a file adds the name to its index prefix, so no file data is
+/// copied.
+.fsAssemble = \(jc: JobCtx, ents: (#List AssembleEnt)) FS {
+	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "want.assemblefs")
+		(#anyValue (mkAssembleFSTask ents)))))
 }
 
 /// LsTask is the input to the want.ls operator: the FS to list and the

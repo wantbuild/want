@@ -223,8 +223,18 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(tree_at, host_tree);
 
-    // want.place's PlaceTask: a list of {name, single-file FS}, constructed
-    // by spore and unwrapped by the host want.place op.
+    // want.assemblefs's AssembleFSTask: a list of {name, single-file FS}, constructed
+    // by spore and unwrapped by the host want.assemblefs op.
+    const assemble_at = try resolveStdlibType(io, alloc, &session, "want:build", "AssembleFSTask");
+    const host_assemble = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(exec.want_exec.AssembleFSTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(assemble_at, host_assemble);
+
+    // want.place's PlaceTask: a Segment plus the path to mount it at, the exact
+    // inverse of PickTask.
     const place_at = try resolveStdlibType(io, alloc, &session, "want:build", "PlaceTask");
     const host_place = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(exec.want_exec.PlaceTask),
@@ -1702,7 +1712,7 @@ const buildTreeSnippet =
     \\.input = [{.unit = "./input.txt"}]
     \\.do = \(ctx: build.Ctx) build.FS {
     \\  jc = ctx.jobs
-    \\  (build.place jc [(build.ent "blob" (build.pick jc ctx.input "input.txt"))])
+    \\  (build.fsAssemble jc [(build.ent "blob" (build.pick jc ctx.input "input.txt"))])
     \\}
     \\
 ;
@@ -2161,7 +2171,7 @@ const buildMultiSnippet =
     \\.targets = [{.input = [(paths.unit "seed.txt")] .output = [(paths.suffix ".gen")]
     \\  .do = \(ctx: build.Ctx) build.FS {
     \\    jc = ctx.jobs
-    \\    (build.place jc [(build.ent "out.gen" (build.pick jc ctx.input "seed.txt"))])
+    \\    (build.fsAssemble jc [(build.ent "out.gen" (build.pick jc ctx.input "seed.txt"))])
     \\  }}
     \\]
     \\
@@ -2177,7 +2187,7 @@ const buildOverwriteSnippet =
     \\.targets = [{.input = [] .output = [(paths.unit "seed.txt")]
     \\  .do = \(ctx: build.Ctx) build.FS {
     \\    jc = ctx.jobs
-    \\    (build.place jc [(build.ent "seed.txt" (build.pick jc ctx.input "seed.txt"))])
+    \\    (build.fsAssemble jc [(build.ent "seed.txt" (build.pick jc ctx.input "seed.txt"))])
     \\  }}
     \\]
     \\
@@ -2193,7 +2203,7 @@ const buildSubmoduleSnippet =
     \\.targets = [{.input = [] .output = [(paths.unit "sub/out.gen")]
     \\  .do = \(ctx: build.Ctx) build.FS {
     \\    jc = ctx.jobs
-    \\    (build.place jc [(build.ent "sub/out.gen" (build.pick jc ctx.input "seed.txt"))])
+    \\    (build.fsAssemble jc [(build.ent "sub/out.gen" (build.pick jc ctx.input "seed.txt"))])
     \\  }}
     \\]
     \\
@@ -2263,12 +2273,12 @@ const buildDerivedSnippet =
     \\  {.input = [(paths.unit "mid.gen")] .output = [(paths.unit "out.gen")]
     \\   .do = \(ctx: build.Ctx) build.FS {
     \\     jc = ctx.jobs
-    \\     (build.place jc [(build.ent "out.gen" (build.pick jc ctx.input "mid.gen"))])
+    \\     (build.fsAssemble jc [(build.ent "out.gen" (build.pick jc ctx.input "mid.gen"))])
     \\   }},
     \\  {.input = [(paths.unit "seed.txt")] .output = [(paths.unit "mid.gen")]
     \\   .do = \(ctx: build.Ctx) build.FS {
     \\     jc = ctx.jobs
-    \\     (build.place jc [(build.ent "mid.gen" (build.pick jc ctx.input "seed.txt"))])
+    \\     (build.fsAssemble jc [(build.ent "mid.gen" (build.pick jc ctx.input "seed.txt"))])
     \\   }}
     \\]
     \\

@@ -87,7 +87,7 @@ debian = (#import "linux/dist/debian")
 	rootfs = (alpine.rootfs jc)
 	libgcc = (alpine.libgccWith jc lim)
 
-	(b.place jc [
+	(b.fsAssemble jc [
 		(b.ent "libc.so" (b.fileAt jc rootfs "lib/ld-musl-x86_64.so.1")),
 		(b.ent "libgcc_s.so" (b.fileAt jc libgcc "usr/lib/libgcc_s.so.1")),
 		(b.ent "libgcc_s.so.1" (b.fileAt jc libgcc "usr/lib/libgcc_s.so.1")),

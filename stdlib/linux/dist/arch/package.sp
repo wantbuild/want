@@ -16,7 +16,7 @@ linux = (#import "linux")
 /// "1.2.3-1" or "2:1.2.3-1".  `builddate` is a decimal Unix timestamp; it
 /// fixes every packaged file's mtime, so equal inputs produce equal
 /// packages.  `files` is the payload tree rooted at `/`, built by the caller
-/// with build.place or picked from a build output.
+/// with build.fsAssemble or picked from a build output.
 .Spec = (#Struct {
 	.name      = String
 	.version   = String

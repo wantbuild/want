@@ -12,13 +12,14 @@ const want_exec = @import("want.zig");
 test "want executor advertises its ops" {
     try std.testing.expectEqualStrings(want_exec.OP_PICK, want_exec.Executor.op_names[0]);
     try std.testing.expectEqualStrings(want_exec.OP_PLACE, want_exec.Executor.op_names[1]);
-    try std.testing.expectEqualStrings(want_exec.OP_PLAN, want_exec.Executor.op_names[2]);
-    try std.testing.expectEqualStrings(want_exec.OP_LS, want_exec.Executor.op_names[3]);
-    try std.testing.expectEqualStrings(want_exec.OP_EMPTY_DIR, want_exec.Executor.op_names[4]);
-    try std.testing.expectEqualStrings(want_exec.OP_FILTER_PATHS, want_exec.Executor.op_names[5]);
-    try std.testing.expectEqualStrings(want_exec.OP_SINK, want_exec.Executor.op_names[6]);
-    try std.testing.expectEqualStrings(want_exec.OP_BUILD, want_exec.Executor.op_names[7]);
-    try std.testing.expectEqualStrings(want_exec.OP_FILE, want_exec.Executor.op_names[8]);
+    try std.testing.expectEqualStrings(want_exec.OP_ASSEMBLEFS, want_exec.Executor.op_names[2]);
+    try std.testing.expectEqualStrings(want_exec.OP_PLAN, want_exec.Executor.op_names[3]);
+    try std.testing.expectEqualStrings(want_exec.OP_LS, want_exec.Executor.op_names[4]);
+    try std.testing.expectEqualStrings(want_exec.OP_EMPTY_DIR, want_exec.Executor.op_names[5]);
+    try std.testing.expectEqualStrings(want_exec.OP_FILTER_PATHS, want_exec.Executor.op_names[6]);
+    try std.testing.expectEqualStrings(want_exec.OP_SINK, want_exec.Executor.op_names[7]);
+    try std.testing.expectEqualStrings(want_exec.OP_BUILD, want_exec.Executor.op_names[8]);
+    try std.testing.expectEqualStrings(want_exec.OP_FILE, want_exec.Executor.op_names[9]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -28,7 +29,7 @@ test "want executor advertises its ops" {
     var ops = std.array_list.Managed(myccanon.SmallString).init(alloc);
     defer ops.deinit();
     try want_exec.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 9), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 10), ops.items.len);
 }
 
 test "pick task round-trips" {
@@ -267,12 +268,12 @@ test "want.pick reports FileNotFound for a missing path" {
     try std.testing.expectError(error.FileNotFound, job.await());
 }
 
-// runPlace spawns a want.place job through the System's combined executor and
+// runAssembleFS spawns a want.assemblefs job through the System's combined executor and
 // returns the resulting Segment.
-fn runPlace(system: *sys.System, ro: stores.RO, wo: stores.WO, ents: []const want_exec.PlaceEnt) !wantfs.Segment {
-    const task = want_exec.PlaceTask{ .ents = ents };
-    const op_list = try myccanon.SmallString.init(want_exec.OP_PLACE);
-    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlaceTask, std.testing.io, wo, task);
+fn runAssembleFS(system: *sys.System, ro: stores.RO, wo: stores.WO, ents: []const want_exec.AssembleEnt) !wantfs.Segment {
+    const task = want_exec.AssembleFSTask{ .ents = ents };
+    const op_list = try myccanon.SmallString.init(want_exec.OP_ASSEMBLEFS);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.AssembleFSTask, std.testing.io, wo, task);
 
     const stask = sys.Task{ .op_name = op_list, .input = input };
     const spawned = try system.spawn(ro, stask);
@@ -284,7 +285,7 @@ fn runPlace(system: *sys.System, ro: stores.RO, wo: stores.WO, ents: []const wan
     return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, ro, got);
 }
 
-test "want.place mounts files at names, in name order" {
+test "want.assemblefs mounts files at names, in name order" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -307,11 +308,11 @@ test "want.place mounts files at names, in name order" {
     const f2 = try w2.flush(io);
 
     // Deliberately out of name order; the op must sort.
-    const ents = [_]want_exec.PlaceEnt{
+    const ents = [_]want_exec.AssembleEnt{
         .{ .name = "bin/beta", .file = f2 },
         .{ .name = "alpha.txt", .file = f1 },
     };
-    const placed = try runPlace(&system, rw.ro(), wo, &ents);
+    const placed = try runAssembleFS(&system, rw.ro(), wo, &ents);
 
     var files = try collectTree(std.testing.allocator, io, rw.ro(), placed);
     defer freeTree(&files);
@@ -335,6 +336,53 @@ test "want.place mounts files at names, in name order" {
     const beta = try wantfs.readFileAlloc(io, std.testing.allocator, rw.ro(), placed, "bin/beta");
     defer std.testing.allocator.free(beta);
     try std.testing.expectEqualStrings("beta", beta);
+}
+
+// runPlace spawns a want.place job through the System's combined executor and
+// returns the resulting Segment.
+fn runPlace(system: *sys.System, ro: stores.RO, wo: stores.WO, segment: wantfs.Segment, path: []const u8) !wantfs.Segment {
+    const task = want_exec.PlaceTask{ .segment = segment, .path = path };
+    const op_list = try myccanon.SmallString.init(want_exec.OP_PLACE);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlaceTask, std.testing.io, wo, task);
+
+    const stask = sys.Task{ .op_name = op_list, .input = input };
+    const spawned = try system.spawn(ro, stask);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.Unexpected,
+    };
+    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, ro, got);
+}
+
+test "want.place mounts a segment under a path, the inverse of pick" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+    const io = std.testing.io;
+
+    // A flat single-file Segment, then place it under a directory path.
+    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    defer w.deinit();
+    try w.putFile(io, "", 0o100644, "hello");
+    const file = try w.flush(io);
+
+    const placed = try runPlace(&system, rw.ro(), wo, file, "a/b/c");
+    const data = try wantfs.readFileAlloc(io, std.testing.allocator, rw.ro(), placed, "a/b/c");
+    defer std.testing.allocator.free(data);
+    try std.testing.expectEqualStrings("hello", data);
+
+    // Picking a/b/c back out returns the original flat file, so place and pick
+    // are inverses.
+    const picked = try placed.pick(io, std.testing.allocator, rw.ro(), wo, "a/b/c");
+    const back = try wantfs.readFileAlloc(io, std.testing.allocator, rw.ro(), picked, "");
+    defer std.testing.allocator.free(back);
+    try std.testing.expectEqualStrings("hello", back);
 }
 
 // runPlan spawns a want.plan job through the System's combined executor and

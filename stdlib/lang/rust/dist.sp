@@ -121,7 +121,7 @@ extractScript = \(ctx: Ctx) String {
 /// the download and extraction run once per pinned distribution.
 dist = \(ctx: Ctx) b.FS {
 	rootfs = (alpine.rootfs ctx.jc)
-	in     = (b.place ctx.jc [(b.ent "rust.tar.gz" (tarball ctx))])
+	in     = (b.fsAssemble ctx.jc [(b.ent "rust.tar.gz" (tarball ctx))])
 	res    = (linux.runWith ctx.jc ctx.limits {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", (extractScript ctx)]

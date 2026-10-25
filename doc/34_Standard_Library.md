@@ -60,9 +60,11 @@ The core of the build library (`stdlib/build`).
 - `pickRoot jc root path -> FS`: the same operation, named for re-rooting a
   directory.
 - `fileAt jc root path -> FS`: pick a single file (a synonym for `pick`).
-- `place jc ents -> FS`: mount named single-file FSes at their names:
+- `place jc segment path -> FS`: mount `segment` at `path`, prefixing every
+  entry's path; the inverse of `pick`.
+- `fsAssemble jc ents -> FS`: mount named single-file FSes at their names:
   ```spore
-  (build.place jc [
+  (build.fsAssemble jc [
       (build.ent "bin/hello" exe)
   ])
   ```
@@ -172,11 +174,11 @@ already-built artifacts as a `build.FS` tree and produces the
   fails.
 - `checkExit code -> Unit`: fault unless a container exited zero.
 
-The payload is a tree rooted at `/`, built with `build.place` or picked from
+The payload is a tree rooted at `/`, built with `build.fsAssemble` or picked from
 a build output:
 
 ```spore
-files = (build.place jc [
+files = (build.fsAssemble jc [
     (build.ent "usr/bin/hello" exe),
 ])
 m = (arch.meta {.name = "hello" .version = "1.0-1" .arch = "x86_64"

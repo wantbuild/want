@@ -78,16 +78,17 @@ protocPath = (String "bin/protoc")
 	(b.fileAt ctx.jc (dist ctx) protocPath)
 }
 
-/// pluginMount mounts the plugin executables at /plugins/<name> through a
-/// placed tree. A plugin's executable is a flat single-file FS (see
-/// build.fileAt); a flat file cannot be mounted at a path directly, so place
-/// gives each one its name inside a fresh tree, which is mounted whole.
+/// pluginMount mounts the plugin executables at /plugins/<name> through an
+/// assembled tree. A plugin's executable is a flat single-file FS (see
+/// build.fileAt); a flat file cannot be mounted at a path directly, so
+/// fsAssemble gives each one its name inside a fresh tree, which is mounted
+/// whole.
 pluginMount = \(ctx: Ctx, plugins: (#List Plugin)) linux.Mount {
-	names = (#map plugins \(p: Plugin) b.PlaceEnt {
+	names = (#map plugins \(p: Plugin) b.AssembleEnt {
 		(b.ent p.name p.exe)
 	})
 
-	(linux.mount "/plugins" (linux.snapshot (b.place ctx.jc names)))
+	(linux.mount "/plugins" (linux.snapshot (b.fsAssemble ctx.jc names)))
 }
 
 /// pluginFlags builds one --plugin=<name>=/plugins/<name> per plugin.

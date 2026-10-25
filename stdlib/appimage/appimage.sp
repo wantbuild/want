@@ -36,7 +36,7 @@ cd /out
 `)
 
 /// mksquashfs returns the static mksquashfs bundled in the pinned appimagetool
-/// AppImage as a flat single-file FS (the shape a placed tree mount wants; see
+/// AppImage as a flat single-file FS (the shape an assembled tree mount wants; see
 /// pluginMount in codec/protobuf/protobuf.sp for the same pattern). It is
 /// extracted once in a throwaway Debian container and the result is cached by
 /// content, so every later package call reuses it. The executable bit survives
@@ -57,7 +57,7 @@ cd /out
 		.algo        = b.HashAlgo.SHA256
 		.compression = b.CompressionFormat.NONE
 	})
-	src  = (b.place jc ((#List b.PlaceEnt) [
+	src  = (b.fsAssemble jc ((#List b.AssembleEnt) [
 		(b.ent "appimagetool.AppImage" tool),
 	]))
 	res  = (linux.runWith jc lim {
@@ -113,9 +113,9 @@ chmod 755 /out/$FILE
 
 /// package turns spec.appdir into an AppImage for spec.arch and returns it as
 /// a flat single-file FS, so the result can be a unit target's whole output
-/// or be placed into a container mount. One container runs the whole assembly
+/// or be assembled into a container mount. One container runs the whole assembly
 /// against a read-only AppDir snapshot; the pinned runtime and mksquashfs are
-/// placed into a /tools tree (a flat file cannot be mounted at a path
+/// assembled into a /tools tree (a flat file cannot be mounted at a path
 /// directly). The task faults if AppRun is missing or the container fails.
 .package = \(jc: b.JobCtx, spec: PackageSpec) b.FS {
 	(packageWith jc (b.limits jc) spec)
@@ -128,7 +128,7 @@ chmod 755 /out/$FILE
 	deb   = (debian.rootfsWith jc lim)
 	rt    = (runtime jc spec.arch)
 	mks   = (mksquashfsWith jc lim)
-	tools = (b.place jc ((#List b.PlaceEnt) [
+	tools = (b.fsAssemble jc ((#List b.AssembleEnt) [
 		(b.ent "runtime" rt),
 		(b.ent "mksquashfs" mks),
 	]))
@@ -218,16 +218,16 @@ symlinkMode = (B32 40960)
 	.iconName = String
 })
 
-/// appDir builds the AppDir described by spec through the want.place operator.
+/// appDir builds the AppDir described by spec through the want.assemblefs operator.
 /// Every entry is a single-file FS (the binary, the generated .desktop bytes,
-/// the icon), so placement is O(1) per entry: no payload tree is copied.
+/// the icon), so assembly is O(1) per entry: no payload tree is copied.
 .appDir = \(jc: b.JobCtx, spec: AppDirSpec) b.FS {
 	desktop     = (b.file jc spec.desktop fileMode)
 	diricon     = (b.file jc spec.iconName symlinkMode)
 	desktopPath = (#flatten (#list [spec.name, ".desktop"]))
 	binaryPath  = (#flatten (#list ["usr/bin/", spec.name]))
 
-	(b.place jc ((#List b.PlaceEnt) [
+	(b.fsAssemble jc ((#List b.AssembleEnt) [
 		(b.ent ".DirIcon" diricon),
 		(b.ent "AppRun" spec.binary),
 		(b.ent desktopPath desktop),

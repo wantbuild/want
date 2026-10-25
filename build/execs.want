@@ -43,12 +43,12 @@ Target = (#Struct {
 	])
 	// Build each target in its own container and mount its binary under
 	// want_<os>_<arch>.
-	ents = (#map targets \(t: Target) build.PlaceEnt {
+	ents = (#map targets \(t: Target) build.AssembleEnt {
 		out  = (zig.build zigctx input t.triple)
 		name = (#flatten (#list ["want_", t.os, "_", t.arch]))
 
 		(build.ent name (build.fileAt jc out "want"))
 	})
 
-	(build.place jc ents)
+	(build.fsAssemble jc ents)
 }
