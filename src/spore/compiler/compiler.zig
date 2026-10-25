@@ -53,6 +53,11 @@ pub const FileSlice = []const File;
 /// the required keys), and a missing entry is error.ImportNotFound.
 pub const ImportMap = std.StringHashMap(Module);
 
+/// EmbedTable is the compiler's type for the package's `#embedFile` contents;
+/// see scope.EmbedTable. The Session owns the table and its bytes for the
+/// compile's duration.
+pub const EmbedTable = sc.EmbedTable;
+
 /// Tests are exported in the module namespace as `test/<description>`: each
 /// `(test ...)` directive registers its Proc under that name, so a runner
 /// finds every test by scanning ns for the `test/` prefix.
@@ -172,6 +177,11 @@ pub const Compiler = struct {
     /// its passes run. They are borrowed from the caller, which owns them for
     /// the compile's duration.
     bindings: []const Binding = &.{},
+    /// embeds are the package's `#embedFile` contents, loaded by the caller
+    /// (the Session) and carried into every file scope so codegen can lower
+    /// `#embedFile` to a String constant. Borrowed for the compile's
+    /// duration.
+    embeds: EmbedTable = .{},
     /// expected constrains exported symbols (and the main, under the empty
     /// name) to the given types. Borrowed from the caller for the compile's
     /// duration.
@@ -231,6 +241,9 @@ pub const Compiler = struct {
     pub fn compile(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, package: FileSlice, expected: Expected, diags: *Diagnostics) !Module {
         self.ro = ro;
         self.expected = expected;
+        // The preamble has no imports, but a macro defined there may expand
+        // to an `#embedFile`, so it carries the package's embed table too.
+        self.preamble_scope.embeds = self.embeds;
         // The package files must be sorted by name and each name must be a single
         // path element (no slashes), so the source Segment stays flat.
         for (package, 0..) |file, i| {
@@ -318,6 +331,7 @@ pub const Compiler = struct {
             // by its import bindings (e.g. `bits.B8` -> bits module's B8) and
             // the caller's bindings (e.g. the WANT preamble's Ctx/FS/LATEST).
             var scope = FileScope.init(self.allocator);
+            scope.embeds = self.embeds;
             for (self.bindings) |b| try scope.put(b.name, b.value);
             try file_scopes.append(self.allocator, scope);
         }
@@ -711,6 +725,91 @@ pub const Compiler = struct {
                 try seen.put(pkgpath, {});
                 try out.append(alloc, pkgpath);
             }
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
+    // scanEmbeds returns the unique raw paths named by `(#embedFile "path")`
+    // forms anywhere in `package`, in no particular order. Unlike an import (a
+    // file-scope assignment), an `#embedFile` is an ordinary expression that
+    // may appear in any value position, so the whole AST is walked. Only
+    // well-formed forms contribute a path; a malformed one is reported by the
+    // compile pass. The returned strings and slice are owned by `alloc`.
+    pub fn scanEmbeds(self: *Self, alloc: std.mem.Allocator, package: FileSlice) ![][]const u8 {
+        _ = self;
+        var seen = std.StringHashMap(void).init(alloc);
+        defer seen.deinit();
+        var out: std.ArrayList([]const u8) = .empty;
+        defer out.deinit(alloc);
+
+        var builder = astx.Builder.init(alloc);
+        defer builder.deinit();
+        var parse_diags: std.ArrayList(Diagnostic) = .empty;
+        defer parse_diags.deinit(alloc);
+
+        const Ctx = struct {
+            alloc: std.mem.Allocator,
+            tree: astx.Tree,
+            seen: *std.StringHashMap(void),
+            out: *std.ArrayList([]const u8),
+
+            fn walk(c: *@This(), node: ast_mod.Node) anyerror!void {
+                switch (c.tree.asUnion(node)) {
+                    .SExpr => |children| {
+                        if (resolveHeadPrim(c.tree, children)) |p| {
+                            if (p == .embedFile and children.len == 2 and children[1].tag == .String) {
+                                const path = try c.tree.stringValue(c.alloc, children[1]);
+                                if (c.seen.contains(path)) {
+                                    c.alloc.free(path);
+                                } else {
+                                    try c.seen.put(path, {});
+                                    try c.out.append(c.alloc, path);
+                                }
+                            }
+                        }
+                        for (children) |ch| try c.walk(ch);
+                    },
+                    .Tuple => |children| for (children) |ch| try c.walk(ch),
+                    .Array => |children| for (children) |ch| try c.walk(ch),
+                    .ColonPair => |pair| {
+                        try c.walk(pair[0]);
+                        try c.walk(pair[1]);
+                    },
+                    .LUT => |cases| for (cases) |case| {
+                        try c.walk(case[0]);
+                        try c.walk(case[1]);
+                    },
+                    .Inputs => |rows| for (rows) |pair| {
+                        try c.walk(pair[0]);
+                        try c.walk(pair[1]);
+                    },
+                    .Lambda => |lambda| {
+                        try c.walk(lambda.input);
+                        try c.walk(lambda.out_type);
+                        try c.walk(lambda.body);
+                    },
+                    .Lazy => |lazy| {
+                        try c.walk(lazy.out_type);
+                        try c.walk(lazy.body);
+                    },
+                    .Quote => |quote| try c.walk(quote.body),
+                    .Spore => |body| {
+                        var it = astx.ElementIterator{ .tree = c.tree, .spore = body };
+                        while (it.next()) |elem| switch (elem) {
+                            .bind => |b| try c.walk(b.value),
+                            .loose => |expr| try c.walk(expr),
+                        };
+                    },
+                    else => {},
+                }
+            }
+        };
+        var ctx = Ctx{ .alloc = alloc, .tree = builder.tree(), .seen = &seen, .out = &out };
+        for (package) |file| {
+            const root = try builder.addSource(file.name, file.contents, &parse_diags);
+            // Re-take the tree: addSource may reallocate the node array.
+            ctx.tree = builder.tree();
+            try ctx.walk(root);
         }
         return out.toOwnedSlice(alloc);
     }

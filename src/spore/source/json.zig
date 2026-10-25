@@ -19,7 +19,7 @@ pub fn init(data: []const u8) JSONSource {
 // source erases the importer into a Source callback bound to this
 // instance.
 pub fn source(self: *const JSONSource) Source {
-    return .{ .data = @ptrCast(@constCast(self)), .func = jsonImportFn, .is_file = jsonIsFileFn };
+    return .{ .data = @ptrCast(@constCast(self)), .func = jsonImportFn, .is_file = jsonIsFileFn, .read_file = jsonReadFileFn };
 }
 
 // load materializes the FileSlice for `path` out of the JSON object.
@@ -111,6 +111,27 @@ fn jsonImportFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []
 fn jsonIsFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!bool {
     const j: *const JSONSource = @ptrCast(@alignCast(data));
     return j.isFile(io, alloc, path);
+}
+
+// readFile returns the raw bytes of any string-valued key at `path` (not just
+// `.sp` sources), for `#embedFile`. Non-string and absent keys are
+// ImportNotFound.
+fn readFile(self: *const JSONSource, io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    _ = io;
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, self.data, .{});
+    defer parsed.deinit();
+    const entries = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return error.NotJSONObject,
+    };
+    const v = entries.get(path) orelse return error.ImportNotFound;
+    if (v != .string) return error.ImportNotFound;
+    return alloc.dupe(u8, v.string);
+}
+
+fn jsonReadFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror![]u8 {
+    const j: *const JSONSource = @ptrCast(@alignCast(data));
+    return j.readFile(io, alloc, path);
 }
 
 // basename returns the final path element of `path`, dropping any leading

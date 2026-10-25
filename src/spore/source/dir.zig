@@ -29,7 +29,7 @@ fn nullFilter(_: []const u8) bool {
 // source erases the importer into a Source callback bound to this
 // instance.
 pub fn source(self: *DirSource) Source {
-    return .{ .data = @ptrCast(self), .func = dirImportFn, .is_file = dirIsFileFn };
+    return .{ .data = @ptrCast(self), .func = dirImportFn, .is_file = dirIsFileFn, .read_file = dirReadFileFn };
 }
 
 // load materializes the FileSlice for `path`: a directory's immediate
@@ -82,6 +82,18 @@ fn isFile(self: *DirSource, io: std.Io, alloc: std.mem.Allocator, path: []const 
     return st.kind == .file;
 }
 
+// readFile returns the raw bytes of any regular file at `path` (not just
+// `.sp` sources), for `#embedFile`. Directories and absent paths are
+// ImportNotFound.
+fn readFile(self: *DirSource, io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (path.len == 0) return error.ImportNotFound;
+    if (!self.filter(path)) return error.ImportNotFound;
+    return self.dir.readFileAlloc(io, path, alloc, .unlimited) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.IsDir => return error.ImportNotFound,
+        else => return err,
+    };
+}
+
 fn dirImportFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!FileSlice {
     const ds: *DirSource = @ptrCast(@alignCast(data));
     return ds.load(io, alloc, path);
@@ -90,6 +102,11 @@ fn dirImportFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []c
 fn dirIsFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!bool {
     const ds: *DirSource = @ptrCast(@alignCast(data));
     return ds.isFile(io, alloc, path);
+}
+
+fn dirReadFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror![]u8 {
+    const ds: *DirSource = @ptrCast(@alignCast(data));
+    return ds.readFile(io, alloc, path);
 }
 
 // basename returns the final path element of `path`, dropping any leading

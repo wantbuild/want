@@ -14,6 +14,8 @@ pub const FileSlice = compiler.FileSlice;
 pub const Binding = compiler.Binding;
 /// Expected maps an exported symbol name to the type its value must have.
 pub const Expected = compiler.Expected;
+/// EmbedTable supplies the bytes for a compile's `#embedFile` paths.
+pub const EmbedTable = compiler.EmbedTable;
 /// MVM is the compiler's VM interface, implemented by LocalEval (in-process)
 /// and the executor's RemoteEval (mvm.eval jobs).
 pub const MVM = compiler.MVM;

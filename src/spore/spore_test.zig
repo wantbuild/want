@@ -152,6 +152,125 @@ test "DirSource resolves packages from a host directory" {
     try std.testing.expectEqual(@as(usize, 1), one.ns.len);
 }
 
+test "WantFSSource embeds a file via #embedFile" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // The embedded file is not a spore source, so it is invisible to imports
+    // but readable by #embedFile.
+    var w = wantfs.Writer.init(allocator, store.wo());
+    defer w.deinit();
+    try w.putFile(io, "data/hello.txt", 0o100644, "hello, embedded\n");
+    const root = try w.flush(io);
+
+    var wf = spore.WantFSSource.init(store.ro(), root);
+    var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    const contents = try evalScript(&session, []const u8, io, allocator, "(#embedFile \"data/hello.txt\")\n");
+    try std.testing.expectEqualStrings("hello, embedded\n", contents);
+
+    // #embedFile works nested inside another expression, not only as the
+    // main: the scan walks the whole AST.
+    const list = try evalScript(&session, []const []const u8, io, allocator, "[\"literal\", (#embedFile \"data/hello.txt\")]\n");
+    try std.testing.expectEqual(@as(usize, 2), list.len);
+    try std.testing.expectEqualStrings("literal", list[0]);
+    try std.testing.expectEqualStrings("hello, embedded\n", list[1]);
+}
+
+test "#embedFile resolves through a prefixed source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var w = wantfs.Writer.init(allocator, store.wo());
+    defer w.deinit();
+    try w.putFile(io, "data.txt", 0o100644, "prefixed bytes");
+    const root = try w.flush(io);
+
+    // The source is namespaced under "my:", so a raw path must be qualified
+    // to resolve, but the embed table is keyed by the raw spelling the source
+    // uses.
+    var wf = spore.WantFSSource.init(store.ro(), root);
+    var src = wf.source();
+    src.prefix = "my:";
+    var session = try spore.Session.init(allocator, &.{src}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    const contents = try evalScript(&session, []const u8, io, allocator, "(#embedFile \"data.txt\")\n");
+    try std.testing.expectEqualStrings("prefixed bytes", contents);
+}
+
+test "DirSource embeds a non-source file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "ignored by imports\n" });
+    try tmp.dir.createDirPath(io, "assets");
+    try tmp.dir.writeFile(io, .{ .sub_path = "assets/blob.bin", .data = "dir bytes" });
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var ds = spore.DirSource.init(tmp.dir, null);
+    var session = try spore.Session.init(allocator, &.{ds.source()}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    const contents = try evalScript(&session, []const u8, io, allocator, "(#embedFile \"assets/blob.bin\")\n");
+    try std.testing.expectEqualStrings("dir bytes", contents);
+}
+
+test "JSONSource embeds a non-source key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var js = spore.JSONSource.init("{\"data.txt\":\"payload\"}");
+    var session = try spore.Session.init(allocator, &.{js.source()}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    const contents = try evalScript(&session, []const u8, std.testing.io, allocator, "(#embedFile \"data.txt\")\n");
+    try std.testing.expectEqualStrings("payload", contents);
+}
+
+test "#embedFile reports a missing file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // No unnamed worktree source, so the path cannot be loaded.
+    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
+    defer diags.deinit();
+    try std.testing.expectError(
+        error.CompileFailed,
+        session.buildScript([]const u8, &diags, io, allocator, "(#embedFile \"nope.bin\")\n"),
+    );
+    try std.testing.expect(diags.count() > 0);
+}
+
 test "session resolves imports and references alias definitions" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

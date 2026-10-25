@@ -79,13 +79,23 @@ pub const CompileExpected = struct {
     ty: myc.AnyType,
 };
 
+/// CompileEmbed is one `#embedFile` file of a CompileTask: the path exactly as
+/// spelled in the source and the file's raw bytes. Carrying the bytes in the
+/// task makes the compile job's cache key cover them.
+pub const CompileEmbed = struct {
+    path: []const u8,
+    contents: []const u8,
+};
+
 /// CompileTask compiles one package's `files` against its already-compiled
 /// `imports` (the spore Session owns the build graph and recursion, so the job
-/// does not recurse). `expected` constrains exported symbols and the main;
-/// `bindings` are compile-time names seeded into every file scope.
+/// does not recurse). `embeds` supplies each `#embedFile` path's bytes;
+/// `expected` constrains exported symbols and the main; `bindings` are
+/// compile-time names seeded into every file scope.
 pub const CompileTask = struct {
     files: []const CompileFile,
     imports: []const CompileImport,
+    embeds: []const CompileEmbed = &.{},
     expected: []const CompileExpected = &.{},
     bindings: []const CompileBinding = &.{},
 };
@@ -401,6 +411,8 @@ fn compileOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: CompileTask) !sys.Result
     for (t.files, 0..) |f, i| files[i] = .{ .name = f.name, .contents = f.contents };
     const entries = try alloc.alloc(spore.Compilation.ImportTable.Entry, t.imports.len);
     for (t.imports, 0..) |im, i| entries[i] = .{ .raw_path = im.raw_path, .module = im.module };
+    const embed_entries = try alloc.alloc(spore.EmbedTable.Entry, t.embeds.len);
+    for (t.embeds, 0..) |e, i| embed_entries[i] = .{ .path = e.path, .contents = e.contents };
     const expected = try alloc.alloc(spore.Expected.Entry, t.expected.len);
     for (t.expected, 0..) |e, i| expected[i] = .{ .name = e.name, .ty = e.ty };
     const bindings = try alloc.alloc(spore.Binding, t.bindings.len);
@@ -409,7 +421,7 @@ fn compileOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: CompileTask) !sys.Result
     var remote = job_compilation.RemoteEval.init(jc.*);
     var lc = spore.LocalCompilation.init(alloc, remote.mvm());
     const c = lc.compilation();
-    const mod = c.compile(io, alloc, jc.store.ro(), wo, files, .{ .entries = entries }, .{ .entries = expected }, bindings, &diags) catch |err| {
+    const mod = c.compile(io, alloc, jc.store.ro(), wo, files, .{ .entries = entries }, .{ .entries = embed_entries }, .{ .entries = expected }, bindings, &diags) catch |err| {
         if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
         return err;
     };
@@ -1158,7 +1170,7 @@ test "spore.build compiles a module through a cached spore.compile job" {
     var le = spore.LocalEval{};
     var lc = spore.LocalCompilation.init(alloc, le.mvm());
     const sentinel_files = [_]spore.File{.{ .name = "dep.sp", .contents = ".sentinel = 1\n" }};
-    const sentinel_mod = try lc.compilation().compile(io, alloc, rw.ro(), rw.wo(), sentinel_files[0..], .{ .entries = &.{} }, .{}, &.{}, &diags);
+    const sentinel_mod = try lc.compilation().compile(io, alloc, rw.ro(), rw.wo(), sentinel_files[0..], .{ .entries = &.{} }, .{}, .{}, &.{}, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
     const dep_files = [_]CompileFile{.{ .name = "dep.sp", .contents = ".real = 1\n" }};
@@ -1299,7 +1311,7 @@ test "mvm.apply runs a proc synced from a foreign store" {
     var lc = spore.LocalCompilation.init(alloc, le.mvm());
     const c = lc.compilation();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = ".m = \\() AnyValue {(#anyValue (#list [\"ab\", \"cd\"]))}\n" }};
-    const mod = try c.compile(std.testing.io, alloc, src.ro(), src.wo(), files[0..], .{ .entries = &.{} }, .{}, &.{}, &diags);
+    const mod = try c.compile(std.testing.io, alloc, src.ro(), src.wo(), files[0..], .{ .entries = &.{} }, .{}, .{}, &.{}, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
     const proc_value = (try myccanon.nsGet(std.testing.io, alloc, src.ro(), mod.ns, "m")) orelse

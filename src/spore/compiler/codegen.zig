@@ -2129,6 +2129,30 @@ pub fn compileStringLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
     return conform(io, wo, gen, scope, diags, result, expected, node);
 }
 
+/// compileEmbedFile lowers `(#embedFile "path")` to a String constant holding
+/// the referenced file's bytes. The path must be a String literal and the
+/// bytes come from the file scope's EmbedTable, which the Session populated
+/// from the package's `#embedFile` scan. An absent path means the file was not
+/// loaded, reported at the call node via a diagnostic detail.
+pub fn compileEmbedFile(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
+    if (children.len != 2) return error.EmbedArity;
+    if (children[1].tag != .String) return error.EmbedPath;
+    const path = try gen.ab.tree().stringValue(gen.alloc, children[1]);
+    defer gen.alloc.free(path);
+    const bytes = gen.file_scope.embeds.get(path) orelse {
+        diags.setDetail(error.EmbedFileNotFound, "no file named {s} to embed", .{path});
+        return error.EmbedFileNotFound;
+    };
+    const str_val = try myc.String.init(io, wo, bytes);
+    const byte_ty = try anyTypeFor(io, wo, try byteType(io, wo));
+    const string_ty = try anyTypeFor(io, wo, .{ .list = .{ .elem = byte_ty } });
+    const result = Code{
+        .node = try gen.addConst(tightBytes(myc.String, &str_val), string_ty),
+        .ty = .{ .list = .{ .elem = byte_ty } },
+    };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
 /// compileCidLiteral compiles a CID literal (`@<64 hex>`) to a 256-bit
 /// content-address constant. In a `(Ref T)` position it coerces to the
 /// typed reference (the same 256 bits tagged with T); in a 256-bit
@@ -3026,6 +3050,11 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 const cast = try gen.buildListValue(io, wo, bits, items.len, elem_at);
                 return conform(io, wo, gen, scope, diags, .{ .node = cast, .ty = .{ .list = .{ .elem = elem_at } } }, expected, node);
             },
+            // embedFile("path") => String: the bytes of the referenced file,
+            // loaded by the Session and carried in the file scope's EmbedTable.
+            // The result is an ordinary compile-time String constant, exactly
+            // like a string literal.
+            .embedFile => return compileEmbedFile(io, wo, gen, scope, diags, node, kids, expected),
             // cast(T, x) => T: retype x as T without changing its bits. T is
             // a type expression resolved at compile time; the mycelium checker
             // enforces the same-width and ref-compatibility rules.

@@ -50,6 +50,29 @@ pub const ValueIndex = std.HashMapUnmanaged(
     std.hash_map.default_max_load_percentage,
 );
 
+/// EmbedTable maps an `#embedFile` path exactly as spelled in the source to
+/// the file's bytes. The Session loads each path (the compiler cannot read
+/// files) and the compiler lowers the bytes to a String constant. A path
+/// absent from the table is error.EmbedFileNotFound.
+pub const EmbedTable = struct {
+    entries: []const Entry = &.{},
+
+    pub const Entry = struct {
+        path: []const u8,
+        contents: []const u8,
+    };
+
+    /// get returns the contents for `path`, or null when the table does not
+    /// hold it. A null result means the Session never loaded (or could not
+    /// load) the file, which the compiler reports as a diagnostic.
+    pub fn get(self: EmbedTable, path: []const u8) ?[]const u8 {
+        for (self.entries) |e| {
+            if (std.mem.eql(u8, e.path, path)) return e.contents;
+        }
+        return null;
+    }
+};
+
 /// FnrDef is a find-and-replace macro: a tuple of parameter symbols whose
 /// occurrences in `body` are replaced by the call's argument forms.
 pub const FnrDef = struct {
@@ -130,6 +153,10 @@ pub const Prim = enum {
     anyValue,
     anyType,
     import,
+    /// embedFile takes a String path and evaluates to a String holding the
+    /// referenced file's bytes. The bytes are loaded by the Session (the
+    /// compiler cannot read files) and supplied through an EmbedTable.
+    embedFile,
     /// main is retained only to recognize the removed `#main` directive and
     /// reject it with a clear error from the compiler.
     main,
@@ -218,6 +245,7 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "anyValue", Prim.anyValue },
         .{ "anyType", Prim.anyType },
         .{ "import", Prim.import },
+        .{ "embedFile", Prim.embedFile },
         .{ "main", Prim.main },
         .{ "test", Prim._test },
         .{ "match", Prim.match },
@@ -284,6 +312,10 @@ pub const FileScope = struct {
     /// import assignments. It is per-file (each file has its own imports), so
     /// it tracks bindings independently of the `{sym}.{symbol}` entries.
     modules: std.StringHashMap(void),
+    /// embeds holds the package's `#embedFile` bytes, loaded by the Session
+    /// and lowered by codegen. It is the same table for every file scope of a
+    /// compile; the default empty table means no embedded files.
+    embeds: EmbedTable = .{},
 
     pub fn init(allocator: std.mem.Allocator) FileScope {
         return .{

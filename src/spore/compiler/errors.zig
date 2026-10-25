@@ -17,6 +17,16 @@ pub const CompileError = ParseError || error{
     ImportArity,
     /// ImportPath is raised when an import's argument is not a String path.
     ImportPath,
+    /// EmbedArity is raised when an `#embedFile` expression does not name
+    /// exactly one file path (`(#embedFile "path")`).
+    EmbedArity,
+    /// EmbedPath is raised when an `#embedFile`'s argument is not a String
+    /// path.
+    EmbedPath,
+    /// EmbedFileNotFound is raised when the Session did not supply bytes for
+    /// an `#embedFile` path (the file is absent or unreadable). The error site
+    /// attaches the path as a detail.
+    EmbedFileNotFound,
     /// AmbiguousMain is raised when a module has more than one unassigned
     /// expression, so the compiler cannot tell which one is the module's main.
     AmbiguousMain,
@@ -312,6 +322,9 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.InvalidDirective => "invalid directive",
         error.ImportArity => "an import must name exactly one module path",
         error.ImportPath => "an import path must be a String",
+        error.EmbedArity => "#embedFile takes exactly one file path",
+        error.EmbedPath => "an #embedFile path must be a String",
+        error.EmbedFileNotFound => "could not find a file to embed",
         error.AmbiguousMain => "more than one expression could be the module's main; the compiler doesn't know which one to use",
         error.RemovedMain => "the #main directive was removed; a module's main is its single unassigned expression",
         error.TestArity => "test takes a description and a proc",

@@ -254,6 +254,9 @@ A Primitive always starts with `#`, followed by alphanumerics and symbols.
 - `mypkg = (#import "a/b/c")` imports a directory of Spore files at `a/b/c`.
 - `mypkg = (#import "dir/file.sp")` imports a single Spore file at `dir/file.sp`.
 
+### Embedding
+- `data = (#embedFile "assets/logo.bin")` evaluates to a `String` (a `(#List Byte)`) holding the referenced file's bytes, like a string literal read from a file. The path is resolved like an import (relative to the containing source, or prefixed such as `"core:..."`), the file is read at compile time, and a missing or unreadable path is a compile error. It may appear in any value position.
+
 ### Math
 - `(#add 1000 1000)` performs modular arithmetic on integers of the same type.  `1000` has type `(#Array Bit 10)` naturally.
 

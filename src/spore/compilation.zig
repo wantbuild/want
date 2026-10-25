@@ -66,11 +66,23 @@ pub const Compilation = struct {
             files: FileSlice,
         ) anyerror![][]const u8,
 
+        /// scanEmbeds returns the raw paths named by `(#embedFile "path")`
+        /// forms anywhere in `files`, one entry per distinct path, allocated
+        /// from `alloc` (Session-owned). The Session loads each path and passes
+        /// the bytes back through `compile`'s embed table.
+        scanEmbeds: *const fn (
+            data: *anyopaque,
+            io: std.Io,
+            alloc: std.mem.Allocator,
+            files: FileSlice,
+        ) anyerror![][]const u8,
+
         /// compile compiles `files` into a Module. Imports resolve against
-        /// `imports`; `expected` constrains exported symbols (and the main
-        /// under the empty name); `bindings` are seeded into every file scope.
-        /// Module data is posted to `wo`; `ro` is the read handle for the same
-        /// store. Temporaries come from `alloc`.
+        /// `imports`; `embeds` supplies each `#embedFile` path's bytes;
+        /// `expected` constrains exported symbols (and the main under the
+        /// empty name); `bindings` are seeded into every file scope. Module
+        /// data is posted to `wo`; `ro` is the read handle for the same store.
+        /// Temporaries come from `alloc`.
         compile: *const fn (
             data: *anyopaque,
             io: std.Io,
@@ -79,6 +91,7 @@ pub const Compilation = struct {
             wo: stores.WO,
             files: FileSlice,
             imports: ImportTable,
+            embeds: compiler.EmbedTable,
             expected: Expected,
             bindings: []const Binding,
             diags: *Diagnostics,
@@ -94,6 +107,10 @@ pub const Compilation = struct {
         return self.vtable.scanImports(self.data, io, alloc, files);
     }
 
+    pub fn scanEmbeds(self: Compilation, io: std.Io, alloc: std.mem.Allocator, files: FileSlice) anyerror![][]const u8 {
+        return self.vtable.scanEmbeds(self.data, io, alloc, files);
+    }
+
     pub fn compile(
         self: Compilation,
         io: std.Io,
@@ -102,11 +119,12 @@ pub const Compilation = struct {
         wo: stores.WO,
         files: FileSlice,
         imports: ImportTable,
+        embeds: compiler.EmbedTable,
         expected: Expected,
         bindings: []const Binding,
         diags: *Diagnostics,
     ) anyerror!Module {
-        return self.vtable.compile(self.data, io, alloc, ro, wo, files, imports, expected, bindings, diags);
+        return self.vtable.compile(self.data, io, alloc, ro, wo, files, imports, embeds, expected, bindings, diags);
     }
 
     pub fn deinit(self: Compilation, allocator: std.mem.Allocator) void {
@@ -141,6 +159,7 @@ pub const LocalCompilation = struct {
 
     const vtable = Compilation.VTable{
         .scanImports = scanImportsImpl,
+        .scanEmbeds = scanEmbedsImpl,
         .compile = compileImpl,
         .deinit = deinitImpl,
     };
@@ -160,6 +179,16 @@ pub const LocalCompilation = struct {
         return comp.scanImports(alloc, files);
     }
 
+    fn scanEmbedsImpl(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, files: FileSlice) anyerror![][]const u8 {
+        const self: *LocalCompilation = @ptrCast(@alignCast(data));
+        _ = io;
+        var empty = compiler.ImportMap.init(alloc);
+        defer empty.deinit();
+        var comp = compiler.Compiler.init(alloc, compiler.preamble, empty, self.mvm);
+        defer comp.deinit();
+        return comp.scanEmbeds(alloc, files);
+    }
+
     fn compileImpl(
         data: *anyopaque,
         io: std.Io,
@@ -168,6 +197,7 @@ pub const LocalCompilation = struct {
         wo: stores.WO,
         files: FileSlice,
         imports: Compilation.ImportTable,
+        embeds: compiler.EmbedTable,
         expected: Expected,
         bindings: []const Binding,
         diags: *Diagnostics,
@@ -178,6 +208,7 @@ pub const LocalCompilation = struct {
         var comp = compiler.Compiler.init(alloc, compiler.preamble, map, self.mvm);
         defer comp.deinit();
         comp.bindings = bindings;
+        comp.embeds = embeds;
         return comp.compile(io, wo, ro, files, expected, diags);
     }
 };

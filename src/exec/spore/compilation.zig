@@ -41,6 +41,7 @@ pub const JobCompilation = struct {
 
     const vtable = spore.Compilation.VTable{
         .scanImports = scanImportsImpl,
+        .scanEmbeds = scanEmbedsImpl,
         .compile = compileImpl,
         .deinit = deinitImpl,
     };
@@ -63,6 +64,16 @@ pub const JobCompilation = struct {
         return lc.compilation().scanImports(io, alloc, files);
     }
 
+    // scanEmbeds parses the files in-process, like scanImports: finding
+    // `#embedFile` paths is pure parsing, so routing it through a job would add
+    // overhead without buying caching or isolation.
+    fn scanEmbedsImpl(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, files: spore.FileSlice) anyerror![][]const u8 {
+        _ = data;
+        var le = spore.LocalEval{};
+        var lc = spore.LocalCompilation.init(alloc, le.mvm());
+        return lc.compilation().scanEmbeds(io, alloc, files);
+    }
+
     fn compileImpl(
         data: *anyopaque,
         io: std.Io,
@@ -71,6 +82,7 @@ pub const JobCompilation = struct {
         wo: stores.WO,
         files: spore.FileSlice,
         imports: spore.Compilation.ImportTable,
+        embeds: spore.EmbedTable,
         expected: spore.Expected,
         bindings: []const spore.Binding,
         diags: *spore.Diagnostics,
@@ -83,6 +95,11 @@ pub const JobCompilation = struct {
         for (files, 0..) |f, i| task_files[i] = .{ .name = f.name, .contents = f.contents };
         const task_imports = try toCompileImports(io, alloc, ro, jc.store.wo(), imports);
         defer alloc.free(task_imports);
+        // Embedded file bytes travel by value in the task, so the compile
+        // job's cache key covers them: changing an embedded file invalidates
+        // the cached module.
+        const task_embeds = try toCompileEmbeds(alloc, embeds);
+        defer alloc.free(task_embeds);
         // The expected descriptors and bindings travel with the task, so its
         // cache key covers them: each descriptor/value is synced into the job
         // store and referenced by content.
@@ -98,6 +115,7 @@ pub const JobCompilation = struct {
         const ct = exec_spore.CompileTask{
             .files = task_files,
             .imports = task_imports,
+            .embeds = task_embeds,
             .expected = task_expected,
             .bindings = task_bindings,
         };
@@ -212,6 +230,15 @@ fn toCompileImports(
     return out;
 }
 
+// toCompileEmbeds converts a compile's `#embedFile` table into the wire form.
+// The bytes travel by value, so no store sync is needed.
+fn toCompileEmbeds(alloc: std.mem.Allocator, embeds: spore.EmbedTable) ![]exec_spore.CompileEmbed {
+    const out = try alloc.alloc(exec_spore.CompileEmbed, embeds.entries.len);
+    errdefer alloc.free(out);
+    for (embeds.entries, 0..) |e, i| out[i] = .{ .path = e.path, .contents = e.contents };
+    return out;
+}
+
 // toCompileBindings converts a script compile's bindings into the wire form,
 // syncing each value from the Session's store (`ro`) into the job store
 // (`dst`) so the compile job can read it. The names are borrowed.
@@ -268,6 +295,7 @@ test "JobCompilation compiles a module and a script through jobs" {
     // A package with one imported file, so the build graph has two nodes.
     var w = wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
+    try w.putFile(io, "data.txt", 0o100644, "embedded in a job\n");
     try w.putFile(io, "lib/lib.sp", 0o100644, "a = (#import \"mod/a.sp\")\n.y = 2\n");
     try w.putFile(io, "mod/a.sp", 0o100644, ".x = 1\n");
     const root = try w.flush(io);
@@ -329,4 +357,10 @@ test "JobCompilation compiles a module and a script through jobs" {
     // an expected-type map and evaluates its entry.
     const v = try session.evalScript(u8, io, alloc, ".f = \\() B8 {7}\n(f)\n");
     try std.testing.expectEqual(@as(u8, 7), v);
+
+    // An #embedFile in a job-compiled script travels in the compile task (so
+    // the job's cache key covers the bytes) and lowers to a String.
+    const embedded = try session.evalScript([]const u8, io, alloc, "(#embedFile \"data.txt\")\n");
+    defer alloc.free(embedded);
+    try std.testing.expectEqualStrings("embedded in a job\n", embedded);
 }

@@ -13,6 +13,7 @@ All intrinsics start with `#`
 Below are some examples
 ```spore
 #import
+#embedFile
 #test
 #check
 #=>
@@ -31,6 +32,13 @@ Below are some examples
 ```
 
 Whenever the user sees an intrinsic, they know they can't reason about the behavior using only their knowledge of the spore userspace, they have to look at the documentation for the intrinsic.
+
+`(#embedFile "path")` evaluates to a `String` holding the referenced file's
+bytes, like a string literal whose contents come from a file. The path is
+resolved like an import (relative to the containing source, or explicitly
+prefixed such as `"core:..."`), and the Session loads the bytes at build time;
+an unknown or unreadable path is a compile error. It may appear in any value
+position, not only at a module top level.
 
 ### Symbols
 Symbols are used to refer to something else by name

@@ -220,6 +220,10 @@ pub const Source = struct {
     // directory/package) in this source. `path` is prefix-stripped before the
     // callback runs; ImportNotFound means this source has no such path.
     is_file: *const fn (data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!bool,
+    // read_file returns the raw bytes of any file named by `path`, not just
+    // `.sp` sources. `#embedFile` uses it; `path` is prefix-stripped before
+    // the callback runs, and ImportNotFound means this source has no such file.
+    read_file: *const fn (data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror![]u8,
 
     // import returns ImportNotFound unless `path` starts with `prefix`; when
     // it does, it strips the prefix and dispatches the remainder to `func`.
@@ -236,6 +240,16 @@ pub const Source = struct {
             return error.ImportNotFound;
         }
         return self.is_file(self.data, io, alloc, path[self.prefix.len..]);
+    }
+
+    // readFile returns the raw bytes of the file at `path`, for `#embedFile`.
+    // Like import/isFile, `path` must carry this source's prefix, which is
+    // stripped before the callback runs.
+    pub fn readFile(self: Source, io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+        if (!std.mem.startsWith(u8, path, self.prefix)) {
+            return error.ImportNotFound;
+        }
+        return self.read_file(self.data, io, alloc, path[self.prefix.len..]);
     }
 };
 
@@ -515,6 +529,8 @@ pub const Session = struct {
         // compile the script against the expected types.
         const imports = try self.compilation.scanImports(io, ctx.galloc, files[0..]);
         defer freeImportSlice(ctx.galloc, imports);
+        const embeds = try self.compilation.scanEmbeds(io, ctx.galloc, files[0..]);
+        defer freeImportSlice(ctx.galloc, embeds);
         {
             var seen = std.StringHashMap(void).init(ctx.alloc);
             defer seen.deinit();
@@ -522,6 +538,7 @@ pub const Session = struct {
         }
         const table = try self.buildImportTable(&ctx, current, "", imports, false, null);
         defer ctx.alloc.free(table);
+        const embed_table = try self.buildEmbedTable(&ctx, current, embeds);
 
         // The expected-type map: the result type under the empty name always,
         // plus every field of a config-shaped T (an annotated Distinct
@@ -545,7 +562,7 @@ pub const Session = struct {
         @memcpy(entries[n..][0..extra.len], extra);
         n += extra.len;
 
-        const mod = try self.compilation.compile(io, ctx.galloc, store_ro, store_wo, files[0..], .{ .entries = table }, .{ .entries = entries[0..n] }, self.prelude, diags);
+        const mod = try self.compilation.compile(io, ctx.galloc, store_ro, store_wo, files[0..], .{ .entries = table }, embed_table, .{ .entries = entries[0..n] }, self.prelude, diags);
         if (diags.count() > 0) return error.CompileFailed;
         return mod;
     }
@@ -686,6 +703,26 @@ pub const Session = struct {
         return self.compileFiles(ctx, current, path, file_slice, include_tests, chain);
     }
 
+    // buildEmbedTable loads the bytes for each raw `#embedFile` path of a
+    // package. Each path is qualified against the importing source (exactly
+    // like an import) and read raw, without the `.sp` filter imports apply. A
+    // path that cannot be read is omitted, so the compiler reports it at the
+    // `#embedFile` node instead. Entries live in ctx.alloc (the build arena).
+    fn buildEmbedTable(self: *Self, ctx: *BuildCtx, current: ?Source, embeds: [][]const u8) !compiler.EmbedTable {
+        const entries = try ctx.alloc.alloc(compiler.EmbedTable.Entry, embeds.len);
+        var n: usize = 0;
+        for (embeds) |raw| {
+            const q = try self.qualify(ctx.alloc, current, raw);
+            const src = self.sourceFor(q) orelse continue;
+            const contents = src.readFile(ctx.io, ctx.alloc, q) catch continue;
+            // Keyed by the raw spelling: codegen looks up the path exactly as
+            // it appears in the `#embedFile` form, not its qualified form.
+            entries[n] = .{ .path = raw, .contents = contents };
+            n += 1;
+        }
+        return .{ .entries = entries[0..n] };
+    }
+
     // compileFiles scans `files` for imports, builds every import concurrently
     // (recursing through buildPath), and then compiles the package with the
     // resulting import table. A compilation that produced diagnostics fails
@@ -701,13 +738,16 @@ pub const Session = struct {
     ) anyerror!Module {
         const imports = try self.compilation.scanImports(ctx.io, ctx.galloc, files);
         defer freeImportSlice(ctx.galloc, imports);
+        const embeds = try self.compilation.scanEmbeds(ctx.io, ctx.galloc, files);
+        defer freeImportSlice(ctx.galloc, embeds);
 
         const table = try self.buildImportTable(ctx, current, path, imports, include_tests, chain);
         defer ctx.alloc.free(table);
+        const embed_table = try self.buildEmbedTable(ctx, current, embeds);
 
         var local = Diagnostics.init(std.heap.ArenaAllocator.init(ctx.galloc));
         defer local.deinit();
-        const mod = self.compilation.compile(ctx.io, ctx.galloc, ctx.ro, ctx.wo, files, .{ .entries = table }, .{}, &.{}, &local) catch |err| {
+        const mod = self.compilation.compile(ctx.io, ctx.galloc, ctx.ro, ctx.wo, files, .{ .entries = table }, embed_table, .{}, &.{}, &local) catch |err| {
             self.mergeDiags(ctx, &local);
             return err;
         };

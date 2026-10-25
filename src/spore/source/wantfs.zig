@@ -21,7 +21,7 @@ pub fn init(ro: stores.RO, segment: wantfs.Segment) Self {
 // source erases the importer into a Source callback bound to this
 // instance.
 pub fn source(self: *Self) Source {
-    return .{ .data = @ptrCast(self), .func = wantfsImportFn, .is_file = wantfsIsFileFn };
+    return .{ .data = @ptrCast(self), .func = wantfsImportFn, .is_file = wantfsIsFileFn, .read_file = wantfsReadFileFn };
 }
 
 // load materializes the FileSlice for `path` out of the Segment.
@@ -65,6 +65,20 @@ fn wantfsImportFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: 
 fn wantfsIsFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!bool {
     const wf: *Self = @ptrCast(@alignCast(data));
     return wf.isFile(io, alloc, path);
+}
+
+// readFileAny returns the raw bytes of any file at `path` (not just `.sp`
+// sources), for `#embedFile`. A directory or absent path is ImportNotFound.
+fn readFileAny(self: *Self, io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    const entries = try decodeEntries(alloc, io, self.ro, self.segment);
+    defer freeEntries(alloc, entries);
+    if (try isDir(entries, path)) return error.ImportNotFound;
+    return readFile(alloc, io, self.ro, entries, path);
+}
+
+fn wantfsReadFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror![]u8 {
+    const wf: *Self = @ptrCast(@alignCast(data));
+    return wf.readFileAny(io, alloc, path);
 }
 
 // decodeEntries reconstructs full Keys from their delta-encoded wire form via
