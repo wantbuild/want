@@ -274,7 +274,7 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 /// buildArgs runs an arbitrary `zig build` command over the source tree `src`
 /// through cmd and returns its CSpawnResult. `args` are the arguments passed
 /// after `zig build` (for example ["test"] or ["binaries",
-/// "-Draylib_display=headless"]); the fixed --build-file, --prefix, and
+/// ]); the fixed --build-file, --prefix, and
 /// --cache-dir flags follow (see buildFlags).
 .buildArgs = \(ctx: Ctx, src: b.FS, args: (#List String)) linux.CSpawnResult {
 	(cmd ctx src (#concat ((#List String) ["/zig/zig", "build"]) (#concat args buildFlags)))
@@ -291,7 +291,6 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 .build = \(ctx: Ctx, src: b.FS, target: String) b.FS {
 	res = (buildArgs ctx src ((#List String) [
 		"binaries",
-		"-Draylib_display=headless",
 		(#concat "-Dtarget=" target),
 		"-Doptimize=ReleaseFast",
 	]))
@@ -366,7 +365,7 @@ StdIO = (#Port Unit Unit)
 	tool = (dist zctx)
 	res  = (linux.runWith jc zctx.limits {
 		.init    = (linux.initPath "/zig/zig")
-		.args    = ["/zig/zig", "build", "--watch", "-Draylib_display=headless"]
+		.args    = ["/zig/zig", "build", "--watch"]
 		.env     = [
 			"PATH=/usr/bin:/bin",
 			"ZIG_EXE=/zig/zig",

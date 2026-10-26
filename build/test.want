@@ -23,14 +23,13 @@ zig   = (#import "want:lang/zig")
 	jc    = ctx.jobs
 	// The Zig dependencies come from build/zig-pkg (fetched once, audited
 	// against its pinned checksum); mount them at /src/zig-pkg
-	// (ZIG_LOCAL_PKG_DIR) while running the `test` build step. Run headless
-	// so the UI target does not need a Wayland/X11 dev stack. The container
+	// (ZIG_LOCAL_PKG_DIR) while running the `test` build step. The container
 	// claims the build's whole CPU budget (no smoke competes with it), so the
 	// build runner is free to use every core.
 	zigctx = (zig.new jc (build.limits jc) zig.x86_64_linux zig.LATEST)
 	pkgfs  = (build.pickRoot jc input "build/zig-pkg")
 	zigctx = (zig.withPkgfs zigctx pkgfs)
-	res    = (zig.buildArgs zigctx input ["test", "-Draylib_display=headless"])
+	res    = (zig.buildArgs zigctx input ["test"])
 	_ = (zig.checkExit (res 0))
 
 	((res 1) 1)

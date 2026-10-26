@@ -11,8 +11,8 @@ const spore_exec = exec.spore;
 
 /// Source is a snapshot of a workspace tree to run a program against: the
 /// store its blobs live in and the tree itself. The caller (Workspace, or
-/// gitSource) owns the worktree/handle behind it and must keep it alive for
-/// the duration.
+/// gitSource) owns the worktree behind it and must keep it alive for the
+/// duration.
 pub const Source = struct {
     ro: stores.RO,
     segment: wantfs.Segment,

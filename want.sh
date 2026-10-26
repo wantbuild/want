@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build only the CLI: the bootstrap needs `want`, not the raylib-linked UI, so
-# `zig build cli` avoids compiling and linking `want-ui` on every invocation.
+# Build only the CLI: the bootstrap needs the `want` executable, so
+# `zig build cli` installs just it.
 # ReleaseSafe: safety checks and stack traces are kept, but the Debug
 # build's leak-reporting allocator captures a DWARF stack trace on every
 # allocation (amplified by zio's io_uring submissions), which dominated the

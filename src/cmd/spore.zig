@@ -1,12 +1,13 @@
 const std = @import("std");
 const sys = @import("sys");
 const exec = @import("exec");
-const pipeline = @import("pipeline");
+const worktree = @import("worktree");
 const spore = @import("spore");
 const spore_exec = exec.spore;
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const stores = @import("stores");
+const wantfs = @import("wantfs");
 const fmt_cmd = @import("fmt.zig");
 
 /// main dispatches the `want sp` command. `args` are the arguments following
@@ -37,44 +38,48 @@ fn fmtCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     if (out.parse_errors or (out.changed and !out.write)) std.process.exit(1);
 }
 
-/// View mounts the current working directory and returns the worktree snapshot
-/// along with the target path for `path`.
+/// View mounts the current working directory and imports it into a source
+/// segment, along with the target path for `path`. The mounted `dir` is
+/// borrowed and kept open for the view's lifetime.
 const View = struct {
-    wt: *pipeline.WorkTree,
-    snap: pipeline.Handle,
+    dir: std.Io.Dir,
+    wt: *worktree.WorkTree,
+    segment: wantfs.Segment,
     target: []u8,
 
-    fn deinit(self: *View, allocator: std.mem.Allocator) void {
+    fn deinit(self: *View, io: std.Io, allocator: std.mem.Allocator) void {
         allocator.free(self.target);
-        self.snap.deinit();
-        self.wt.destroy(allocator);
+        self.wt.deinit(io);
+        allocator.destroy(self.wt);
+        self.dir.close(io);
     }
 };
 
 fn view(io: std.Io, bsys: *sys.System, path: []const u8) !View {
-    var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
-    defer dir.close(io);
-    const wt = try pipeline.WorkTree.createOn(bsys, dir);
-    errdefer wt.destroy(bsys.alloc);
-    var snap = try wt.view(io, null);
-    errdefer snap.deinit();
+    const dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
+    errdefer dir.close(io);
+    const wt = try bsys.alloc.create(worktree.WorkTree);
+    errdefer bsys.alloc.destroy(wt);
+    wt.init(dir);
+    errdefer wt.deinit(io);
+    const segment = try wt.loadfs(bsys);
 
     // The worktree is the unnamed source, so the target path is module-relative
     // as given.
     const target = try bsys.alloc.dupe(u8, path);
     errdefer bsys.alloc.free(target);
 
-    return .{ .wt = wt, .snap = snap, .target = target };
+    return .{ .dir = dir, .wt = wt, .segment = segment, .target = target };
 }
 
 fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     if (args.len < 1) return error.MissingArgument;
     const path: []const u8 = args[0];
     var v = try view(io, bsys, path);
-    defer v.deinit(bsys.alloc);
+    defer v.deinit(io, bsys.alloc);
 
     const allocator = bsys.alloc;
-    const ro = v.snap.ro;
+    const ro = bsys.import().ro();
 
     // Reconstruct the compile sources (the unnamed worktree; the Session
     // appends the standard library) and print the entrypoint's AST. Printing
@@ -84,10 +89,10 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     defer allocator.free(srcs);
     var wf = try allocator.create(spore.WantFSSource);
     defer allocator.destroy(wf);
-    wf.* = spore.WantFSSource.init(ro, v.snap.segment());
+    wf.* = spore.WantFSSource.init(ro, v.segment);
     srcs[0] = wf.source();
 
-    var session = try spore.Session.init(allocator, srcs, .{ .store = v.snap.rw() });
+    var session = try spore.Session.init(allocator, srcs, .{ .store = bsys.import().rw() });
     defer session.deinit();
     var build_diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer build_diags.deinit();
@@ -126,16 +131,16 @@ fn testCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     if (args.len < 1) return error.MissingArgument;
     const path: []const u8 = args[0];
     var v = try view(io, bsys, path);
-    defer v.deinit(bsys.alloc);
+    defer v.deinit(io, bsys.alloc);
 
     const spawned = if (std.mem.eql(u8, path, "./..."))
-        try spore_exec.spawnRunAllTests(io, bsys, v.snap.ro, v.snap.wo(), .{
-            .srcs = &.{.{ .prefix = "", .root = v.snap.segment() }},
+        try spore_exec.spawnRunAllTests(io, bsys, bsys.import().ro(), bsys.import().wo(), .{
+            .srcs = &.{.{ .prefix = "", .root = v.segment }},
             .path = v.target,
         })
     else
-        try spore_exec.spawnRunTests(io, bsys, v.snap.ro, v.snap.wo(), .{
-            .srcs = &.{.{ .prefix = "", .root = v.snap.segment() }},
+        try spore_exec.spawnRunTests(io, bsys, bsys.import().ro(), bsys.import().wo(), .{
+            .srcs = &.{.{ .prefix = "", .root = v.segment }},
             .path = v.target,
         });
     const job = spawned[1];
@@ -223,15 +228,15 @@ fn run(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     if (args.len < 1) return error.MissingArgument;
     const path: []const u8 = args[0];
     var v = try view(io, bsys, path);
-    defer v.deinit(bsys.alloc);
+    defer v.deinit(io, bsys.alloc);
 
-    const ns = try spore_exec.emptyNS(io, v.snap.wo());
+    const ns = try spore_exec.emptyNS(io, bsys.import().wo());
     const task = spore_exec.RunTask{
-        .srcs = &.{.{ .prefix = "", .root = v.snap.segment() }},
+        .srcs = &.{.{ .prefix = "", .root = v.segment }},
         .path = v.target,
         .ns = ns,
     };
-    const spawned = try spore_exec.spawnRun(io, bsys, v.snap.ro, v.snap.wo(), task);
+    const spawned = try spore_exec.spawnRun(io, bsys, bsys.import().ro(), bsys.import().wo(), task);
     const job = spawned[1];
     const result = try job.await();
 

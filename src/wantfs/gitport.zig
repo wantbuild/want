@@ -374,18 +374,34 @@ pub const Importer = struct {
     /// cache is the persistent per-blob extent cache, or null for an import
     /// that has no environment to persist into.
     cache: ?*Cache,
+    /// filter skips matched paths during the walk. It is borrowed, not owned.
+    filter: ?wantfs.Importer.Filter,
 
-    pub fn init(r: git.Repo, cache: ?*Cache, dst: stores.WO) Importer {
-        return .{ .repo = r, .dst = dst, .cache = cache };
+    pub fn init(r: git.Repo, cache: ?*Cache, dst: stores.WO, filter: ?wantfs.Importer.Filter) Importer {
+        return .{ .repo = r, .dst = dst, .cache = cache, .filter = filter };
+    }
+
+    /// ignores reports whether `path` is filtered out, consulting `filter`.
+    pub fn ignores(self: *const Importer, path: []const u8, is_dir: bool) bool {
+        return if (self.filter) |f| f.ignores(path, is_dir) else false;
     }
 
     /// importCommit imports the tree of `commit_id` as a wantfs.Root rooted at
-    /// the empty path. A cached import for the same commit returns immediately;
-    /// git trees are immutable and the import is deterministic, so the mapping
-    /// never goes stale.
+    /// the empty path. Paths matched by the filter are skipped and not
+    /// descended into. A cached import for the same commit returns immediately
+    /// when no filter is set; git trees are immutable and the import is
+    /// deterministic, so the mapping never goes stale, but a filtered import
+    /// is never served from (or stored in) the commit-keyed root cache.
     pub fn importCommit(self: Importer, io: std.Io, a: std.mem.Allocator, commit_id: git.ID) !wantfs.Root {
-        if (self.cache) |cache| {
-            if (try cache.lookupRoot(io, commit_id)) |root| return root;
+        // The root cache is keyed by commit ID alone, so it can only hold the
+        // unfiltered import: a filtered import cached under the same key would
+        // later be served to an unfiltered caller (or vice versa). When a
+        // filter is set, skip the root cache; the parsed-tree and blob caches
+        // are filter-independent and still apply.
+        if (self.filter == null) {
+            if (self.cache) |cache| {
+                if (try cache.lookupRoot(io, commit_id)) |root| return root;
+            }
         }
 
         const commit = try self.getCommit(io, a, commit_id);
@@ -416,7 +432,9 @@ pub const Importer = struct {
 
         const seg = try w.flush(io);
         const root = seg.asRoot() catch |err| return err;
-        if (self.cache) |cache| try cache.putRoot(io, commit_id, root);
+        if (self.filter == null) {
+            if (self.cache) |cache| try cache.putRoot(io, commit_id, root);
+        }
         return root;
     }
 
@@ -430,6 +448,8 @@ pub const Importer = struct {
 
         for (tree.entries) |entry| {
             const path = try joinPath(paths, prefix, entry.name);
+            const is_dir = (entry.mode & 0o170000) == 0o040000;
+            if (self.ignores(path, is_dir)) continue;
 
             switch (entry.mode & 0o170000) {
                 0o040000 => {

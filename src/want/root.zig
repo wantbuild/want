@@ -35,8 +35,8 @@ pub const STDLIB = Planner.StdLib;
 pub const STDLIB_SOURCE = Planner.stdLibSource;
 pub const STDLIB_WANTFS = Planner.wantStdLibRoot;
 
-/// buildTask is the want.build task builder: it matches
-/// `pipeline.TaskBuilder` and runs a build for a worktree snapshot.
+/// buildTask is the want.build task builder: it runs a build for a worktree
+/// snapshot.
 pub const buildTask = @import("build_task.zig").task;
 
 /// Child is one immediate child of a listed directory: its name and whether it

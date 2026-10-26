@@ -5,3 +5,4 @@ src/embedded/
 
 # Zed clones the Spore grammar here when installing the dev extension.
 etc/zed/grammars/
+.want

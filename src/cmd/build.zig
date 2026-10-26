@@ -11,9 +11,9 @@ const sys = @import("sys");
 const exec = @import("exec");
 const git = @import("git");
 const want = @import("want");
-const pipeline = @import("pipeline");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
+const worktree = @import("worktree");
 const myc = @import("mycelium");
 const myccanon = @import("myccanon");
 const zigcelium = @import("zigcelium");
@@ -59,7 +59,7 @@ pub fn build(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Al
     defer if (sqlite_out) |exporter| exporter.deinit();
     const query = try parseQuery(aalloc, bargs.positionals);
     var ws = try openWorkspace(io, dir, system);
-    defer ws.deinit(system.alloc);
+    defer ws.deinit(io, system.alloc);
     const named = loadSecrets(system, aalloc, bargs.publish, bargs.secret_specs, config_path);
     defer secrets_cmd.unload(system, named);
     var out = try runBuild(system, aalloc, ws.source(), query, bargs.publish, named, output, null, sqlite_out);
@@ -170,7 +170,7 @@ pub fn generate(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     };
 
     var ws = try openWorkspace(io, dir, system);
-    defer ws.deinit(system.alloc);
+    defer ws.deinit(io, system.alloc);
     var out = try runBuild(system, aalloc, ws.source(), query, false, &.{}, output, null, null);
     defer out.modcfg.deinit(aalloc);
 
@@ -428,36 +428,38 @@ fn printServeHttpUsage(io: std.Io, program_name: []const u8) !void {
 
 /// Workspace owns a mounted worktree for one CLI invocation (the CLI is
 /// single-shot). It exposes the source snapshot `want` builds from without
-/// `want` needing to know about the pipeline module.
+/// `want` needing to know about the worktree module. The `dir` it was mounted
+/// from is borrowed: the caller must keep it open for the workspace's
+/// lifetime.
 pub const Workspace = struct {
-    wt: *pipeline.WorkTree,
-    snap: pipeline.Handle,
+    wt: *worktree.WorkTree,
+    segment: wantfs.Segment,
+    ro: stores.RO,
 
-    pub fn deinit(self: *Workspace, alloc: std.mem.Allocator) void {
-        self.snap.deinit();
-        self.wt.destroy(alloc);
+    pub fn deinit(self: *Workspace, io: std.Io, alloc: std.mem.Allocator) void {
+        self.wt.deinit(io);
+        alloc.destroy(self.wt);
     }
 
     pub fn source(self: Workspace) run_cmd.Source {
-        return .{
-            .ro = self.snap.ro,
-            .segment = self.snap.segment(),
-        };
+        return .{ .ro = self.ro, .segment = self.segment };
     }
 };
 
-/// openWorkspace mounts `dir` as a worktree and takes a snapshot of it. The
-/// host-tree import is reported on stderr: it runs before any job tree exists
-/// (and off a tty there is no tree at all), so the wait would otherwise be
-/// silent.
+/// openWorkspace mounts `dir` as a worktree and imports it into a source
+/// snapshot. The host-tree import is reported on stderr: it runs before any
+/// job tree exists (and off a tty there is no tree at all), so the wait would
+/// otherwise be silent. `dir` is borrowed: the caller keeps it open for the
+/// workspace's lifetime.
 pub fn openWorkspace(io: std.Io, dir: std.Io.Dir, bsys: *sys.System) !Workspace {
     const import_started = startImport(io);
-    const wt = try pipeline.WorkTree.createOn(bsys, dir);
+    const wt = try bsys.alloc.create(worktree.WorkTree);
+    errdefer bsys.alloc.destroy(wt);
+    wt.init(dir);
+    errdefer wt.deinit(io);
+    const segment = try wt.loadfs(bsys);
     finishImport(io, import_started);
-    errdefer wt.destroy(bsys.alloc);
-    var snap = try wt.view(io, null);
-    errdefer snap.deinit();
-    return .{ .wt = wt, .snap = snap };
+    return .{ .wt = wt, .segment = segment, .ro = bsys.import().ro() };
 }
 
 /// startImport writes the import start marker to stderr and returns the
@@ -750,7 +752,7 @@ fn deinitReporter(rep: ?*tui.Reporter) void {
 /// commands never publish, so sinks do not run.
 fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sys.System, output: OutputOpts, query: []const want.PathSet) !want.wantfs.Segment {
     var ws = try openWorkspace(io, dir, bys);
-    defer ws.deinit(bys.alloc);
+    defer ws.deinit(io, bys.alloc);
 
     var out = try runBuild(bys, alloc, ws.source(), query, false, &.{}, output, null, null);
     defer out.modcfg.deinit(alloc);
@@ -984,7 +986,7 @@ const GitSource = struct {
 /// `error.NotAGitRepository` and `error.UnknownRevision` are returned to the
 /// caller, which reports them.
 fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8) !GitSource {
-    const gitimp = try system.gitImporter(dir);
+    const gitimp = try system.gitImporter(dir, worktree.gitFilter());
     const commit_id = try gitimp.repo.resolve(io, alloc, ref);
 
     var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
@@ -1527,7 +1529,7 @@ test "generate writes a built file into the worktree" {
     defer system.deinit();
 
     var ws = try openWorkspace(sio, module_tmp.dir, &system);
-    defer ws.deinit(system.alloc);
+    defer ws.deinit(sio, system.alloc);
 
     const query = try parseQuery(alloc, &.{"hello.txt"});
     var out = try runBuild(&system, alloc, ws.source(), query, false, &.{}, .{ .enabled = false, .color = false }, null, null);

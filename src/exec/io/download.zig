@@ -597,7 +597,7 @@ pub fn execGitCommitTree(cache: *wantfs.GitImporter.Cache, jc: *sys.Ctx, task: G
     const repo = try fetchCommit(jc, alloc, task.url, id);
     defer repo.dir.close(io);
 
-    const imp = wantfs.GitImporter.init(repo, cache, jc.store.wo());
+    const imp = wantfs.GitImporter.init(repo, cache, jc.store.wo(), null);
     const root = try imp.importCommit(io, alloc, id);
     const seg = try root.segment(io, jc.store.wo());
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) } };

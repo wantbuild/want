@@ -1,5 +1,4 @@
 //! tui is the CLI's terminal renderer: while a build runs on stdout is a tty,
-//! tui is the CLI's terminal renderer: while a build runs on stdout is a tty,
 //! it paints a live tree of the jobs this invocation spawned (the build's
 //! root want.build job, the plan/sub-build/target jobs beneath it, and every
 //! descendant), with a fixed top bar showing the build's start time, an OK
@@ -8,8 +7,8 @@
 //! its result came from the task cache) but collapses its descendants; failed
 //! jobs stay rendered with a red x, along with the branch that led to them.
 //!
-//! The module is deliberately free of raylib (and of the `ui` module) so the
-//! static CLI can link it; it depends only on `sys`, `want`, and `exec`.
+//! The module is deliberately free of presentation/UI code so the static CLI
+//! can link it; it depends only on `sys`, `want`, and `exec`.
 
 pub const Reporter = @import("reporter.zig").Reporter;
 pub const Finish = @import("reporter.zig").Finish;

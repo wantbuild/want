@@ -20,55 +20,7 @@ pub fn build(b: *std.Build) void {
     // to keep symbols in a release build, or -Dstrip=true to strip a Debug one.
     const strip = b.option(bool, "strip", "Strip debug info from installed executables") orelse (optimize != .debug);
 
-    // raylib_display selects raylib's Linux display backend. The default is
-    // `wayland` (no X11); `x11` and `both` opt into X11, and `headless` builds
-    // raylib's memory platform (a software framebuffer with no display or GL
-    // system libraries), which is what a container without a Wayland/X11 stack
-    // uses to compile the UI.
-    const raylib_display = b.option(
-        []const u8,
-        "raylib_display",
-        "raylib display backend: wayland (default), x11, both, headless",
-    ) orelse "wayland";
-
     // BEGIN outside dependencies
-    const raylib_dep = blk: {
-        if (std.mem.eql(u8, raylib_display, "wayland")) {
-            break :blk b.dependency("raylib_zig", .{
-                .target = target,
-                .optimize = optimize,
-                .linux_display_backend = .Wayland,
-            });
-        }
-        if (std.mem.eql(u8, raylib_display, "x11")) {
-            break :blk b.dependency("raylib_zig", .{
-                .target = target,
-                .optimize = optimize,
-                .linux_display_backend = .X11,
-            });
-        }
-        if (std.mem.eql(u8, raylib_display, "both")) {
-            break :blk b.dependency("raylib_zig", .{
-                .target = target,
-                .optimize = optimize,
-                .linux_display_backend = .Both,
-            });
-        }
-        if (std.mem.eql(u8, raylib_display, "headless") or std.mem.eql(u8, raylib_display, "memory")) {
-            break :blk b.dependency("raylib_zig", .{
-                .target = target,
-                .optimize = optimize,
-                .platform = .memory,
-                // rlsw.h (the memory platform's software renderer) self-includes
-                // via `#include __FILE__` and re-typedefs; compile it as C11
-                // with the build root on the include path.
-                .config = "-std=c11 -I.",
-            });
-        }
-        std.debug.panic("unknown -Draylib_display={s}; expected wayland, x11, both, or headless", .{raylib_display});
-    };
-    const raylib_module = raylib_dep.module("raylib");
-    const raylib_artifact = raylib_dep.artifact("raylib");
     const ordered_dep = b.dependency("ordered", .{});
     const ordered_module = ordered_dep.module("ordered");
     const zwasm_dep = b.dependency("zwasm", .{
@@ -169,16 +121,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ordered", .module = ordered_module },
         },
     });
-    // `wantignore` parses the root `.wantignore` file and matches import paths
-    // against it (gitignore semantics). It is its own module so `pipeline`
-    // (which owns the worktree) can use it without a module cycle.
-    const wantignore_mod = b.addModule("wantignore", .{
-        .root_source_file = b.path("src/wantignore/root.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "wantfs", .module = wantfs_mod },
-        },
-    });
     // Generate a Zig source containing the standard library as a JSON object of
     // package path -> contents, embedded into the spore module at compile time.
     const stdlib_json = embedDirJSON(b, "src/spore/stdlib") catch |err| {
@@ -253,8 +195,16 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // `sys` is the core system module. It must NOT depend on the UI (raylib);
-    // only the `want_ui` entry point pulls in the UI.
+    // `misc` holds small, dependency-free utilities shared across modules. It
+    // is currently just `Lazy`, the delayed-setup wrapper the job system (and
+    // the worktree module) uses.
+    const misc_mod = b.addModule("misc", .{
+        .root_source_file = b.path("src/misc/root.zig"),
+        .target = target,
+    });
+
+    // `sys` is the core system module. It must NOT depend on any UI; only the
+    // CLI entry points pull in presentation code.
     const sys_mod = b.addModule("sys", .{
         .root_source_file = b.path("src/sys/root.zig"),
         .target = target,
@@ -267,11 +217,27 @@ pub fn build(b: *std.Build) void {
             .{ .name = "myccanon", .module = myccanon_mod },
             .{ .name = "zigcelium", .module = zigcelium_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "wantignore", .module = wantignore_mod },
             .{ .name = "lmdb", .module = lmdb_module },
             .{ .name = "zio", .module = zio_module },
+            .{ .name = "misc", .module = misc_mod },
         },
         .error_tracing = is_native,
+    });
+
+    // `worktree` owns the `.want` directory for a mounted worktree: its
+    // lazily-opened directory (misc.Lazy), the job log, and the local LMDB
+    // environment at `.want/local_db` that backs the directory import cache.
+    // It depends on `sys` for the System/store and job-id types, `wantfs` for
+    // the importer and the segments it loads, and `lmdb` for the local DB.
+    const worktree_mod = b.addModule("worktree", .{
+        .root_source_file = b.path("src/worktree/worktree.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "misc", .module = misc_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "lmdb", .module = lmdb_module },
+        },
     });
 
     // store_bench is a standalone benchmark for the sys module's blob Store
@@ -299,8 +265,7 @@ pub fn build(b: *std.Build) void {
 
     // `want` is the build-system module: it plans and runs builds from a source
     // snapshot and owns PathSet. It depends on `sys` (for the System and wasm
-    // executor) but not on `pipeline`: the dependency runs the other way, so
-    // `pipeline` can build on `want`.
+    // executor).
     const want_mod = b.addModule("want", .{
         .root_source_file = b.path("src/want/root.zig"),
         .target = target,
@@ -381,27 +346,7 @@ pub fn build(b: *std.Build) void {
     // import after the fact since cpio is declared below the exec module.
     exec_mod.addImport("cpio", cpio_mod);
 
-    // `pipeline` is the continuous-build module. A WorkTree watches a directory
-    // and publishes snapshots of its contents; a Pipeline turns snapshot
-    // generations into build jobs. It depends on `want` for the PathSet query
-    // and the TaskBuilder interface.
-    const pipeline_mod = b.addModule("pipeline", .{
-        .root_source_file = b.path("src/pipeline/root.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "wantignore", .module = wantignore_mod },
-            .{ .name = "ordered", .module = ordered_module },
-            .{ .name = "lmdb", .module = lmdb_module },
-            .{ .name = "want", .module = want_mod },
-            .{ .name = "exec", .module = exec_mod },
-        },
-    });
-
-    // `git` is the git worktree discovery helper used by `cmd`, `ui`, and
-    // `wantfs`.
+    // `git` is the git worktree discovery helper used by `cmd` and `wantfs`.
     const git_mod = b.addModule("git", .{
         .root_source_file = b.path("src/3p/git/git.zig"),
         .target = target,
@@ -471,28 +416,9 @@ pub fn build(b: *std.Build) void {
     exec_mod.addImport("github", github_mod);
     exec_mod.addImport("cloudflare", cloudflare_mod);
 
-    // `ui` is the interactive UI library. It depends on `sys`, `want`,
-    // `pipeline`, `git`, and raylib. It must not be referenced by `cmd`, so the
-    // CLI never links raylib; only the `want_ui` entry point below pulls it in.
-    const ui_mod = b.addModule("ui", .{
-        .root_source_file = b.path("src/ui/ui.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "want", .module = want_mod },
-            .{ .name = "pipeline", .module = pipeline_mod },
-            .{ .name = "git", .module = git_mod },
-            .{ .name = "raylib", .module = raylib_module },
-            .{ .name = "ordered", .module = ordered_module },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
-        },
-    });
-
     // `tui` is the CLI's terminal job-tree renderer. It depends on `sys`,
     // `want` (for the build metadata the renderer displays), and `exec` (for
-    // the executor task states it recognizes), but not on `ui`/raylib, so the
-    // static CLI can link it.
+    // the executor task states it recognizes), so the static CLI can link it.
     const tui_mod = b.addModule("tui", .{
         .root_source_file = b.path("src/tui/root.zig"),
         .target = target,
@@ -503,8 +429,7 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // `cmd` is the CLI entry point. It references `sys` and the build modules,
-    // but never the UI, so the `want` executable does not link raylib.
+    // `cmd` is the CLI entry point. It references `sys` and the build modules.
     const cmd_mod = b.addModule("cmd", .{
         .root_source_file = b.path("src/cmd/main.zig"),
         .target = target,
@@ -520,28 +445,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "myccanon", .module = myccanon_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "want", .module = want_mod },
-            .{ .name = "pipeline", .module = pipeline_mod },
             .{ .name = "tui", .module = tui_mod },
             .{ .name = "exec", .module = exec_mod },
             .{ .name = "zio", .module = zio_module },
             .{ .name = "sqlite", .module = sqlite_module },
-        },
-        .error_tracing = is_native,
-    });
-
-    // `want_ui` is the interactive-UI entry point. It is the only module that
-    // pulls in `ui` and, transitively, raylib.
-    const want_ui_mod = b.addModule("want_ui", .{
-        .root_source_file = b.path("src/ui/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "git", .module = git_mod },
-            .{ .name = "ui", .module = ui_mod },
-            .{ .name = "exec", .module = exec_mod },
-            .{ .name = "zio", .module = zio_module },
+            .{ .name = "worktree", .module = worktree_mod },
         },
         .error_tracing = is_native,
     });
@@ -629,37 +537,21 @@ pub fn build(b: *std.Build) void {
         // nss-resolve (e.g. systemd-resolved) that segfaults, taking the whole
         // build down on the first download. musl's resolver is self-contained,
         // so a static musl CLI resolves hosts correctly; native glibc builds
-        // stay dynamic. (The UI links raylib and the display libraries and
-        // stays dynamic; other OSes do not support static executables.)
+        // stay dynamic. (Other OSes do not support static executables.)
         .linkage = if (target.result.os.tag == .linux and target.result.abi == .musl) .static else null,
     });
     exe.step.dependOn(&embedded_bins.step);
 
-    const ui_exe = b.addExecutable(.{
-        .name = "want-ui",
-        .root_module = want_ui_mod,
-        .use_lld = false,
-        .use_llvm = false,
-    });
-    ui_exe.root_module.linkLibrary(raylib_artifact);
-    ui_exe.step.dependOn(&embedded_bins.step);
-
-    // The default `zig build` installs exactly two host executables:
-    //   - `want`    the CLI (src/cmd/main.zig). It imports `sys`, `git`, and the
-    //               build modules, but never `ui`, so it does not link raylib.
-    //   - `want-ui` the interactive UI (src/ui/main.zig). It links raylib and
-    //               launches the UI immediately; it has no CLI dispatch.
+    // The default `zig build` installs exactly one host executable:
+    //   - `want` the CLI (src/cmd/main.zig). It imports `sys`, `git`, and the
+    //            build modules.
     // The shim/payload test binaries are inputs to `embedded_bins` (they are
     // @embedFile'd into host modules), not installed artifacts.
     b.installArtifact(exe);
-    b.installArtifact(ui_exe);
 
-    // `cli` installs only the `want` CLI, skipping `want-ui` and raylib. The
-    // bootstrap script (`./want.sh`) uses it so a plain `./want.sh` never pays
-    // to build or link the UI; the default step still installs both
-    // executables. `build-git` and `want-ui` remain the ways to validate the
-    // UI artifact.
-    const cli_step = b.step("cli", "Install only the want CLI (no UI/raylib)");
+    // `cli` installs the `want` CLI. The bootstrap script (`./want.sh`) uses
+    // it; the default step installs the same single executable.
+    const cli_step = b.step("cli", "Install the want CLI");
     const install_cli = b.addInstallArtifact(exe, .{});
     cli_step.dependOn(&install_cli.step);
 
@@ -686,13 +578,6 @@ pub fn build(b: *std.Build) void {
     // This allows the user to pass arguments to the application in the build
     // command itself, like this: `zig build run -- arg1 arg2 etc`
     run_cmd.addPassthruArgs();
-
-    // `run-ui` builds and launches the interactive UI (`zig build run-ui`).
-    const run_ui_step = b.step("run-ui", "Run the interactive UI");
-    const run_ui_cmd = b.addRunArtifact(ui_exe);
-    run_ui_cmd.step.dependOn(b.getInstallStep());
-    run_ui_cmd.addPassthruArgs();
-    run_ui_step.dependOn(&run_ui_cmd.step);
 
     // One test artifact per root module. A test executable only covers a single
     // module, so each module gets its own. Building/running one of these only
@@ -732,9 +617,14 @@ pub fn build(b: *std.Build) void {
     const wantfs_tests = b.addTest(.{
         .root_module = wantfs_mod,
     });
-    const wantignore_tests = b.addTest(.{
-        .root_module = wantignore_mod,
+    // `worktree` tests cover the import root, the `.want/local_db` importer
+    // cache, and the `.wantignore` matcher (src/worktree/wantignore.zig). The
+    // module imports `sys`, which embeds the generated shim/payload binaries,
+    // so the artifact depends on `embedded_bins`.
+    const worktree_tests = b.addTest(.{
+        .root_module = worktree_mod,
     });
+    worktree_tests.step.dependOn(&embedded_bins.step);
     // `tui` tests are pure: rendering, snapshot classification, and terminal
     // framing need no tty and no containers.
     const tui_tests = b.addTest(.{
@@ -903,16 +793,6 @@ pub fn build(b: *std.Build) void {
         break :blk runs;
     };
 
-    // `pipeline_tests` runs the tests defined inside the `pipeline` library
-    // module itself (notably src/pipeline/worktree.zig). A test artifact only
-    // covers its own root module, so importing `pipeline` from the `want` test
-    // module would not run them. It depends on `embedded_bins` because its
-    // `sys` dependency embeds generated payload binaries.
-    const pipeline_tests = b.addTest(.{
-        .root_module = pipeline_mod,
-    });
-    pipeline_tests.step.dependOn(&embedded_bins.step);
-
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
     });
@@ -961,8 +841,8 @@ pub fn build(b: *std.Build) void {
     const wantfs_step = b.step("wantfs", "Build and test the wantfs module");
     wantfs_step.dependOn(&b.addRunArtifact(wantfs_tests).step);
 
-    const wantignore_step = b.step("wantignore", "Build and test the wantignore module");
-    wantignore_step.dependOn(&b.addRunArtifact(wantignore_tests).step);
+    const worktree_step = b.step("worktree", "Build and test the worktree module");
+    worktree_step.dependOn(&b.addRunArtifact(worktree_tests).step);
 
     const tui_step = b.step("tui", "Build and test the terminal renderer module");
     tui_step.dependOn(&b.addRunArtifact(tui_tests).step);
@@ -986,13 +866,10 @@ pub fn build(b: *std.Build) void {
         step.dependOn(&run.step);
     }
 
-    const pipeline_step = b.step("pipeline", "Build and test the pipeline module");
-    pipeline_step.dependOn(&b.addRunArtifact(pipeline_tests).step);
-
     // `want` covers the `want` module test (src/want/test.zig) and the
     // application's `cmd` root module (src/cmd/main.zig), since a test
-    // executable only covers one module at a time. The `sys`, `exec`, and
-    // `pipeline` modules have their own steps.
+    // executable only covers one module at a time. The `sys` and `exec`
+    // modules have their own steps.
     const want_step = b.step("want", "Build and test the want and cmd modules");
     for (&want_test_runs) |run| want_step.dependOn(&run.step);
     want_step.dependOn(&b.addRunArtifact(exe_tests).step);
@@ -1002,9 +879,8 @@ pub fn build(b: *std.Build) void {
     // independent, so they run in parallel.
     //
     // It deliberately does NOT depend on the install step: compiling the
-    // `want`/`want-ui` executables (and, for the UI, raylib) is not needed to
-    // run tests, and coupling them made every library edit rebuild and link the
-    // UI. Use `zig build` or `build-git` to validate the executables.
+    // `want` executable is not needed to run tests. Use `zig build` or
+    // `build-git` to validate the executable.
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(stores_step);
     test_step.dependOn(git_step);
@@ -1015,13 +891,12 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(spore_step);
     test_step.dependOn(zigcelium_step);
     test_step.dependOn(wantfs_step);
-    test_step.dependOn(wantignore_step);
+    test_step.dependOn(worktree_step);
     test_step.dependOn(tui_step);
     test_step.dependOn(sys_step);
     test_step.dependOn(nnc_step);
     test_step.dependOn(usnet_step);
     test_step.dependOn(exec_step);
-    test_step.dependOn(pipeline_step);
     test_step.dependOn(want_step);
     test_step.dependOn(zio_step);
     test_step.dependOn(sqlite_step);
@@ -1037,8 +912,8 @@ pub fn build(b: *std.Build) void {
 
     // `test-fast` is the edit/compile inner loop: it runs only the fast,
     // dependency-light module tests and skips the suites that dominate wall
-    // time (`pipeline`, and the `want`/`sys` container and build-integration
-    // tests). These modules do not embed the generated shim/payload binaries,
+    // time (the `want`/`sys` container and build-integration tests). These
+    // modules do not embed the generated shim/payload binaries,
     // so the step also avoids the `embedded_bins` rebuild. Use `zig build test`
     // before committing.
     const test_fast_step = b.step("test-fast", "Run the fast module tests (no containers or build integration)");
@@ -1048,7 +923,6 @@ pub fn build(b: *std.Build) void {
     test_fast_step.dependOn(spore_step);
     test_fast_step.dependOn(zigcelium_step);
     test_fast_step.dependOn(wantfs_step);
-    test_fast_step.dependOn(wantignore_step);
     test_fast_step.dependOn(tui_step);
     test_fast_step.dependOn(oci_step);
     test_fast_step.dependOn(zio_step);
@@ -1066,7 +940,6 @@ pub fn build(b: *std.Build) void {
     // Entry points: the two installed executables.
     const check_exes = [_]struct { name: []const u8, module: *std.Build.Module }{
         .{ .name = "want", .module = cmd_mod },
-        .{ .name = "want-ui", .module = want_ui_mod },
     };
     for (check_exes) |spec| {
         const check = b.addExecutable(.{ .name = spec.name, .root_module = spec.module });
@@ -1087,9 +960,8 @@ pub fn build(b: *std.Build) void {
         spore_tests.root_module,
         zigcelium_tests.root_module,
         wantfs_tests.root_module,
-        wantignore_tests.root_module,
+        worktree_tests.root_module,
         tui_tests.root_module,
-        pipeline_tests.root_module,
         sys_tests.root_module,
         nnc_tests.root_module,
         exec_tests.root_module,

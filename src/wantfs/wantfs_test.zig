@@ -351,6 +351,12 @@ fn runProcess(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, argv: []con
     }
 }
 
+/// wantignoreOnly is the git-import filter the filter test below passes: it
+/// skips the root `.wantignore` file, whatever the tree.
+fn wantignoreOnly(_: ?*anyopaque, path: []const u8, _: bool) bool {
+    return std.mem.eql(u8, path, ".wantignore");
+}
+
 test "GitImporter imports a commit's tree as a root" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -374,7 +380,7 @@ test "GitImporter imports a commit's tree as a root" {
 
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
-    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo());
+    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo(), null);
     const root = try imp.importCommit(io, alloc, head);
 
     // The imported root must be readable back through the same store.
@@ -422,7 +428,7 @@ test "GitImporter skips submodule entries" {
 
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
-    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo());
+    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo(), null);
     const root = try imp.importCommit(io, alloc, head);
     const seg = try root.segment(io, mem.rw().wo());
 
@@ -437,6 +443,54 @@ test "GitImporter skips submodule entries" {
     defer it.deinit();
     while (try it.next(io)) |entry| {
         if (std.mem.startsWith(u8, entry.key.path, "vendor/minijail")) {
+            std.debug.print("unexpected entry: {s}\n", .{entry.key.path});
+            return error.UnexpectedEntry;
+        }
+    }
+}
+
+test "GitImporter filter excludes a root path" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".wantignore", .data = "*.log\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept.txt", .data = "kept\n" });
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/.wantignore", .data = "nested\n" });
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "add", "." });
+    try runProcess(alloc, io, tmp.dir, &.{
+        "git",            "-c",     "user.email=test@example.com", "-c",
+        "user.name=Test", "commit", "-q",                          "-m",
+        "init",
+    });
+
+    const repo = try git.Repo.open(tmp.dir, io);
+    const head = try repo.resolve(io, alloc, "HEAD");
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo(), .{ .ctx = null, .func = wantignoreOnly });
+    const root = try imp.importCommit(io, alloc, head);
+    const seg = try root.segment(io, mem.rw().wo());
+
+    // The filtered root file is gone; a nested one (not the root) stays.
+    const kept = try wantfs.readFileAlloc(io, alloc, mem.rw().ro(), seg, "kept.txt");
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("kept\n", kept);
+
+    const nested = try wantfs.readFileAlloc(io, alloc, mem.rw().ro(), seg, "sub/.wantignore");
+    defer alloc.free(nested);
+    try std.testing.expectEqualStrings("nested\n", nested);
+
+    var it = try wantfs.Iter.init(io, alloc, mem.rw().ro(), seg, .{});
+    defer it.deinit();
+    while (try it.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.key.path, ".wantignore")) {
             std.debug.print("unexpected entry: {s}\n", .{entry.key.path});
             return error.UnexpectedEntry;
         }
@@ -468,7 +522,7 @@ test "GitImporter reads packed objects through the git fallback" {
 
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
-    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo());
+    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo(), null);
     const root = try imp.importCommit(io, alloc, head);
 
     const seg = try root.segment(io, mem.rw().wo());
@@ -505,7 +559,7 @@ test "GitImporter imports from a linked worktree" {
 
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
-    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo());
+    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo(), null);
     const root = try imp.importCommit(io, alloc, head);
 
     const seg = try root.segment(io, mem.rw().wo());
@@ -560,7 +614,7 @@ test "GitImporter caches blob extents by object ID" {
 
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
-    const imp = wantfs.GitImporter.init(repo, &cache, mem.rw().wo());
+    const imp = wantfs.GitImporter.init(repo, &cache, mem.rw().wo(), null);
     _ = try imp.importCommit(io, alloc, head);
 
     // The import populated the cache under the blob ID, with extents that read
@@ -642,7 +696,7 @@ test "GitImporter reuses a cached root without walking the repository" {
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
 
-    const first = try wantfs.GitImporter.init(repo, &cache, mem.rw().wo()).importCommit(io, alloc, head);
+    const first = try wantfs.GitImporter.init(repo, &cache, mem.rw().wo(), null).importCommit(io, alloc, head);
     const cached = (try cache.lookupRoot(io, head)).?;
     try std.testing.expectEqual(first.item_count, cached.item_count);
     try std.testing.expectEqual(first.byte_count, cached.byte_count);
@@ -651,7 +705,7 @@ test "GitImporter reuses a cached root without walking the repository" {
     // cache, since the walk would have nothing to read.
     try tmp.dir.deleteTree(io, ".git/objects");
 
-    const second = try wantfs.GitImporter.init(repo, &cache, mem.rw().wo()).importCommit(io, alloc, head);
+    const second = try wantfs.GitImporter.init(repo, &cache, mem.rw().wo(), null).importCommit(io, alloc, head);
     try std.testing.expectEqual(first.item_count, second.item_count);
     try std.testing.expectEqual(first.byte_count, second.byte_count);
 

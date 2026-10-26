@@ -1,10 +1,13 @@
 //! wantignore parses a root `.wantignore` file and matches paths against it
-//! with gitignore(5) semantics. It is its own module so both the low-level
-//! importer (`sys`) and the build system (`want`) can use it without a module
-//! cycle: this module depends only on `wantfs`.
+//! with gitignore(5) semantics. It lives inside the `worktree` module, whose
+//! `loadfs` wires the matcher into the directory importer's filter; it depends
+//! only on `wantfs`.
 //!
-//! Only the root `.wantignore` is consulted. A missing file yields an empty
-//! pattern set (nothing is filtered). Parsing mirrors git:
+//! Only the root `.wantignore` is consulted, and the matcher always excludes
+//! itself and the `.want` local-state directory (see `alwaysIgnored`), so they
+//! are never part of a snapshot even when the file is missing or does not list
+//! them. A missing file yields an empty pattern set (nothing else is filtered).
+//! Parsing mirrors git:
 //!
 //!   - blank lines and `#` comments are skipped;
 //!   - trailing whitespace is trimmed unless backslash-escaped;
@@ -22,6 +25,10 @@ const std = @import("std");
 const wantfs = @import("wantfs");
 
 pub const WANTIGNORE_PATH = ".wantignore";
+
+/// WANT_DIR_PATH is the worktree's local-state directory (`.want`). It and
+/// everything under it are always excluded from a snapshot.
+pub const WANT_DIR_PATH = ".want";
 
 /// Pattern is one compiled line of a `.wantignore` file.
 pub const Pattern = struct {
@@ -89,8 +96,11 @@ pub const WantIgnore = struct {
     }
 
     /// ignores reports whether `path` (root-relative, no leading slash) should
-    /// be skipped. The last matching pattern decides the outcome.
+    /// be skipped. The matcher's own file and the worktree's local-state
+    /// directory are always skipped; otherwise the last matching pattern
+    /// decides the outcome.
     pub fn ignores(self: *const WantIgnore, path: []const u8, is_dir: bool) bool {
+        if (alwaysIgnored(path)) return true;
         var result = false;
         for (self.patterns) |p| {
             if (p.matches(path, is_dir)) result = !p.negated;
@@ -110,6 +120,29 @@ pub const WantIgnore = struct {
         return self.ignores(path, is_dir);
     }
 };
+
+/// alwaysIgnored reports whether `path` is unconditionally excluded from a
+/// snapshot, whatever the pattern set says: the `.wantignore` file itself and
+/// the `.want` local-state directory with every path under it. This keeps the
+/// local state (the import cache, job logs) out of every snapshot even when
+/// the root `.wantignore` is missing or does not list them.
+fn alwaysIgnored(path: []const u8) bool {
+    if (std.mem.eql(u8, path, WANTIGNORE_PATH)) return true;
+    if (std.mem.eql(u8, path, WANT_DIR_PATH)) return true;
+    return std.mem.startsWith(u8, path, WANT_DIR_PATH ++ "/");
+}
+
+/// wantignoreFilter returns a `wantfs.Importer.Filter` that excludes the root
+/// `.wantignore` file. It consults no parsed pattern set, so it is for callers
+/// that import a tree without a `.wantignore` of their own (the git importer):
+/// the ignore file is local configuration and never part of the source.
+pub fn wantignoreFilter() wantfs.Importer.Filter {
+    return .{ .ctx = null, .func = wantignoreFilterCtx };
+}
+
+fn wantignoreFilterCtx(_: ?*anyopaque, path: []const u8, _: bool) bool {
+    return std.mem.eql(u8, path, WANTIGNORE_PATH);
+}
 
 /// cleanLine turns one raw line into a cleaned pattern, or null for a blank
 /// line or comment. The returned glob is allocated from `alloc`.
@@ -394,6 +427,38 @@ test "wantignore filter adapts to the importer closure" {
     const f = wi.filter();
     try std.testing.expect(f.ignores("build", true));
     try std.testing.expect(!f.ignores("src", true));
+}
+
+test "wantignore always ignores itself and .want" {
+    const alloc = std.testing.allocator;
+    // Even with no patterns at all, the built-in exclusions apply.
+    var wi = try WantIgnore.parse(alloc, "");
+    defer wi.deinit(alloc);
+
+    // The matcher's own file, at the root only.
+    try std.testing.expect(wi.ignores(WANTIGNORE_PATH, false));
+    try std.testing.expect(!wi.ignores("sub/" ++ WANTIGNORE_PATH, false));
+
+    // `.want` itself, as a file or a directory, and anything under it.
+    try std.testing.expect(wi.ignores(WANT_DIR_PATH, true));
+    try std.testing.expect(wi.ignores(WANT_DIR_PATH, false));
+    try std.testing.expect(wi.ignores(".want/local_db", true));
+    try std.testing.expect(wi.ignores(".want/local_db/data.mdb", false));
+    try std.testing.expect(wi.ignores(".want/job.log", false));
+
+    // A sibling with the same prefix is ordinary source.
+    try std.testing.expect(!wi.ignores(".wantfoo", false));
+    try std.testing.expect(!wi.ignores(".wantfoo/keep.txt", false));
+    // And a plain path is still included.
+    try std.testing.expect(!wi.ignores("src/main.zig", false));
+}
+
+test "wantignoreFilter excludes only the root ignore file" {
+    const f = wantignoreFilter();
+    try std.testing.expect(f.ignores(WANTIGNORE_PATH, false));
+    try std.testing.expect(!f.ignores("sub/" ++ WANTIGNORE_PATH, false));
+    try std.testing.expect(!f.ignores(WANT_DIR_PATH, true));
+    try std.testing.expect(!f.ignores("src/main.zig", false));
 }
 
 test {

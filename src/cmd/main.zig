@@ -17,6 +17,7 @@ const config = @import("config.zig");
 const build_cmd = @import("build.zig");
 const jobs_cmd = @import("jobs.zig");
 const logs_cmd = @import("logs.zig");
+const loop_cmd = @import("loop.zig");
 
 const exec_linux = exec.linux;
 
@@ -341,6 +342,13 @@ const Cmds = [_]Cmd{
         .run = cmdBuildGit,
     },
     .{
+        .name = "loop",
+        .usage = "loop",
+        .help = "Watch the current workspace and print filesystem change events",
+        .run = cmdLoop,
+        .needs_system = false,
+    },
+    .{
         .name = "jobs",
         .usage = "jobs",
         .help = "List the root jobs recorded in the state directory",
@@ -396,6 +404,12 @@ fn cmdJobs(ctx: *const CmdContext) !void {
 
 fn cmdLogs(ctx: *const CmdContext) !void {
     try logs_cmd.run(ctx.io, ctx.system.?, ctx.alloc, ctx.args, ctx.program_name);
+}
+
+fn cmdLoop(ctx: *const CmdContext) !void {
+    var dir = try std.Io.Dir.cwd().openDir(ctx.io, ".", .{ .iterate = true });
+    defer dir.close(ctx.io);
+    try loop_cmd.run(ctx.io, dir, ctx.alloc);
 }
 
 fn cmdConfig(ctx: *const CmdContext) !void {
@@ -465,7 +479,7 @@ fn cmdRun(ctx: *const CmdContext) !void {
         std.process.exit(2);
     };
     var ws = try build_cmd.openWorkspace(ctx.io, ctx.dir.?, ctx.system.?);
-    defer ws.deinit(ctx.system.?.alloc);
+    defer ws.deinit(ctx.io, ctx.system.?.alloc);
     try run_cmd.run(ctx.io, ctx.system.?, ws.source(), opts.path, opts.net);
     // A ^C while the container ran kills it and unwinds here; report the
     // interrupted status instead of success.
@@ -483,7 +497,7 @@ fn cmdFmt(ctx: *const CmdContext) !void {
 }
 
 /// runCommand is the CLI body, running as one runtime task so every io handle
-/// it creates (reporter loops, pipeline workers, job tasks) can await within
+/// it creates (reporter loops, build workers, job tasks) can await within
 /// the runtime. It owns nothing the main thread needs after the join.
 fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator, log_setting: LogLevelSetting) !void {
     const io = rt.io();

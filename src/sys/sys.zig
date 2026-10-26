@@ -97,10 +97,6 @@ pub const System = struct {
     lmdb_env: lmdb.Environment,
     /// jobdb is the Job metadata store, sharing lmdb_env with the caches.
     jobdb: JobDB,
-    /// import_cache is the shared, persistent importer cache. It lives in a
-    /// named LMDB database (a second table) in the same environment as the
-    /// executor cache, so imported file extents survive across sessions.
-    import_cache: wantfs.Importer.Cache,
     /// git_import_cache is the shared, persistent git blob cache. It lives in
     /// its own named LMDB database in the same environment, keyed by Git
     /// object ID, so imported blob extents survive across sessions.
@@ -215,11 +211,11 @@ pub const System = struct {
         try state_dir.createDirPath(io, "exec");
         const exec_dir = try state_dir.openDir(io, "exec", .{});
 
-        // The map must fit the task cache, filesystem importer cache, git
-        // importer caches (blob extents, commit roots, and parsed trees), the
-        // JobDB tables, and the blob store's inline table together. LMDB
-        // cannot grow it on its own, and a full map makes a write
-        // transaction's commit fail with MDB_MAP_FULL.
+        // The map must fit the task cache, the git importer caches (blob
+        // extents, commit roots, and parsed trees), the JobDB tables, and the
+        // blob store's inline table together. LMDB cannot grow it on its own,
+        // and a full map makes a write transaction's commit fail with
+        // MDB_MAP_FULL.
         // MDB_NOSYNC: a commit must not wait on a disk flush. Spawning a job
         // writes a record, and the write only needs to reach the page cache;
         // a crash may lose recent commits but LMDB keeps the database
@@ -232,7 +228,6 @@ pub const System = struct {
         });
         try execs.init(execs.userdata, exec_dir, lmdb_env);
         errdefer execs.deinit(execs.userdata);
-        const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
         const jobdb = try JobDB.init(lmdb_env);
 
@@ -260,7 +255,6 @@ pub const System = struct {
             .store = store,
             .lmdb_env = lmdb_env,
             .jobdb = jobdb,
-            .import_cache = import_cache,
             .git_import_cache = git_import_cache,
             .type_ctx = type_ctx,
             .root_job_cache = RootJobMap.init(allocator),
@@ -340,34 +334,27 @@ pub const System = struct {
             }
         }
         self.ports.deinit();
-        self.import_cache.deinit();
         self.git_import_cache.deinit();
         self.type_ctx.deinit();
     }
 
-    // dirImporter builds an Importer rooted at `dir`, sharing the system's
-    // persistent importer cache and blob store. `filter` is an optional path
-    // predicate applied during walks (e.g. the worktree's `.wantignore`); it is
-    // borrowed and must outlive the returned importer. `dir` is likewise
-    // borrowed: the caller must keep the handle open for as long as the
-    // importer is used.
-    pub fn dirImporter(self: *System, dir: std.Io.Dir, filter: ?wantfs.Importer.Filter) !wantfs.Importer {
-        return wantfs.Importer.init(self.io, &self.import_cache, self.store.rw().wo(), dir, filter);
-    }
 
     // gitImporter builds a GitImporter for the repository rooted at `dir`,
     // sharing the system's persistent git blob cache and blob store. `dir` must
     // contain `.git`; the caller must keep the handle open for as long as the
-    // returned importer is used.
-    pub fn gitImporter(self: *System, dir: std.Io.Dir) !wantfs.GitImporter {
+    // returned importer is used. `filter` skips matched paths during the walk
+    // and is borrowed (see wantfs.Importer.Filter); pass null to import the
+    // whole tree.
+    pub fn gitImporter(self: *System, dir: std.Io.Dir, filter: ?wantfs.Importer.Filter) !wantfs.GitImporter {
         const repo = try git.Repo.open(dir, self.io);
-        return wantfs.GitImporter.init(repo, &self.git_import_cache, self.store.rw().wo());
+        return wantfs.GitImporter.init(repo, &self.git_import_cache, self.store.rw().wo(), filter);
     }
 
-    /// mycelium returns the System's trusted Mycelium context, shared by
-    /// every job. Callers use it to `pull` values out of untrusted stores into
-    /// the System's store without re-posting subtrees it already holds.
-    pub fn mycelium(self: *System) *myc.Ctx {
+    /// import returns the System's trusted Mycelium context, shared by every
+    /// job and by callers that import host trees into the store. The worktree
+    /// builds its `wantfs.Importer` around this context's store so imported
+    /// file extents land in the System's blob store.
+    pub fn import(self: *System) *myc.Ctx {
         return self.store.mycelium();
     }
 
