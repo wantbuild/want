@@ -347,6 +347,17 @@ pub fn build(b: *std.Build) void {
     // above), so wire the import after the fact.
     want_mod.addImport("exec", exec_mod);
 
+    // `cpio` encodes and decodes `newc` CPIO archives, the Linux initramfs
+    // format. It is standalone (std only): the want executor serializes a
+    // wantfs tree into a bootable image, and the vm executor reads one.
+    const cpio_mod = b.addModule("cpio", .{
+        .root_source_file = b.path("src/3p/cpio/cpio.zig"),
+        .target = target,
+    });
+    // The want executor serializes a wantfs tree to a CPIO image; wire the
+    // import after the fact since cpio is declared below the exec module.
+    exec_mod.addImport("cpio", cpio_mod);
+
     // `pipeline` is the continuous-build module. A WorkTree watches a directory
     // and publishes snapshots of its contents; a Pipeline turns snapshot
     // generations into build jobs. It depends on `want` for the PathSet query
@@ -710,6 +721,9 @@ pub fn build(b: *std.Build) void {
     const oci_tests = b.addTest(.{
         .root_module = oci_mod,
     });
+    const cpio_tests = b.addTest(.{
+        .root_module = cpio_mod,
+    });
     // `github` and `cloudflare` tests exercise their third-party clients and
     // the corresponding io executor ops. They build the full System (and thus
     // the embedded shim/payload binaries), so they depend on `embedded_bins`.
@@ -894,6 +908,8 @@ pub fn build(b: *std.Build) void {
 
     const oci_step = b.step("oci", "build and test the oci module");
     oci_step.dependOn(&b.addRunArtifact(oci_tests).step);
+    const cpio_step = b.step("cpio", "build and test the cpio module");
+    cpio_step.dependOn(&b.addRunArtifact(cpio_tests).step);
 
     const github_step = b.step("github", "Build and test the GitHub Releases client");
     github_step.dependOn(&b.addRunArtifact(github_tests).step);

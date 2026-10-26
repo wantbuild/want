@@ -7,6 +7,7 @@ const myccanon = @import("myccanon");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
 const want = @import("want");
+const cpio = @import("cpio");
 const want_exec = @import("want.zig");
 
 test "want executor advertises its ops" {
@@ -20,6 +21,9 @@ test "want executor advertises its ops" {
     try std.testing.expectEqualStrings(want_exec.OP_SINK, want_exec.Executor.op_names[7]);
     try std.testing.expectEqualStrings(want_exec.OP_BUILD, want_exec.Executor.op_names[8]);
     try std.testing.expectEqualStrings(want_exec.OP_FILE, want_exec.Executor.op_names[9]);
+    try std.testing.expectEqualStrings(want_exec.OP_CPIO, want_exec.Executor.op_names[10]);
+    try std.testing.expectEqualStrings(want_exec.OP_UNCPIO, want_exec.Executor.op_names[11]);
+    try std.testing.expectEqualStrings(want_exec.OP_MERGE, want_exec.Executor.op_names[12]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -29,7 +33,7 @@ test "want executor advertises its ops" {
     var ops = std.array_list.Managed(myccanon.SmallString).init(alloc);
     defer ops.deinit();
     try want_exec.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 10), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 13), ops.items.len);
 }
 
 test "pick task round-trips" {
@@ -987,6 +991,192 @@ test "want.file makes a single-file FS from bytes and mode" {
     const first = (try it.next(io)).?;
     try std.testing.expectEqualStrings("", first.key.path);
     try std.testing.expectEqual(@as(u32, 0o100755), first.value.info.mode);
+}
+
+test "want.cpio serializes a tree into a newc archive" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    // A tree with an explicit directory, a symlink, a top-level file, and a
+    // nested file whose parent directories are not recorded (so the op must
+    // synthesize them for the kernel's unpacker).
+    var w = wantfs.Writer.init(alloc, wo);
+    defer w.deinit();
+    try w.push(io, .{ .key = .{ .path = "bin/", .end_at = 0 }, .value = .{ .info = .{ .mode = 0o040755 } } });
+    try w.putFile(io, "bin/sh", 0o120777, "busybox");
+    try w.putFile(io, "init", 0o100755, "#!/bin/sh\n");
+    try w.putFile(io, "lib/modules/foo.ko", 0o100644, "ko");
+    const root = try w.flush(io);
+
+    const task = want_exec.CpioTask{ .root = root };
+    const op_list = try myccanon.SmallString.init(want_exec.OP_CPIO);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.CpioTask, io, wo, task);
+    const spawned = try system.spawn(rw.ro(), sys.Task{ .op_name = op_list, .input = input });
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.Unexpected,
+    };
+    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, rw.ro(), got);
+
+    const bytes = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "");
+    defer alloc.free(bytes);
+    try std.testing.expectEqual(@as(usize, 0), bytes.len % cpio.block_size);
+
+    var decoder = cpio.Decoder.init(bytes);
+    const expected = [_]struct { name: []const u8, kind: cpio.Kind, data: []const u8 = "" }{
+        .{ .name = "bin", .kind = .directory },
+        .{ .name = "bin/sh", .kind = .symlink, .data = "busybox" },
+        .{ .name = "init", .kind = .file, .data = "#!/bin/sh\n" },
+        .{ .name = "lib", .kind = .directory },
+        .{ .name = "lib/modules", .kind = .directory },
+        .{ .name = "lib/modules/foo.ko", .kind = .file, .data = "ko" },
+    };
+    var i: usize = 0;
+    while (try decoder.next()) |entry| : (i += 1) {
+        try std.testing.expect(i < expected.len);
+        try std.testing.expectEqualStrings(expected[i].name, entry.name);
+        try std.testing.expectEqual(expected[i].kind, entry.kind);
+        try std.testing.expectEqualStrings(expected[i].data, entry.data);
+    }
+    try std.testing.expectEqual(expected.len, i);
+}
+
+test "want.uncpio expands a newc archive, normalizing names" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    // A CPIO archive written with "./"-prefixed names, a directory, a symlink,
+    // a nested file whose parent is absent, a char device, and a top-level
+    // file. The "./" prefix and the archive order must both be normalized on
+    // expansion.
+    var abuf: std.Io.Writer.Allocating = .init(alloc);
+    defer abuf.deinit();
+    var enc = cpio.Encoder.init(&abuf.writer);
+    try enc.addDirectory("./bin", 0o755);
+    try enc.addSymlink("./bin/sh", "busybox");
+    try enc.addCharDevice("./dev/console", 0o600, 5, 1);
+    try enc.addFile("./etc/hostname", "host\n", 0o644);
+    try enc.addFile("init", "#!/bin/sh\n", 0o755);
+    try enc.finish();
+
+    var w = wantfs.Writer.init(alloc, wo);
+    defer w.deinit();
+    try w.putFile(io, "", 0o100644, abuf.written());
+    const archive = try w.flush(io);
+
+    const task = want_exec.UncpioTask{ .root = archive };
+    const op_list = try myccanon.SmallString.init(want_exec.OP_UNCPIO);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.UncpioTask, io, wo, task);
+    const spawned = try system.spawn(rw.ro(), sys.Task{ .op_name = op_list, .input = input });
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.Unexpected,
+    };
+    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, rw.ro(), got);
+
+    // Names lose the "./" prefix, directories gain their trailing slash, and
+    // the tree comes out in wantfs order with the type bits preserved.
+    var it = try wantfs.Iter.init(io, alloc, rw.ro(), seg, .{});
+    defer it.deinit();
+    const expected = [_]struct { path: []const u8, mode: u32 }{
+        .{ .path = "bin/", .mode = 0o040755 },
+        .{ .path = "bin/sh", .mode = 0o120777 },
+        .{ .path = "dev/console", .mode = 0o020600 },
+        .{ .path = "etc/hostname", .mode = 0o100644 },
+        .{ .path = "init", .mode = 0o100755 },
+    };
+    var i: usize = 0;
+    while (try it.next(io)) |entry| {
+        const info = switch (entry.value) {
+            .info => |info| info,
+            .extent => continue,
+        };
+        try std.testing.expect(i < expected.len);
+        try std.testing.expectEqualStrings(expected[i].path, entry.key.path);
+        try std.testing.expectEqual(expected[i].mode, info.mode);
+        i += 1;
+    }
+    try std.testing.expectEqual(expected.len, i);
+
+    // File and symlink contents survive the round trip.
+    const sh = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "bin/sh");
+    defer alloc.free(sh);
+    try std.testing.expectEqualStrings("busybox", sh);
+    const hostname = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "etc/hostname");
+    defer alloc.free(hostname);
+    try std.testing.expectEqualStrings("host\n", hostname);
+}
+
+test "want.merge overlays trees, later roots winning whole files" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    var bw = wantfs.Writer.init(alloc, wo);
+    defer bw.deinit();
+    try bw.push(io, .{ .key = .{ .path = "bin/", .end_at = 0 }, .value = .{ .info = .{ .mode = 0o040755 } } });
+    try bw.putFile(io, "bin/sh", 0o120777, "busybox");
+    try bw.putFile(io, "init", 0o100755, "old\n");
+    try bw.putFile(io, "keep", 0o100644, "keep\n");
+    const base = try bw.flush(io);
+
+    var ow = wantfs.Writer.init(alloc, wo);
+    defer ow.deinit();
+    try ow.putFile(io, "added", 0o100644, "added\n");
+    try ow.putFile(io, "init", 0o100755, "new\n");
+    const over = try ow.flush(io);
+
+    const task = want_exec.MergeTask{ .roots = &.{ base, over } };
+    const op_list = try myccanon.SmallString.init(want_exec.OP_MERGE);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.MergeTask, io, wo, task);
+    const spawned = try system.spawn(rw.ro(), sys.Task{ .op_name = op_list, .input = input });
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.Unexpected,
+    };
+    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, rw.ro(), got);
+
+    // The later root replaces init whole: the new bytes win and the old file's
+    // extent is not spliced in.
+    const init = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "init");
+    defer alloc.free(init);
+    try std.testing.expectEqualStrings("new\n", init);
+
+    // Paths present in only one root survive.
+    const keep = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "keep");
+    defer alloc.free(keep);
+    try std.testing.expectEqualStrings("keep\n", keep);
+    const added = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "added");
+    defer alloc.free(added);
+    try std.testing.expectEqualStrings("added\n", added);
+    const sh = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "bin/sh");
+    defer alloc.free(sh);
+    try std.testing.expectEqualStrings("busybox", sh);
 }
 
 // runFilterPaths spawns a want.filterPaths job through the System's combined

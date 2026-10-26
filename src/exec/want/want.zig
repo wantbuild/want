@@ -8,6 +8,7 @@ const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 const want = @import("want");
+const cpio = @import("cpio");
 const Arena = @import("arena.zig").Arena;
 
 pub const OP_BUILD = "want.build";
@@ -20,6 +21,9 @@ pub const OP_LS = "want.ls";
 pub const OP_EMPTY_DIR = "want.emptyDir";
 pub const OP_FILTER_PATHS = "want.filterPaths";
 pub const OP_FILE = "want.file";
+pub const OP_CPIO = "want.cpio";
+pub const OP_UNCPIO = "want.uncpio";
+pub const OP_MERGE = "want.merge";
 pub const OP_SINK = "want.sink";
 
 /// build_epoch is bumped by hand whenever executor or build semantics change
@@ -204,6 +208,34 @@ pub const FileTask = struct {
     mode: u32,
 };
 
+/// CpioTask is the input to the want.cpio operator: the tree-shaped Segment to
+/// serialize as an uncompressed `newc` CPIO archive, the Linux initramfs
+/// format. The op yields a flat single-file Segment holding the archive bytes,
+/// the same shape want.file produces. It mirrors the wire CpioTask in the
+/// build stdlib, whose field order is `(#Struct {.root = FS})`.
+pub const CpioTask = struct {
+    root: wantfs.Segment,
+};
+
+/// UncpioTask is the input to the want.uncpio operator: the flat single-file
+/// Segment holding an uncompressed `newc` CPIO archive to expand. The op
+/// yields a tree-shaped Segment, the inverse of CpioTask. It mirrors the wire
+/// UncpioTask in the build stdlib, whose field order is
+/// `(#Struct {.root = FS})`.
+pub const UncpioTask = struct {
+    root: wantfs.Segment,
+};
+
+/// MergeTask is the input to the want.merge operator: tree Segments to overlay
+/// in order. The result contains every path of every root; where a path
+/// appears in more than one root, the last root's copy wins whole (its info
+/// and all of its extents), so a later root cleanly replaces an earlier file
+/// rather than splicing into it. It mirrors the wire MergeTask in the build
+/// stdlib, whose field order is `(#Struct {.roots = (#List FS)})`.
+pub const MergeTask = struct {
+    roots: []const wantfs.Segment,
+};
+
 /// SinkTask is the input to the want.sink operator: a unit wantfile's .sink
 /// proc, the FS its target's do proc produced, and the secrets granted to the
 /// unit file. The op sets up a SinkCtx (its own jobs port, a fresh internet
@@ -253,6 +285,9 @@ pub const Executor = struct {
         OP_SINK,
         OP_BUILD,
         OP_FILE,
+        OP_CPIO,
+        OP_UNCPIO,
+        OP_MERGE,
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
@@ -280,6 +315,9 @@ pub const Executor = struct {
                 .{ "sink", OP_SINK, SinkTask },
                 .{ "build", OP_BUILD, BuildTask },
                 .{ "file", OP_FILE, FileTask },
+                .{ "cpio", OP_CPIO, CpioTask },
+                .{ "uncpio", OP_UNCPIO, UncpioTask },
+                .{ "merge", OP_MERGE, MergeTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -298,6 +336,9 @@ pub const Executor = struct {
             .sink => |t| try self.execSink(system, jc, alloc, t),
             .build => |t| try execBuild(system, jc, alloc, t),
             .file => |t| try execFile(system, jc, alloc, t),
+            .cpio => |t| try execCpio(system, jc, alloc, t),
+            .uncpio => |t| try execUncpio(system, jc, alloc, t),
+            .merge => |t| try execMerge(system, jc, alloc, t),
         };
     }
 
@@ -547,7 +588,250 @@ pub const Executor = struct {
         const seg = try w.flush(jc.io);
         return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
+
+    /// execCpio serializes a tree-shaped Segment into an uncompressed `newc`
+    /// CPIO archive, the Linux initramfs format, and returns it as a flat
+    /// single-file Segment. wantfs records a directory as a path with a
+    /// trailing slash and a file as an info entry followed by its extents, so
+    /// the iterator yields each path's entries contiguously; the op
+    /// accumulates them per path and emits one archive entry.
+    ///
+    /// Parent directories that the tree does not record explicitly are
+    /// synthesized with mode 0755, because the kernel's initramfs unpacker
+    /// requires a file's directory to exist before it creates the file. Device
+    /// nodes lose their major/minor (wantfs.Info records only a mode), so they
+    /// are emitted with rdev 0; the guest's devtmpfs normally supplies them.
+    pub fn execCpio(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: CpioTask) !sys.Result {
+        const io = jc.io;
+        const ro = jc.store.ro();
+
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var encoder = cpio.Encoder.init(&out.writer);
+
+        // seen_dirs holds the directories already emitted (explicitly or
+        // synthesized) so a parent is written once. The iterator reuses its
+        // path buffer, so every retained path is copied into `alloc`.
+        var seen_dirs = std.StringHashMap(void).init(alloc);
+        defer seen_dirs.deinit();
+
+        var cur_path: []const u8 = "";
+        var cur_mode: u32 = 0;
+        var cur_extents: std.ArrayList(wantfs.Extent) = .empty;
+        defer cur_extents.deinit(alloc);
+        var have_path = false;
+
+        var it = try wantfs.Iter.init(io, alloc, ro, task.root, .{});
+        defer it.deinit();
+
+        while (try it.next(io)) |entry| {
+            if (!have_path or !std.mem.eql(u8, entry.key.path, cur_path)) {
+                if (have_path) {
+                    try emitCpioEntry(&encoder, io, ro, alloc, &seen_dirs, cur_path, cur_mode, cur_extents.items);
+                }
+                cur_path = try alloc.dupe(u8, entry.key.path);
+                cur_mode = 0;
+                cur_extents.clearRetainingCapacity();
+                have_path = true;
+            }
+            switch (entry.value) {
+                .info => |info| cur_mode = info.mode,
+                .extent => |ext| try cur_extents.append(alloc, ext),
+            }
+        }
+        if (have_path) {
+            try emitCpioEntry(&encoder, io, ro, alloc, &seen_dirs, cur_path, cur_mode, cur_extents.items);
+        }
+        try encoder.finish();
+
+        var w = wantfs.Writer.init(alloc, jc.store.wo());
+        defer w.deinit();
+        try w.putFile(io, "", 0o100644, out.written());
+        const seg = try w.flush(io);
+        return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, io, seg) } };
+    }
+
+    /// execUncpio expands an uncompressed `newc` CPIO archive back into a
+    /// tree-shaped Segment, the inverse of execCpio. CPIO paths have no
+    /// trailing slash and its entry order need not match wantfs order, so the
+    /// op normalizes names (strip a leading "./" or "/", and a directory
+    /// gains the trailing slash wantfs expects) and buffers through
+    /// UnorderedWriter, which sorts on flush. Device major/minor are lost
+    /// (wantfs.Info records only a mode); the guest's devtmpfs supplies them.
+    pub fn execUncpio(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: UncpioTask) !sys.Result {
+        const io = jc.io;
+        const bytes = try wantfs.readFileAlloc(io, alloc, jc.store.ro(), task.root, "");
+        defer alloc.free(bytes);
+
+        var uw = wantfs.UnorderedWriter.init(alloc, jc.store.wo());
+        defer uw.deinit();
+
+        var decoder = cpio.Decoder.init(bytes);
+        while (try decoder.next()) |entry| {
+            const name = normalizeCpioName(entry.name);
+            if (name.len == 0 or std.mem.eql(u8, name, ".")) continue;
+            switch (entry.kind) {
+                .directory => {
+                    const path = try std.fmt.allocPrint(alloc, "{s}/", .{name});
+                    try uw.startFile(io, path, cpio.encodeMode(.directory, entry.perms));
+                },
+                .file => try uw.putFile(io, name, cpio.encodeMode(.file, entry.perms), entry.data),
+                .symlink => try uw.putFile(io, name, cpio.encodeMode(.symlink, entry.perms), entry.data),
+                .char_device, .block_device, .fifo, .socket => try uw.startFile(io, name, cpio.encodeMode(entry.kind, entry.perms)),
+            }
+        }
+        const seg = try uw.flush(io);
+        return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, io, seg) } };
+    }
+
+    /// execMerge overlays tree Segments in order, later roots winning whole
+    /// paths. It buffers each path's winning info and extents in a map (a
+    /// later root's info entry for a path resets that path's extents, so an
+    /// override never splices into the file it replaces), then writes them
+    /// through UnorderedWriter, which restores wantfs order and references the
+    /// already-posted extent blobs unchanged.
+    pub fn execMerge(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: MergeTask) !sys.Result {
+        const io = jc.io;
+        const ro = jc.store.ro();
+
+        const PathData = struct {
+            mode: u32,
+            extents: std.ArrayList(wantfs.Extent) = .empty,
+        };
+        // Keys are copied into `alloc`; the iterator reuses its path buffer.
+        var by_path = std.StringHashMap(PathData).init(alloc);
+        defer by_path.deinit();
+
+        for (task.roots) |root| {
+            var it = try wantfs.Iter.init(io, alloc, ro, root, .{});
+            defer it.deinit();
+            var cur: []const u8 = "";
+            while (try it.next(io)) |entry| {
+                switch (entry.value) {
+                    .info => |info| {
+                        const gop = try by_path.getOrPut(entry.key.path);
+                        if (gop.found_existing) {
+                            gop.value_ptr.extents.clearRetainingCapacity();
+                        } else {
+                            gop.key_ptr.* = try alloc.dupe(u8, entry.key.path);
+                            gop.value_ptr.* = .{ .mode = info.mode };
+                        }
+                        gop.value_ptr.mode = info.mode;
+                        cur = gop.key_ptr.*;
+                    },
+                    .extent => |ext| {
+                        const pd = by_path.getPtr(cur) orelse continue;
+                        try pd.extents.append(alloc, ext);
+                    },
+                }
+            }
+        }
+
+        var uw = wantfs.UnorderedWriter.init(alloc, jc.store.wo());
+        defer uw.deinit();
+        var it = by_path.iterator();
+        while (it.next()) |kv| {
+            const path = kv.key_ptr.*;
+            const pd = kv.value_ptr.*;
+            try uw.startFile(io, path, pd.mode);
+            var end_at: u64 = 0;
+            for (pd.extents.items) |ext| {
+                end_at += ext.len;
+                try uw.push(io, .{ .key = .{ .path = path, .end_at = end_at }, .value = .{ .extent = ext } });
+            }
+        }
+        const seg = try uw.flush(io);
+        return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, io, seg) } };
+    }
 };
+
+/// normalizeCpioName strips a leading "./" (repeatedly) and any leading "/"
+/// from a CPIO entry name, so "./bin", "bin", and "/bin" all become "bin".
+fn normalizeCpioName(name: []const u8) []const u8 {
+    var n = name;
+    while (std.mem.startsWith(u8, n, "./")) n = n[2..];
+    return std.mem.trimStart(u8, n, "/");
+}
+
+/// emitCpioEntry writes one archive entry for a wantfs path. A directory is a
+/// wantfs path with a trailing slash; a file or symlink carries its bytes in
+/// `extents` (for a symlink, the link target). Missing parents are synthesized
+/// before the entry so the kernel's unpacker always finds the directory.
+fn emitCpioEntry(
+    encoder: *cpio.Encoder,
+    io: std.Io,
+    ro: stores.RO,
+    alloc: std.mem.Allocator,
+    seen_dirs: *std.StringHashMap(void),
+    raw_path: []const u8,
+    mode: u32,
+    extents: []const wantfs.Extent,
+) !void {
+    const is_dir_path = std.mem.endsWith(u8, raw_path, "/");
+    const path = if (is_dir_path) raw_path[0 .. raw_path.len - 1] else raw_path;
+    if (path.len == 0) return;
+
+    try ensureCpioParents(encoder, alloc, seen_dirs, path);
+
+    const kind: cpio.Kind = if (is_dir_path)
+        .directory
+    else
+        cpio.kindOf(mode) catch .file;
+
+    switch (kind) {
+        .directory => {
+            try encoder.addDirectory(path, permsOrDefault(mode, 0o755));
+            try seen_dirs.put(try alloc.dupe(u8, path), {});
+        },
+        .file => try encoder.addFile(path, try readExtents(io, ro, alloc, extents), permsOrDefault(mode, 0o644)),
+        .symlink => try encoder.addSymlink(path, try readExtents(io, ro, alloc, extents)),
+        .char_device, .block_device, .fifo, .socket => try encoder.add(.{
+            .name = path,
+            .kind = kind,
+            .perms = permsOrDefault(mode, 0o644),
+        }),
+    }
+}
+
+/// ensureCpioParents emits an archive entry for every unemitted ancestor
+/// directory of `path`, shallowest first, each with mode 0755.
+fn ensureCpioParents(
+    encoder: *cpio.Encoder,
+    alloc: std.mem.Allocator,
+    seen_dirs: *std.StringHashMap(void),
+    path: []const u8,
+) !void {
+    var i: usize = 0;
+    while (i < path.len) : (i += 1) {
+        if (path[i] != '/') continue;
+        const parent = path[0..i];
+        if (seen_dirs.contains(parent)) continue;
+        try encoder.addDirectory(parent, 0o755);
+        try seen_dirs.put(try alloc.dupe(u8, parent), {});
+    }
+}
+
+/// permsOrDefault returns `mode`'s permission bits, or `default` when they are
+/// all zero (a tar-style entry that records only its type).
+fn permsOrDefault(mode: u32, default: u32) u32 {
+    const perms = mode & 0o7777;
+    return if (perms == 0) default else perms;
+}
+
+/// readExtents concatenates an entry's extent blobs into one owned buffer.
+fn readExtents(io: std.Io, ro: stores.RO, alloc: std.mem.Allocator, extents: []const wantfs.Extent) ![]u8 {
+    var total: usize = 0;
+    for (extents) |ext| total += @intCast(ext.len);
+    const data = try alloc.alloc(u8, total);
+    var off: usize = 0;
+    for (extents) |ext| {
+        const n: usize = @intCast(ext.len);
+        const got = try ro.get(io, ext.ref.cid, data[off .. off + n]);
+        if (got != n) return error.InvalidLoadSize;
+        off += n;
+    }
+    return data;
+}
 
 /// entryIsFile reports whether an entry at a queried path is a non-directory.
 /// A regular file is recorded as an info entry with file type bits (or none,
