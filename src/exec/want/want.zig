@@ -365,7 +365,11 @@ pub const Executor = struct {
         const out = try b.run();
         const av = try system.makeAnyValue(want.Output, jc.io, out);
         if (!out.all_ok) return .{ .err = av };
-        return .{ .ok = .{ .value = av, .do_not_cache = task.publish == 1 or out.do_not_cache } };
+        // A publish build's sinks have side effects, so it is never cached.
+        // Otherwise a non-hermetic subtree normally marks the build
+        // do_not_cache; ALLOW_NON_HERMETIC drops that mark so the build result
+        // stays cacheable even when a child read a cache mount.
+        return .{ .ok = .{ .value = av, .do_not_cache = task.publish == 1 or (out.do_not_cache and !exec_root.ALLOW_NON_HERMETIC) } };
     }
 
     /// execSink runs one unit wantfile's sink: it interns this job's jobs
@@ -454,7 +458,7 @@ pub const Executor = struct {
             if (planner.diagnostics.items.len == 0) return err;
             return .{ .err = try planFailure(jc, alloc, &planner, err) };
         };
-        return .{ .ok = .{ .value = try system.makeAnyValue(want.Planner.Plan, jc.io, plan), .do_not_cache = planner.do_not_cache } };
+        return .{ .ok = .{ .value = try system.makeAnyValue(want.Planner.Plan, jc.io, plan), .do_not_cache = planner.do_not_cache and !exec_root.ALLOW_NON_HERMETIC } };
     }
 
     /// planFailure marshals a failed want.plan into the Failure carried by a
