@@ -1916,6 +1916,11 @@ pub const Build = struct {
                 .main = try self.system.makeAnyValue(models.Work, io, target.work),
                 .input = try self.system.makeAnyValue(models.BuildCtx, io, ctx),
                 .flatten_anyvalue = 1,
+                // A target is a build composite: cache its result even when a
+                // child (a container with a cache mount) is non-hermetic, so
+                // an unrelated source change does not re-run it. See
+                // exec_root.ALLOW_NON_HERMETIC.
+                .allow_non_hermetic = 1,
             }),
         };
         const child = try self.jc.spawn(task, self.child_limits);

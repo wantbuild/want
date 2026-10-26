@@ -462,14 +462,17 @@ pub fn shouldCache(op: []const u8) bool {
 }
 
 /// ALLOW_NON_HERMETIC opts out of the hermeticity requirement at the
-/// composite-op boundary: when true, a want.build or want.plan result is
-/// cached even if its subtree read a cache mount (see Executor.exec and
-/// taskUsesCache). The leaf op that actually read the mount is still never
-/// cached, so it is recomputed; only the parent build that would otherwise be
-/// poisoned by that child becomes reusable. This trades soundness for speed:
-/// a warm build may return a result derived from a previous run's cache-mount
-/// state. It is a compile-time switch because it changes the meaning of
-/// already-stored cached results.
+/// composite-op boundary: when true, a want.build or want.plan result, and an
+/// mvm.apply that its caller marks allow_non_hermetic (the build's target and
+/// dep-proc applies), is cached even if its subtree read a cache mount (see
+/// Executor.exec and taskUsesCache). The leaf op that actually read the mount
+/// is still never cached, so it is recomputed whenever the composite that
+/// wraps it misses; the composites themselves stay reusable, so a target whose
+/// declared inputs did not change does not re-run just because the enclosing
+/// module tree did. This trades soundness for speed: a warm build may return a
+/// result derived from a previous run's cache-mount state. It is a
+/// compile-time switch because it changes the meaning of already-stored cached
+/// results.
 pub const ALLOW_NON_HERMETIC = true;
 
 // taskUsesCache reports whether `task` declares a cache mount and is therefore

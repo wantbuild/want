@@ -731,7 +731,8 @@ fn checkDepName(self: *Self, name: []const u8, prior: []const models.Dep) !void 
 /// spawnDep schedules one dep's proc as an mvm.apply child job of the plan job:
 /// the proc is applied to a BuildCtx carrying the plan job's sys (jobs) port,
 /// the module's cfgfs as its input, and the build's metadata namespace. The
-/// job's ok value is the dep's FS.
+/// job's ok value is the dep's FS. The apply opts into ALLOW_NON_HERMETIC
+/// because the plan job caches its result (see exec_root.ALLOW_NON_HERMETIC).
 fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobHandle {
     const io = self.jc.io;
     const sys_port = try self.system.add_port(.sys);
@@ -745,6 +746,10 @@ fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobHandle {
         .input = try self.system.makeAnyValue(exec.mvm.ApplyTask, io, .{
             .main = try self.system.makeAnyValue(models.DepWork, io, dep.build),
             .input = try self.system.makeAnyValue(models.BuildCtx, io, ctx),
+            // A dep proc is a plan composite: cache its result even when a
+            // child read a cache mount, matching the plan job itself. See
+            // exec_root.ALLOW_NON_HERMETIC.
+            .allow_non_hermetic = 1,
         }),
     };
     const id = try self.jc.spawn(task, self.jc.limits);

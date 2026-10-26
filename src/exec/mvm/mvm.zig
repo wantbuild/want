@@ -37,6 +37,14 @@ pub const ApplyTask = struct {
     /// an AnyValue); 0 to leave the output as-is. A u1 rather than a bool so
     /// the struct is marshallable.
     flatten_anyvalue: u1 = 0,
+    /// 1 to drop the do_not_cache mark this apply would inherit from a child
+    /// that read a cache mount (see exec_root.ALLOW_NON_HERMETIC). Only the
+    /// build composites (a want.build target, a want.plan dep proc) set it:
+    /// their result is what the enclosing composite caches, so it must stay
+    /// reusable when an unrelated source file changes. The default 0 keeps
+    /// every other apply (spore.run, download.checked, a test session)
+    /// conservative. A u1 rather than a bool so the struct is marshallable.
+    allow_non_hermetic: u1 = 0,
 };
 
 /// JobResult is the outcome of a finished child job: the value the op produced
@@ -188,7 +196,7 @@ pub const Executor = struct {
     /// spawning an mvm.apply child (e.g. want.sink). The result is the op-shaped
     /// Result; a caller that must not be cached sets do_not_cache on it.
     pub fn applyInline(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValue, flatten: u1) !sys.Result {
-        return runProc(self, jc, proc, input, flatten);
+        return runProc(self, jc, proc, input, flatten, false);
     }
 };
 
@@ -239,7 +247,7 @@ fn apply(self: *Executor, jc: *sys.Ctx, t: ApplyTask) !sys.Result {
     // the argument directly).
     if (in_at.type2 != myc.Type2.AnyValue and !sameType(t.input._type, in_at)) return error.InputTypeMismatch;
 
-    return runProc(self, jc, t.main, t.input, t.flatten_anyvalue);
+    return runProc(self, jc, t.main, t.input, t.flatten_anyvalue, t.allow_non_hermetic == 1);
 }
 
 /// AdapterConsts accumulates the data-section constants of a generated
@@ -411,7 +419,7 @@ fn adapterGet(self: *Executor, jc: *sys.Ctx, reads: stores.RO, proc: myc.AnyValu
 /// and delivers it to the typed handler. When `flatten` is set (only valid
 /// for a Proc whose output is an AnyValue) the result unwraps the inner
 /// AnyValue: the Proc's output cell is replaced by the value it references.
-fn runProc(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValue, flatten: u1) !sys.Result {
+fn runProc(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValue, flatten: u1, allow_non_hermetic: bool) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
 
@@ -448,7 +456,11 @@ fn runProc(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValu
     try vm.setApply(myc.AnyValue, myc.AnyValue, adapter, input);
 
     // If the program consumed a child result marked do_not_cache (it read a
-    // cache mount), this result is do_not_cache too.
+    // cache mount), this result is do_not_cache too. When the caller is a
+    // build composite that opts in (allow_non_hermetic), ALLOW_NON_HERMETIC
+    // drops that mark so the apply's result stays cacheable even though
+    // something below it used a persistent cache; the leaf cspawn that read
+    // the mount is still never cached.
     var do_not_cache = false;
     const budget = mvm.Cost{ .steps = std.math.maxInt(u64) };
     while (true) {
@@ -469,7 +481,7 @@ fn runProc(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValu
     if (flatten == 1 and out_at.type2 == myc.Type2.AnyValue) {
         result = try myc.load(myc.AnyValue, io, ro, .{ .cid = result.ref.cid });
     }
-    return .{ .ok = .{ .value = result, .do_not_cache = do_not_cache } };
+    return .{ .ok = .{ .value = result, .do_not_cache = do_not_cache and !(allow_non_hermetic and exec_root.ALLOW_NON_HERMETIC) } };
 }
 
 /// sameType reports whether two AnyType descriptors name the same type, by
