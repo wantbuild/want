@@ -14,7 +14,7 @@ host   = (#import "host")
 /// rebound.
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
-	.limits   = b.Limits
+	.limits   = b.Cost
 	.platform = Platform
 	.version  = Version
 	.pkgfs    = b.FS
@@ -26,7 +26,7 @@ host   = (#import "host")
 /// package directory starts empty, so a module with no remote dependencies
 /// builds as-is; point it at a fetched package directory with withPkgfs. `env`
 /// starts empty; fill it with withEnv.
-.new = \(jc: b.JobCtx, limits: b.Limits, platform: Platform, version: Version) Ctx {
+.new = \(jc: b.JobCtx, limits: b.Cost, platform: Platform, version: Version) Ctx {
 	(Ctx {
 		.jc       = jc
 		.limits   = limits

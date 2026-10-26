@@ -303,9 +303,9 @@ host  = (#import "host")
 /// runWith is run with an explicit resource ceiling for the container. The
 /// wantfile's VM session runs under the build's full limit, so a caller that
 /// knows the container needs less (a serial toolchain smoke, a rootfs unpack)
-/// passes a smaller Limits here instead of handing the container the whole
+/// passes a smaller Cost here instead of handing the container the whole
 /// machine.
-.runWith = \(jc: build.JobCtx, lim: build.Limits, cspec: CSpec) CSpawnResult {
+.runWith = \(jc: build.JobCtx, lim: build.Cost, cspec: CSpec) CSpawnResult {
 	(#unwrapAnyValue CSpawnResult (build.await
 		jc
 		(build.spawn jc lim

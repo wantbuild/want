@@ -759,7 +759,7 @@ test "plan parses the WANT's budget" {
 
     // `.budget` is a plain export, seeded with an expected type and read back
     // from the module namespace (like the config directory's `.budget`, see
-    // cmd/config.zig). Its fields are build.Limits (memory bytes, cpu
+    // cmd/config.zig). Its fields are build.Cost (memory bytes, cpu
     // microseconds per second, timeout seconds).
     var f = try PlanFixture.init(alloc, &.{
         .{ .path = "WANT", .data =

@@ -49,7 +49,7 @@ cd /out
 /// mksquashfsWith is mksquashfs under an explicit ceiling for its extraction
 /// container, so a smoke that limits itself does not hand it the whole
 /// machine.
-.mksquashfsWith = \(jc: b.JobCtx, lim: b.Limits) b.FS {
+.mksquashfsWith = \(jc: b.JobCtx, lim: b.Cost) b.FS {
 	deb  = (debian.rootfsWith jc lim)
 	tool = (b.downloadFile jc {
 		.urls        = ((#List String) [appimagetoolURL])
@@ -124,7 +124,7 @@ chmod 755 /out/$FILE
 /// packageWith is package under an explicit ceiling for its assembly
 /// container, so a smoke that limits itself does not hand it the whole
 /// machine.
-.packageWith = \(jc: b.JobCtx, lim: b.Limits, spec: PackageSpec) b.FS {
+.packageWith = \(jc: b.JobCtx, lim: b.Cost, spec: PackageSpec) b.FS {
 	deb   = (debian.rootfsWith jc lim)
 	rt    = (runtime jc spec.arch)
 	mks   = (mksquashfsWith jc lim)
@@ -253,7 +253,7 @@ symlinkMode = (B32 40960)
 
 /// makeWith is make under an explicit ceiling for its packaging container, so
 /// a smoke that limits itself does not hand it the whole machine.
-.makeWith = \(jc: b.JobCtx, lim: b.Limits, spec: MakeSpec) b.FS {
+.makeWith = \(jc: b.JobCtx, lim: b.Cost, spec: MakeSpec) b.FS {
 	dir = (appDir jc spec.appdir)
 
 	(packageWith jc lim {

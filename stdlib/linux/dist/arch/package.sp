@@ -221,7 +221,7 @@ packageFailed = \(av: AnyValue) Unit {
 /// packageWith is package under an explicit ceiling for its packager
 /// container, so a smoke that limits itself does not hand it the whole
 /// machine.
-.packageWith = \(jc: build.JobCtx, lim: build.Limits, m: Meta) build.FS {
+.packageWith = \(jc: build.JobCtx, lim: build.Cost, m: Meta) build.FS {
 	file = (filename m)
 	res  = (linux.runWith jc lim {
 		.init    = (linux.initPath "/usr/bin/bash")

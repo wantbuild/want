@@ -16,7 +16,7 @@ pkgHash = (B256 @1446e751eb658d8feb725d5470104f3ae70d1ecf479be91a5853aeffac43540
 // smokeLimits is this smoke's container ceiling: one core and enough memory
 // for the fixture. The wantfile's VM session runs under the build's full
 // budget; only the containers it spawns get less.
-smokeLimits = (build.Limits {
+smokeLimits = (build.Cost {
 	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0

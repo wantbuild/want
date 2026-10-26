@@ -16,7 +16,7 @@ debianDigest = \() B256 {@5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba1
 // smokeLimits is this smoke's container ceiling: one core and enough memory
 // for the fixture. The wantfile's VM session runs under the build's full
 // budget; only the containers it spawns get less.
-smokeLimits = (build.Limits {
+smokeLimits = (build.Cost {
 	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0

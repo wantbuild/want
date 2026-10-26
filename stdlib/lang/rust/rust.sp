@@ -17,7 +17,7 @@ debian = (#import "linux/dist/debian")
 /// and the produced binaries are static.
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
-	.limits   = b.Limits
+	.limits   = b.Cost
 	.platform = Platform
 	.version  = Version
 	.vendor   = b.FS
@@ -31,7 +31,7 @@ debian = (#import "linux/dist/debian")
 /// empty; fill it with withEnv. `version` is any Version value, so a caller
 /// can force a newer rust than LATEST tracks by passing its own pin (or one
 /// exported from versions.sp) without editing the stdlib.
-.new = \(jc: b.JobCtx, limits: b.Limits, platform: Platform, version: Version) Ctx {
+.new = \(jc: b.JobCtx, limits: b.Cost, platform: Platform, version: Version) Ctx {
 	(Ctx {
 		.jc       = jc
 		.limits   = limits
@@ -83,7 +83,7 @@ debian = (#import "linux/dist/debian")
 /// linkStubsWith is linkStubs under an explicit ceiling for its extraction
 /// container, so a smoke that limits itself does not hand it the whole
 /// machine.
-.linkStubsWith = \(jc: b.JobCtx, lim: b.Limits) b.FS {
+.linkStubsWith = \(jc: b.JobCtx, lim: b.Cost) b.FS {
 	rootfs = (alpine.rootfs jc)
 	libgcc = (alpine.libgccWith jc lim)
 

@@ -16,7 +16,7 @@ debian = (#import "linux/dist/debian")
 /// ctx.python or fails.
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
-	.limits   = b.Limits
+	.limits   = b.Cost
 	.platform = Platform
 	.uv       = UvVersion
 	.python   = PythonVersion
@@ -30,7 +30,7 @@ debian = (#import "linux/dist/debian")
 /// project with no dependencies runs against the bare interpreter; point it at
 /// a fetched environment with withVenv. `env` starts empty; fill it with
 /// withEnv.
-.new = \(jc: b.JobCtx, limits: b.Limits, platform: Platform, uv: UvVersion, python: PythonVersion) Ctx {
+.new = \(jc: b.JobCtx, limits: b.Cost, platform: Platform, uv: UvVersion, python: PythonVersion) Ctx {
 	(Ctx {
 		.jc       = jc
 		.limits   = limits

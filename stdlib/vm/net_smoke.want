@@ -79,7 +79,7 @@ find . | cpio -o -H newc --quiet | gzip -9 > /out/initramfs.gz
 // so it needs one core and only a little RAM, and the guest comes up small
 // instead of inheriting the build's whole ceiling (which on a big host is a
 // multi-GiB guest).
-vmLimits = (build.Limits {
+vmLimits = (build.Cost {
 	.memory  = 536870912
 	.cpu     = 1000000
 	.timeout = 600

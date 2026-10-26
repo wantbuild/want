@@ -31,7 +31,7 @@ umoci = \(jc: build.JobCtx) build.FS {
 /// rootfsWith is rootfs under an explicit ceiling: unpacking an image is a
 /// serial, low-resource job, so a caller can hand it less than the whole
 /// machine.
-.rootfsWith = \(jc: build.JobCtx, lim: build.Limits, img: build.FS) build.FS {
+.rootfsWith = \(jc: build.JobCtx, lim: build.Cost, img: build.FS) build.FS {
 	umi = (umoci jc)
 	res = (linux.runWith jc lim {
 		.init    = (linux.initMemfd umi)

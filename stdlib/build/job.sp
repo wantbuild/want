@@ -30,21 +30,21 @@ ns = (#import "core:ns")
 	.done    = JobResult
 })
 
-/// Limits is the resource ceiling a spawn requests for the child job. The host
-/// enforces it as the child's hard maximum and pulls claims from it. `memory`
-/// is in bytes; `cpu` is in microseconds per second (1_000_000 is one core);
-/// `timeout` is a wall-clock ceiling in seconds (0 means no ceiling). A
-/// child running longer than `timeout` is cancelled automatically.
-.Limits = (#Struct {
+/// Cost is a value for each kind of resource want tracks.
+/// `memory` is in bytes
+/// `cpu` is in microseconds per second (1_000_000 is one core);
+/// `timeout` is a wall-clock ceiling in seconds (0 means no ceiling).
+/// A child running longer than `timeout` is cancelled automatically.
+.Cost = (#Struct {
 	.memory  = B64
 	.cpu     = B64
 	.timeout = B64
 })
 
-/// SpawnReq is the spawn request payload: the child's limits and its task
+/// SpawnReq is the spawn request payload: the child's budget and its task
 /// (the plain `(Product SmallString AnyValue)` the host's sys.Task marshals to).
 .SpawnReq = (#Struct {
-	.limits = Limits
+	.limits = Cost
 	.task   = (#Product SmallString AnyValue)
 })
 
@@ -63,7 +63,7 @@ ns = (#import "core:ns")
 	.spawned   = JobID
 	.inspected = JobState
 	.awaited   = JobID
-	.limits    = Limits
+	.limits    = Cost
 })
 
 /// JobCtx is the build's job port: the capability a task needs to spawn child
@@ -86,7 +86,7 @@ mkTask = \(op: SmallString, input: AnyValue) Task {
 /// jobReqSpawn/jobReqInspect/jobReqAwaitAny/jobReqLimits build the JobReq motor cases.
 /// They give the union literals a declared return type, since a bare `{.case}`
 /// literal needs an expected TaggedUnion type.
-jobReqSpawn = \(limits: Limits, task: Task) JobReq {
+jobReqSpawn = \(limits: Cost, task: Task) JobReq {
 	{.spawn = {.limits = limits .task = (#base task)}}
 }
 
@@ -108,7 +108,7 @@ jobReqLimits = \() JobReq {
 /// task is cast to its base Product[SmallString, AnyValue] so the host's
 /// sys.Task matches. The host answers a spawn request with the `.spawned`
 /// case, so its payload (`resp 0`) is the JobID.
-.spawn = \(jc: JobCtx, limits: Limits, op: SmallString, input: AnyValue) JobID {
+.spawn = \(jc: JobCtx, limits: Cost, op: SmallString, input: AnyValue) JobID {
 	resp = (#interact jc (jobReqSpawn limits (mkTask op input)))
 
 	(resp 0)
@@ -133,8 +133,8 @@ jobReqLimits = \() JobReq {
 /// limits returns the current Job's spawn-time resource ceiling. Spawning a
 /// child with it passes the ceiling down unchanged, so no level of the job
 /// tree invents a limit of its own. The host answers with the `.limits` case
-/// (resp 3), whose payload is the Limits struct.
-.limits = \(jc: JobCtx) Limits {
+/// (resp 3), whose payload is the Cost struct.
+.limits = \(jc: JobCtx) Cost {
 	resp = (#interact jc (jobReqLimits))
 
 	(resp 3)

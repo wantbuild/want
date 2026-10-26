@@ -26,7 +26,7 @@ grep -qx appimage-smoke-ok /tmp/report.txt
 // smokeLimits is this smoke's container ceiling: one core and enough memory
 // for the fixture. The wantfile's VM session runs under the build's full
 // budget; only the containers it spawns get less.
-smokeLimits = (build.Limits {
+smokeLimits = (build.Cost {
 	.memory  = 1073741824
 	.cpu     = 1000000
 	.timeout = 0

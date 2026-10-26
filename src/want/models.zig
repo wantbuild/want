@@ -295,7 +295,7 @@ pub const Plan = struct {
     secret_grants: []const Secret = &.{},
     /// budget is the root WANT's optional `.budget` export: the total resource
     /// ceiling for this module's whole build, including everything its child
-    /// jobs claim. It is a `build.Limits` (`sys.Cost`). It is null when the
+    /// jobs claim. It is a `build.Cost` (`sys.Cost`). It is null when the
     /// WANT exports no `.budget` (no module-level ceiling); when present every
     /// field is a literal ceiling, so a zero memory or cpu is a zero ceiling.
     /// Like secret_grants it lives outside ModuleConfig: the WANT is sometimes

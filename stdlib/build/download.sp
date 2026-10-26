@@ -31,8 +31,8 @@ ns = (#import "core:ns")
 /// downloadCheckedWith is downloadChecked under an explicit ceiling: the
 /// callback runs as a child job with `lim`, so the containers it spawns
 /// inherit `lim` instead of the whole machine. A caller that knows the fetch
-/// needs less (a serial toolchain smoke) passes a smaller Limits.
-.downloadCheckedWith = \(jc: JobCtx, lim: Limits, task: CheckedTask) FS {
+/// needs less (a serial toolchain smoke) passes a smaller Cost.
+.downloadCheckedWith = \(jc: JobCtx, lim: Cost, task: CheckedTask) FS {
 	(#unwrapAnyValue FS (await jc (spawn jc lim (SmallString "download.checked") (#anyValue task))))
 }
 

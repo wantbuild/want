@@ -10,7 +10,7 @@ debian = (#import "linux/dist/debian")
 /// and env slots are rebound with withModcache and withEnv (or withTarget).
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
-	.limits   = b.Limits
+	.limits   = b.Cost
 	.platform = Platform
 	.version  = Version
 	.modcache = b.FS
@@ -22,7 +22,7 @@ debian = (#import "linux/dist/debian")
 /// under. The module cache starts empty, so a module with no dependencies
 /// builds as-is; point it at a fetched module cache with withModcache. `env`
 /// starts empty; fill it with withEnv.
-.new = \(jc: b.JobCtx, limits: b.Limits, platform: Platform, version: Version) Ctx {
+.new = \(jc: b.JobCtx, limits: b.Cost, platform: Platform, version: Version) Ctx {
 	(Ctx {
 		.jc       = jc
 		.limits   = limits

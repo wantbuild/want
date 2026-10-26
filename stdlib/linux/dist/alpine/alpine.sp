@@ -73,8 +73,8 @@ libgccApk = \(jc: build.JobCtx) build.FS {
 }
 
 /// libgccWith is libgcc under an explicit ceiling: the extraction is a serial,
-/// low-resource job, so a smoke that limits itself passes a smaller Limits.
-.libgccWith = \(jc: build.JobCtx, lim: build.Limits) build.FS {
+/// low-resource job, so a smoke that limits itself passes a smaller Cost.
+.libgccWith = \(jc: build.JobCtx, lim: build.Cost) build.FS {
 	rootfs = (rootfs jc)
 	in     = (build.fsAssemble jc [(build.ent "libgcc.apk" (libgccApk jc))])
 	res    = (linux.runWith jc lim {

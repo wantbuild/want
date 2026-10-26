@@ -21,7 +21,7 @@ linux = (#import "linux")
 /// copy with env rebound.
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
-	.limits   = b.Limits
+	.limits   = b.Cost
 	.platform = Platform
 	.version  = Version
 	.env      = (#List String)
@@ -30,7 +30,7 @@ linux = (#import "linux")
 /// new creates a new Ctx. `platform` and `version` select the protoc
 /// distribution to fetch (see dist); `jc` and `limits` are the job resources
 /// commands run under. `env` starts empty; fill it with withEnv.
-.new = \(jc: b.JobCtx, limits: b.Limits, platform: Platform, version: Version) Ctx {
+.new = \(jc: b.JobCtx, limits: b.Cost, platform: Platform, version: Version) Ctx {
 	(Ctx {
 		.jc       = jc
 		.limits   = limits

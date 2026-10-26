@@ -44,7 +44,7 @@ amd64Digest = \() B256 {@21ad5b3528312fb387a656e4446a2f7ecc5f2d39a973a6180ec8490
 
 /// toolchainWith is toolchain under an explicit ceiling for the rootfs
 /// unpack, so a smoke that limits itself does not hand it the whole machine.
-.toolchainWith = \(jc: bld.JobCtx, lim: bld.Limits) bld.FS {
+.toolchainWith = \(jc: bld.JobCtx, lim: bld.Cost) bld.FS {
 	(docker.rootfsWith jc lim (docker.pull jc {
 		.url  = "https://quay.io/v2/"
 		.repo = "podman/stable"
@@ -89,7 +89,7 @@ runScript = \() String {
 /// buildImageWith is buildImage under an explicit ceiling for the podman
 /// container, so a smoke that limits itself does not hand it the whole
 /// machine.
-.buildImageWith = \(jc: bld.JobCtx, lim: bld.Limits, spec: BuildSpec) bld.FS {
+.buildImageWith = \(jc: bld.JobCtx, lim: bld.Cost, spec: BuildSpec) bld.FS {
 	tool = (toolchainWith jc lim)
 	res  = (linux.runWith jc lim {
 		.init    = (linux.initPath "/bin/sh")
@@ -142,7 +142,7 @@ runScript = \() String {
 
 /// runWith is run under an explicit ceiling for the podman container, so a
 /// smoke that limits itself does not hand it the whole machine.
-.runWith = \(jc: bld.JobCtx, lim: bld.Limits, spec: RunSpec) linux.CSpawnResult {
+.runWith = \(jc: bld.JobCtx, lim: bld.Cost, spec: RunSpec) linux.CSpawnResult {
 	tool = (toolchainWith jc lim)
 
 	(linux.runWith jc lim {

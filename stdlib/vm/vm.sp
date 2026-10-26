@@ -124,7 +124,7 @@ kernelHash = (B256 @ce9459a6b89faa1030ddd7e364c9d4d4a8cbe3a113e832538defad9bcf82
 /// returns its VmResult. `limits` is the VM job's resource ceiling: the guest
 /// gets it directly, so a caller that knows its container needs less than the
 /// build's ceiling passes a smaller one instead of handing over the machine.
-.amd64 = \(jc: build.JobCtx, limits: build.Limits, task: AMD64Task) VmResult {
+.amd64 = \(jc: build.JobCtx, limits: build.Cost, task: AMD64Task) VmResult {
 	(#unwrapAnyValue VmResult (build.await
 		jc
 		(build.spawn jc limits (build.SmallString "vm.amd64") (#anyValue task))
