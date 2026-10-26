@@ -28,9 +28,16 @@ Think of this as "Linux as a Service".
 This executor runs hardware virtual machines with crosvm (https://crosvm.dev).
 `vm.amd64` boots an amd64 guest from a kernel, an optional initrd, any block
 devices the task provides, and any virtio-fs shares it exposes (read-only
-snapshots of stored trees), all as WantFS segments.
+snapshots of stored trees, fresh host-disk scratch, or a named cache
+persisted across runs), all as WantFS segments.
 A task may declare at most one output — a fresh disk or an empty share — which
 is captured back into WantFS when the guest stops.
+A task may also declare network interfaces. Each becomes a virtio-net device
+whose queues crosvm exports to a vhost-user-net backend the executor runs; the
+backend moves the frames to the userspace IPv4 stack (`usnet`), so a guest
+reaches the host network with no TAP and no host networking privileges. The
+`internet` and `log` capability ports resolve exactly as for `linux.cspawn`,
+and a task with a network interface is never cached.
 Think of this as "Linux as a Service", with the guest kernel coming from the
 task instead of the host.
 

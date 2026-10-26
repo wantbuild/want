@@ -463,11 +463,16 @@ pub fn shouldCache(op: []const u8) bool {
 
 // taskUsesCache reports whether `task` declares a cache mount and is therefore
 // non-hermetic: its result can depend on state that persists across runs, so
-// reusing a prior result (or storing this one for later) is unsound. Only
-// linux.cspawn carries mounts, so every other op returns false.
+// reusing a prior result (or storing this one for later) is unsound. The
+// linux.cspawn and vm.amd64 tasks carry mounts; every other op returns false.
 fn taskUsesCache(jc: *sys.Ctx, op: []const u8, task: sys.Task) bool {
-    if (!std.mem.eql(u8, op, "linux.cspawn")) return false;
-    return Linux.taskUsesCache(jc.io, jc.allocator, jc.store.ro(), task);
+    if (std.mem.eql(u8, op, Linux.Executor.OP_CSPAWN)) {
+        return Linux.taskUsesCache(jc.io, jc.allocator, jc.store.ro(), task);
+    }
+    if (std.mem.eql(u8, op, Vm.OP_AMD64)) {
+        return Vm.taskUsesCache(jc.io, jc.allocator, jc.store.ro(), task);
+    }
+    return false;
 }
 
 // logCacheHit logs the use of a cached value at info level. Routine

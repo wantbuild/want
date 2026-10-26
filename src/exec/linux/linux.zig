@@ -14,7 +14,8 @@ const MountConfig = nnc.MountConfig;
 const ContainerConfig = nnc.ContainerConfig;
 const SpawnConfig = nnc.SpawnConfig;
 
-const net = @import("net.zig");
+const net = @import("usnet");
+const cache_dir = @import("../cache_dir.zig");
 
 /// active_container_pgid is the process group of the most recently started
 /// container (0 = none). The CLI's signal handler reads it to kill the
@@ -209,7 +210,7 @@ pub const Executor = struct {
                 .cache => |name| switch (self.cache_mode) {
                     .empty => .{ .dst = m.dst, .src = .empty_dir },
                     .dirty => blk: {
-                        const dir = try openCacheDir(io, self.state_dir, name);
+                        const dir = try cache_dir.openCacheDir(io, self.state_dir, name);
                         defer dir.close(io);
                         const abs_path = try realDirPath(io, alloc, dir);
                         break :blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
@@ -457,7 +458,7 @@ pub const Executor = struct {
         for (tuns.items) |*t| {
             t.tun_fd = try recvFd(t.host_end);
             t.stop_fd = try makeEventfd();
-            t.thread = try std.Thread.spawn(.{}, net.run, .{ t.tun_fd, t.stop_fd, t.cfg });
+            t.thread = try std.Thread.spawn(.{}, net.run, .{ net.tunTransport(t.tun_fd), t.stop_fd, t.cfg });
         }
 
         // Register the container's process group so cancellation (a cancelled
@@ -861,35 +862,6 @@ fn cleanupScratch(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, dri
     };
 }
 
-/// openCacheDir opens (creating if needed) the persistent directory backing
-/// the cache named `name`, under {executor state dir}/cache/v1. Unlike a
-/// drive, the returned directory is never removed by the task cleanup: it
-/// outlives the run and is shared by every task that names the same cache.
-fn openCacheDir(io: std.Io, state_dir: std.Io.Dir, name: []const u8) !std.Io.Dir {
-    try validateCacheName(name);
-    const root_path = "cache/v1";
-    try state_dir.createDirPath(io, root_path);
-    var root = try state_dir.openDir(io, root_path, .{});
-    defer root.close(io);
-    try root.createDirPath(io, name);
-    return root.openDir(io, name, .{ .iterate = true });
-}
-
-/// validateCacheName rejects names that would escape the cache root or are
-/// otherwise unusable as a directory name. A cache name arrives in an
-/// untrusted task spec, so it is validated before any filesystem operation:
-/// without this, `..` or an embedded `/` would let a spec name an arbitrary
-/// path. The accepted set is intentionally narrow: a non-empty name of at
-/// most 255 bytes drawn from [A-Za-z0-9._-], and neither "." nor "..".
-fn validateCacheName(name: []const u8) !void {
-    if (name.len == 0 or name.len > 255) return error.InvalidCacheName;
-    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidCacheName;
-    for (name) |c| {
-        const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-';
-        if (!ok) return error.InvalidCacheName;
-    }
-}
-
 // realDirPath resolves `dir` to an absolute host filesystem path.
 fn realDirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1274,6 +1246,9 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
                     else => {},
                 }
             }
+            // A network interface makes the result depend on traffic outside
+            // the task, so it must never be cached.
+            if (spawn_task.network.len > 0) return true;
         },
     }
     return false;
@@ -1282,23 +1257,5 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
 test {
     std.testing.refAllDecls(@This());
     _ = @import("linux_test.zig");
-}
-
-test "validateCacheName accepts safe names and rejects path escapes" {
-    try validateCacheName("zig-build");
-    try validateCacheName("a.b_c-1");
-    try validateCacheName("0");
-
-    try std.testing.expectError(error.InvalidCacheName, validateCacheName(""));
-    try std.testing.expectError(error.InvalidCacheName, validateCacheName("."));
-    try std.testing.expectError(error.InvalidCacheName, validateCacheName(".."));
-    try std.testing.expectError(error.InvalidCacheName, validateCacheName("a/b"));
-    try std.testing.expectError(error.InvalidCacheName, validateCacheName("../escape"));
-    try std.testing.expectError(error.InvalidCacheName, validateCacheName("/etc"));
-    try std.testing.expectError(error.InvalidCacheName, validateCacheName("a b"));
-    try std.testing.expectError(error.InvalidCacheName, validateCacheName("a\x00b"));
-
-    var long: [256]u8 = @splat('a');
-    try validateCacheName(long[0..255]);
-    try std.testing.expectError(error.InvalidCacheName, validateCacheName(long[0..]));
+    _ = @import("../cache_dir.zig");
 }

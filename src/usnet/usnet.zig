@@ -1,18 +1,25 @@
-//! net.zig is the host side of a container's TUN-backed network interface.
+//! usnet.zig is the host side of a guest's TUN-backed network interface: a
+//! userspace IPv4 stack shared by the linux and vm executors. It is a
+//! standalone module (nothing outside std), so neither executor has to import
+//! the other to give a guest networking.
 //!
-//! The shim creates a point-to-point TUN device inside the container's network
-//! namespace and hands the device fd to the spawning process (see shim.zig's
-//! setupNetwork). This module runs in a dedicated thread on the host, owns that
-//! fd, and speaks raw IPv4 to the container: it terminates TCP/UDP/ICMP and
-//! proxies outbound flows onto real host sockets. Because the host process is
-//! unprivileged, terminating the container's connections in userspace is what
-//! makes a routable interface possible without CAP_NET_ADMIN on the host or a
-//! veth pair.
+//! A caller owns a TUN-like transport for one interface and hands its fd to
+//! `run` on a dedicated thread. The module reads raw IPv4 from that fd and
+//! speaks it to the guest: it terminates TCP/UDP/ICMP and proxies outbound
+//! flows onto real host sockets. Because the host process is unprivileged,
+//! terminating the guest's connections in userspace is what makes a routable
+//! interface possible without CAP_NET_ADMIN on the host or a veth pair.
+//!
+//! The linux executor's shim creates the TUN device inside the container's
+//! network namespace and passes its fd back to `run` (see shim.zig's
+//! setupNetwork). The vm executor will drive the same stack from a
+//! vhost-user-net backend instead, where the transport is the virtio-net
+//! queue rather than a TUN fd.
 //!
 //! Scope of this first cut: IPv4 only; TCP outbound with go-back-N recovery and
 //! a fixed window; UDP forwarding (including DNS, since DNS is just UDP to a
 //! real resolver); ICMP echo. Traffic addressed to the interface's peer is
-//! rewritten to host loopback, giving the container a "gateway" address for
+//! rewritten to host loopback, giving the guest a "gateway" address for
 //! host-local services. There is no filtering yet: any flow the guest opens is
 //! proxied.
 const std = @import("std");
@@ -35,9 +42,74 @@ pub const Config = struct {
     forward: bool = true,
 };
 
-/// run owns the tun fd for the lifetime of the container. It returns when the
-/// stop eventfd is signalled (the container has exited) or on a fatal error.
-pub fn run(tun_fd: i32, stop_fd: i32, cfg: Config) void {
+/// Transport is where a Proxy's guest-side packets come from and go. It
+/// abstracts the two users of the stack: the linux executor's TUN device (raw
+/// IPv4 on an fd) and a vm virtio-net backend (packets carried over the
+/// guest's virtqueues). `fd` is the descriptor the proxy loop watches for
+/// readable ingress: the tun fd for a TUN, the RX kick eventfd for a
+/// vhost-user backend. `ctx` carries any transport-private state and is passed
+/// back to the callbacks (null for the plain-fd TUN transport).
+pub const Transport = struct {
+    ctx: ?*anyopaque = null,
+    fd: std.posix.fd_t,
+    /// recv reads at most one guest packet (raw IPv4) into buf_len, returning
+    /// its length, or null when nothing is ready.
+    recvFn: *const fn (ctx: ?*anyopaque, fd: std.posix.fd_t, buf: []u8) anyerror!?usize,
+    /// send delivers one raw IPv4 packet toward the guest. Best-effort: a full
+    /// queue drops the packet.
+    sendFn: *const fn (ctx: ?*anyopaque, fd: std.posix.fd_t, pkt: []const u8) void,
+
+    fn recv(self: Transport, buf: []u8) anyerror!?usize {
+        return self.recvFn(self.ctx, self.fd, buf);
+    }
+
+    fn send(self: Transport, pkt: []const u8) void {
+        self.sendFn(self.ctx, self.fd, pkt);
+    }
+};
+
+/// tunTransport wraps a TUN device fd as a Transport: raw IPv4 packets in and
+/// out. This is the linux executor's transport; the fd must be non-blocking.
+pub fn tunTransport(fd: std.posix.fd_t) Transport {
+    return .{ .ctx = null, .fd = fd, .recvFn = tunRecv, .sendFn = tunSend };
+}
+
+fn tunRecv(ctx: ?*anyopaque, fd: std.posix.fd_t, buf: []u8) anyerror!?usize {
+    _ = ctx;
+    while (true) {
+        const n = linux.read(fd, buf.ptr, buf.len);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            .AGAIN => return null,
+            else => return error.TransportReadFailed,
+        }
+        if (n == 0 or n > buf.len) return null;
+        return n;
+    }
+}
+
+fn tunSend(ctx: ?*anyopaque, fd: std.posix.fd_t, pkt: []const u8) void {
+    _ = ctx;
+    var off: usize = 0;
+    while (off < pkt.len) {
+        const n = linux.write(fd, pkt[off..].ptr, pkt.len - off);
+        switch (linux.errno(n)) {
+            .SUCCESS => off += n,
+            .INTR => continue,
+            // TUN writes are packet-oriented; EAGAIN means the queue is full.
+            // Drop this packet rather than spinning the proxy thread: TCP data
+            // is unacknowledged and the retransmit tick resends it, and
+            // control/UDP/ICMP packets are best-effort.
+            .AGAIN => return,
+            else => return,
+        }
+    }
+}
+
+/// run owns the transport for the lifetime of the guest. It returns when the
+/// stop eventfd is signalled (the guest has exited) or on a fatal error.
+pub fn run(transport: Transport, stop_fd: i32, cfg: Config) void {
     // One bounded, pooled allocator backs the entire proxy. Buffers are
     // recycled through per-size-class free lists, so per-packet buffer growth
     // never calls into a general-purpose allocator; the total is capped
@@ -46,7 +118,7 @@ pub fn run(tun_fd: i32, stop_fd: i32, cfg: Config) void {
     var pool = Pool.init(std.heap.page_allocator, PROXY_MEM_LIMIT);
     defer pool.deinit();
 
-    var proxy = Proxy.init(pool.allocator(), tun_fd, stop_fd, cfg) catch return;
+    var proxy = Proxy.init(pool.allocator(), transport, stop_fd, cfg) catch return;
     defer proxy.deinit();
     proxy.loop() catch {};
 }
@@ -272,7 +344,7 @@ const FlowRef = union(enum) {
 
 const Proxy = struct {
     alloc: std.mem.Allocator,
-    tun_fd: i32,
+    transport: Transport,
     stop_fd: i32,
     epfd: i32,
     cfg: Config,
@@ -296,17 +368,17 @@ const Proxy = struct {
     rx: [MAX_PACKET]u8 = undefined,
     out: [MAX_PACKET]u8 = undefined,
 
-    fn init(alloc: std.mem.Allocator, tun_fd: i32, stop_fd: i32, cfg: Config) !Proxy {
+    fn init(alloc: std.mem.Allocator, transport: Transport, stop_fd: i32, cfg: Config) !Proxy {
         const epfd = try checkRc(@intCast(linux.epoll_create1(linux.EPOLL.CLOEXEC)));
         errdefer _ = linux.close(epfd);
 
-        try setNonblock(tun_fd);
-        try epollAdd(epfd, tun_fd, linux.EPOLL.IN | linux.EPOLL.ET);
+        try setNonblock(transport.fd);
+        try epollAdd(epfd, transport.fd, linux.EPOLL.IN | linux.EPOLL.ET);
         try epollAdd(epfd, stop_fd, linux.EPOLL.IN | linux.EPOLL.ET);
 
         return .{
             .alloc = alloc,
-            .tun_fd = tun_fd,
+            .transport = transport,
             .stop_fd = stop_fd,
             .epfd = epfd,
             .cfg = cfg,
@@ -347,8 +419,8 @@ const Proxy = struct {
                 const ev = events[i];
                 const fd = ev.data.fd;
                 if (fd == self.stop_fd) return;
-                if (fd == self.tun_fd) {
-                    self.onTunReadable() catch {};
+                if (fd == self.transport.fd) {
+                    self.onTransportReadable() catch {};
                     continue;
                 }
                 const ref = self.by_fd.get(fd) orelse continue;
@@ -361,38 +433,18 @@ const Proxy = struct {
         }
     }
 
-    // ---- tun ingress/egress -------------------------------------------------
+    // ---- transport ingress/egress -------------------------------------------
 
-    fn onTunReadable(self: *Proxy) !void {
+    fn onTransportReadable(self: *Proxy) !void {
         while (true) {
-            const n = linux.read(self.tun_fd, &self.rx, self.rx.len);
-            switch (linux.errno(n)) {
-                .SUCCESS => {},
-                .INTR => continue,
-                .AGAIN => return,
-                else => return,
-            }
-            if (n == 0 or n > self.rx.len) return;
+            const n = (try self.transport.recv(&self.rx)) orelse return;
             self.handleIp(self.rx[0..n]) catch {};
         }
     }
 
-    fn writeTun(self: *Proxy, pkt: []const u8) void {
+    fn writeTransport(self: *Proxy, pkt: []const u8) void {
         self.logPacket(pkt);
-        var off: usize = 0;
-        while (off < pkt.len) {
-            const n = linux.write(self.tun_fd, pkt[off..].ptr, pkt.len - off);
-            switch (linux.errno(n)) {
-                .SUCCESS => off += n,
-                .INTR => continue,
-                // TUN writes are packet-oriented; EAGAIN means the queue is
-                // full. Drop this packet rather than spinning the proxy thread:
-                // TCP data is unacknowledged and the retransmit tick resends
-                // it, and control/UDP/ICMP packets are best-effort.
-                .AGAIN => return,
-                else => return,
-            }
-        }
+        self.transport.send(pkt);
     }
 
     /// logPacket writes a one-line summary of an IPv4 packet to the configured
@@ -459,7 +511,7 @@ const Proxy = struct {
         out[2] = 0;
         out[3] = 0;
         std.mem.writeInt(u16, out[2..4], checksum(out), .big);
-        self.writeTun(self.out[0 .. start + icmp.len]);
+        self.writeTransport(self.out[0 .. start + icmp.len]);
     }
 
     // ---- UDP ----------------------------------------------------------------
@@ -528,7 +580,7 @@ const Proxy = struct {
         udp[7] = 0;
         @memcpy(udp[8..], payload);
         std.mem.writeInt(u16, udp[6..8], transportChecksum(src_ip, dst_ip, IP_PROTO_UDP, udp), .big);
-        self.writeTun(self.out[0 .. start + ulen]);
+        self.writeTransport(self.out[0 .. start + ulen]);
     }
 
     // ---- TCP ----------------------------------------------------------------
@@ -913,7 +965,7 @@ const Proxy = struct {
         }
         @memcpy(tcp[TCP_HDR_LEN + opts_len ..], payload);
         std.mem.writeInt(u16, tcp[16..18], transportChecksum(src_ip, dst_ip, IP_PROTO_TCP, tcp), .big);
-        self.writeTun(self.out[0 .. start + tcp_len]);
+        self.writeTransport(self.out[0 .. start + tcp_len]);
     }
 
     /// hostDst rewrites the container's gateway address to host loopback so the
@@ -1212,7 +1264,7 @@ fn closePair(pair: [2]std.posix.fd_t) void {
 fn testProxy(pool: *Pool) !struct { proxy: Proxy, wake: [2]std.posix.fd_t } {
     const wake = try makePair();
     errdefer closePair(wake);
-    const proxy = try Proxy.init(pool.allocator(), wake[0], wake[1], .{
+    const proxy = try Proxy.init(pool.allocator(), tunTransport(wake[0]), wake[1], .{
         .ip = .{ 10, 0, 2, 15 },
         .peer = .{ 10, 0, 2, 2 },
         .mtu = 1500,

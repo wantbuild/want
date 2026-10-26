@@ -1,4 +1,5 @@
 build = (#import "build")
+host  = (#import "host")
 
 /// BlockSrc is the tagged union of block device sources, matching the host's
 /// BlockDev.Source: a stored image (raw or qcow2) or a fresh, empty output
@@ -21,22 +22,36 @@ build = (#import "build")
 .FSOutput = (#Struct {.size = B64})
 
 /// FSDev is one virtio-fs share: the guest sees them tagged fs0, fs1, ... in
-/// order. A share is either a read-only snapshot of an FS or the run's output
-/// directory (`size` is the intended capacity in bytes, advisory today).
+/// order. A share is a read-only snapshot of an FS, the run's output
+/// directory (`size` is the intended capacity in bytes, advisory today), a
+/// fresh host-disk-backed scratch directory (`size` advisory), or a named
+/// persistent cache directory shared across runs.
 .FSDev = (#TaggedUnion {
 	.snapshot = build.FS
 	.output   = FSOutput
+	.drive    = B64
+	.cache    = String
+})
+
+/// NetworkConfig brings up one guest interface backed by a vhost-user-net
+/// device, mirroring linux's NetworkConfig: `name` is the guest interface
+/// name, `backend` selects what it is connected to (see host.NetBackend).
+.NetworkConfig = (#Struct {
+	.name    = String
+	.backend = host.NetBackend
 })
 
 /// AMD64Task is the input to the vm.amd64 operator: the kernel to boot, its
-/// command line, an optional initrd, the block devices, and the virtio-fs
-/// shares. The field order mirrors the host's AMD64Task exactly.
+/// command line, an optional initrd, the block devices, the virtio-fs
+/// shares, and the network interfaces. The field order mirrors the host's
+/// AMD64Task exactly.
 .AMD64Task = (#Struct {
-	.kernel = build.FS
-	.kargs  = (#List String)
-	.initrd = (#Sum Unit build.FS)
-	.block  = (#List BlockDev)
-	.fs     = (#List FSDev)
+	.kernel  = build.FS
+	.kargs   = (#List String)
+	.initrd  = (#Sum Unit build.FS)
+	.block   = (#List BlockDev)
+	.fs      = (#List FSDev)
+	.network = (#List NetworkConfig)
 })
 
 /// some wraps an FS as an optional's Some case: optionals marshal as a
@@ -74,11 +89,59 @@ build = (#import "build")
 	{.output = {.size = size}}
 }
 
-/// run boots the VM described by task through the vm.amd64 executor and
-/// returns its VmResult.
-.amd64 = \(jc: build.JobCtx, task: AMD64Task) VmResult {
+/// driveShare is a fresh, empty, host-disk-backed scratch directory shared
+/// over virtio-fs and removed when the run ends. Use it for scratch too large
+/// for guest RAM; `size` is advisory.
+.driveShare = \(size: B64) FSDev {
+	{.drive = size}
+}
+
+/// cacheShare is a named cache directory under the executor's state dir,
+/// shared over virtio-fs and reused across runs. A task with a cache share is
+/// not hermetic, so the build system never caches its result; the name must be
+/// a simple name (letters, digits, `_`, `.`, `-`).
+.cacheShare = \(name: String) FSDev {
+	{.cache = name}
+}
+
+/// Pinned Alpine 3.23.2 netboot kernel, audited against the bytes fetched.
+/// The versioned netboot-3.23.2/ directory is immutable; the unversioned
+/// netboot/ path moves with each point release and must not be pinned.
+kernelURL  = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/netboot-3.23.2/vmlinuz-virt"
+kernelHash = (B256 @ce9459a6b89faa1030ddd7e364c9d4d4a8cbe3a113e832538defad9bcf82eec8)
+
+/// kernel downloads the pinned Alpine netboot kernel.
+.kernel = \(jc: build.JobCtx) build.FS {
+	(build.downloadFile jc {
+		.urls        = [kernelURL]
+		.hash        = kernelHash
+		.algo        = build.HashAlgo.SHA256
+		.compression = build.CompressionFormat.NONE
+	})
+}
+
+/// amd64 boots the VM described by task through the vm.amd64 executor and
+/// returns its VmResult. `limits` is the VM job's resource ceiling: the guest
+/// gets it directly, so a caller that knows its container needs less than the
+/// build's ceiling passes a smaller one instead of handing over the machine.
+.amd64 = \(jc: build.JobCtx, limits: build.Limits, task: AMD64Task) VmResult {
 	(#unwrapAnyValue VmResult (build.await
 		jc
-		(build.spawn jc (build.limits jc) (build.SmallString "vm.amd64") (#anyValue task))
+		(build.spawn jc limits (build.SmallString "vm.amd64") (#anyValue task))
 		))
+}
+
+/// netInternet builds a NetworkConfig backed by an internet capability port,
+/// so the guest's interface is proxied onto the host network.
+.netInternet = \(name: String, cap: (#Port Unit Unit)) NetworkConfig {
+	{.name = name .backend = {.internet = cap}}
+}
+
+/// outputTree unwraps a VmResult's virtio-fs output (the share the guest
+/// wrote). It faults for a run that produced nothing or a block device.
+/// VmResult is (exit_code, output), so field 1 is the Output union.
+.outputTree = \(r: VmResult) build.FS {
+	out = (r 1)
+
+	(out 2)
 }

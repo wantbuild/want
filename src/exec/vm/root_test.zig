@@ -584,3 +584,217 @@ test "vm.amd64 captures its output on a clean stop" {
         try std.testing.expect((try it.next(io)) == null);
     }
 }
+
+test "vm.amd64 cache shares make a task non-hermetic" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
+    const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "vmlinuz");
+
+    // A cache volume persists across runs, so a task that mounts one depends
+    // on external state and must never be cached. A drive is fresh per run, so
+    // it leaves the task hermetic.
+    const plain = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{} };
+    const with_drive = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{.{ .drive = 1 << 20 }} };
+    const with_cache = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{.{ .cache = "want-test-cache" }} };
+
+    try std.testing.expect(!vm.taskUsesCache(io, alloc, rw.ro(), try makeTask(io, wo, plain)));
+    try std.testing.expect(!vm.taskUsesCache(io, alloc, rw.ro(), try makeTask(io, wo, with_drive)));
+    try std.testing.expect(vm.taskUsesCache(io, alloc, rw.ro(), try makeTask(io, wo, with_cache)));
+}
+
+test "vm.amd64 drive and cache shares are not outputs" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
+    const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "vmlinuz");
+
+    // The binary resolves nowhere, so a task that gets past selectOutput
+    // fails with CrosvmNotFound rather than TooManyOutputs. A drive and a
+    // cache alongside one output are allowed; a drive and a cache with no
+    // output are an output-less run.
+    exec_root.Executor.concrete(system.execs).vm.crosvm_path = "/nonexistent/crosvm";
+
+    const with_output = [_]vm.FSDev{
+        .{ .drive = 1 << 20 },
+        .{ .cache = "want-test-cache" },
+        .{ .output = .{ .size = 1 << 20 } },
+    };
+    const no_output = [_]vm.FSDev{
+        .{ .drive = 1 << 20 },
+        .{ .cache = "want-test-cache" },
+    };
+
+    const Case = struct { fs: []const vm.FSDev };
+    const cases = [_]Case{ .{ .fs = with_output[0..] }, .{ .fs = no_output[0..] } };
+    for (cases) |case| {
+        const vtask = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = case.fs };
+        const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{});
+        try expectFailureCode(io, rw.ro(), spawned[1], "CrosvmNotFound");
+    }
+}
+
+test "vm.amd64 shares a persistent cache and removes drive scratch" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
+    if (!hasCrosvm(io) or !hasKvm(io)) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));
+    // A non-initramfs initrd makes the guest stop promptly; the run's status
+    // does not matter here, only the executor's staging and cleanup.
+    try tmp.dir.writeFile(io, .{ .sub_path = "not-an-initramfs", .data = "not an initramfs\n" });
+    const initrd = try importTmpFile(io, alloc, wo, tmp.dir, "not-an-initramfs");
+
+    // Pre-create the cache volume with a stamp: the executor must share the
+    // existing directory and leave it (and the stamp) in place afterwards.
+    const cache_name = "want-vm-test-cache";
+    const cache_rel = "exec/vm/cache/v1/" ++ cache_name;
+    try tmp.dir.createDirPath(io, cache_rel);
+    try tmp.dir.writeFile(io, .{ .sub_path = cache_rel ++ "/stamp", .data = "kept" });
+
+    const shares = [_]vm.FSDev{
+        .{ .cache = cache_name },
+        .{ .drive = 1 << 20 },
+    };
+    const vtask = vm.AMD64Task{
+        .kernel = kernel,
+        .kargs = &.{},
+        .initrd = initrd,
+        .block = &.{},
+        .fs = shares[0..],
+    };
+    const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{
+        .memory = 256 << 20,
+        .cpu = sys.cpu_per_core,
+        .timeout = 120,
+    });
+    // The guest cannot boot to a root, so the run is expected to fail with a
+    // crosvm status; the cleanup defer runs either way.
+    _ = spawned[1].await() catch {};
+
+    const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
+    const drive_path = try std.fs.path.join(alloc, &.{ job_abs, "fs-1" });
+    try std.testing.expect(waitForGone(io, drive_path));
+
+    var cache_dir = try tmp.dir.openDir(io, cache_rel, .{});
+    defer cache_dir.close(io);
+    var stamp_buf: [16]u8 = undefined;
+    const stamp = try cache_dir.readFile(io, "stamp", &stamp_buf);
+    try std.testing.expectEqualStrings("kept", stamp);
+}
+
+
+test "vm.amd64 attaches a vhost-user-net interface and boots" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    // A KVM host with a bootable kernel and a net-enabled crosvm
+    // (WANT_CROSVM=/path/to/crosvm built with the `net` feature).
+    const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
+    if (!hasCrosvm(io) or !hasKvm(io)) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));
+    // A non-initramfs initrd makes the guest stop promptly after the kernel
+    // probes the virtio-net device; the backend's negotiation happens during
+    // device setup, before the guest runs, which is what this exercises.
+    try tmp.dir.writeFile(io, .{ .sub_path = "not-an-initramfs", .data = "not an initramfs\n" });
+    const initrd = try importTmpFile(io, alloc, wo, tmp.dir, "not-an-initramfs");
+
+    // A private interface needs no capability: it exercises the backend's
+    // listener, negotiation, and vring setup without granting the network.
+    const net = [_]vm.NetworkConfig{.{ .name = "eth0", .backend = .{ .private = {} } }};
+    const vtask = vm.AMD64Task{
+        .kernel = kernel,
+        .kargs = &.{},
+        .initrd = initrd,
+        .block = &.{},
+        .fs = &.{},
+        .network = net[0..],
+    };
+    const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{
+        .memory = 512 << 20,
+        .cpu = sys.cpu_per_core,
+        .timeout = 120,
+    });
+    const job = spawned[1];
+
+    // crosvm connects to the backend while creating the device, before the
+    // guest boots, and its frontend is synchronous through feature
+    // negotiation. A guest that reaches its kernel log therefore proves the
+    // backend accepted the connection and answered the early protocol.
+    const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
+    const stdout_path = try std.fs.path.join(alloc, &.{ job_abs, "log/stdout" });
+    var booted = false;
+    for (0..600) |_| {
+        var buf: [1 << 18]u8 = undefined;
+        if (std.Io.Dir.cwd().readFile(io, stdout_path, &buf)) |data| {
+            if (looksLikeKernelLog(data)) {
+                booted = true;
+                break;
+            }
+        } else |_| {}
+        _ = std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .awake) catch {};
+    }
+    if (!booted) {
+        var lb: [1 << 16]u8 = undefined;
+        const ep = try std.fs.path.join(alloc, &.{ job_abs, "log/stderr" });
+        const e = std.Io.Dir.cwd().readFile(io, ep, &lb) catch "";
+        std.debug.print("crosvm stderr:\n{s}\n", .{e});
+        const op = try std.fs.path.join(alloc, &.{ job_abs, "log/stdout" });
+        var ob: [1 << 16]u8 = undefined;
+        const o = std.Io.Dir.cwd().readFile(io, op, &ob) catch "";
+        std.debug.print("crosvm stdout:\n{s}\n", .{o});
+    }
+    try std.testing.expect(booted);
+
+    job.cancel();
+    try std.testing.expectError(error.Canceled, job.await());
+}

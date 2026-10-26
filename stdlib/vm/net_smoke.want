@@ -1,0 +1,184 @@
+// net_smoke boots a VM with an internet-backed virtio-net interface and has
+// the guest fetch a URL through the userspace stack (usnet), proving packets
+// flow guest -> vhost-user-net backend -> usnet -> host network. The guest
+// writes a fixed marker to its output share once the fetch succeeds, so the
+// target's output is deterministic and can be audited by download.checked;
+// the fetch result itself is discarded.
+//
+// `want cat stdlib/vm/net_smoke/result.txt` prints the marker ("ok"). It needs
+// KVM, a net-enabled crosvm (WANT_CROSVM), and about 24 MB of downloads the
+// first time.
+build = (#import "want:build")
+linux = (#import "want:linux")
+vm    = (#import "want:vm")
+
+// Pinned Alpine 3.23.2 netboot inputs, audited against the bytes they fetched.
+// The versioned netboot-3.23.2/ directory is immutable; the unversioned
+// netboot/ path moves with each point release and must not be pinned. The
+// kernel, initramfs, and minirootfs are the same release so the initramfs's
+// modules match the kernel.
+kernelURL     = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/netboot-3.23.2/vmlinuz-virt"
+kernelHash    = (B256 @ce9459a6b89faa1030ddd7e364c9d4d4a8cbe3a113e832538defad9bcf82eec8)
+initramfsURL  = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/netboot-3.23.2/initramfs-virt"
+initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc28727adf9c2)
+rootfsURL     = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-minirootfs-3.23.2-x86_64.tar.gz"
+rootfsHash    = (B256 @b50bf42e519420ca2be48dd0efa22aa087c708d0602b67d413406533bef9dab5)
+
+// netSmokeURL is what the guest fetches. HTTP (not HTTPS) keeps it to busybox
+// wget with no trust store; the content is irrelevant, only that it succeeds.
+netSmokeURL = "http://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/latest-releases.yaml"
+
+// guestInit replaces the initramfs's /init. fuse and virtio-fs are modules in
+// the Alpine kernel, so the guest loads them and virtio-net itself, brings up
+// eth0 with the addressing usnet expects (guest 10.0.2.15, gateway 10.0.2.2),
+// mounts the read-only URL share at fs0 and the output share at fs1, fetches
+// the URL, and powers off.
+guestInit = (String `#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sys /sys 2>/dev/null
+mount -t devtmpfs dev /dev 2>/dev/null
+mkdir -p /etc
+printf 'nameserver 1.1.1.1\n' > /etc/resolv.conf
+for m in virtio virtio_ring virtio_pci virtio_net virtiofs fuse; do
+	modprobe $m 2>/dev/null
+done
+ip link set eth0 up
+ip addr add 10.0.2.15/24 dev eth0
+ip route add default via 10.0.2.2
+mkdir -p /in /mnt /tmp
+mount -t virtiofs fs0 /in
+mount -t virtiofs fs1 /mnt
+if wget -q -O /tmp/fetched "$(cat /in/url.txt)"; then
+	echo ok > /mnt/result.txt
+fi
+sync
+poweroff -f
+`)
+
+// Pin is the download.checked input: the boot pieces and the rootfs the
+// repack runs in.
+.Pin = (#Struct {
+	.kernel    = build.FS
+	.initramfs = build.FS
+	.rootfs    = build.FS
+})
+
+// repackScript unpacks the downloaded initramfs, swaps in the smoke's init,
+// and writes the repacked, gzip-compressed cpio to /out/initramfs.gz.
+repackScript = (String `set -eu
+cd /work
+gzip -dc /in/initramfs | cpio -idm --quiet
+cp /in/init /work/init
+chmod 755 /work/init
+find . | cpio -o -H newc --quiet | gzip -9 > /out/initramfs.gz
+`)
+
+// vmLimits is the ceiling the smoke's VM runs under: a fetch is I/O-bound,
+// so it needs one core and only a little RAM, and the guest comes up small
+// instead of inheriting the build's whole ceiling (which on a big host is a
+// multi-GiB guest).
+vmLimits = (build.Limits {
+	.memory  = 536870912
+	.cpu     = 1000000
+	.timeout = 600
+})
+
+// fetch is the download.checked callback: it repacks the initramfs offline,
+// then boots the VM with an internet interface and returns the output share.
+// It is a capture-free Proc so the download executor can apply it directly.
+fetch = \(dc: build.DownloadCtx, pin: AnyValue) build.FS {
+	p       = (#unwrapAnyValue Pin pin)
+	jc      = dc.jobs
+	inputs  = (build.fsAssemble jc [
+		(build.ent "initramfs" p.initramfs),
+		(build.ent "init" (build.file jc guestInit 33261)),
+	])
+	res     = (linux.run jc {
+		.init    = (linux.initPath "/bin/sh")
+		.args    = ["sh", "-c", repackScript]
+		.env     = ["PATH=/bin:/sbin:/usr/bin:/usr/sbin", "HOME=/tmp", "TMPDIR=/tmp"]
+		.wd      = "/"
+		.mounts  = [
+			(linux.mount "/" (linux.overlay (linux.snapshot p.rootfs) (linux.tmpfs 16777216))),
+			(linux.mount "/in" (linux.snapshot inputs)),
+			(linux.mount "/out" (linux.output)),
+			(linux.mount "/work" (linux.drive 1073741824)),
+			(linux.mount "/tmp" (linux.tmpfs 67108864)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.devnodes)),
+		]
+		.network = []
+		.stdin   = (linux.stdinNull)
+		.stdout  = (linux.outputLog)
+		.stderr  = (linux.outputLog)
+	})
+	_ = (checkExit (res 0))
+	initrd  = (build.fileAt jc ((res 1) 1) "initramfs.gz")
+	urlTree = (build.fsAssemble jc [
+		(build.ent "url.txt" (build.file jc netSmokeURL 33188)),
+	])
+	vres    = (vm.amd64 jc vmLimits {
+		.kernel  = p.kernel
+		.kargs   = []
+		.initrd  = (vm.some initrd)
+		.block   = []
+		.fs      = [(vm.snapshotShare urlTree), (vm.outputShare (B64 67108864))]
+		.network = [(vm.netInternet "eth0" dc.internet)]
+	})
+
+	(vm.outputTree vres)
+}
+
+// fetchFailed faults with `av`.
+fetchFailed = \(av: AnyValue) Unit {
+	(#panic av)
+}
+
+// checkExit faults unless `code` is zero.
+checkExit = \(code: B8) Unit {
+	(#match (#eq code (B8 0)) {
+		0 => (#apply fetchFailed (#anyValue (String "net_smoke: a step exited with a non-zero status"))),
+		1 => {},
+	})
+}
+
+// netSmokeHash pins the output tree: result.txt holding "ok\n".
+netSmokeHash = (B256 @abf9b13750db8266d02381ea58327d0d1931d099bed5c53842fb2e4234338835)
+
+.input = []
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc        = ctx.jobs
+	kernel    = (build.downloadFile jc {
+		.urls        = [kernelURL]
+		.hash        = kernelHash
+		.algo        = build.HashAlgo.SHA256
+		.compression = build.CompressionFormat.NONE
+	})
+	initramfs = (build.downloadFile jc {
+		.urls        = [initramfsURL]
+		.hash        = initramfsHash
+		.algo        = build.HashAlgo.SHA256
+		.compression = build.CompressionFormat.NONE
+	})
+	rootfs    = (build.downloadTree jc {
+		.urls        = [rootfsURL]
+		.hash        = rootfsHash
+		.algo        = build.HashAlgo.SHA256
+		.format      = build.ArchiveFormat.TAR
+		.compression = build.CompressionFormat.GZIP
+	})
+	pin       = (Pin {
+		.kernel    = kernel
+		.initramfs = initramfs
+		.rootfs    = rootfs
+	})
+
+	(build.downloadChecked jc {
+		.fs    = fetch
+		.input = (#anyValue pin)
+		.hash  = netSmokeHash
+	})
+}

@@ -16,6 +16,18 @@ pub const Block = struct {
     read_only: bool,
 };
 
+/// Share is one virtio-fs share to expose. Unlike a block device, a share is
+/// already an absolute host directory: the executor shares both job-scratch
+/// directories and persistent cache volumes, which live outside the job dir,
+/// so the path is built by the caller rather than assuming job_dir.
+pub const Share = struct {
+    /// path is the absolute host directory to share.
+    path: []const u8,
+    /// tag is the virtio-fs tag the guest mounts, by convention fs0, fs1, ...
+    /// in task order.
+    tag: []const u8,
+};
+
 /// RunSpec describes one `crosvm run` invocation. Paths are built from
 /// `job_dir`, which must be absolute: the child inherits want's working
 /// directory, not the job dir, so relative names would resolve elsewhere.
@@ -30,9 +42,13 @@ pub const RunSpec = struct {
     /// initrd is the staged initrd file's name under job_dir, if any.
     initrd: ?[]const u8 = null,
     blocks: []const Block = &.{},
-    /// shares are staged directory names under job_dir, tagged by position
-    /// (fs0, fs1, ...) in the guest.
-    shares: []const []const u8 = &.{},
+    /// shares are absolute host directories to expose as virtio-fs devices,
+    /// each with the tag the guest mounts.
+    shares: []const Share = &.{},
+    /// nets are the absolute paths of vhost-user-net backend sockets: crosvm
+    /// connects each as a virtio-net device frontend (`--vhost-user
+    /// type=net,socket=PATH`). The backend, not crosvm, drives the queues.
+    nets: []const []const u8 = &.{},
     kargs: []const []const u8 = &.{},
     /// memory_bytes is the guest RAM ceiling; zero leaves crosvm's default.
     memory_bytes: u64 = 0,
@@ -78,6 +94,14 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
         try argv.append(alloc, "--cpus");
         try argv.append(alloc, try std.fmt.allocPrint(alloc, "num-cores={d}", .{spec.cpus}));
     }
+    // Kernel logs are noise for a build, and they cost real time: every printk
+    // is a synchronous write to the emulated serial console, and the boot
+    // emits ~380 informational lines. quiet + loglevel=3 keeps errors and
+    // warnings. A task's own kargs come after, so it can raise the level.
+    try argv.append(alloc, "-p");
+    try argv.append(alloc, "quiet");
+    try argv.append(alloc, "-p");
+    try argv.append(alloc, "loglevel=3");
     for (spec.kargs) |karg| {
         try argv.append(alloc, "-p");
         try argv.append(alloc, karg);
@@ -94,13 +118,22 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
         else
             path);
     }
-    // Shares are tagged by position (fs0, fs1, ...): the task author's guest
-    // mounts the tag it means, and the names are stable because the list order
-    // is the task. crosvm's --shared-dir defaults to a 9p device, so the type
-    // is pinned: these shares are virtio-fs.
-    for (spec.shares, 0..) |name, i| {
+    // Shares are tagged by the caller (fs0, fs1, ...): the task author's
+    // guest mounts the tag it means, and the names are stable because the
+    // list order is the task. crosvm's --shared-dir defaults to a 9p device,
+    // so the type is pinned: these shares are virtio-fs. Read-only snapshots
+    // are enforced by the executor clearing the staged tree's write bits; a
+    // drive or cache share is left writable.
+    for (spec.shares) |share| {
         try argv.append(alloc, "--shared-dir");
-        try argv.append(alloc, try std.fmt.allocPrint(alloc, "{s}/{s}:fs{d}:type=fs", .{ spec.job_dir, name, i }));
+        try argv.append(alloc, try std.fmt.allocPrint(alloc, "{s}:{s}:type=fs", .{ share.path, share.tag }));
+    }
+    // Each network interface is a virtio-net device whose queues crosvm
+    // exports to a vhost-user backend over the given socket. No TAP and no
+    // host network privileges are involved: the backend moves the frames.
+    for (spec.nets) |sock| {
+        try argv.append(alloc, "--vhost-user");
+        try argv.append(alloc, try std.fmt.allocPrint(alloc, "type=net,socket={s}", .{sock}));
     }
     try argv.append(alloc, try jobPath(alloc, spec.job_dir, spec.kernel));
 

@@ -304,6 +304,14 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // `usnet` is the userspace IPv4 stack shared by the linux and vm
+    // executors. It is standalone (std only), so neither executor depends on
+    // the other to give a guest networking.
+    const usnet_mod = b.addModule("usnet", .{
+        .root_source_file = b.path("src/usnet/usnet.zig"),
+        .target = target,
+    });
+
     // `exec` is the executor module (src/exec/root.zig): the job executors
     // System drives (linux, wasm, mvm, io, spore, want) plus the shared task
     // marshaller and single-flight/cache helpers. It imports `sys`
@@ -330,6 +338,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "embedded", .module = embedded_mod },
             .{ .name = "nnc", .module = nnc_mod },
             .{ .name = "oci", .module = oci_mod },
+            .{ .name = "usnet", .module = usnet_mod },
         },
         .error_tracing = is_native,
     });
@@ -719,6 +728,11 @@ pub fn build(b: *std.Build) void {
         .root_module = nnc_mod,
     });
     nnc_tests.step.dependOn(&embedded_bins.step);
+    // `usnet` tests cover the userspace IPv4 stack on its own, with no
+    // executor: it is a standalone module by design.
+    const usnet_tests = b.addTest(.{
+        .root_module = usnet_mod,
+    });
     // `zio` tests exercise the async runtime dependency itself (task
     // scheduling, the blocking path for plain threads, child processes, and
     // loopback HTTP). The artifact is self-contained: it imports only zio, so
@@ -777,7 +791,7 @@ pub fn build(b: *std.Build) void {
         .{ .step = "exec-spore", .desc = "Build and test the spore executor", .filters = &.{"spore."} },
         .{ .step = "exec-want", .desc = "Build and test the want executor", .filters = &.{"want."} },
         .{ .step = "exec-vm", .desc = "Build and test the vm executor", .filters = &.{"vm.root_test."} },
-        .{ .step = "exec-cache", .desc = "Build and test the task cache and single-flight", .filters = &.{ "cache.", "singleflight." } },
+        .{ .step = "exec-cache", .desc = "Build and test the task cache and single-flight", .filters = &.{ "cache.", "cache_dir.", "singleflight." } },
     };
     execTestFilterGuard(b, &exec_test_groups);
     const exec_tests = b.addTest(.{
@@ -920,6 +934,9 @@ pub fn build(b: *std.Build) void {
     const nnc_step = b.step("nnc", "Build and test the nnc container module");
     nnc_step.dependOn(&b.addRunArtifact(nnc_tests).step);
 
+    const usnet_step = b.step("usnet", "Build and test the userspace networking module");
+    usnet_step.dependOn(&b.addRunArtifact(usnet_tests).step);
+
     // `exec` is the aggregate step. Each executor subsystem also gets its own
     // `exec-<name>` step (see exec_test_groups above), so e.g.
     // `zig build exec-mvm` rebuilds and runs only the mvm executor's tests.
@@ -963,6 +980,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(tui_step);
     test_step.dependOn(sys_step);
     test_step.dependOn(nnc_step);
+    test_step.dependOn(usnet_step);
     test_step.dependOn(exec_step);
     test_step.dependOn(pipeline_step);
     test_step.dependOn(want_step);

@@ -7,6 +7,8 @@ const stores = @import("stores");
 const myccanon = @import("myccanon");
 const wantfs = @import("wantfs");
 const crosvm = @import("crosvm");
+const cache_dir = @import("../cache_dir.zig");
+const vhost_net = @import("vhost_net.zig");
 
 /// AMD64Task is the input to the vm.amd64 operator: the kernel and optional
 /// initrd to boot, extra kernel command line arguments, the block devices to
@@ -14,6 +16,25 @@ const crosvm = @import("crosvm");
 /// wantfs.Segment, so a task is exactly the bytes the VM boots with, and the
 /// result depends on nothing else. A read-write input is staged as a fresh
 /// copy per run, so guest writes never persist.
+/// NetBackend is what a guest network interface is connected to, mirroring
+/// linux.cspawn's NetBackend. `loopback` and `private` need no capability;
+/// `internet` requires an internet port and forwards to the host network;
+/// `log` requires a stdio port and only observes.
+pub const NetBackend = union(enum) {
+    loopback,
+    private,
+    internet: sys.System.MycPort,
+    log: sys.System.MycPort,
+};
+
+/// NetworkConfig brings up one guest interface backed by a vhost-user-net
+/// device. The guest names and configures the interface itself; `name` is
+/// carried for diagnostics.
+pub const NetworkConfig = struct {
+    name: []const u8,
+    backend: NetBackend,
+};
+
 pub const AMD64Task = struct {
     /// kernel is the kernel image to boot (a bzImage on x86_64), a flat
     /// single-file Segment.
@@ -33,6 +54,10 @@ pub const AMD64Task = struct {
     /// /mnt`). A share is either a read-only snapshot of a stored tree or the
     /// run's output directory.
     fs: []const FSDev,
+    /// network lists the guest's virtio-net interfaces, in order. Each gets a
+    /// vhost-user-net backend the executor listens on and crosvm connects to;
+    /// the backend moves the frames to the userspace stack (usnet).
+    network: []const NetworkConfig = &.{},
 };
 
 /// BlockDev is a spec for a Block device.
@@ -64,6 +89,19 @@ pub const FSDev = union(enum) {
     /// the intended capacity in bytes, advisory today (as for linux.cspawn
     /// drives): the directory is not size-limited by the executor.
     output: struct { size: u64 },
+    /// drive is a fresh, empty, writable directory backed by the host disk,
+    /// created under the job's scratch dir and removed when the task ends.
+    /// It is shared over virtio-fs, so its contents never occupy guest RAM;
+    /// `size` is advisory (as for linux.cspawn drives). Use it for scratch
+    /// space too large for a tmpfs.
+    drive: u64,
+    /// cache is a named, writable directory under the executor's state dir,
+    /// shared over virtio-fs by name across runs. It persists: the executor
+    /// never removes it when the task ends, so a later task naming the same
+    /// cache observes the earlier one's writes. A task with a cache mount is
+    /// not hermetic, and the build system never caches its result (see
+    /// taskUsesCache). The name is validated like linux.cspawn's cache names.
+    cache: []const u8,
 };
 
 /// OP_AMD64 is the vm.amd64 op name. The name carries the guest architecture:
@@ -156,7 +194,10 @@ pub const Executor = struct {
         const job_dir = try jc.dir();
 
         // Claim a slice of the job's budget for the guest; the rest stays
-        // available for this executor's own Ctx.allocator scratch.
+        // available for this executor's own Ctx.allocator scratch. The guest's
+        // RAM and cores are exactly what the task's budget carries: sizing is
+        // the caller's policy (see build.downloadBudget / build.buildBudget),
+        // not the executor's.
         const limits = sys.executorClaim(jc.limits);
         try jc.claim(limits);
         defer jc.release(limits);
@@ -182,6 +223,12 @@ pub const Executor = struct {
             initrd = "initrd";
         }
 
+        // Absolute paths: the child inherits want's working directory, not
+        // the job dir, so relative names would resolve somewhere else. Share
+        // paths in particular may point outside the job dir (a cache volume),
+        // so they are absolute from here on.
+        const job_abs = try realDirPath(io, alloc, job_dir);
+
         var block_names: std.ArrayList([]const u8) = .empty;
         for (task.block, 0..) |dev, i| {
             const name = try std.fmt.allocPrint(alloc, "blk-{d}", .{i});
@@ -195,25 +242,51 @@ pub const Executor = struct {
             try block_names.append(alloc, name);
         }
 
+        // Virtio-fs shares, each with the tag its guest mounts. A snapshot is
+        // materialized into the job dir and stripped of write bits; an output
+        // or drive is a fresh, writable job-dir directory; a cache is a
+        // persistent volume outside the job dir that cleanup must not touch.
+        var shares: std.ArrayList(crosvm.Share) = .empty;
         var fs_names: std.ArrayList([]const u8) = .empty;
         for (task.fs, 0..) |dev, i| {
             const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{i});
-            var share = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
-            switch (dev) {
-                .snapshot => |seg| {
-                    try wantfs.materialize(io, alloc, ro, seg, share);
-                    setTreeReadOnly(io, alloc, share);
+            const tag = try std.fmt.allocPrint(alloc, "fs{d}", .{i});
+            const path = switch (dev) {
+                .snapshot => |seg| blk: {
+                    var dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
+                    try wantfs.materialize(io, alloc, ro, seg, dir);
+                    setTreeReadOnly(io, alloc, dir);
+                    dir.close(io);
+                    try staged.append(alloc, .{ .name = name, .is_dir = true });
+                    break :blk try std.fs.path.join(alloc, &.{ job_abs, name });
                 },
-                .output => {},
-            }
-            share.close(io);
-            try staged.append(alloc, .{ .name = name, .is_dir = true });
+                .output => blk: {
+                    var dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
+                    dir.close(io);
+                    try staged.append(alloc, .{ .name = name, .is_dir = true });
+                    break :blk try std.fs.path.join(alloc, &.{ job_abs, name });
+                },
+                // A drive is scratch: a fresh host-disk directory shared over
+                // virtio-fs, removed with the job. `size` is advisory.
+                .drive => blk: {
+                    var dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
+                    dir.close(io);
+                    try staged.append(alloc, .{ .name = name, .is_dir = true });
+                    break :blk try std.fs.path.join(alloc, &.{ job_abs, name });
+                },
+                // A cache is persistent: create it if needed and share its
+                // absolute path. It is deliberately not staged, so cleanup
+                // leaves it for the next run.
+                .cache => |cache_name| blk: {
+                    var dir = try cache_dir.openCacheDir(io, self.state_dir, cache_name);
+                    const abs = try realDirPath(io, alloc, dir);
+                    dir.close(io);
+                    break :blk abs;
+                },
+            };
+            try shares.append(alloc, .{ .path = path, .tag = tag });
             try fs_names.append(alloc, name);
         }
-
-        // Absolute paths: the child inherits want's working directory, not
-        // the job dir, so relative names would resolve somewhere else.
-        const job_abs = try realDirPath(io, alloc, job_dir);
 
         // The guest's ceilings come from the claimed slice: guest RAM maps to
         // the memory claim and the CPU bandwidth to the vCPU count. Zero means
@@ -223,6 +296,72 @@ pub const Executor = struct {
         var block_specs: std.ArrayList(crosvm.Block) = .empty;
         for (block_names.items, task.block) |name, dev| {
             try block_specs.append(alloc, .{ .name = name, .read_only = dev.read_only });
+        }
+
+        // Network interfaces: one vhost-user-net backend per task entry. The
+        // backend listens on a socket under the job dir before crosvm starts,
+        // and crosvm connects to it as a virtio-net frontend. The guest sees
+        // the fixed addressing the userspace stack (usnet) expects: guest
+        // 10.0.2.15, gateway 10.0.2.2.
+        var net_threads: std.ArrayList(std.Thread) = .empty;
+        var net_listeners: std.ArrayList(i32) = .empty;
+        var net_stops: std.ArrayList(i32) = .empty;
+        var net_socks: std.ArrayList([]const u8) = .empty;
+        var net_dir: ?[]const u8 = null;
+        defer {
+            for (net_stops.items) |fd| vhost_net.wake(fd);
+            for (net_threads.items) |th| th.join();
+            for (net_stops.items) |fd| _ = linux.close(fd);
+            for (net_listeners.items) |fd| _ = linux.close(fd);
+            if (net_dir) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+        }
+        if (task.network.len > 0) {
+            // An AF_UNIX path is capped near 108 bytes, and the job dir path is
+            // longer than that on real state dirs, so the backend sockets live
+            // in a short per-run directory under /tmp.
+            var nonce_bytes: [8]u8 = undefined;
+            std.Io.random(io, &nonce_bytes);
+            const nonce = std.mem.readInt(u64, &nonce_bytes, .little);
+            const dir = try std.fmt.allocPrint(alloc, "/tmp/want-vm-{x}", .{nonce});
+            try std.Io.Dir.cwd().createDirPath(io, dir);
+            std.Io.Dir.cwd().setFilePermissions(io, dir, .fromMode(0o700), .{}) catch {};
+            net_dir = dir;
+        }
+        for (task.network, 0..) |n, i| {
+            if (n.name.len == 0) return error.InvalidInterfaceName;
+            const forward = switch (n.backend) {
+                .loopback, .private => false,
+                .internet => |token| blk: {
+                    const port = jc.lookupPort(token) orelse return error.UnknownPort;
+                    switch (port) {
+                        .internet => {},
+                        else => return error.InvalidInternetPort,
+                    }
+                    break :blk true;
+                },
+                .log => |token| blk: {
+                    const port = jc.lookupPort(token) orelse return error.UnknownPort;
+                    switch (port) {
+                        .stdout, .stderr => {},
+                        else => return error.InvalidLogPort,
+                    }
+                    break :blk false;
+                },
+            };
+            const sock_path = try std.fmt.allocPrint(alloc, "{s}/net-{d}.sock", .{ net_dir.?, i });
+            const listen_fd = try vhost_net.listenUnix(sock_path);
+            try net_listeners.append(alloc, listen_fd);
+            const stop_fd = try vhost_net.makeWakeFd();
+            try net_stops.append(alloc, stop_fd);
+            const net_cfg = vhost_net.Config{
+                .ip = .{ 10, 0, 2, 15 },
+                .peer = .{ 10, 0, 2, 2 },
+                .log_fd = -1,
+                .forward = forward,
+            };
+            const th = try std.Thread.spawn(.{}, vhost_net.serve, .{ alloc, listen_fd, net_cfg, stop_fd });
+            try net_threads.append(alloc, th);
+            try net_socks.append(alloc, sock_path);
         }
 
         // Resolve crosvm now that the task is known to be well-formed. A
@@ -237,7 +376,8 @@ pub const Executor = struct {
             .kernel = "kernel",
             .initrd = initrd,
             .blocks = block_specs.items,
-            .shares = fs_names.items,
+            .shares = shares.items,
+            .nets = net_socks.items,
             .kargs = task.kargs,
             .memory_bytes = limits.memory,
             .cpus = cpus,
@@ -269,6 +409,10 @@ pub const Executor = struct {
         // the failure is never cached. A failed run produces no output, the
         // staged devices go away with the job.
         if (exit_code != 0) {
+            // warn, not err: a non-zero status is a legitimate failure value
+            // this path returns on purpose (e.g. the bogus-kernel test), so it
+            // must not trip the test harness's error-log accounting.
+            std.log.warn("vm.amd64: crosvm exited with status {d} (see this job's stderr for its output)", .{exit_code});
             return .{ .err = try exec_root.task_marshaller.makeAnyValue(u8, io, jc.store.wo(), exit_code) };
         }
 
@@ -606,6 +750,39 @@ fn realDirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
     return alloc.dupe(u8, buf[0..n]);
 }
 
+/// taskUsesCache reports whether a vm.amd64 task is non-hermetic: it declares
+/// a `cache` share (state that persists across runs) or any network interface
+/// (traffic that is not a function of the task). Such a result must not be
+/// served from (or stored in) the executor's result cache. The input is
+/// decoded into a scratch arena; an input that cannot be decoded is reported
+/// as using a cache so a malformed task is never cached. A `drive` is
+/// different: it is fresh per run, so it does not make the task non-hermetic.
+pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: sys.Task) bool {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const t = sys.unmarshalTask(
+        .{.{ "amd64", OP_AMD64, AMD64Task }},
+        exec_root.task_marshaller,
+        arena.allocator(),
+        io,
+        ro,
+        task,
+    ) catch return true;
+    switch (t) {
+        .amd64 => |vm_task| {
+            for (vm_task.fs) |dev| {
+                switch (dev) {
+                    .cache => return true,
+                    else => {},
+                }
+            }
+            if (vm_task.network.len > 0) return true;
+        },
+    }
+    return false;
+}
+
 test {
     _ = @import("root_test.zig");
+    _ = @import("vhost_net.zig");
 }
