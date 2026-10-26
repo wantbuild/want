@@ -19,7 +19,8 @@ const JobQueue = @import("jobqueue.zig").JobQueue;
 const Cost = @import("resource.zig").Cost;
 const hostCost = @import("resource.zig").hostCost;
 const cpu_per_core = @import("resource.zig").cpu_per_core;
-const CachedFS = @import("cachedfs.zig").CachedFS;
+const store_mod = @import("store.zig");
+const Store = store_mod.Store;
 
 const btree_branching_factor = 8;
 
@@ -67,6 +68,11 @@ pub const Config = struct {
     /// The CLI resolves it from the config's `.budget` (or the 75% default) in
     /// src/cmd/config.zig; tests and embedders pass an explicit ceiling.
     limits: Cost,
+    /// blob_lmdb_cutoff is the exclusive size bound for the System's inline
+    /// LMDB blob tier: a posted blob strictly smaller than this is stored in
+    /// LMDB, a larger one on the filesystem. Adjustable at runtime through
+    /// `System.store.setCutoff`. Defaults to store.default_blob_lmdb_cutoff.
+    blob_lmdb_cutoff: usize = store_mod.default_blob_lmdb_cutoff,
 };
 
 // System manages all the jobs running in the build system.
@@ -87,7 +93,7 @@ pub const System = struct {
     /// (jobqueue.zig).
     jobs: JobQueue,
     lock: std.Io.RwLock = .init,
-    fsstore: *CachedFS,
+    store: *Store,
     lmdb_env: lmdb.Environment,
     /// jobdb is the Job metadata store, sharing lmdb_env with the caches.
     jobdb: JobDB,
@@ -195,14 +201,6 @@ pub const System = struct {
         // park on. A mismatch would lose wakes (zio parks in its own futex
         // buckets), so an executor built with another io is a bug.
         std.debug.assert(execs.io.vtable == io.vtable and execs.io.userdata == io.userdata);
-        try state_dir.createDirPath(io, "blob");
-        const blob_dir = try state_dir.openDir(io, "blob", .{});
-
-        const fsstore = try allocator.create(CachedFS);
-        errdefer allocator.destroy(fsstore);
-        fsstore.* = CachedFS.init(allocator, blob_dir);
-        fsstore.link();
-
         // Open the persistent task cache at {state_dir}/want.db.
         try state_dir.createDirPath(io, "want.db");
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -217,17 +215,18 @@ pub const System = struct {
         try state_dir.createDirPath(io, "exec");
         const exec_dir = try state_dir.openDir(io, "exec", .{});
 
-        // The map must fit the task cache, filesystem importer cache, and git
-        // importer caches (blob extents, commit roots, and parsed trees)
-        // together. LMDB cannot grow it on its own, and a full map makes a
-        // write transaction's commit fail with MDB_MAP_FULL.
+        // The map must fit the task cache, filesystem importer cache, git
+        // importer caches (blob extents, commit roots, and parsed trees), the
+        // JobDB tables, and the blob store's inline table together. LMDB
+        // cannot grow it on its own, and a full map makes a write
+        // transaction's commit fail with MDB_MAP_FULL.
         // MDB_NOSYNC: a commit must not wait on a disk flush. Spawning a job
         // writes a record, and the write only needs to reach the page cache;
         // a crash may lose recent commits but LMDB keeps the database
         // consistent (no MDB_WRITEMAP). This applies to every writer in the
         // shared environment; the caches are reconstructible.
         const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{
-            .max_dbs = 8,
+            .max_dbs = 16,
             .map_size = 1 << 30,
             .no_sync = true,
         });
@@ -236,7 +235,17 @@ pub const System = struct {
         const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
         const jobdb = try JobDB.init(lmdb_env);
-        const type_ctx = zigcelium.Ctx.init(allocator, fsstore.rw().wo());
+
+        // The blob store's filesystem tier lives under {state_dir}/blob; its
+        // inline tier is the named "blobs" table in the same LMDB environment.
+        try state_dir.createDirPath(io, "blob");
+        const blob_dir = try state_dir.openDir(io, "blob", .{});
+        const store = try allocator.create(Store);
+        errdefer allocator.destroy(store);
+        store.* = try Store.init(allocator, io, blob_dir, lmdb_env, cfg.blob_lmdb_cutoff);
+        store.link();
+
+        const type_ctx = zigcelium.Ctx.init(allocator, store.rw().wo());
         var jobs = JobQueue.init(io, null, cfg.limits);
         errdefer jobs.deinit();
         const self = System{
@@ -248,7 +257,7 @@ pub const System = struct {
             .state_dir = state_dir,
 
             .jobs = jobs,
-            .fsstore = fsstore,
+            .store = store,
             .lmdb_env = lmdb_env,
             .jobdb = jobdb,
             .import_cache = import_cache,
@@ -283,8 +292,8 @@ pub const System = struct {
         self.lock.unlock(self.io);
 
         self.execs.deinit(self.execs.userdata);
-        self.fsstore.deinit(self.io);
-        self.alloc.destroy(self.fsstore);
+        self.store.deinit(self.io);
+        self.alloc.destroy(self.store);
     }
 
     /// cancelRootJobsLocked cancels every root job (and so its subtree).
@@ -343,7 +352,7 @@ pub const System = struct {
     // borrowed: the caller must keep the handle open for as long as the
     // importer is used.
     pub fn dirImporter(self: *System, dir: std.Io.Dir, filter: ?wantfs.Importer.Filter) !wantfs.Importer {
-        return wantfs.Importer.init(self.io, &self.import_cache, self.fsstore.rw().wo(), dir, filter);
+        return wantfs.Importer.init(self.io, &self.import_cache, self.store.rw().wo(), dir, filter);
     }
 
     // gitImporter builds a GitImporter for the repository rooted at `dir`,
@@ -352,14 +361,14 @@ pub const System = struct {
     // returned importer is used.
     pub fn gitImporter(self: *System, dir: std.Io.Dir) !wantfs.GitImporter {
         const repo = try git.Repo.open(dir, self.io);
-        return wantfs.GitImporter.init(repo, &self.git_import_cache, self.fsstore.rw().wo());
+        return wantfs.GitImporter.init(repo, &self.git_import_cache, self.store.rw().wo());
     }
 
     /// mycelium returns the System's trusted Mycelium context, shared by
     /// every job. Callers use it to `pull` values out of untrusted stores into
     /// the System's store without re-posting subtrees it already holds.
     pub fn mycelium(self: *System) *myc.Ctx {
-        return self.fsstore.mycelium();
+        return self.store.mycelium();
     }
 
     /// makeAnyValue marshals `x` and wraps it in an AnyValue, using the
@@ -373,22 +382,22 @@ pub const System = struct {
     /// unwrapAnyValue loads and unwraps an AnyValue the System's store holds,
     /// using the shared type-descriptor cache.
     pub fn unwrapAnyValue(self: *System, comptime T: type, io: std.Io, alloc: std.mem.Allocator, at: myc.AnyValue) !T {
-        return zigcelium.unwrapAnyValueCtx(&self.type_ctx, T, io, alloc, self.fsstore.rw().ro(), at);
+        return zigcelium.unwrapAnyValueCtx(&self.type_ctx, T, io, alloc, self.store.rw().ro(), at);
     }
 
     // spawn spawns a root job under the system's default limits (System.limits)
     // and returns it.
     pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
-        try self.fsstore.mycelium().pull(self.io, ro, myc.AnyValue, task.input);
-        return _spawn(self, null, self.fsstore.rw().ro(), task, self.limits);
+        try self.store.mycelium().pull(self.io, ro, myc.AnyValue, task.input);
+        return _spawn(self, null, self.store.rw().ro(), task, self.limits);
     }
 
     // spawnWithLimit spawns a root job with an explicit resource ceiling,
     // overriding the system default. Tests that need a tighter ceiling than
     // the host's use it; production callers should spawn under System.limits.
     pub fn spawnWithLimit(self: *System, ro: stores.RO, task: Task, limit: Cost) !struct { FQJobID, *Job } {
-        try self.fsstore.mycelium().pull(self.io, ro, myc.AnyValue, task.input);
-        return _spawn(self, null, self.fsstore.rw().ro(), task, limit);
+        try self.store.mycelium().pull(self.io, ro, myc.AnyValue, task.input);
+        return _spawn(self, null, self.store.rw().ro(), task, limit);
     }
 
     pub fn _spawn(self: *System, parent: ?*Job, ro: stores.RO, task: Task, limit: Cost) !struct { FQJobID, *Job } {

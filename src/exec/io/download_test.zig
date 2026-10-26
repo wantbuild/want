@@ -135,7 +135,7 @@ test "download.git_commit_tree imports a commit tree from a bare fetch" {
     var system = try sys.System.initTest(state_tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const tree_task = download.GitCommitTreeTask{ .url = url, .commit = commit_cid };
     const op_list = try myccanon.SmallString.init("download.git_commit_tree");
     const input = try exec_root.task_marshaller.makeAnyValue(download.GitCommitTreeTask, io, rw.wo(), tree_task);
@@ -235,7 +235,7 @@ test "download.checked injects internet and verifies the callback FS" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -272,7 +272,7 @@ test "download.checked reports the actual checksum on mismatch" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -319,7 +319,7 @@ test "system spawns download.oci_image root job" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // Point at the RFC 863 discard port on loopback: nothing listens there so
@@ -385,7 +385,7 @@ test "system spawns download.file root job" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // Point at the RFC 863 discard port on loopback: nothing listens there so
@@ -454,7 +454,7 @@ fn downloadFileBytes(
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const file_task = download.FileTask{
@@ -705,7 +705,7 @@ test "download.file times out a sole mirror that never connects" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // A zero hash can never match; the point is the connect, which must be
@@ -795,7 +795,7 @@ test "download.tree stitches chunks from multiple URLs" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const tree_task = download.TreeTask{
@@ -870,7 +870,7 @@ test "download.tree expands a deb with an explicitly compressed data member" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const url = try std.fmt.allocPrint(std.testing.allocator, "{s}/test.deb", .{server.base_host});
@@ -913,7 +913,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // Content-addressed download of the go.mod pinned at the commit below.
@@ -1008,7 +1008,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
         var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
         defer system.deinit();
 
-        const rw = system.fsstore.rw();
+        const rw = system.store.rw();
         const wo = rw.wo();
 
         var urls = [_][]const u8{blob.url};
@@ -1057,7 +1057,7 @@ test "download.oci_image pulls a container image from a mock registry" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // Serve a tiny in-memory image from a local OCI registry so the pull is
@@ -1289,7 +1289,7 @@ test "extractTar expands xz and zstd compressed archives" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
 
     // A bare Job is constructed (not spawned) solely to provide a Ctx; it owns
     // no resources (children/future/log writers are all empty), so `deinit` is

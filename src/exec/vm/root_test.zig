@@ -221,7 +221,7 @@ test "vm.amd64 rejects a tree segment as the kernel" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // A directory imports as a tree Segment; the executor only accepts files.
@@ -254,7 +254,7 @@ test "vm.amd64 rejects task output violations" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
@@ -297,7 +297,7 @@ test "vm.amd64 reports a missing crosvm as an application error" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
@@ -342,7 +342,7 @@ test "vm.amd64 runs the resolved crosvm and surfaces its diagnostics" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // A file that is not a kernel: crosvm must refuse to boot it. The
@@ -403,7 +403,7 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // crosvm_path stays null: the executor resolves WANT_CROSVM, then PATH.
@@ -525,7 +525,7 @@ test "vm.amd64 captures its output on a clean stop" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const kernel = try wantfs.importPath(io, alloc, wo, kernel_path);
@@ -596,7 +596,7 @@ test "vm.amd64 cache shares make a task non-hermetic" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
@@ -625,7 +625,7 @@ test "vm.amd64 drive and cache shares are not outputs" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
@@ -672,7 +672,7 @@ test "vm.amd64 shares a persistent cache and removes drive scratch" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));
@@ -738,7 +738,7 @@ test "vm.amd64 attaches a vhost-user-net interface and boots" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));

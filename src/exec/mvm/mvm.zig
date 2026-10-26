@@ -671,7 +671,7 @@ test "mvm.eval runs a type-erased lazy and boxes the result" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -704,7 +704,7 @@ test "mvm.eval runs a type-erased lazy and boxes the result" {
 /// inert for the test's duration.
 fn testParent(system: *sys.System) !*sys.Job {
     const io = system.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const task = sys.Task{
         .op_name = try myccanon.SmallString.init("mvm.identity"),
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
@@ -727,7 +727,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -811,7 +811,7 @@ test "serveIO writes stdout strings and is inert on Unit ports" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 

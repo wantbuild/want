@@ -572,8 +572,8 @@ pub const Job = struct {
             .vtable = &job_Ctx_vtable_erased,
             .io = self.system.io,
             .allocator = self.allocator(),
-            .store = self.system.fsstore.rw(),
-            .mycelium = self.system.fsstore.mycelium(),
+            .store = self.system.store.rw(),
+            .mycelium = self.system.store.mycelium(),
             .limits = self.limit,
         };
     }
@@ -649,7 +649,7 @@ pub const Job = struct {
         // The err is a Failure (product of code/message/trace strings), so it
         // must be resolved against the live system store. Best-effort: if the
         // pretty print fails, fall back to the compact reference form.
-        const ro = self.system.fsstore.rw().ro();
+        const ro = self.system.store.rw().ro();
         var arena = std.heap.ArenaAllocator.init(self.system.alloc);
         defer arena.deinit();
         myc.print.AnyValue(w, self.system.io, arena.allocator(), ro, err_val) catch {

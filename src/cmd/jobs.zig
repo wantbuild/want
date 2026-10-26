@@ -126,7 +126,7 @@ test "write renders the root-job table" {
 
     // An unknown op finishes as a system-error failure without dispatching to
     // any executor, so the test stays hermetic.
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op_name = try myccanon.SmallString.init("no.such.op");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
     const spawned = try system.spawnWithLimit(rw.ro(), .{ .op_name = op_name, .input = input }, .{

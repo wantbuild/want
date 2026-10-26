@@ -31,7 +31,7 @@ fn credsPort(system: *sys.System, alloc: std.mem.Allocator, token: []const u8) !
 
 /// spawnUpload schedules the release upload op for `task` as a root job.
 fn spawnUpload(system: *sys.System, task: github.ReleaseUploadTask) !*sys.Job {
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op = try myccanon.SmallString.init(github.OP_PUSH_GITHUB_RELEASE);
     const input = try exec_root.task_marshaller.makeAnyValue(github.ReleaseUploadTask, system.io, rw.wo(), task);
     const spawned = try system.spawn(rw.ro(), .{ .op_name = op, .input = input });
@@ -44,7 +44,7 @@ const PlainFailure = struct { code: []const u8, message: []const u8, trace: []co
 /// expectFailure unwraps a failed job result's Failure, checks its code, and
 /// returns its message (owned by `alloc`).
 fn expectFailure(system: *sys.System, alloc: std.mem.Allocator, val: myc.AnyValue, code: []const u8) ![]const u8 {
-    const fail = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, system.io, alloc, system.fsstore.rw().ro(), val);
+    const fail = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, system.io, alloc, system.store.rw().ro(), val);
     try std.testing.expectEqualStrings(code, fail.code);
     return fail.message;
 }
@@ -67,7 +67,7 @@ test "github release upload uploads every file as an asset" {
     defer system.deinit();
     exec_root.Executor.concrete(system.execs).io_exec.github_api_base = mock.base();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const files = [_]File{
         .{ .path = "SHA256SUMS", .data = "abc123" },
         .{ .path = "release notes.txt", .data = "notes" },
@@ -195,7 +195,7 @@ test "github release upload rejects nested files and empty directories" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const port = try credsPort(&system, aalloc, "test-token");
     defer system.drop_port(port);
 
@@ -242,7 +242,7 @@ test "github release upload requires the GITHUB_TOKEN map" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "index.html", .data = "hi" }});
 
     // A map without the token key fails before any network call, and the
@@ -306,7 +306,7 @@ test "github release upload surfaces API errors" {
     defer system.deinit();
     exec_root.Executor.concrete(system.execs).io_exec.github_api_base = mock.base();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "app.bin", .data = "x" }});
     const port = try credsPort(&system, aalloc, "test-token");
     defer system.drop_port(port);
@@ -346,7 +346,7 @@ test "github release upload surfaces asset list API errors" {
     defer system.deinit();
     exec_root.Executor.concrete(system.execs).io_exec.github_api_base = mock.base();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "app.bin", .data = "x" }});
     const port = try credsPort(&system, aalloc, "test-token");
     defer system.drop_port(port);

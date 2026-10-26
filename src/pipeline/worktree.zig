@@ -47,8 +47,8 @@ const Buffer = struct {
 /// It is deliberately minimal: just the encoded Segment plus the read handle
 /// of the store holding its transitive data (the entry wire blobs and every
 /// file extent). Snapshots share one backing store — the WorkTree's blob
-/// store, which for a worktree built with `createOn` is the persistent FSStore — so
-/// publishing a new generation posts only the new wire entries and changed
+/// store, which for a worktree built with `createOn` is the System's
+/// persistent Store — so publishing a new generation posts only the new wire entries and changed
 /// file blobs, and a Snapshot is a cheap, allocation-light value to keep
 /// alive. Old snapshots whose blobs were pruned elsewhere are content-
 /// addressed and remain valid as long as their blobs exist.
@@ -359,7 +359,7 @@ pub const WorkTree = struct {
             return err;
         };
         errdefer alloc.destroy(wt);
-        try wt.init(alloc, io, system.fsstore.rw(), importer);
+        try wt.init(alloc, io, system.store.rw(), importer);
         return wt;
     }
 

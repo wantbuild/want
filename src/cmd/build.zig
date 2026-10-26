@@ -107,7 +107,7 @@ pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     };
     // The revision's GitInfo is the build's metadata: a target's do proc
     // reads it from ctx.metadata under the key "git".
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
     var out = try runBuild(system, aalloc, git_src.source, query, bargs.publish, named, output, metadata, sqlite_out);
     out.modcfg.deinit(aalloc);
@@ -174,7 +174,7 @@ pub fn generate(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     var out = try runBuild(system, aalloc, ws.source(), query, false, &.{}, output, null, null);
     defer out.modcfg.deinit(aalloc);
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const ro = rw.ro();
     var files = std.array_list.Managed(GeneratedFile).init(aalloc);
     const tree = try writeSet(io, aalloc, rw, out.outfs, query, &files);
@@ -412,7 +412,7 @@ pub fn serveHttp(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.me
     const out = try buildForQuery(io, dir, aalloc, system, output, &all_query);
     // Serving allocations use the system allocator (and are freed per
     // request), not the build arena, which only grows.
-    return serve_http_cmd.serve(io, system.alloc, address, out, system.fsstore.rw().ro());
+    return serve_http_cmd.serve(io, system.alloc, address, out, system.store.rw().ro());
 }
 
 /// printServeHttpUsage reports the missing listen address for `serve-http`.
@@ -756,7 +756,7 @@ fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sy
     defer out.modcfg.deinit(alloc);
     // A query sees the whole built module: the original files overlaid with
     // the files the build produced (the two are disjoint).
-    return want.wantfs.merge(io, alloc, bys.fsstore.rw(), &.{ out.srcfs, out.outfs });
+    return want.wantfs.merge(io, alloc, bys.store.rw(), &.{ out.srcfs, out.outfs });
 }
 
 /// fileQuery returns the build query that produces the file at `path`: a unit
@@ -808,7 +808,7 @@ fn isBuildFailure(err: anyerror) bool {
 /// recorded in its database.
 fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, secrets: []const secrets_cmd.NamedSecret, output: OutputOpts, metadata: ?myccanon.NS, sqlite: ?*sqliteout.Exporter) !want.Output {
     const io = system.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
 
     const md = metadata orelse try myccanon.makeNS(io, rw.wo(), &.{});
@@ -890,7 +890,7 @@ fn deinitSqliteReporter(rep: ?*sqliteout.Reporter) void {
 /// (a plain struct of three strings) when it unwraps.
 fn logJobFailure(system: *sys.System, val: myc.AnyValue) void {
     const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
-    if (exec.task_marshaller.unwrapAnyValue(PlainFailure, system.io, system.alloc, system.fsstore.rw().ro(), val)) |fail| {
+    if (exec.task_marshaller.unwrapAnyValue(PlainFailure, system.io, system.alloc, system.store.rw().ro(), val)) |fail| {
         defer system.alloc.free(fail.code);
         defer system.alloc.free(fail.message);
         defer system.alloc.free(fail.trace);
@@ -998,7 +998,7 @@ fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys
     const refs = try gitimp.repo.refsPointingAt(io, alloc, commit_id);
     const tags = try gitimp.repo.tagsPointingAt(io, alloc, commit_id);
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const segment = try root.segment(io, rw.wo());
     return .{
         .source = .{
@@ -1067,7 +1067,7 @@ test "build-git imports a revision's tree and builds it" {
     // directly here so failures surface as errors (rather than runBuild's CLI
     // exit).
     const git_src = try gitSource(io, alloc, repo_tmp.dir, &system, "HEAD");
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     try std.testing.expect(git_src.info.commit_id != 0);
     // initial_ref is exactly the requested revision; "HEAD" here because that
     // is the argument the test passed.
@@ -1193,7 +1193,7 @@ test "dumpFailedLogs prints a failed job's log streams" {
 
     // An unknown op finishes the job as a system-error failure; no executor
     // runs, so the test stays hermetic.
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op_name = try myccanon.SmallString.init("no.such.op");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
     const spawned = try system.spawn(rw.ro(), .{ .op_name = op_name, .input = input });
@@ -1226,7 +1226,7 @@ test "dumpFailedLogs prints a failed job's successful child's logs" {
     // The parent fails while its child succeeds -- the shape of a failed
     // target whose container exited non-zero: the compiler output is in the
     // child's logs, not the failed job's.
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const bad_op = try myccanon.SmallString.init("no.such.op");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
 
@@ -1274,7 +1274,7 @@ test "dumpFailedLogs skips successful jobs and empty streams" {
     var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op_name = try myccanon.SmallString.init("mvm.identity");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
     const spawned = try system.spawn(rw.ro(), .{ .op_name = op_name, .input = input });
@@ -1432,7 +1432,7 @@ test "writeSet selects query-matched derived files and materializes them" {
 
     var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
 
     var w = wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
@@ -1479,7 +1479,7 @@ test "sourceConflicts refuses entries at, under, and above a generated path" {
 
     var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
 
     const files = [_]GeneratedFile{.{ .path = "src/a.pb.go" }};
     const Case = struct { src: []const []const u8, conflict: bool };
@@ -1533,7 +1533,7 @@ test "generate writes a built file into the worktree" {
     var out = try runBuild(&system, alloc, ws.source(), query, false, &.{}, .{ .enabled = false, .color = false }, null, null);
     defer out.modcfg.deinit(alloc);
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     var files = std.array_list.Managed(GeneratedFile).init(alloc);
     const tree = try writeSet(sio, alloc, rw, out.outfs, query, &files);
     try std.testing.expectEqual(@as(usize, 1), files.items.len);

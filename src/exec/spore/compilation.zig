@@ -288,7 +288,7 @@ test "JobCompilation compiles a module and a script through jobs" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 

@@ -145,7 +145,7 @@ test "want.pick shifts a file to the root" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // Build the input tree in the system store so the op can read it.
@@ -168,7 +168,7 @@ test "want.pick shifts a directory subtree to the root" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const root = try buildTree(wo);
@@ -191,7 +191,7 @@ test "want.pick skips a sibling that extends the target name" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const io = std.testing.io;
@@ -223,7 +223,7 @@ test "want.pick keeps a directory entry with its children past a sibling" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const io = std.testing.io;
@@ -258,7 +258,7 @@ test "want.pick reports FileNotFound for a missing path" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
 
     const root = try buildTree(rw.wo());
 
@@ -296,7 +296,7 @@ test "want.assemblefs mounts files at names, in name order" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
     const io = std.testing.io;
 
@@ -366,7 +366,7 @@ test "want.place mounts a segment under a path, the inverse of pick" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
     const io = std.testing.io;
 
@@ -451,7 +451,7 @@ test "want.plan parses a target per planning file" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // Build a planning tree in the system store so the op can read it. The
@@ -498,7 +498,7 @@ test "want.plan parses a target's needs specs" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // The stdlib tree holds a paths package under build/. The planning file
@@ -564,7 +564,7 @@ test "want.plan derives a .wants file's targets" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // The module tree holds a paths package under proto/, imported with the
@@ -630,7 +630,7 @@ test "want.plan makes ./ inputs relative to the planning file" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     var w = wantfs.Writer.init(std.testing.allocator, wo);
@@ -668,7 +668,7 @@ test "want.plan rejects an absolute input path" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     var w = wantfs.Writer.init(std.testing.allocator, wo);
@@ -727,7 +727,7 @@ test "want.plan rejects a .. input path" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     var w = wantfs.Writer.init(std.testing.allocator, wo);
@@ -783,7 +783,7 @@ test "want.plan reports a planning file's compile diagnostics" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // A body whose do export does not compile.
@@ -866,7 +866,7 @@ test "want.ls lists the immediate children of the root" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const root = try buildLsTree(wo);
@@ -890,7 +890,7 @@ test "want.ls lists a subdirectory and an empty directory" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const root = try buildLsTree(wo);
@@ -914,7 +914,7 @@ test "want.ls reports NotADirectory for a file path" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const root = try buildLsTree(wo);
@@ -938,7 +938,7 @@ test "want.emptyDir returns a root with no entries" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const task: want_exec.EmptyDirTask = {};
@@ -965,7 +965,7 @@ test "want.file makes a single-file FS from bytes and mode" {
 
     const io = std.testing.io;
     const alloc = std.testing.allocator;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
 
     const task = want_exec.FileTask{ .data = "git metadata\n", .mode = 0o100755 };
     const op_list = try myccanon.SmallString.init(want_exec.OP_FILE);
@@ -1002,7 +1002,7 @@ test "want.cpio serializes a tree into a newc archive" {
 
     const io = std.testing.io;
     const alloc = std.testing.allocator;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // A tree with an explicit directory, a symlink, a top-level file, and a
@@ -1059,7 +1059,7 @@ test "want.uncpio expands a newc archive, normalizing names" {
 
     const io = std.testing.io;
     const alloc = std.testing.allocator;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // A CPIO archive written with "./"-prefixed names, a directory, a symlink,
@@ -1133,7 +1133,7 @@ test "want.merge overlays trees, later roots winning whole files" {
 
     const io = std.testing.io;
     const alloc = std.testing.allocator;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     var bw = wantfs.Writer.init(alloc, wo);
@@ -1207,7 +1207,7 @@ test "want.filterPaths keeps only the path a unit spec names" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const root = try buildTree(wo);
@@ -1228,7 +1228,7 @@ test "want.filterPaths keeps every file under a prefix" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const root = try buildTree(wo);
@@ -1250,7 +1250,7 @@ test "want.filterPaths keeps every file ending in a suffix" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const root = try buildTree(wo);
@@ -1269,7 +1269,7 @@ test "want.filterPaths drops directory entries a prefix does not name" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // The tree has a root file, two directories, and a nested file. Prefix
@@ -1301,7 +1301,7 @@ test "want.filterPaths yields an empty tree when nothing matches" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     const root = try buildTree(wo);
@@ -1320,7 +1320,7 @@ test "want.plan rejects unsorted submodule paths" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     var w = wantfs.Writer.init(std.testing.allocator, wo);

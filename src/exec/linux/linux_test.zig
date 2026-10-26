@@ -35,7 +35,7 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
     defer system.deinit();
 
     // Use the system's own store so cspawn can read the imported data.
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // Write the payload to a temp file so we can import it via wantfs.
@@ -102,7 +102,7 @@ test "linux.cspawn enforces the memory limit" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
@@ -156,7 +156,7 @@ test "linux.cspawn enforces the cpu limit" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
@@ -220,7 +220,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
@@ -289,7 +289,7 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
@@ -350,7 +350,7 @@ test "linux.cspawn maps subordinate ids when the host has them" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
@@ -404,7 +404,7 @@ test "linux.cspawn binds port-backed stdin/stdout" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
@@ -473,7 +473,7 @@ test "linux.cspawn container is killed when the job is cancelled" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
@@ -582,7 +582,7 @@ test "linux.cspawn job is cancelled after exceeding timeout" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
@@ -651,7 +651,7 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
@@ -762,7 +762,7 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
@@ -818,7 +818,7 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
 /// `mounts` and `args`, awaits the container, and returns its exit code.
 fn runPayload(system: *System, root: wantfs.Segment, mounts: []linux.CSpawnTask.Mount, args: []const []const u8) !u8 {
     const io = std.testing.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const cspawn_task = linux.CSpawnTask{
         .init = .{ .memfd = root },
         .args = args,
@@ -858,7 +858,7 @@ test "linux.cspawn cache mounts persist in dirty mode and reset in empty mode" {
     // task's explicit opt-in to sharing state across runs.
     try std.testing.expectEqual(linux.CacheMode.dirty, exec_root.Executor.concrete(system.execs).linux.cache_mode);
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
@@ -924,7 +924,7 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
@@ -996,7 +996,7 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
@@ -1089,7 +1089,7 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
@@ -1155,7 +1155,7 @@ test "linux.cspawn wires no network unless --net is set" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
@@ -1205,7 +1205,7 @@ test "linux.cspawn names the tun interface from the task" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
@@ -1255,7 +1255,7 @@ test "linux.cspawn loopback needs no port but must be named lo" {
     var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });

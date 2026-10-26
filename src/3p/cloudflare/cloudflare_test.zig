@@ -35,7 +35,7 @@ fn credsPort(system: *sys.System, alloc: std.mem.Allocator, account: []const u8,
 
 /// spawnDeploy schedules the Pages deploy op for `task` as a root job.
 fn spawnDeploy(system: *sys.System, task: cloudflare.PagesDeployTask) !*sys.Job {
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op = try myccanon.SmallString.init(cloudflare.OP_PAGES_DEPLOY);
     const input = try exec_root.task_marshaller.makeAnyValue(cloudflare.PagesDeployTask, system.io, rw.wo(), task);
     const spawned = try system.spawn(rw.ro(), .{ .op_name = op, .input = input });
@@ -48,7 +48,7 @@ const PlainFailure = struct { code: []const u8, message: []const u8, trace: []co
 /// expectFailure unwraps a failed job result's Failure, checks its code, and
 /// returns its message (owned by `alloc`).
 fn expectFailure(system: *sys.System, alloc: std.mem.Allocator, val: myc.AnyValue, code: []const u8) ![]const u8 {
-    const fail = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, system.io, alloc, system.fsstore.rw().ro(), val);
+    const fail = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, system.io, alloc, system.store.rw().ro(), val);
     try std.testing.expectEqualStrings(code, fail.code);
     return fail.message;
 }
@@ -93,7 +93,7 @@ test "cloudflare pages deploy uploads assets and creates a preview deployment" {
     defer system.deinit();
     exec_root.Executor.concrete(system.execs).io_exec.pages_base = mock.base();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const files = [_]File{
         .{ .path = "404.html", .data = "not found" },
         .{ .path = "assets/app.js", .data = "console.log(1)" },
@@ -187,7 +187,7 @@ test "cloudflare pages deploy with an empty branch deploys production" {
     defer system.deinit();
     exec_root.Executor.concrete(system.execs).io_exec.pages_base = mock.base();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "index.html", .data = "hi" }});
     const port = try credsPort(&system, aalloc, "acct", "test-token");
     defer system.drop_port(port);
@@ -232,7 +232,7 @@ test "cloudflare pages deploy requires the account and token map" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "index.html", .data = "hi" }});
 
     // A map with only the token has no account id.
@@ -306,7 +306,7 @@ test "cloudflare pages deploy rejects function files" {
     defer system.deinit();
 
     // Pages Functions files are out of scope for this static-only op.
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const fn_assets = try segment(io, aalloc, rw.wo(), &.{
         .{ .path = "404.html", .data = "not found" },
         .{ .path = "_worker.js", .data = "export default {}" },
@@ -346,7 +346,7 @@ test "cloudflare pages deploy surfaces API errors" {
     defer system.deinit();
     exec_root.Executor.concrete(system.execs).io_exec.pages_base = mock.base();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "index.html", .data = "hi" }});
     const port = try credsPort(&system, aalloc, "acct", "test-token");
     defer system.drop_port(port);

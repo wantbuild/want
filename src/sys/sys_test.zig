@@ -178,7 +178,7 @@ test "listRootJobs lists roots and never a child" {
     var system = try initSystem(tmp.dir);
     defer system.deinit();
     const io = system.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
 
     const identity_op = try myccanon.SmallString.init("mvm.identity");
     const input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "hello"));
@@ -221,7 +221,7 @@ test "spawning into a done job fails" {
     var system = try initSystem(tmp.dir);
     defer system.deinit();
     const io = system.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
 
     const op_list = try myccanon.SmallString.init("mvm.identity");
     const input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "hello"));
@@ -241,7 +241,7 @@ test "spawning into a done job fails" {
 /// spawn children before the parent's task runs.
 fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, Task } {
     const io = system.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op_list = try myccanon.SmallString.init(op_name);
     const task = Task{ .op_name = op_list, .input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "hello")) };
 
@@ -341,7 +341,7 @@ test "root jobs are recorded and listed chronologically from JobDB" {
     defer system.deinit();
 
     const io = system.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op = try myccanon.SmallString.init("mvm.identity");
     const t1 = Task{ .op_name = op, .input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "a")) };
     const t2 = Task{ .op_name = op, .input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "b")) };
@@ -377,7 +377,7 @@ test "a finished job persists its done record for replay" {
     defer system.deinit();
 
     const io = system.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op_list = try myccanon.SmallString.init("mvm.identity");
     const input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "hello"));
     const result = try system.spawn(rw.ro(), Task{ .op_name = op_list, .input = input });
@@ -422,7 +422,7 @@ test "a cancelled running job persists a sys_error record" {
     defer system.deinit();
 
     const io = system.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op_list = try myccanon.SmallString.init("test.sleep");
     const input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, ""));
     const result = try system.spawn(rw.ro(), Task{ .op_name = op_list, .input = input });
@@ -510,7 +510,7 @@ test "a finished job releases its scratch-dir handle" {
     defer system.deinit();
 
     const io = system.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op_list = try myccanon.SmallString.init("test.log");
     const input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, ""));
     const result = try system.spawn(rw.ro(), Task{ .op_name = op_list, .input = input });
@@ -827,7 +827,7 @@ test "job is cancelled after exceeding timeout" {
     var system = try initSystem(tmp.dir);
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // test.sleep blocks until the job's timeout cancels it.
@@ -971,7 +971,7 @@ test "a finished job clears state its body left hooked" {
     var system = try initSystem(tmp.dir);
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op_list = try myccanon.SmallString.init("test.hook");
     const input = try zmyc.makeAnyValue([]const u8, std.testing.io, rw.wo(), @as([]const u8, ""));
     const result = try system.spawn(rw.ro(), Task{ .op_name = op_list, .input = input });

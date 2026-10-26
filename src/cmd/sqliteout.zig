@@ -417,7 +417,7 @@ fn insertBuild(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, srcfs: wan
 /// its parent is also a build, the build_subs edge between them.
 fn buildCreated(self: *Self, info: sys.JobInfo, job: *sys.Job) !void {
     const io = job.system.io;
-    const rw = job.system.fsstore.rw();
+    const rw = job.system.store.rw();
     var arena = std.heap.ArenaAllocator.init(job.system.alloc);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -459,7 +459,7 @@ fn buildDone(self: *Self, io: std.Io, store: stores.RO, info: sys.JobInfo, job: 
         .ok => |ok| ok.value,
         .err => |val| val,
     };
-    const rw = job.system.fsstore.rw();
+    const rw = job.system.store.rw();
     var arena = std.heap.ArenaAllocator.init(job.system.alloc);
     defer arena.deinit();
     const out = try exec.task_marshaller.unwrapAnyValue(
@@ -746,7 +746,7 @@ pub const Reporter = struct {
     fn writeDone(self: *Reporter, job: *sys.Job, info: sys.JobInfo) void {
         if (self.failed) return;
         const writer = self.writer orelse return;
-        writer.jobDone(self.io, job.system.fsstore.rw().ro(), info, job) catch |err| self.fail(err);
+        writer.jobDone(self.io, job.system.store.rw().ro(), info, job) catch |err| self.fail(err);
     }
 
     fn fail(self: *Reporter, err: anyerror) void {
@@ -922,7 +922,7 @@ test "insertWantfs indexes a segment's infos and extents" {
     defer tmp.cleanup();
     var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
 
     var w = wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
@@ -976,7 +976,7 @@ test "insertBuild records a build row and jobDone records logs" {
     defer tmp.cleanup();
     var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
 
     // A build row is keyed by its srcfs segment and is idempotent.
     const empty = blk: {

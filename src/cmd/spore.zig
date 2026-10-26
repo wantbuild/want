@@ -141,7 +141,7 @@ fn testCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     const job = spawned[1];
     const result = try job.await();
 
-    const store = bsys.fsstore.rw().ro();
+    const store = bsys.store.rw().ro();
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_writer = std.Io.File.Writer.init(.stdout(), io, &stdout_buffer);
     const w = &stdout_writer.interface;
@@ -237,7 +237,7 @@ fn run(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
 
     // Printing the returned value is a CLI concern; the ops never write to the
     // shared stdout. The value's blobs live in the system store.
-    const store = bsys.fsstore.rw().ro();
+    const store = bsys.store.rw().ro();
 
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_writer = std.Io.File.Writer.init(.stdout(), io, &stdout_buffer);

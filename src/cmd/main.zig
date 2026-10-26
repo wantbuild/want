@@ -761,7 +761,7 @@ test "assembleCtx interns the well-known run-context ports" {
     var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     // The assembled ports borrow these interfaces; the test frame keeps them
     // alive. They back onto /dev/null and the test's tmp dir, never the real
     // process stdio: a port that borrowed fd 0/1/2 would let a write land in

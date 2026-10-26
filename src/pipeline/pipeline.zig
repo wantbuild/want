@@ -181,12 +181,18 @@ test "pipeline init/deinit workflow" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "root.txt", .data = "ok" });
+    try tmp.dir.createDirPath(std.testing.io, "src");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src/root.txt", .data = "ok" });
 
     var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const wt = try WorkTree.createOn(&system, tmp.dir);
+    // Root the worktree at `src`, not the System's state dir: importing the
+    // state dir would pull the LMDB environment's map-sized `data.mdb` into
+    // the store it belongs to.
+    var src = try tmp.dir.openDir(std.testing.io, "src", .{ .iterate = true });
+    defer src.close(std.testing.io);
+    const wt = try WorkTree.createOn(&system, src);
     defer wt.destroy(std.testing.allocator);
 
     const tb = testTB{};

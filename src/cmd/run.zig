@@ -122,7 +122,7 @@ pub fn run(io: std.Io, bsys: *sys.System, source: Source, path: []const u8, net:
     const allocator = bsys.alloc;
 
     const ro = source.ro;
-    const wo = bsys.fsstore.rw().wo();
+    const wo = bsys.store.rw().wo();
 
     // The context's stdio ports borrow these interfaces, so they must stay
     // alive (and unmoved) for the whole run. Reads and writes go through them,
@@ -159,7 +159,7 @@ pub fn run(io: std.Io, bsys: *sys.System, source: Source, path: []const u8, net:
 
     // Printing the returned value is a CLI concern; the ops never write to the
     // shared stdout. The value's blobs live in the system store.
-    const store = bsys.fsstore.rw().ro();
+    const store = bsys.store.rw().ro();
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_writer = std.Io.File.Writer.init(.stdout(), io, &stdout_buffer);
     const w = &stdout_writer.interface;

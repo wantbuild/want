@@ -274,6 +274,29 @@ pub fn build(b: *std.Build) void {
         .error_tracing = is_native,
     });
 
+    // store_bench is a standalone benchmark for the sys module's blob Store
+    // (src/sys/store.zig). It is deliberately its own module so it can import
+    // store.zig directly and build a Store without going through the public
+    // `sys` root. Run it with `zig build store-bench`.
+    const store_bench_mod = b.addModule("store_bench", .{
+        .root_source_file = b.path("src/sys/store_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "lmdb", .module = lmdb_module },
+            .{ .name = "zio", .module = zio_module },
+        },
+    });
+    const store_bench_exe = b.addExecutable(.{
+        .name = "store-bench",
+        .root_module = store_bench_mod,
+    });
+    const store_bench_step = b.step("store-bench", "Run the blob store benchmark");
+    store_bench_step.dependOn(&b.addRunArtifact(store_bench_exe).step);
+
     // `want` is the build-system module: it plans and runs builds from a source
     // snapshot and owns PathSet. It depends on `sys` (for the System and wasm
     // executor) but not on `pipeline`: the dependency runs the other way, so

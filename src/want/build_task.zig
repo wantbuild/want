@@ -24,7 +24,7 @@ pub fn task(ctx: *anyopaque, io: std.Io, alloc: std.mem.Allocator, wo: stores.WO
         // build --publish` action.
         .publish = 0,
         // Pipeline builds are workspace builds: no metadata.
-        .metadata = try myccanon.makeNS(io, bsys.fsstore.rw().wo(), &.{}),
+        .metadata = try myccanon.makeNS(io, bsys.store.rw().wo(), &.{}),
     });
     return .{ .op_name = op, .input = input };
 }

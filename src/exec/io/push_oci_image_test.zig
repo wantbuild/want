@@ -79,7 +79,7 @@ fn credsPort(system: *sys.System, alloc: std.mem.Allocator, username: []const u8
 
 /// spawnPush schedules the io.push_oci_image op for `task` as a root job.
 fn spawnPush(system: *sys.System, task: push.PushOCIImageTask) !*sys.Job {
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op = try myccanon.SmallString.init(push.OP_PUSH_OCI_IMAGE);
     const input = try exec_root.task_marshaller.makeAnyValue(push.PushOCIImageTask, system.io, rw.wo(), task);
     const spawned = try system.spawn(rw.ro(), .{ .op_name = op, .input = input });
@@ -92,7 +92,7 @@ const PlainFailure = struct { code: []const u8, message: []const u8, trace: []co
 /// expectFailure unwraps a failed job result's Failure, checks its code, and
 /// returns its message (owned by `alloc`).
 fn expectFailure(system: *sys.System, alloc: std.mem.Allocator, val: myc.AnyValue, code: []const u8) ![]const u8 {
-    const fail = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, system.io, alloc, system.fsstore.rw().ro(), val);
+    const fail = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, system.io, alloc, system.store.rw().ro(), val);
     try std.testing.expectEqualStrings(code, fail.code);
     return fail.message;
 }
@@ -114,7 +114,7 @@ test "push_oci_image pushes a layout, then skips everything the registry holds" 
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const image = try layoutSegment(io, aalloc, rw.wo());
     const port = try credsPort(&system, aalloc, "test-user", "test-pass");
     defer system.drop_port(port);
@@ -177,7 +177,7 @@ test "push_oci_image requires the credentials map" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const image = try layoutSegment(io, aalloc, rw.wo());
 
     // A map with only the username has no password.
@@ -258,7 +258,7 @@ test "push_oci_image surfaces API failures" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const image = try layoutSegment(io, aalloc, rw.wo());
     const port = try credsPort(&system, aalloc, "test-user", "wrong-password");
     defer system.drop_port(port);

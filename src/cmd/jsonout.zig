@@ -908,7 +908,7 @@ test "the reporter replays a job that finished before its first sweep" {
     var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op_name = try myccanon.SmallString.init("mvm.identity");
     const input = try zigcelium.makeAnyValue([]const u8, system.io, rw.wo(), @as([]const u8, "replay"));
     const result = try system.spawn(rw.ro(), sys.Task{ .op_name = op_name, .input = input });
@@ -960,7 +960,7 @@ test "a cache hit links its producer and replays the producer's tree" {
     var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const op_name = try myccanon.SmallString.init("mvm.identity");
     const input = try zigcelium.makeAnyValue([]const u8, system.io, rw.wo(), @as([]const u8, "cached"));
     const task = sys.Task{ .op_name = op_name, .input = input };

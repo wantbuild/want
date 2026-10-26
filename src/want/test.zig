@@ -884,7 +884,7 @@ test "Build applies the module budget to child limits" {
         input_file[0], input_file[1],
     });
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
 
     const md = try myccanon.makeNS(io, rw.wo(), &.{});
@@ -947,7 +947,7 @@ test "Build with a zero budget fails at child spawn" {
         input_file[0], input_file[1],
     });
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
 
     const md = try myccanon.makeNS(io, rw.wo(), &.{});
@@ -990,7 +990,7 @@ const PlanFixture = struct {
         errdefer self.system.deinit();
 
         const io = sys.testIo();
-        var w = wantfs.Writer.init(alloc, self.system.fsstore.rw().wo());
+        var w = wantfs.Writer.init(alloc, self.system.store.rw().wo());
         defer w.deinit();
         for (files) |f| try w.putFile(io, f.path, 0o100644, f.data);
         self.root = try w.flush(io);
@@ -1008,7 +1008,7 @@ const PlanFixture = struct {
     /// outcome.
     fn planResult(self: *PlanFixture, alloc: std.mem.Allocator) !PlanResult {
         const io = sys.testIo();
-        const rw = self.system.fsstore.rw();
+        const rw = self.system.store.rw();
         const stdlib = try want.STDLIB_WANTFS(alloc, io, rw.wo());
         const task = sys.Task{
             .op_name = try myccanon.SmallString.init(exec.want_exec.OP_PLAN),
@@ -1642,7 +1642,7 @@ fn checkPlanOutputOverwritesSource() anyerror!void {
     defer f.deinit();
 
     const plan = try f.plan(alloc);
-    const issues = try want.validatePlan(std.testing.io, alloc, f.system.fsstore.rw().ro(), f.root, plan);
+    const issues = try want.validatePlan(std.testing.io, alloc, f.system.store.rw().ro(), f.root, plan);
     try std.testing.expect(issues != null);
     try std.testing.expect(std.mem.indexOf(u8, issues.?, "output 'hello.txt' already exists in the source tree") != null);
 }
@@ -1667,7 +1667,7 @@ fn checkPlanOverlappingOutputs() anyerror!void {
     defer f.deinit();
 
     const plan = try f.plan(alloc);
-    const issues = try want.validatePlan(std.testing.io, alloc, f.system.fsstore.rw().ro(), f.root, plan);
+    const issues = try want.validatePlan(std.testing.io, alloc, f.system.store.rw().ro(), f.root, plan);
     try std.testing.expect(issues != null);
     try std.testing.expect(std.mem.indexOf(u8, issues.?, "claim overlapping outputs") != null);
 }
@@ -1992,7 +1992,7 @@ fn buildError(system: *sys.System, val: myc.AnyValue) anyerror {
     const io = system.io;
     const alloc = system.alloc;
     const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
-    const fail = exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, system.fsstore.rw().ro(), val) catch return error.BuildFailed;
+    const fail = exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, system.store.rw().ro(), val) catch return error.BuildFailed;
     defer alloc.free(fail.code);
     defer alloc.free(fail.message);
     defer alloc.free(fail.trace);
@@ -2069,7 +2069,7 @@ fn runBuildOutputSecrets(system: *sys.System, srcfs: wantfs.Segment, query: []co
 /// empty namespace) and returns the build's Output, or its error.
 fn runBuildOutputFull(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret, metadata: ?myccanon.NS) anyerror!want.Output {
     const io = system.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const md = metadata orelse try myccanon.makeNS(io, rw.wo(), &.{});
     const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), srcfs, query, publish, secrets, md);
     const res = spawned[1].await() catch |err| return err;
@@ -2109,7 +2109,7 @@ test "Build caches the root task and keys it by build environment" {
         input_file[0], input_file[1],
     });
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
 
     // The task spawnBuild would schedule, reconstructed by hand so the test
@@ -2122,7 +2122,7 @@ test "Build caches the root task and keys it by build environment" {
                     .srcfs = seg,
                     .env = env,
                     .publish = publish,
-                    .metadata = try myccanon.makeNS(io2, s.fsstore.rw().wo(), &.{}),
+                    .metadata = try myccanon.makeNS(io2, s.store.rw().wo(), &.{}),
                 }),
             };
         }
@@ -2361,7 +2361,7 @@ const OutputCheck = struct {
 fn checkBuildOutput(system: *sys.System, out: want.Output, want_files: []const OutputCheck, absent: []const []const u8, sub_seed: bool) anyerror!void {
     const sio = system.io;
     const salloc = system.alloc;
-    const sro = system.fsstore.rw().ro();
+    const sro = system.store.rw().ro();
     for (want_files) |f| {
         const data = try wantfs.readFileAlloc(sio, salloc, sro, out.outfs, f.path);
         defer salloc.free(data);
@@ -2428,7 +2428,7 @@ fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!
     defer system.deinit();
 
     // Get the case's tree into this system's store, then build it.
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, case.fixtures, rw.wo(), case.srcfs);
     const metadata = if (case.git_info) |info| try want.gitMetadata(io, rw.wo(), info) else null;
     const out = runBuildOutputMeta(&system, case.srcfs, case.query, case.publish, metadata) catch |err| {
@@ -2992,7 +2992,7 @@ test "publish checks and attaches secret grants" {
         sink_file[0], sink_file[1],
     });
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fw.ro(), rw.wo(), srcfs);
 
     // Publishing without the granted secret fails before any target runs.
@@ -3068,7 +3068,7 @@ test "a failing sink reports its child's failure, not the panic mechanism" {
         sink_file[0], sink_file[1],
     });
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fw.ro(), rw.wo(), srcfs);
 
     const md = try myccanon.makeNS(io, rw.wo(), &.{});

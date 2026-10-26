@@ -85,7 +85,7 @@ test "upload.git_set_ref pushes an ff-only commit over ssh" {
     const remote = try std.fmt.allocPrint(arena, "{s}/exec/io/remote.git", .{tmp_abs_buf[0..tmp_abs_len]});
 
     // Run 1: the branch does not exist yet, so the op creates it.
-    const wo = system.fsstore.rw().wo();
+    const wo = system.store.rw().wo();
     const tree1 = try makeTree(io, arena, wo, "hello.txt", "first\n");
     const r1 = try runSetRef(&system, io, "first", tree1, try makeCreds(&system, fake_ssh), committer_name, committer_email);
     if (r1.res != .ok) dumpLogs(&system, r1.job, r1.res);
@@ -141,7 +141,7 @@ fn makeCreds(system: *sys.System, ssh_script: []const u8) !sys.System.MycPort {
 }
 
 fn runSetRef(system: *sys.System, io: std.Io, msg: []const u8, tree: wantfs.Segment, creds: sys.System.MycPort, cname: []const u8, cemail: []const u8) !struct { job: *sys.Job, res: sys.Result } {
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
     const task = upload.GitSetRefTask{
         .url = url,
@@ -166,7 +166,7 @@ fn runSetRef(system: *sys.System, io: std.Io, msg: []const u8, tree: wantfs.Segm
 /// the stderr of every git step.
 fn dumpLogs(system: *sys.System, job: *sys.Job, res: sys.Result) void {
     const io = std.testing.io;
-    const store = system.fsstore.rw().ro();
+    const store = system.store.rw().ro();
     if (res == .err) {
         const failure = exec_root.task_marshaller.unwrapAnyValue(exec_root.Failure, io, std.testing.allocator, store, res.err) catch {
             std.debug.print("failure: <unreadable>\n", .{});

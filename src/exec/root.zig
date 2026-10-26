@@ -521,7 +521,7 @@ test "executor returns a pre-seeded cached download result" {
     var system = try sys.System.initTest(tmp.dir, try Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const wo = rw.wo();
 
     // The op is cacheable, but the task's input is inert: if the cache misses,

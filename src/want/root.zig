@@ -71,7 +71,7 @@ fn childOf(prefix: []const u8, p: []const u8) ?Child {
 pub fn listOutput(jsys: *sys.System, out: wantfs.Segment, path: []const u8) !void {
     const io = jsys.io;
     const alloc = jsys.alloc;
-    const ro = jsys.fsstore.rw().ro();
+    const ro = jsys.store.rw().ro();
 
     const prefix = std.mem.trim(u8, path, "/");
 
@@ -127,7 +127,7 @@ pub fn listOutput(jsys: *sys.System, out: wantfs.Segment, path: []const u8) !voi
 pub fn catOutput(jsys: *sys.System, out: wantfs.Segment, path: []const u8) !void {
     const io = jsys.io;
     const alloc = jsys.alloc;
-    const ro = jsys.fsstore.rw().ro();
+    const ro = jsys.store.rw().ro();
 
     const trimmed = std.mem.trim(u8, path, "/");
     if (trimmed.len == 0) return error.IsDirectory;

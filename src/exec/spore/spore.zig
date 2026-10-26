@@ -788,7 +788,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -837,7 +837,7 @@ test "spore.run executes an entry point and returns a bit pattern" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
@@ -870,7 +870,7 @@ test "spore.run reports a literal module main as not a proc" {
     defer system.deinit();
 
     const io = std.testing.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     // A module's main can be any value; this one is a string, so run fails.
@@ -908,7 +908,7 @@ test "spore.run fails when the module has no main" {
     defer system.deinit();
 
     const io = std.testing.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     try w.putFile(io, "mod/app.sp", 0o100644, ".x = 1\n");
@@ -937,7 +937,7 @@ test "spore.run reports a non-proc script result" {
     defer system.deinit();
 
     const io = std.testing.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     // A single-file path is a one-file module; this one's unassigned
@@ -1019,7 +1019,7 @@ test "spore.run with multiple source files" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
 
     const io = std.testing.io;
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
@@ -1055,7 +1055,7 @@ test "spore.build surfaces diagnostics in the failure value" {
     defer system.deinit();
 
     const io = std.testing.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     try w.putFile(io, "mod/app.sp", 0o100644, ".bad = \\() B8 {missing}\n");
@@ -1088,7 +1088,7 @@ test "spore.run spawns a compile child and an mvm.apply child" {
     defer system.deinit();
 
     const io = std.testing.io;
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     try w.putFile(io, "mod/app.sp", 0o100644, ".entry = \\() B8 {7}\nentry\n");
@@ -1123,7 +1123,7 @@ test "spore.build returns a marshalled Module" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
@@ -1149,7 +1149,7 @@ test "spore.build compiles a module through a cached spore.compile job" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -1198,7 +1198,7 @@ const runSnippet = struct {
     fn run(tmp: std.testing.TmpDir, source: []const u8, comptime T: type, expected: T) !void {
         var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
         defer system.deinit();
-        const rw = system.fsstore.rw();
+        const rw = system.store.rw();
         const io = std.testing.io;
         var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
         defer w.deinit();
@@ -1297,7 +1297,7 @@ test "mvm.apply runs a proc synced from a foreign store" {
     defer tmp.cleanup();
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
 
     // Compile a proc that returns a list of strings into a foreign store: the
     // prog blob and its data section (the string constants) exist only there.
@@ -1352,7 +1352,7 @@ test "spore.run_tests runs passing and failing tests" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -1405,7 +1405,7 @@ test "spore.run_all_tests walks modules and runs every module's tests" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -1470,7 +1470,7 @@ test "spore.run_all_tests runs the stdlib modules' tests" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
-    const rw = system.fsstore.rw();
+    const rw = system.store.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
