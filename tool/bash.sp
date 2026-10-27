@@ -1,7 +1,7 @@
 build  = (#import "want:build")
 linux  = (#import "want:linux")
 debian = (#import "want:linux/dist/debian")
-host    = (#import "want:host")
+host   = (#import "want:host")
 
 /// main pulls the pinned Debian image, unpacks its rootfs, and runs bash
 /// inside a fresh container with its stdio wired to the host: stdin attached

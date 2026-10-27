@@ -17,8 +17,16 @@ zig   = (#import "want:lang/zig")
 // suite but never runs it, so it does not read the scripts or planning files
 // the test target needs. The zig-pkg prefix pulls in build/zig-pkg, the
 // fetched package directory mounted at /src/zig-pkg.
-.input = [(paths.unit "build.zig"), (paths.unit "build.zig.zon"), (paths.prefix "src/"), (paths.prefix "stdlib/"), (paths.prefix "vendor/"), (paths.prefix "./zig-pkg/")]
-.do    = \(ctx: build.Ctx) build.FS {
+.input = [
+	(paths.unit "build.zig"),
+	(paths.unit "build.zig.zon"),
+	(paths.prefix "src/"),
+	(paths.prefix "stdlib/"),
+	(paths.prefix "vendor/"),
+	(paths.prefix "./zig-pkg/"),
+]
+
+.do = \(ctx: build.Ctx) build.FS {
 	input = ctx.input
 	jc    = ctx.jobs
 	// The Zig dependencies come from build/zig-pkg (fetched once, audited

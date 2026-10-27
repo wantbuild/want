@@ -7,14 +7,15 @@
 // The tool tests in `zig build test` used to compile these files directly;
 // keeping the check here means it runs with `./want.sh build` (and CI) rather
 // than in every developer's test loop.
-build = (#import "want:build")
-bash = (#import "tool/bash.sp")
-netDemo = (#import "tool/net-demo.sp")
+build    = (#import "want:build")
+bash     = (#import "tool/bash.sp")
+netDemo  = (#import "tool/net-demo.sp")
 zigWatch = (#import "tool/zig-watch.sp")
 
 .input = []
 
 .do = \(ctx: build.Ctx) build.FS {
 	jc = ctx.jobs
+
 	(build.emptyDir jc)
 }

@@ -4,8 +4,8 @@ paths = (#import "build/paths")
 /// reference to a contiguous region of a filesystem. The host owns the
 /// structure behind the ref; spore only passes it between ops. FS is the same
 /// type under the name most of the stdlib uses.
-.Segment  = (#Ref Opaque)
-.FS       = Segment
+.Segment = (#Ref Opaque)
+.FS      = Segment
 
 /// PickTask is the input to the want.pick operator: the FS to pick from
 /// and the path whose file (or directory subtree) becomes the new root. The
