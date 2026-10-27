@@ -597,7 +597,7 @@ fn buildNestedMap(b: *myc.Builder, s: stores.WO) !void {
 /// u16 descriptor in DATA) and loads the value out of the cell.
 fn buildUnwrapInput(b: *myc.Builder, wo: stores.WO) !void {
     try setTypeData(b, wo, u16);
-    _ = try b.loadRef(try b.anyValueUnwrap(try b.data(), try b.input()));
+    _ = try b.unwrap(try b.data(), try b.input());
 }
 
 /// buildEqTrue compares two equal byte constants.

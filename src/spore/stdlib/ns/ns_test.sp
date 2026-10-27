@@ -16,7 +16,7 @@
 
 	(#check (#which v) 1)
 
-	(#check (#unwrapAnyValue B32 (v 1)) 2)
+	(#check (#unwrap B32 (v 1)) 2)
 })
 
 (#test "ns.get misses an entry" \() Unit {

@@ -74,7 +74,7 @@ rm -rf /env/lib/apk /env/etc/apk /env/var/cache/apk /env/var/log/apk.log
 /// returns the resulting root tree. It is a capture-free Proc so the download
 /// executor can apply it directly.
 fetchDevenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
-	p   = (#unwrapAnyValue RootPin pin)
+	p   = (#unwrap RootPin pin)
 	jc  = dc.jobs
 	res = (linux.run jc {
 		.init    = (linux.initPath "/bin/sh")

@@ -16,5 +16,5 @@ b = (#import "build")
 /// shallowly into a bare repository, so only the requested commit's objects
 /// are transferred.
 .dlCommitTree = \(jc: b.JobCtx, task: DlCommitTreeTask) b.FS {
-	(#unwrapAnyValue b.FS (b.await jc (b.spawn jc (b.limits jc) (b.SmallString "download.git_commit_tree") (#anyValue task))))
+	(#unwrap b.FS (b.await jc (b.spawn jc (b.limits jc) (b.SmallString "download.git_commit_tree") (#anyValue task))))
 }

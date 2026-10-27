@@ -925,17 +925,12 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
                 const eff = try argEffects(infos, i, inst.arg0);
                 if (eff.len == 0) return error.DoNoEffect;
             },
-            // ANYVALUE_UNWRAP's value operand must be an AnyValue
-            // cell; its static argument names the output type.
-            .ANYVALUE_UNWRAP => {
+            // UNWRAP's operand must be an Any-family cell (AnyValue or
+            // AnyType); its static argument (arg0) names the type the cell
+            // carries.
+            .UNWRAP => {
                 const t = try argType(infos, i, inst.arg1);
-                if (t != .any_value) return error.AnyvalueUnwrapNonAnyvalue;
-            },
-            // ANYTYPE_UNWRAP's box operand must be an AnyType; its
-            // static argument (arg0) names the type the box describes.
-            .ANYTYPE_UNWRAP => {
-                const t = try argType(infos, i, inst.arg1);
-                if (t != .any_type) return error.AnytypeUnwrapNonAnytype;
+                if (t != .any_value and t != .any_type) return error.UnwrapNonAny;
             },
             // MAKE_ANYTYPE assembles the format from a Ref to the type
             // descriptor and its Type2 code.
@@ -948,15 +943,13 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
             else => {},
         },
         .i3 => |inst| switch (inst.op) {
-            // MAKE_ANYVALUE assembles the format from a Ref to the value, a
-            // Ref to its type descriptor, and the descriptor's Type2 code.
+            // MAKE_ANYVALUE assembles the format from a Ref to the value and
+            // an AnyType box naming the value's type.
             .MAKE_ANYVALUE => {
                 const rv = try argType(infos, i, inst.arg0);
                 if (rv != .ref) return error.MakeAnyvalueNonRef;
-                const rt = try argType(infos, i, inst.arg1);
-                if (rt != .ref) return error.MakeAnyvalueNonRef;
-                const t2 = try argType(infos, i, inst.arg2);
-                if (t2 != .type2) return error.MakeAnyvalueNonType2;
+                const bt = try argType(infos, i, inst.arg1);
+                if (bt != .any_type) return error.MakeAnyvalueNonAnyType;
             },
             // SET_SLOT: array operand, Size index, constant index in
             // bounds.
@@ -1474,14 +1467,10 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
                 if (pt != .port) return error.AskNonPort;
                 break :blk try loadType(io, a, rw, pt.port.sensor);
             },
-            // ANYVALUE_UNWRAP (static T: Type, x: AnyValue) => Ref[T] and
-            // ANYTYPE_UNWRAP (static T: Type, x: AnyType) => Ref[T] both name
-            // their described type in arg0 and yield a Ref to the value or
-            // descriptor the cell holds.
-            .ANYVALUE_UNWRAP, .ANYTYPE_UNWRAP => blk: {
-                const t = try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg0));
-                break :blk myc.DynType{ .ref = .{ .elem = try anyTypeOf(io, rw, t) } };
-            },
+            // UNWRAP (static R: Type, x: AnyValue | AnyType) => R: the output
+            // type is exactly the type arg0 denotes, the same rule as CAST.
+            // The cell's kind only selects the runtime check.
+            .UNWRAP => try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg0)),
             // MAKE_ANYTYPE assembles an AnyType cell.
             .MAKE_ANYTYPE => myc.DynType{ .any_type = .{} },
             .DO => blk: {
@@ -1941,7 +1930,7 @@ fn constIndexBits(io: std.Io, a: std.mem.Allocator, rw: stores.RW, maybe_data: ?
 
 /// staticType resolves a statically-known type-operand node to the mycelium
 /// type it describes. Type operands (CAST's target, PROC's In/Out,
-/// ANYVALUE_UNWRAP/ANYTYPE_UNWRAP's T, MAKE_SUM's Sum) are values of the
+/// UNWRAP's T, MAKE_SUM's Sum, MAKE_ANYVALUE's T) are values of the
 /// descriptor types in types.zig (e.g. ArrayType, ProductType(n)) or
 /// AnyType/Type2 values; the node must be a compile-time constant. Returns
 /// error.TypeNotStatic when the node's value cannot be resolved statically.

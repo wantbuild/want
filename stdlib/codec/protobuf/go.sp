@@ -124,7 +124,7 @@ installScript = \(p: GoPlugin) String {
 /// (GOBIN) and returned. It is a capture-free Proc so the download executor
 /// can apply it directly.
 fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
-	p     = (#unwrapAnyValue InstallPin pin)
+	p     = (#unwrap InstallPin pin)
 	jc    = dc.jobs
 	gctx  = (go.new jc (b.limits jc) p.platform p.version)
 	deb   = (debian.rootfsWith jc gctx.limits)

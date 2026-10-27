@@ -81,16 +81,17 @@ pub const OpCode = enum(u8) {
     /// pushes the running function's own compiled handle (the current
     /// continuation's COMPILED_PROC ref), for SELF values.
     self,
-    /// (av: AnyValue) => Ref[T]
-    /// params: typeidx
-    /// checks the cell's descriptor against T and pushes its value ref.
-    anyvalue_unwrap,
-    /// (box: AnyType) => Ref[T]
-    /// params: typeidx
-    /// checks the box's Type2 against T's and pushes the descriptor ref.
-    anytype_unwrap,
-    /// (refV: Ref[V], refT: Ref[T], t2: Type2) => AnyValue
-    /// assembles an AnyValue cell from its parts. No store access.
+    /// (x: AnyValue | AnyType) => Ref[T]
+    /// params: operand, is_type
+    /// checks the cell against the expected type and pushes the ref to its
+    /// content. An AnyValue is checked against the full interned `typeidx`
+    /// AnyType; an AnyType is checked against the `type2` code. A following
+    /// `load` recovers the result value.
+    unwrap,
+    /// (refV: Ref[V], box: AnyType) => AnyValue
+    /// assembles an AnyValue cell from a ref to the value and its AnyType box.
+    /// The box supplies both the descriptor ref and the Type2, so no runtime
+    /// unwrap is needed. No store access.
     make_anyvalue,
 
     /// params: tag_bitlen, field_bits, tag, value_code
@@ -228,8 +229,14 @@ pub const IX = packed struct(u72) {
     pub const Pick = packed struct(u64) { pool_code: Pool.Code, result_code: Pool.Code, span: Span };
     /// bitconcat: left's bits stay in the low bits, right's go above.
     pub const BitConcat = packed struct(u64) { left_code: Pool.Code, right_code: Pool.Code, left_bits: u24, right_bits: u24 };
-    /// anyvalue_unwrap/anytype_unwrap: typeidx indexes the Func's type table.
-    pub const TypeIdx = packed struct(u64) { typeidx: u32, _reserved: u32 = 0 };
+    /// unwrap: operand is the index into Func.types (the expected AnyType T)
+    /// for the AnyValue form, or the expected Type2 code for the AnyType form;
+    /// is_type selects the AnyType form.
+    pub const Unwrap = packed struct(u64) {
+        operand: u32,
+        is_type: bool,
+        _reserved: u31 = 0,
+    };
     /// eq: code names the operands' representation, bits their width.
     pub const Eq = packed struct(u64) { pool_code: Pool.Code, bits: u32, _reserved: u24 = 0 };
     /// array_slot: pool_code names the array's representation, result_code the
@@ -298,8 +305,7 @@ pub const IX = packed struct(u72) {
             .post_run => try doPostRun(vm, func, @bitCast(ix.data)),
             .which => try doWhich(vm, @bitCast(ix.data)),
             .load => try doLoad(vm, @bitCast(ix.data)),
-            .anyvalue_unwrap => try doAnyValueUnwrap(vm, func, @bitCast(ix.data)),
-            .anytype_unwrap => try doAnyTypeUnwrap(vm, func, @bitCast(ix.data)),
+            .unwrap => try doUnwrap(vm, func, @bitCast(ix.data)),
             .pick_bytes => {
                 const p: Pick = @bitCast(ix.data);
                 try doPick(vm, p.pool_code, p.result_code, @as(u64, p.span.beg) * 8, @as(u64, p.span.end) * 8);
@@ -849,49 +855,44 @@ pub const IX = packed struct(u72) {
         try vm.push(slot);
     }
 
-    /// doAnyValueUnwrap pops an AnyValue cell, checks its descriptor against
-    /// the type the lowerer interned, and pushes the cell's value Ref.
-    fn doAnyValueUnwrap(vm: *VM, func: *const Func, data: TypeIdx) !void {
-        if (data.typeidx >= func.types.len) return error.BadInstruction;
-        const want = func.types[data.typeidx];
-        const raw = try vm.pop();
-        defer vm.values.incrRC(Pool.Index(.ANYVALUE){ .data = raw }, -1);
-        const av = vm.values.anyvalues.get(raw);
-        if (av._type != want) return error.AnyValueUnwrapFail;
-        const slot = try vm.values.refs.create(vm.alloc, av.ref.cid);
-        errdefer vm.values.incrRC(Pool.Index(.REF){ .data = slot }, -1);
-        try vm.push(slot);
+    /// doUnwrap pops an AnyValue cell or AnyType box and pushes the Ref to the
+    /// content it holds, after checking it against the expected type. For an
+    /// AnyValue the check is against the full interned AnyType; for an AnyType
+    /// it is against the Type2 code. The result value is recovered by a
+    /// following `load`.
+    fn doUnwrap(vm: *VM, func: *const Func, data: Unwrap) !void {
+        if (data.is_type) {
+            const want: myc.Type2 = @bitCast(data.operand);
+            const raw = try vm.pop();
+            defer vm.values.incrRC(Pool.Index(.ANYTYPE){ .data = raw }, -1);
+            const at = vm.values.anytypes.get(raw);
+            if (at.type2 != want) return error.AnyTypeUnwrapFail;
+            const slot = try vm.values.refs.create(vm.alloc, at.ref.cid);
+            errdefer vm.values.incrRC(Pool.Index(.REF){ .data = slot }, -1);
+            try vm.push(slot);
+        } else {
+            if (data.operand >= func.types.len) return error.BadInstruction;
+            const want = func.types[data.operand];
+            const raw = try vm.pop();
+            defer vm.values.incrRC(Pool.Index(.ANYVALUE){ .data = raw }, -1);
+            const av = vm.values.anyvalues.get(raw);
+            if (av._type != want) return error.AnyValueUnwrapFail;
+            const slot = try vm.values.refs.create(vm.alloc, av.ref.cid);
+            errdefer vm.values.incrRC(Pool.Index(.REF){ .data = slot }, -1);
+            try vm.push(slot);
+        }
     }
 
-    /// doAnyTypeUnwrap pops an AnyType box, checks its Type2 against the type
-    /// the lowerer interned, and pushes the descriptor's Ref.
-    fn doAnyTypeUnwrap(vm: *VM, func: *const Func, data: TypeIdx) !void {
-        if (data.typeidx >= func.types.len) return error.BadInstruction;
-        const want = func.types[data.typeidx];
-        const raw = try vm.pop();
-        defer vm.values.incrRC(Pool.Index(.ANYTYPE){ .data = raw }, -1);
-        const at = vm.values.anytypes.get(raw);
-        if (at.type2 != want.type2) return error.AnyTypeUnwrapFail;
-        const slot = try vm.values.refs.create(vm.alloc, at.ref.cid);
-        errdefer vm.values.incrRC(Pool.Index(.REF){ .data = slot }, -1);
-        try vm.push(slot);
-    }
-
-    /// doMakeAnyValue pops (refV: Ref[V], refT: Ref[T], t2: Type2) and pushes
-    /// the assembled AnyValue cell.
+    /// doMakeAnyValue pops (refV: Ref[V], box: AnyType) and pushes the
+    /// assembled AnyValue cell whose _type is the box.
     fn doMakeAnyValue(vm: *VM) !void {
-        const t2_raw = try vm.pop();
-        const ref_t_raw = try vm.pop();
-        defer vm.values.incrRC(Pool.Index(.REF){ .data = ref_t_raw }, -1);
+        const box_raw = try vm.pop();
+        defer vm.values.incrRC(Pool.Index(.ANYTYPE){ .data = box_raw }, -1);
         const ref_v_raw = try vm.pop();
         defer vm.values.incrRC(Pool.Index(.REF){ .data = ref_v_raw }, -1);
-
         const av = myc.AnyValue{
             .ref = .{ .cid = vm.values.refs.get(ref_v_raw) },
-            ._type = .{
-                .ref = .{ .cid = vm.values.refs.get(ref_t_raw) },
-                .type2 = @bitCast(@as(u32, @truncate(t2_raw))),
-            },
+            ._type = vm.values.anytypes.get(box_raw),
         };
         const slot = try vm.values.anyvalues.create(vm.alloc, av);
         errdefer vm.values.incrRC(Pool.Index(.ANYVALUE){ .data = slot }, -1);

@@ -191,7 +191,7 @@ pub const DownloadCtxM = exec_root.task_marshaller.typeOfMarshal(DownloadCtx);
 /// paired with the task's opaque `input` AnyValue. Pairing the two in a
 /// Product keeps DownloadCtx itself capability-only, while still letting the
 /// callback receive whatever data the task carries; the callback recovers it
-/// with #unwrapAnyValue. The field order mirrors the spore stdlib's
+/// with #unwrap. The field order mirrors the spore stdlib's
 /// `(#Product DownloadCtx AnyValue)`.
 pub const CheckedInput = myc.Product(&.{ DownloadCtxM, myc.AnyValue });
 

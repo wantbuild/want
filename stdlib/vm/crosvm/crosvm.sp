@@ -83,7 +83,7 @@ vendorEnv = ((#List String) [
 /// fetchVendor is the download.checked callback behind vendorPkgs. It is a
 /// capture-free Proc so the download executor can apply it directly.
 fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
-	p     = (#unwrapAnyValue VendorPin pin)
+	p     = (#unwrap VendorPin pin)
 	jc    = dc.jobs
 	rctx  = (rust.new jc (b.limits jc) p.platform p.version)
 	roots = (debian.caRoots jc)

@@ -101,7 +101,7 @@ Pin = (#Struct {
 /// and returned. It is a capture-free Proc so the download executor can apply
 /// it directly.
 fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
-	p     = (#unwrapAnyValue Pin pin)
+	p     = (#unwrap Pin pin)
 	jc    = dc.jobs
 	ctx   = (new jc (b.limits jc) p.platform p.version)
 	deb   = (debian.rootfsWith jc ctx.limits)

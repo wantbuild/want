@@ -363,26 +363,20 @@ fn buildAdapter(io: std.Io, reads: stores.RO, wo: stores.WO, alloc: std.mem.Allo
     const arg = if (in_at.type2 == myc.Type2.AnyValue) input_node else blk: {
         var in_box = in_at;
         const in_desc = try consts.add(alloc, pb, myc.asBytes(myc.AnyType, &in_box), any_type_at);
-        break :blk try pb.loadRef(try pb.anyValueUnwrap(in_desc, input_node));
+        break :blk try pb.unwrap(in_desc, input_node);
     };
 
     // The result: box a concretely typed result into an AnyValue cell; an
-    // AnyValue result is already a cell and passes through. The cell's type
-    // ref and Type2 come from an AnyType constant (unwrapped at runtime),
-    // mirroring anyValueCell: materializing the descriptor ref directly would
-    // make the call-graph walker read a descriptor blob as a value.
+    // AnyValue result is already a cell and passes through. The AnyType
+    // operand names the value's type; MAKE_ANYVALUE resolves it at compile
+    // time, so materializing the descriptor ref directly (which would make
+    // the call-graph walker read a descriptor blob as a value) is avoided.
     const applied = try pb.apply(proc_node, arg);
     const body: myc.Builder.Node = if (out_at.type2 == myc.Type2.AnyValue) applied else blk: {
         const ref_v = try pb.postRef(applied);
-        var at = out_at;
-        const at_bytes = myc.asBytes(myc.AnyType, &at);
-        const at_node = try consts.add(alloc, pb, at_bytes, any_type_at);
         var out_box = out_at;
         const out_desc = try consts.add(alloc, pb, myc.asBytes(myc.AnyType, &out_box), any_type_at);
-        const ref_t = try pb.anyTypeUnwrap(out_desc, at_node);
-        const t2_at = try myc.AnyType.initDyn(io, wo, .{ .type2 = myc.Type2._Type2 });
-        const t2 = try consts.add(alloc, pb, at_bytes[myc.REF_BITS / 8 ..][0..4], t2_at);
-        break :blk try pb.makeAnyValue(ref_v, ref_t, t2);
+        break :blk try pb.makeAnyValue(ref_v, out_desc);
     };
     if (body != pb.len() - 1) _ = try pb.identity(body);
 

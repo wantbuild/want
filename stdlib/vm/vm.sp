@@ -160,7 +160,7 @@ initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc2872
 /// gets it directly, so a caller that knows its container needs less than the
 /// build's ceiling passes a smaller one instead of handing over the machine.
 .amd64 = \(jc: build.JobCtx, limits: build.Cost, task: AMD64Task) VmResult {
-	(#unwrapAnyValue VmResult (build.await
+	(#unwrap VmResult (build.await
 		jc
 		(build.spawn jc limits (build.SmallString "vm.amd64") (#anyValue task))
 		))

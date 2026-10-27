@@ -294,8 +294,8 @@ A Primitive always starts with `#`, followed by alphanumerics and symbols.
 - `(#TypeOf (#post "abc"))` => `(#Ref String)` and does not evaluate the expression.  `"abc"` will not be posted to the store.
 - `(#anyValue "a string")` creates an AnyValue wrapper containing "a string"
 - `(#anyType #Bit)` creates an AnyType wrapper containing `(#Bit)`
-- `(#unwrapAnyValue Type anyValue)` panics if anyValue does not contain a value of Type and evaluates to an AnyValue
-- `(#unwrapAnyType Type2 anyType)` panics if anyType does not contain a value (it will also be a Type) of Type2
+- `(#unwrap Type x)` unboxes an `AnyValue` or `AnyType` and evaluates to the content it holds. Against an `AnyValue` it panics unless the wrapped value is exactly `Type`, and evaluates to that value. Against an `AnyType` it panics unless the wrapped descriptor's kind matches `Type`'s, and evaluates to that type descriptor.
+- `(#unwrap List anyValue)` recovers a `List` value; `(#unwrap List anyType)` recovers the `List` type descriptor.
 
 ### Macros
 - `X = (#fnr (params) body)` defines a find-and-replace macro: `(X a b)` substitutes the argument forms into `body`.

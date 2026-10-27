@@ -684,8 +684,8 @@ All intrinsics start with `#`. Common ones:
 | `(#unite a b)` / `(#xor a b)` | Bitwise union / xor. |
 | `(#interact port message)` | Send a message to a capability port (used by `build.spawn`/`await`). |
 | `(#panic x)` | Fault the machine, carrying `x` (boxed as an `AnyValue`) as the job's error. |
-| `(#anyValue x)` / `(#unwrapAnyValue T av)` | Explicitly box/unbox a value. |
-| `(#anyType T)` / `(#unwrapAnyType)` | Box/unbox a type descriptor. |
+| `(#anyValue x)` / `(#unwrap T av)` | Explicitly box a value / unbox it. |
+| `(#anyType T)` / `(#unwrap T at)` | Box a type descriptor / unbox it. |
 | `(#cast T x)` | Retype `x` as `T` without changing its bits. `T` must be the same width; Refs keep their position and element type (an element may become `Opaque`). |
 | `(#listlen xs)` | Number of elements of a `List` as `B32`. |
 | `(#base x)` | Base value of a `Distinct` value: a `#Struct` value becomes its base `#Product`, a `#TaggedUnion` value its base `#Sum`. |
@@ -693,7 +693,7 @@ All intrinsics start with `#`. Common ones:
 | `(#post x)` / `(#load ref)` | Create a `Ref` / load through one. |
 
 There is **no implicit conversion to `AnyValue`**: wrap concrete values with
-`#anyValue`, and recover them with `(#unwrapAnyValue T av)`. `#add` supports
+`#anyValue`, and recover them with `(#unwrap T av)`. `#add` supports
 only `B32`.
 
 ### Recursion and self

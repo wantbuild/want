@@ -18,7 +18,7 @@ ns = (#import "core:ns")
 /// stderr/cwd/devnull by name; these are run-only resources, so they live in
 /// the system context, not the hermetic build context.
 .ctxPort = \(ctx: Ctx, name: String) StdIO {
-	(#unwrapAnyValue (#Port Unit Unit) ((ns.get ctx name) 1))
+	(#unwrap (#Port Unit Unit) ((ns.get ctx name) 1))
 }
 
 /// NetBackend is what a container network interface is connected to.
@@ -36,5 +36,5 @@ ns = (#import "core:ns")
 /// networking read it and pass it to linux.net. Networking is a run-only
 /// capability, so it lives in the system context.
 .net = \(ctx: Ctx, name: String) NetBackend {
-	(#unwrapAnyValue NetBackend ((ns.get ctx name) 1))
+	(#unwrap NetBackend ((ns.get ctx name) 1))
 }

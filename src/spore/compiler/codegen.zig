@@ -786,7 +786,7 @@ pub const Gen = struct {
     /// typeNode builds a node whose value is a types.zig descriptor for the
     /// resolved type `at` (its static type is the descriptor kind, e.g.
     /// `.type2 = Type2.Array`). It is the type operand for CAST, PROC, and
-    /// ANYVALUE_UNWRAP/ANYTYPE_UNWRAP. Encoding the type as a descriptor value
+    /// UNWRAP. Encoding the type as a descriptor value
     /// keeps the program data free of target-typed values: descriptors carry
     /// only AnyType/Type2 bits, never a `Ref[Run]` or other value that cannot
     /// be synced.
@@ -2375,11 +2375,8 @@ pub fn anyValueCell(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerror!m
     const at = try anyTypeFor(io, wo, code.ty.?);
     const ref_v = try gen.pb.postRef(code.node);
     const at_buf = tightBytes(myc.AnyType, &at);
-    const at_node = try gen.addConst(at_buf, try anyTypeFor(io, wo, .{ .any_type = .{} }));
-    const type_node = try gen.typeNode(io, wo, at);
-    const ref_t = try gen.pb.anyTypeUnwrap(type_node, at_node);
-    const t2 = try gen.addConst(at_buf[32..36], try anyTypeFor(io, wo, .{ .type2 = myc.Type2._Type2 }));
-    return gen.pb.makeAnyValue(ref_v, ref_t, t2);
+    const box = try gen.addConst(at_buf, try anyTypeFor(io, wo, .{ .any_type = .{} }));
+    return gen.pb.makeAnyValue(ref_v, box);
 }
 
 /// eraseToAnyValue is anyValueCell wrapped in a unit Product[AnyValue], so it
@@ -2418,12 +2415,11 @@ pub fn wrapAnyValue(ro: stores.RO, io: std.Io, wo: stores.WO, alloc: std.mem.All
     var gen = Gen.init(alloc, pb, undefined, undefined, undefined, undefined, undefined, undefined, undefined, ro, undefined);
     defer gen.deinit();
 
-    // in = LOAD(ANYVALUE_UNWRAP(T_in, input)). The cell's descriptor is
-    // T_in, so the check cannot fail.
+    // in = UNWRAP(T_in, input). The cell's descriptor is T_in, so the check
+    // cannot fail.
     const input_node = try pb.input();
     const in_exemplar = try gen.typeNode(io, wo, in_at);
-    const ref_in = try pb.anyValueUnwrap(in_exemplar, input_node);
-    const val_in = try pb.loadRef(ref_in);
+    const val_in = try pb.unwrap(in_exemplar, input_node);
 
     // The inner Proc value as a data constant: its value bytes are the
     // AnyProg, typed by Proc[T_in, out] so the analyzer accepts the apply.
@@ -3205,24 +3201,27 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 }
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
-            // unwrapAnyValue(T, av) => T: checks an AnyValue cell's runtime
-            // descriptor against the compile-time type T and loads the Ref it
+            // unwrap(T, x) => R: checks an Any-family cell's runtime type
+            // against the compile-time type T and evaluates to the content it
             // holds. The context marshals its ports as AnyValue-wrapped Port
-            // tokens; unwrapAnyValue recovers the token (typed by T) so it can
-            // be used as ask's port argument or an Input/Output sum payload.
-            // The VM instruction only checks and returns the Ref, so an
-            // explicit LOAD restores the value. A mismatch panics at runtime.
-            .unwrapAnyValue => {
+            // tokens; unwrap recovers the token (typed by T) so it can be used
+            // as ask's port argument or an Input/Output sum payload. An
+            // AnyValue yields the value typed by T; an AnyType yields the type
+            // descriptor of T. A mismatch panics at runtime.
+            .unwrap => {
                 if (kids.len != 3) return error.UnsupportedBody;
                 const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), kids[1]);
-                // The type node is self-describing, exactly like CAST's
-                // exemplar: a zero-valued constant whose static type is T.
-                // Its value bits are never read; only its type matters.
-                const type_node = try gen.typeNode(io, wo, try anyTypeFor(io, wo, ty));
-                const av = try compileAST(io, wo, gen, scope, diags, kids[2], null);
-                // Compile-time type node first (arg0), matching CAST.
-                const unwrapped = try gen.pb.anyValueUnwrap(type_node, av.node);
-                const result: Code = .{ .node = try gen.pb.loadRef(unwrapped), .bits = dynTypeBits(ty), .ty = ty };
+                const x = try compileAST(io, wo, gen, scope, diags, kids[2], null);
+                // The output type is exactly the type arg0 denotes, like CAST.
+                // An AnyValue is unwrapped as the named type T; an AnyType is
+                // unwrapped as T's descriptor type (`Type2.List` for `List`).
+                const result_ty: myc.DynType = switch (x.ty orelse return error.CannotInfer) {
+                    .any_value => ty,
+                    .any_type => .{ .type2 = ty.mtype() },
+                    else => return error.CannotInfer,
+                };
+                const type_node = try gen.typeNode(io, wo, try anyTypeFor(io, wo, result_ty));
+                const result: Code = .{ .node = try gen.pb.unwrap(type_node, x.node), .bits = dynTypeBits(result_ty), .ty = result_ty };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // anyValue(x) => AnyValue: explicitly erase `x` into an AnyValue
@@ -3242,8 +3241,8 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             // mycelium type AnyType is a Ref to the descriptor payload plus a
             // Type2 code; the descriptor is a compile-time constant, so the box
             // is recorded directly as an AnyType-typed constant (which syncs
-            // its descriptor payload under the right salt). `#unwrapAnyType`
-            // recovers the descriptor's Ref at runtime.
+            // its descriptor payload under the right salt). `#unwrap`
+            // recovers the descriptor at runtime.
             .anyType => {
                 if (kids.len != 2) return error.UnsupportedBody;
                 const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), kids[1]);
@@ -3251,20 +3250,6 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 const box_ty: myc.DynType = .{ .any_type = .{} };
                 const box_node = try gen.addConst(tightBytes(myc.AnyType, &at), try anyTypeFor(io, wo, box_ty));
                 const result: Code = .{ .node = box_node, .bits = null, .ty = box_ty };
-                return conform(io, wo, gen, scope, diags, result, expected, node);
-            },
-            // unwrapAnyType(T, box) => Ref[T]: checks an AnyType box's Type2
-            // against the compile-time type T and yields the Ref to the type
-            // descriptor the box holds. It performs no load. Panics at runtime
-            // on a mismatch.
-            .unwrapAnyType => {
-                if (kids.len != 3) return error.UnsupportedBody;
-                const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), kids[1]);
-                const ty_at = try anyTypeFor(io, wo, ty);
-                const type_node = try gen.typeNode(io, wo, ty_at);
-                const box = try compileAST(io, wo, gen, scope, diags, kids[2], null);
-                const ref_ty: myc.DynType = .{ .ref = .{ .elem = ty_at } };
-                const result: Code = .{ .node = try gen.pb.anyTypeUnwrap(type_node, box.node), .bits = dynTypeBits(ref_ty), .ty = ref_ty };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // apply(proc, input) => output. When the callee is the self

@@ -232,8 +232,8 @@ their context on every application. A non-capturing lambda used where a
 closure type is expected is wrapped automatically with an empty context.
 
 AnyValue and AnyType conversions are explicit: `#anyValue` boxes a value in
-the AnyValue format, `#anyType` boxes a type descriptor, and
-`#unwrapAnyValue`/`#unwrapAnyType` recover the boxed value or descriptor.
+the AnyValue format, `#anyType` boxes a type descriptor, and `#unwrap`
+recovers the boxed value or descriptor.
 
 A Distinct's base is the type it marks: `(#Base D)` resolves a Distinct type
 `D` to that base (the Product of a `#Struct`, the Sum of a `#TaggedUnion`,

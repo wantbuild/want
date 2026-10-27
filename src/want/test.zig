@@ -491,7 +491,7 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     // is unwrapped to sys.Ctx (= core:ns's NS) in the program.
     const src =
         \\host = (#import "want:host")
-        \\\(ctx: AnyValue) (#Port Unit Unit) { (host.ctxPort (#unwrapAnyValue host.Ctx ctx) "stdout") }
+        \\\(ctx: AnyValue) (#Port Unit Unit) { (host.ctxPort (#unwrap host.Ctx ctx) "stdout") }
     ;
     var json: std.Io.Writer.Allocating = .init(alloc);
     defer json.deinit();

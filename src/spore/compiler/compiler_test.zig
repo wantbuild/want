@@ -2135,20 +2135,20 @@ test "compiled interact dispatches through the registered handler" {
     try expectValue(&r, result, u8, @as(u8, 8));
 }
 
-test "unwrapAnyValue derefs an AnyValue-wrapped port that interact dispatches" {
+test "unwrap derefs an AnyValue-wrapped port that interact dispatches" {
     var r = Runner.init();
     defer r.deinit();
 
-    // f(p) = interact(unwrapAnyValue((Port B8 B8), field(p, 0)), 7). The
+    // f(p) = interact(unwrap((Port B8 B8), field(p, 0)), 7). The
     // build context marshals each of its ports as an AnyValue wrapping a
     // Port token (assembleCtx does AnyValue.init(Port, ...)), so
-    // unwrapAnyValue is the expression that recovers the raw 256-bit
+    // unwrap is the expression that recovers the raw 256-bit
     // token: it loads the AnyValue cell's ref, checked against the (Port
     // B8 B8) type (whose motor and sensor are B8, matching the request 7
     // and response 8). The product field keeps the AnyValue cell intact
     // (the apply input is dereffed by the VM, so a bare AnyValue param
     // would arrive as a Port).
-    const proc_value = try r.compileSymbol(".f = \\(p: (#Product AnyValue)) AnyValue {(#anyValue (#interact (#unwrapAnyValue (#Port B8 B8) (p 0)) (B8 7)))}\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\(p: (#Product AnyValue)) AnyValue {(#anyValue (#interact (#unwrap (#Port B8 B8) (p 0)) (B8 7)))}\n", "f");
 
     const port_tok = myc.Port(u8, u8){ .token = 0xDEADBEEF };
     const PT = myc.Product(&.{myc.AnyValue});
@@ -2163,18 +2163,18 @@ test "unwrapAnyValue derefs an AnyValue-wrapped port that interact dispatches" {
     try expectValue(&r, result, u8, @as(u8, 8));
 }
 
-test "unwrapAnyValue packs a deref'd port into a #Sum case payload" {
+test "unwrap packs a deref'd port into a #Sum case payload" {
     var r = Runner.init();
     defer r.deinit();
 
-    // g(p) = field((Sum (Port Unit Unit) B8){0: unwrapAnyValue((Port Unit
+    // g(p) = field((Sum (Port Unit Unit) B8){0: unwrap((Port Unit
     // Unit), field(p, 0))}, 0). A linux.Input/Output case payload is exactly
     // a (Port Unit Unit), so proving the deref'd port rounds-trips through a
     // Sum literal shows the stdinAttach/stdoutPort/stderrPort helpers build
     // their sums correctly. The result is dynamic (field's result type is not
     // tracked), so the def returns AnyValue and the test checks the resulting
     // Port value directly.
-    const proc_value = try r.compileSymbol(".g = \\(p: (#Product AnyValue)) AnyValue {(#anyValue (((#Sum (#Port Unit Unit) B8) {0 : (#unwrapAnyValue (#Port Unit Unit) (p 0))}) 0))}\n", "g");
+    const proc_value = try r.compileSymbol(".g = \\(p: (#Product AnyValue)) AnyValue {(#anyValue (((#Sum (#Port Unit Unit) B8) {0 : (#unwrap (#Port Unit Unit) (p 0))}) 0))}\n", "g");
 
     const port_tok = myc.Port(void, void){ .token = 0xCAFEBABE };
     const PT = myc.Product(&.{myc.AnyValue});
@@ -3334,10 +3334,10 @@ test "#Base of a #Struct boxes the base descriptor as an AnyType" {
 
     // In value position (#Base S) is an AnyType value carrying the base
     // descriptor: unwrapping it against the base Product yields the same
-    // descriptor Ref as #anyType of that Product.
+    // descriptor as #anyType of that Product.
     const proc_value = try r.compileSymbol(
         \\.S = (#Struct {.a = B8 .b = B16})
-        \\.f = \() Bit { (#eq (#unwrapAnyType (#Product B8 B16) (#Base S)) (#unwrapAnyType (#Product B8 B16) (#anyType (#Product B8 B16)))) }
+        \\.f = \() Bit { (#eq (#unwrap (#Product B8 B16) (#Base S)) (#unwrap (#Product B8 B16) (#anyType (#Product B8 B16)))) }
         \\
     , "f");
 
@@ -4471,7 +4471,7 @@ test "#map builds the zig mirror urls from a base list" {
     try expectValue(&r, result, myc.List(myc.String), want);
 }
 
-test "nested #anyValue round-trips through #unwrapAnyValue" {
+test "nested #anyValue round-trips through #unwrap" {
     var r = Runner.init();
     defer r.deinit();
 
@@ -4479,7 +4479,7 @@ test "nested #anyValue round-trips through #unwrapAnyValue" {
     // matching unwraps recover the original B32. Wrapping is unconditional,
     // so wrapping an already-AnyValue value nests.
     const proc_value = try r.compileSymbol(
-        \\.f = \() B32 { (#unwrapAnyValue B32 (#unwrapAnyValue AnyValue (#unwrapAnyValue AnyValue (#anyValue (#anyValue (#anyValue (B32 7))))))) }
+        \\.f = \() B32 { (#unwrap B32 (#unwrap AnyValue (#unwrap AnyValue (#anyValue (#anyValue (#anyValue (B32 7))))))) }
         \\
     , "f");
 
@@ -4489,34 +4489,34 @@ test "nested #anyValue round-trips through #unwrapAnyValue" {
     try expectValue(&r, result, u32, @as(u32, 7));
 }
 
-test "#anyType and #unwrapAnyType compile a type descriptor round-trip" {
+test "#anyType and #unwrap compile a type descriptor round-trip" {
     var r = Runner.init();
     defer r.deinit();
 
-    // #anyType boxes a type descriptor; #unwrapAnyType recovers a Ref to
-    // that descriptor, checked against the named type's Type2. Assert the
-    // program compiles cleanly.
+    // #anyType boxes a type descriptor; #unwrap recovers that descriptor,
+    // checked against the named type's Type2. Assert the program compiles
+    // cleanly.
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     const mod = try r.compileModule(
         \\.f = \() AnyType { (#anyType B32) }
-        \\.g = \() Unit { _ = (#unwrapAnyType B32 (#anyType B32)) 0 }
+        \\.g = \() Unit { _ = (#unwrap B32 (#anyType B32)) 0 }
         \\
     , &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
     _ = mod;
 }
 
-test "#anyType and #unwrapAnyType assemble and recover the same descriptor Ref" {
+test "#anyType and #unwrap assemble and recover the same descriptor" {
     var r = Runner.init();
     defer r.deinit();
 
-    // Two independent #anyType/#unwrapAnyType round-trips must yield the same
-    // descriptor Ref: MAKE_ANYTYPE assembles the box from a Ref to B32's
-    // descriptor and its Type2, and ANYTYPE_UNWRAP checks the Type2 and
-    // returns that same Ref. #eq compares the two 256-bit Refs.
+    // Two independent #anyType/#unwrap round-trips must yield the same
+    // descriptor: MAKE_ANYTYPE assembles the box from a Ref to B32's
+    // descriptor and its Type2, and UNWRAP checks the Type2 and loads that
+    // same descriptor. #eq compares the two descriptor values.
     const proc_value = try r.compileSymbol(
-        \\.f = \() Bit { (#eq (#unwrapAnyType B32 (#anyType B32)) (#unwrapAnyType B32 (#anyType B32))) }
+        \\.f = \() Bit { (#eq (#unwrap B32 (#anyType B32)) (#unwrap B32 (#anyType B32))) }
         \\
     , "f");
 
@@ -4528,14 +4528,14 @@ test "#anyType and #unwrapAnyType assemble and recover the same descriptor Ref" 
     try expectValue(&r, result, bool, true);
 }
 
-test "#unwrapAnyType produces the descriptor of the named type" {
+test "#unwrap produces the descriptor of the named type" {
     var r = Runner.init();
     defer r.deinit();
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     _ = try r.compileModule(
-        \\.f = \() Unit { _ = (#unwrapAnyType B32 (#anyType B32)) 0 }
+        \\.f = \() Unit { _ = (#unwrap B32 (#anyType B32)) 0 }
         \\
     , &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());

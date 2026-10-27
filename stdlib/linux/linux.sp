@@ -306,7 +306,7 @@ host  = (#import "host")
 /// passes a smaller Cost here instead of handing the container the whole
 /// machine.
 .runWith = \(jc: build.JobCtx, lim: build.Cost, cspec: CSpec) CSpawnResult {
-	(#unwrapAnyValue CSpawnResult (build.await
+	(#unwrap CSpawnResult (build.await
 		jc
 		(build.spawn jc lim
 		(build.SmallString "linux.cspawn")

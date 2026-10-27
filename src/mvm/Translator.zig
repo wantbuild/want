@@ -923,18 +923,35 @@ const Lowerer = struct {
             .MUX => try self.lowerMux(abs, ix),
             .SLOT => try self.lowerSlot(rel(abs, ix.arg0), rel(abs, ix.arg1)),
             .FIELD => try self.lowerField(rel(abs, ix.arg0), rel(abs, ix.arg1)),
-            .ANYVALUE_UNWRAP, .ANYTYPE_UNWRAP => {
-                // (static T, value) => Ref[T]: arg0 is a compile-time type
-                // descriptor, arg1 is the cell or box to check and unwrap. The
-                // result is Ref[T], so the expected AnyType is its pointee.
-                const ref_ty = switch (ninfo.type_) {
-                    .ref => |r| r,
+            .UNWRAP => {
+                // (static T, x: AnyValue | AnyType) => R: arg0 is a compile-time
+                // type operand naming T, arg1 the cell to check. The result
+                // type R (ninfo.type_) is T for an AnyValue and T's descriptor
+                // type for an AnyType. UNWRAP evaluates to the loaded content,
+                // so it lowers to the check plus a load of R.
+                switch (self.info.nodes[rel(abs, ix.arg1)].type_) {
+                    .any_value => {
+                        const typeidx = try self.internType(ninfo.type_);
+                        try self.node(rel(abs, ix.arg1));
+                        try self.emit(.{ .opcode = .unwrap, .data = @bitCast(bc.IX.Unwrap{
+                            .operand = typeidx,
+                            .is_type = false,
+                        }) });
+                    },
+                    .any_type => {
+                        const x = switch (ninfo.type_) {
+                            .type2 => |t2| t2,
+                            else => return error.NotImplemented,
+                        };
+                        try self.node(rel(abs, ix.arg1));
+                        try self.emit(.{ .opcode = .unwrap, .data = @bitCast(bc.IX.Unwrap{
+                            .operand = @bitCast(x),
+                            .is_type = true,
+                        }) });
+                    },
                     else => return error.NotImplemented,
-                };
-                const typeidx = try self.internAny(ref_ty.elem);
-                try self.node(rel(abs, ix.arg1));
-                const opcode: bc.OpCode = if (ix.op == .ANYVALUE_UNWRAP) .anyvalue_unwrap else .anytype_unwrap;
-                try self.emit(.{ .opcode = opcode, .data = @bitCast(bc.IX.TypeIdx{ .typeidx = typeidx }) });
+                }
+                try self.lowerLoad(ninfo);
             },
             .LIST_SLOT => try self.lowerListSlot(rel(abs, ix.arg0), rel(abs, ix.arg1)),
             .LIST_APPEND => try self.lowerListAppend(rel(abs, ix.arg0), rel(abs, ix.arg1)),
@@ -1021,10 +1038,9 @@ const Lowerer = struct {
             .SET_SLOT => try self.lowerSetSlot(abs, ix),
             .SET_FIELD => try self.lowerSetField(abs, ix),
             .MAKE_ANYVALUE => {
-                // (refV, refT, t2 -- AnyValue): t2 is on top.
+                // (refV, box: AnyType -- AnyValue): the box is on top.
                 try self.node(rel(abs, ix.arg0));
                 try self.node(rel(abs, ix.arg1));
-                try self.node(rel(abs, ix.arg2));
                 try self.emit(.{ .opcode = .make_anyvalue, .data = 0 });
             },
             else => return error.NotImplemented,

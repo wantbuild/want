@@ -13,7 +13,7 @@ ns = (#import "core:ns")
 /// the opaque input handed to it alongside the DownloadCtx, and the checksum
 /// the callback's returned FS must fingerprint to. The callback input is
 /// `(#Product DownloadCtx AnyValue)`; recover the opaque input with
-/// `#unwrapAnyValue`. The field order mirrors download.CheckedTask.
+/// `#unwrap`. The field order mirrors download.CheckedTask.
 .CheckedTask = (#Struct {
 	.fs    = (#Proc (#Product DownloadCtx AnyValue) FS)
 	.input = AnyValue
@@ -33,7 +33,7 @@ ns = (#import "core:ns")
 /// inherit `lim` instead of the whole machine. A caller that knows the fetch
 /// needs less (a serial toolchain smoke) passes a smaller Cost.
 .downloadCheckedWith = \(jc: JobCtx, lim: Cost, task: CheckedTask) FS {
-	(#unwrapAnyValue FS (await jc (spawn jc lim (SmallString "download.checked") (#anyValue task))))
+	(#unwrap FS (await jc (spawn jc lim (SmallString "download.checked") (#anyValue task))))
 }
 
 /// CompressionFormat names the compression applied to a downloaded payload.
@@ -68,7 +68,7 @@ ns = (#import "core:ns")
 /// `task.hash`) and returns it as an FS. The task is sent as an annotated
 /// Struct so the host can address its fields by name.
 .downloadFile = \(jc: JobCtx, task: DownloadFileTask) FS {
-	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.file") (#anyValue task))))
+	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "download.file") (#anyValue task))))
 }
 
 /// ArchiveFormat names the archive container download.tree expands. It
@@ -97,5 +97,5 @@ ns = (#import "core:ns")
 /// downloadTree fetches an archive from one of the URLs (verified against
 /// the hash), expands it into a wantfs tree, and returns the resulting FS.
 .downloadTree = \(jc: JobCtx, task: TreeTask) FS {
-	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.tree") (#anyValue task))))
+	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "download.tree") (#anyValue task))))
 }

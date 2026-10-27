@@ -89,7 +89,7 @@ vmLimits = (build.Cost {
 // then boots the VM with an internet interface and returns the output share.
 // It is a capture-free Proc so the download executor can apply it directly.
 fetch = \(dc: build.DownloadCtx, pin: AnyValue) build.FS {
-	p       = (#unwrapAnyValue Pin pin)
+	p       = (#unwrap Pin pin)
 	jc      = dc.jobs
 	inputs  = (build.fsAssemble jc [
 		(build.ent "initramfs" p.initramfs),

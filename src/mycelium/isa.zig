@@ -185,17 +185,21 @@ pub const I2 = packed struct(u30) {
         /// unite(a: T, b: T) => T , with conditions removed.
         /// panics unless exactly one of a, b is defined.
         UNITE,
-        /// ANYVALUE_UNWRAP (static T: Type, x: AnyValue) => Ref[T]
-        /// checks that the descriptor the AnyValue cell carries matches the
-        /// expected type `T`, and returns the Ref to the value the cell holds.
-        /// Panics on mismatch. It never loads the value; callers that need the
-        /// value itself follow it with LOAD.
-        ANYVALUE_UNWRAP,
-        /// ANYTYPE_UNWRAP (static T: Type, x: AnyType) => Ref[T]
-        /// checks that the Type2 the AnyType cell carries matches the expected
-        /// type `T`, and returns the Ref to the type descriptor the cell holds.
-        /// Panics on mismatch. It never loads the descriptor.
-        ANYTYPE_UNWRAP,
+        /// UNWRAP (static R: Type, x: AnyValue | AnyType) => R
+        /// checks an Any-family cell and evaluates to the content it holds,
+        /// loaded from the store. The output type is exactly the type arg0
+        /// denotes, the same rule as CAST; the cell's kind only selects the
+        /// runtime check:
+        ///
+        ///   x : AnyValue -> arg0 denotes T, requires x._type == AnyType(T),
+        ///       evaluates to the value of type T.
+        ///   x : AnyType  -> arg0 denotes desc(T), requires x.type2 ==
+        ///       T.mtype(), evaluates to T's type descriptor.
+        ///
+        /// A mismatch panics at runtime. Future Any-family kinds extend the
+        /// same dispatch.
+        UNWRAP,
+        // Retired: was ANYTYPE_UNWRAP, folded into UNWRAP.
         /// MAKE_ANYTYPE (refT: Ref[T], t2: Type2) => AnyType
         /// assembles the AnyType format from its parts: a Ref to the type
         /// descriptor and the Type2 code. No store access.

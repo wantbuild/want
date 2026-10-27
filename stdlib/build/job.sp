@@ -80,7 +80,7 @@ mkTask = \(op: SmallString, input: AnyValue) Task {
 /// sys entry is a Maybe-wrapped AnyValue-wrapped Port token; unwrapAnyValue
 /// derefs the AnyValue back to the (Port JobReq JobResp) it carries.
 .jobctx = \(ctx: ns.NS) JobCtx {
-	(#unwrapAnyValue JobCtx ((ns.get ctx "sys") 1))
+	(#unwrap JobCtx ((ns.get ctx "sys") 1))
 }
 
 /// jobReqSpawn/jobReqInspect/jobReqAwaitAny/jobReqLimits build the JobReq motor cases.

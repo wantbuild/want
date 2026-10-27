@@ -14,7 +14,7 @@ mode = (B32 33188)
 // fileGit resolves the unit output to the initial ref of the git revision
 // the build was sourced from.
 fileGit = \(ctx: build.Ctx) build.FS {
-	git = (#unwrapAnyValue build.GitInfo ((ns.get ctx.metadata "git") 1))
+	git = (#unwrap build.GitInfo ((ns.get ctx.metadata "git") 1))
 
 	(build.file ctx.jobs git.initial_ref mode)
 }
