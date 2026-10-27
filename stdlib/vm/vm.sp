@@ -31,6 +31,7 @@ host  = (#import "host")
 	.output   = FSOutput
 	.drive    = B64
 	.cache    = String
+	.root     = build.FS
 })
 
 /// NetworkConfig brings up one guest interface backed by a vhost-user-net
@@ -104,11 +105,25 @@ host  = (#import "host")
 	{.cache = name}
 }
 
-/// Pinned Alpine 3.23.2 netboot kernel, audited against the bytes fetched.
+/// rootShare is a writable copy of `tree` shared with the guest and tagged
+/// `root` (not fsN). A guest mounts it at / and chroots, so its own root is a
+/// real mount under the rootfs rather than the initramfs rootfs itself; only
+/// then can a container in it pivot_root, which is what a nested user
+/// namespace needs. Writes are discarded when the run ends.
+.rootShare = \(tree: build.FS) FSDev {
+	{.root = tree}
+}
+
+/// Pinned Alpine 3.23.2 netboot inputs, audited against the bytes fetched.
 /// The versioned netboot-3.23.2/ directory is immutable; the unversioned
-/// netboot/ path moves with each point release and must not be pinned.
-kernelURL  = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/netboot-3.23.2/vmlinuz-virt"
-kernelHash = (B256 @ce9459a6b89faa1030ddd7e364c9d4d4a8cbe3a113e832538defad9bcf82eec8)
+/// netboot/ path moves with each point release and must not be pinned. The
+/// kernel and initramfs are the same release, so the initramfs's kernel
+/// modules match the kernel. Both are used to boot a guest whose /init is
+/// supplied by the caller (see initrd).
+kernelURL     = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/netboot-3.23.2/vmlinuz-virt"
+kernelHash    = (B256 @ce9459a6b89faa1030ddd7e364c9d4d4a8cbe3a113e832538defad9bcf82eec8)
+initramfsURL  = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/netboot-3.23.2/initramfs-virt"
+initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc28727adf9c2)
 
 /// kernel downloads the pinned Alpine netboot kernel.
 .kernel = \(jc: build.JobCtx) build.FS {
@@ -118,6 +133,26 @@ kernelHash = (B256 @ce9459a6b89faa1030ddd7e364c9d4d4a8cbe3a113e832538defad9bcf82
 		.algo        = build.HashAlgo.SHA256
 		.compression = build.CompressionFormat.NONE
 	})
+}
+
+/// initrd assembles the guest initramfs from the pinned Alpine netboot image:
+/// the download decompresses it to an uncompressed newc CPIO archive,
+/// build.uncpio expands it to a tree, `overlay` is merged over it, and
+/// build.cpio re-serializes it. `overlay` is a tree laid over the root (later
+/// wins), typically holding /init (the prelude or a script) and any binary it
+/// execs. The result is what AMD64Task.initrd takes. No host container is
+/// involved.
+.initrd = \(jc: build.JobCtx, overlay: build.FS) build.FS {
+	initram = (build.downloadFile jc {
+		.urls        = [initramfsURL]
+		.hash        = initramfsHash
+		.algo        = build.HashAlgo.SHA256
+		.compression = build.CompressionFormat.GZIP
+	})
+	base    = (build.uncpio jc initram)
+	tree    = (build.merge jc [base, overlay])
+
+	(build.cpio jc tree)
 }
 
 /// amd64 boots the VM described by task through the vm.amd64 executor and

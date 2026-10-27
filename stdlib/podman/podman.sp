@@ -1,23 +1,24 @@
 bld    = (#import "build")
 linux  = (#import "linux")
 docker = (#import "docker")
+vm     = (#import "vm")
 
-/// podman runs podman inside a want linux.cspawn container. Images are OCI
-/// image layout directories (as produced by docker.pull), loaded into podman
-/// storage before a build or run. Every entry point takes a build.JobCtx, so
-/// the library is usable from a build target's `ctx.jobs` as well as from a
-/// run script.
+/// podman builds and runs container images with podman. podman runs directly
+/// in a VM guest rather than inside an nnc container: the guest's root is the
+/// podman rootfs, and its init mounts the inputs and then runs the podman
+/// command as real root. podman therefore has cgroups, BPF, and rlimits the
+/// way a host does -- inside an nnc user namespace crun cannot raise its
+/// RLIMITs or load the cgroup-device BPF, so those had to be worked around.
 ///
-/// The executor maps the caller's id at container uid 0 and, when the host has
-/// subordinate ids and the newuidmap/newgidmap helpers, the caller's
-/// subuid/subgid range above it. Images whose USER is not root (e.g. postgres)
-/// therefore run as themselves. Where no subordinate ids are available only
-/// uid 0 is mapped and `vfs.ignore_chown_errors` squashes image ownership onto
-/// the caller; such images cannot run a non-root USER.
+/// Images are OCI image layout directories (as produced by docker.pull),
+/// loaded into podman storage before a build or run. Every entry point takes a
+/// build.JobCtx, so the library is usable from a build target's `ctx.jobs` as
+/// well as from a run script.
 ///
-/// Podman's writable state (graphroot, temp staging, the container root's
-/// writable upper) is backed by host-disk `drive` mounts, not tmpfs: a
-/// container image does not fit in the small in-memory root tmpfs.
+/// Podman's writable state (graphroot, temp staging) is backed by host-disk
+/// `drive` mounts, not tmpfs: a container image does not fit in the small
+/// in-memory root tmpfs. The guest root itself is a writable virtio-fs share,
+/// so podman can write into its own rootfs (and containers can pivot_root).
 
 /// amd64Digest is the x86_64 image manifest digest for
 /// quay.io/podman/stable:latest. resolveManifest does not filter a multi-arch
@@ -44,8 +45,8 @@ amd64Digest = \() B256 {@21ad5b3528312fb387a656e4446a2f7ecc5f2d39a973a6180ec8490
 
 /// toolchainWith is toolchain under an explicit ceiling for the rootfs
 /// unpack, so a smoke that limits itself does not hand it the whole machine.
-.toolchainWith = \(jc: bld.JobCtx, lim: bld.Cost) bld.FS {
-	(docker.rootfsWith jc lim (docker.pull jc {
+.toolchainWith = \(jc: bld.JobCtx, budget: bld.Cost) bld.FS {
+	(docker.rootfsWith jc budget (docker.pull jc {
 		.url  = "https://quay.io/v2/"
 		.repo = "podman/stable"
 		.algo = "sha256"
@@ -89,42 +90,18 @@ runScript = \() String {
 /// buildImageWith is buildImage under an explicit ceiling for the podman
 /// container, so a smoke that limits itself does not hand it the whole
 /// machine.
-.buildImageWith = \(jc: bld.JobCtx, lim: bld.Cost, spec: BuildSpec) bld.FS {
-	tool = (toolchainWith jc lim)
-	res  = (linux.runWith jc lim {
-		.init    = (linux.initPath "/bin/sh")
-		.args    = ["/bin/sh", "-c", (buildScript)]
-		.env     = [
-			"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-			"HOME=/root",
-			"IMAGE=/images/base",
-			(#flatten (#list ["BASE=", spec.base.name])),
-			(#flatten (#list ["DOCKERFILE=", spec.dockerfile])),
-		]
-		.wd      = "/"
-		.network = []
-		.mounts  = [
-			(linux.mount "/" (linux.overlay (linux.snapshot tool) (linux.drive 2147483648))),
-			(linux.mount "/context" (linux.snapshot spec.context)),
-			(linux.mount "/images/base" (linux.snapshot spec.base.image)),
-			(linux.mount "/out" (linux.output)),
-			(linux.mount "/proc" (linux.procfs)),
-			(linux.mount "/sys" (linux.sysfs)),
-			(linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),
-			(linux.mount "/dev" (linux.devnodes)),
-			(linux.mount "/dev/pts" (linux.devpts)),
-			(linux.mount "/dev/shm" (linux.tmpfs 268435456)),
-			(linux.mount "/run" (linux.emptyDir)),
-			(linux.mount "/tmp" (linux.drive 2147483648)),
-			(linux.mount "/var/tmp" (linux.drive 2147483648)),
-			(linux.mount "/var/lib/containers" (linux.drive 8589934592)),
-		]
-		.stdin   = (linux.stdinNull)
-		.stderr  = (linux.outputLog)
-		.stdout  = (linux.outputLog)
-	})
+.buildImageWith = \(jc: bld.JobCtx, budget: bld.Cost, spec: BuildSpec) bld.FS {
+	tool = (toolchainWith jc budget)
+	root = (vmRoot jc tool [
+		"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME=/root",
+		"IMAGE=/images/base",
+		(#flatten (#list ["BASE=", spec.base.name])),
+		(#flatten (#list ["DOCKERFILE=", spec.dockerfile])),
+	] (buildScript))
+	vres = (vm.amd64 jc budget (vmBuildTask jc root spec))
 
-	((res 1) 1)
+	(vm.outputTree vres)
 }
 
 /// RunSpec is a container run: an image and the container command line. The
@@ -134,45 +111,117 @@ runScript = \() String {
 	.cmd   = String
 })
 
-/// run loads spec.image, runs it with spec.cmd, and returns the result with
-/// the container's exit code and the captured output root.
+/// run loads spec.image and runs it with spec.cmd, returning the container's
+/// exit code. The container's output goes to the job log.
 .run = \(jc: bld.JobCtx, spec: RunSpec) linux.CSpawnResult {
 	(runWith jc (bld.limits jc) spec)
 }
 
 /// runWith is run under an explicit ceiling for the podman container, so a
 /// smoke that limits itself does not hand it the whole machine.
-.runWith = \(jc: bld.JobCtx, lim: bld.Cost, spec: RunSpec) linux.CSpawnResult {
-	tool = (toolchainWith jc lim)
+.runWith = \(jc: bld.JobCtx, budget: bld.Cost, spec: RunSpec) linux.CSpawnResult {
+	tool = (toolchainWith jc budget)
+	root = (vmRoot jc tool [
+		"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME=/root",
+		"IMAGE=/images/base",
+		(#flatten (#list ["BASE=", spec.image.name])),
+		(#flatten (#list ["CMD=", spec.cmd])),
+	] (runScript))
+	vres = (vm.amd64 jc budget (vmRunTask jc root spec))
 
-	(linux.runWith jc lim {
-		.init    = (linux.initPath "/bin/sh")
-		.args    = ["/bin/sh", "-c", (runScript)]
-		.env     = [
-			"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-			"HOME=/root",
-			"IMAGE=/images/base",
-			(#flatten (#list ["BASE=", spec.image.name])),
-			(#flatten (#list ["CMD=", spec.cmd])),
-		]
-		.wd      = "/"
-		.network = []
-		.mounts  = [
-			(linux.mount "/" (linux.overlay (linux.snapshot tool) (linux.drive 2147483648))),
-			(linux.mount "/images/base" (linux.snapshot spec.image.image)),
-			(linux.mount "/proc" (linux.procfs)),
-			(linux.mount "/sys" (linux.sysfs)),
-			(linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),
-			(linux.mount "/dev" (linux.devnodes)),
-			(linux.mount "/dev/pts" (linux.devpts)),
-			(linux.mount "/dev/shm" (linux.tmpfs 268435456)),
-			(linux.mount "/run" (linux.emptyDir)),
-			(linux.mount "/tmp" (linux.drive 2147483648)),
-			(linux.mount "/var/tmp" (linux.drive 2147483648)),
-			(linux.mount "/var/lib/containers" (linux.drive 8589934592)),
-		]
-		.stdin   = (linux.stdinNull)
-		.stderr  = (linux.outputLog)
-		.stdout  = (linux.outputLog)
-	})
+	{.exit_code = (vres 0) .output = {.none = {}}}
+}
+
+// ===== VM backend =====
+//
+// podman runs directly in the VM guest, not inside an nnc container: the
+// guest's root is the podman rootfs and its init is the script below, which
+// mounts the inputs and then runs the podman command as real root. It thus has
+// cgroups, BPF, and rlimits the way a host does -- inside an nnc user namespace
+// crun cannot raise its RLIMITs or load the cgroup-device BPF, so podman would
+// need those worked around.
+
+/// vmInitScript is the guest's /init: it loads the modules, mounts the
+/// pseudo-filesystems, mounts the podman rootfs (tag "root") and the input
+/// shares, switches to the rootfs, and runs /want-cmd.sh from it. Shares that
+/// a run does not have (context, output) are mounted best-effort.
+vmInitScript = (String `#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /sys/fs/cgroup
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true
+for m in virtio virtio_ring virtio_pci virtiofs fuse overlay; do
+	modprobe $m 2>/dev/null || true
+done
+mkdir -p /newroot
+if mount -t virtiofs root /newroot; then echo "prelude: root mounted"; else echo "prelude: root mount FAILED"; fi
+mkdir -p /newroot/images/base /newroot/context /newroot/out /newroot/tmp /newroot/var/tmp /newroot/var/lib/containers
+mount -t virtiofs fs0 /newroot/images/base 2>/dev/null || true
+mount -t virtiofs fs1 /newroot/context 2>/dev/null || true
+mount -t virtiofs fs2 /newroot/out 2>/dev/null || true
+mount -t virtiofs fs3 /newroot/tmp 2>/dev/null || true
+mount -t virtiofs fs4 /newroot/var/tmp 2>/dev/null || true
+mount -t virtiofs fs5 /newroot/var/lib/containers 2>/dev/null || true
+mkdir -p /newroot/proc /newroot/sys /newroot/dev
+mount --move /proc /newroot/proc
+mount --move /sys /newroot/sys
+mount --move /dev /newroot/dev
+mkdir -p /newroot/dev/shm /newroot/run /newroot/libpod_lock
+mount -t tmpfs tmpfs /newroot/dev/shm 2>/dev/null || true
+mount -t tmpfs tmpfs /newroot/run 2>/dev/null || true
+mount -t tmpfs tmpfs /newroot/libpod_lock 2>/dev/null || true
+cd /newroot
+mount -o move . /
+exec chroot . /bin/sh /want-cmd.sh
+`)
+
+/// vmRoot assembles the guest's root filesystem: the podman rootfs `tool`
+/// overlaid with /want-cmd.sh, a script that exports `env` and runs `cmd`.
+vmRoot = \(jc: bld.JobCtx, tool: bld.FS, env: (#List String), cmd: String) bld.FS {
+	lines  = (#flatten (#map env \(e: String) String {(#flatten (#list ["export '", e, "'\n"]))}))
+	body   = (#flatten (#list [lines, cmd, "\n"]))
+	script = (bld.fsAssemble jc [
+		(bld.ent "want-cmd.sh" (bld.file jc body 33188)),
+	])
+
+	(bld.merge jc [tool, script])
+}
+
+/// vmBuildTask is the AMD64Task for buildImage: the guest root, the base image
+/// (fs0), the build context (fs1), the output (fs2), and one drive each for
+/// /tmp, /var/tmp, and podman's storage (fs3-5).
+vmBuildTask = \(jc: bld.JobCtx, root: bld.FS, spec: BuildSpec) vm.AMD64Task {
+	initrd = (vm.initrd jc (bld.fsAssemble jc [(bld.ent "init" (bld.file jc vmInitScript 33261))]))
+
+	{.kernel = (vm.kernel jc) .kargs = [] .initrd = (vm.some initrd) .block = [] .fs = [
+		(vm.snapshotShare spec.base.image),
+		(vm.snapshotShare spec.context),
+		(vm.outputShare (B64 8589934592)),
+		(vm.driveShare (B64 2147483648)),
+		(vm.driveShare (B64 2147483648)),
+		(vm.driveShare (B64 8589934592)),
+		(vm.rootShare root),
+	] .network = []}
+}
+
+/// vmRunTask is the AMD64Task for run: the guest root, the base image (fs0),
+/// and one drive each for /tmp, /var/tmp, and podman's storage. fs1/fs2 (the
+/// build's context and output) are dummies so the tags stay in step.
+vmRunTask = \(jc: bld.JobCtx, root: bld.FS, spec: RunSpec) vm.AMD64Task {
+	initrd = (vm.initrd jc (bld.fsAssemble jc [(bld.ent "init" (bld.file jc vmInitScript 33261))]))
+
+	{.kernel = (vm.kernel jc) .kargs = [] .initrd = (vm.some initrd) .block = [] .fs = [
+		(vm.snapshotShare spec.image.image),
+		(vm.driveShare (B64 2147483648)),
+		(vm.driveShare (B64 2147483648)),
+		(vm.driveShare (B64 2147483648)),
+		(vm.driveShare (B64 2147483648)),
+		(vm.driveShare (B64 8589934592)),
+		(vm.rootShare root),
+	] .network = []}
 }

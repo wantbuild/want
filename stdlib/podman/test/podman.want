@@ -33,7 +33,7 @@ smokeLimits = (build.Cost {
 	})
 	built = (podman.buildImageWith jc smokeLimits {
 		.context    = ctx.input
-		.dockerfile = "stdlib/test/Dockerfile"
+		.dockerfile = "podman/test/Dockerfile"
 		.base       = {.name = "debian" .image = img}
 	})
 	// Run the built image to exercise podman.run in a build context. The

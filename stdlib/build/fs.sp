@@ -86,6 +86,65 @@ mkFileTask = \(data: String, mode: B32) FileTask {
 		(#anyValue (mkFileTask data mode)))))
 }
 
+/// CpioTask is the input to the want.cpio operator: the tree-shaped FS to
+/// serialize as a newc CPIO archive (the Linux initramfs format). The field
+/// order mirrors the host want.CpioTask.
+.CpioTask = (#Struct {.root = FS})
+
+/// mkCpioTask builds a cpio task from its root tree.
+mkCpioTask = \(root: FS) CpioTask {
+	{.root = root}
+}
+
+/// cpio serializes a tree-shaped FS into an uncompressed newc CPIO archive,
+/// the Linux initramfs format, through the host want.cpio op. The result is a
+/// flat single-file FS holding the archive bytes. Parent directories missing
+/// from the tree are synthesized with mode 0755, so the kernel's unpacker
+/// always finds a file's directory.
+.cpio = \(jc: JobCtx, root: FS) FS {
+	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "want.cpio")
+		(#anyValue (mkCpioTask root)))))
+}
+
+/// UncpioTask is the input to the want.uncpio operator: the flat single-file
+/// FS holding a newc CPIO archive to expand. The field order mirrors the host
+/// want.UncpioTask.
+.UncpioTask = (#Struct {.root = FS})
+
+/// mkUncpioTask builds an uncpio task from its archive file.
+mkUncpioTask = \(root: FS) UncpioTask {
+	{.root = root}
+}
+
+/// uncpio expands an uncompressed newc CPIO archive (the Linux initramfs
+/// format) back into a tree-shaped FS through the host want.uncpio op. It is
+/// the inverse of cpio and the way to fold an existing initramfs like Alpine's
+/// netboot image (busybox and kernel modules) into a build tree without a
+/// container.
+.uncpio = \(jc: JobCtx, root: FS) FS {
+	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "want.uncpio")
+		(#anyValue (mkUncpioTask root)))))
+}
+
+/// MergeTask is the input to the want.merge operator: the tree-shaped FSes to
+/// overlay, in order. The field order mirrors the host want.MergeTask.
+.MergeTask = (#Struct {.roots = (#List FS)})
+
+/// mkMergeTask builds a merge task from its roots.
+mkMergeTask = \(roots: (#List FS)) MergeTask {
+	{.roots = roots}
+}
+
+/// merge overlays tree-shaped FSes in order through the host want.merge op:
+/// later roots win whole paths, so a later file cleanly replaces an earlier one
+/// of the same name (its info and every extent) instead of splicing into it.
+/// It is how a package patches a base image, e.g. swapping an initramfs's
+/// /init for its own guest init.
+.merge = \(jc: JobCtx, roots: (#List FS)) FS {
+	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "want.merge")
+		(#anyValue (mkMergeTask roots)))))
+}
+
 /// input recovers the target's input tree from the build context: the
 /// filtered view of the module source the target may read, bound at
 /// `input` by the build's context assembly.

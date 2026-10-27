@@ -102,6 +102,14 @@ pub const FSDev = union(enum) {
     /// not hermetic, and the build system never caches its result (see
     /// taskUsesCache). The name is validated like linux.cspawn's cache names.
     cache: []const u8,
+    /// root is a materialized copy of a stored tree shared **writable**, tagged
+    /// `root` (not fsN) so the guest can pick it out and make it its real root.
+    /// A guest `mount -t virtiofs root /` then `chroot("/")` so the real root
+    /// is at `/` (not a subdirectory): the process is then not "chrooted" (see
+    /// the kernel's current_chrooted), and a container inside can pivot_root,
+    /// which a nested unshare(CLONE_NEWUSER) needs. Writes land in the job dir
+    /// and are discarded, like a drive.
+    root: wantfs.Segment,
 };
 
 /// OP_AMD64 is the vm.amd64 op name. The name carries the guest architecture:
@@ -250,8 +258,22 @@ pub const Executor = struct {
         var fs_names: std.ArrayList([]const u8) = .empty;
         for (task.fs, 0..) |dev, i| {
             const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{i});
-            const tag = try std.fmt.allocPrint(alloc, "fs{d}", .{i});
+            const tag = switch (dev) {
+                .root => "root",
+                else => try std.fmt.allocPrint(alloc, "fs{d}", .{i}),
+            };
             const path = switch (dev) {
+                // The root share is a writable materialization: the guest
+                // mounts it at / and chroots, so its own root becomes a real
+                // (attached) mount and a container can pivot_root. Write bits
+                // stay on so the guest can create /run, /spec, ...
+                .root => |seg| blk: {
+                    var dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
+                    try wantfs.materialize(io, alloc, ro, seg, dir);
+                    dir.close(io);
+                    try staged.append(alloc, .{ .name = name, .is_dir = true });
+                    break :blk try std.fs.path.join(alloc, &.{ job_abs, name });
+                },
                 .snapshot => |seg| blk: {
                     var dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
                     try wantfs.materialize(io, alloc, ro, seg, dir);
