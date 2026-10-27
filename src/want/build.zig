@@ -1000,7 +1000,7 @@ pub const Build = struct {
             switch (res) {
                 .ok => |ok| {
                     if (ok.do_not_cache) self.do_not_cache = true;
-                    const produced = self.system.unwrapAnyValue(wantfs.Segment, io, alloc, ok.value) catch |err| {
+                    const produced = self.system.unwrapAnyValue(wantfs.Segment, io, self.state, ok.value) catch |err| {
                         logErr("build: target job {d}: unreadable result: {s}", .{ tj.id, @errorName(err) });
                         all_ok = false;
                         continue;
@@ -1949,7 +1949,7 @@ pub const Build = struct {
                 // A successful target contributes its result, placed in
                 // module-frame paths, to the derived filesystem; the raw
                 // result is kept for the sink phase.
-                if (self.system.unwrapAnyValue(wantfs.Segment, io, alloc, ok.value)) |raw| {
+                if (self.system.unwrapAnyValue(wantfs.Segment, io, self.state, ok.value)) |raw| {
                     raw_out = raw;
                     produced = placeResult(io, alloc, self.jc.store, target, raw) catch |err| blk: {
                         logErr("build: target {s}: unplaceable result: {s}", .{ target.defined_at.path, @errorName(err) });
