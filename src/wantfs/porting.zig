@@ -52,7 +52,7 @@ pub fn importPath(io: std.Io, a: std.mem.Allocator, dst: stores.WO, p: wantfs.Pa
 // avoids materializing the whole file in memory or writing it out to disk
 // before it is imported.
 pub fn importStream(io: std.Io, dst: stores.WO, reader: *std.Io.Reader) !Segment {
-    var w = Writer.init(std.heap.page_allocator, dst);
+    var w = try Writer.init(std.heap.page_allocator, dst);
     defer w.deinit();
 
     // Info entry for the file path.
@@ -154,7 +154,7 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: Seg
             .extent => |ext| {
                 if (entry.key.end_at != cur_end_at + ext.len) return error.InvalidExtentEndAt;
                 var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
-                const got = try ro.get(io, ext.ref.cid, buf[0..ext.len]);
+                const got = try ro.get(io, ext.ref, buf[0..ext.len]);
                 if (got != ext.len) return error.InvalidLoadSize;
                 if (cur_file) |*f| {
                     try f.writeStreamingAll(io, buf[0..got]);
@@ -431,7 +431,7 @@ pub const Importer = struct {
             for (exts) |*ext| {
                 const cid: u256 = @bitCast(raw[off..][0..@sizeOf(u256)].*);
                 const len = std.mem.readInt(u32, raw[off + @sizeOf(u256) ..][0..@sizeOf(u32)], .little);
-                ext.* = .{ .ref = .{ .cid = cid }, .len = len };
+                ext.* = .{ .ref = cid, .len = len };
                 off += extent_len;
             }
             return exts;
@@ -450,7 +450,7 @@ pub const Importer = struct {
 
             var off: usize = header_len;
             for (extents) |ext| {
-                const cid: [@sizeOf(u256)]u8 = @bitCast(ext.ref.cid);
+                const cid: [@sizeOf(u256)]u8 = @bitCast(ext.ref);
                 @memcpy(buf[off..][0..@sizeOf(u256)], &cid);
                 std.mem.writeInt(u32, buf[off + @sizeOf(u256) ..][0..@sizeOf(u32)], ext.len, .little);
                 off += extent_len;
@@ -532,7 +532,7 @@ pub const Importer = struct {
         const exts = try self.fileExtents(io, f);
         defer std.heap.page_allocator.free(exts);
 
-        var w = Writer.init(tmp, self.wo);
+        var w = try Writer.init(tmp, self.wo);
         defer w.deinit();
 
         // Info entry for the file path.
@@ -554,7 +554,7 @@ pub const Importer = struct {
     pub fn importDir(self: *Importer, io: std.Io, alloc: std.mem.Allocator) !Segment {
         const entries = try self.importEntries(io, alloc, "");
         defer freeEntries(alloc, entries);
-        var w = Writer.init(alloc, self.wo);
+        var w = try Writer.init(alloc, self.wo);
         defer w.deinit();
         for (entries) |e| try w.push(io, e);
         return w.flush(io);
@@ -618,7 +618,7 @@ pub const Importer = struct {
         try self.importFiles(io, tmp, dir, collected.items, &scan);
 
         const entries = try self.buildEntries(tmp, collected.items, &scan);
-        var w = Writer.init(alloc, self.wo);
+        var w = try Writer.init(alloc, self.wo);
         defer w.deinit();
         for (entries) |e| try w.push(io, e);
         return w.flush(io);
@@ -770,7 +770,7 @@ pub const Importer = struct {
             const n = try f.readPositionalAll(io, buf, offset);
             if (n == 0) break;
             const cid = try self.post(io, buf[0..n]);
-            try extents.append(std.heap.page_allocator, .{ .ref = .{ .cid = cid }, .len = @intCast(n) });
+            try extents.append(std.heap.page_allocator, .{ .ref = cid, .len = @intCast(n) });
             offset += n;
         }
         return try extents.toOwnedSlice(std.heap.page_allocator);
@@ -850,7 +850,7 @@ fn importPathData(ctx: ImportCtx) !void {
         const n = try ctx.dir.readLink(ctx.io, ctx.open_path, &buf);
         const cid = try ctx.imp.post(ctx.io, buf[0..n]);
         const one = try std.heap.page_allocator.alloc(Extent, 1);
-        one[0] = .{ .ref = .{ .cid = cid }, .len = @intCast(n) };
+        one[0] = .{ .ref = cid, .len = @intCast(n) };
         exts = one;
     } else {
         var f = try openFileForImport(ctx);

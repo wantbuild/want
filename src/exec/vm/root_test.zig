@@ -116,7 +116,7 @@ fn readFlatSegment(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: wan
         };
         const at = out.items.len;
         try out.resize(alloc, at + ext.len);
-        const got = try ro.get(io, ext.ref.cid, out.items[at..]);
+        const got = try ro.get(io, ext.ref, out.items[at..]);
         if (got != ext.len) return error.InvalidLoadSize;
     }
     return out.toOwnedSlice(alloc);
@@ -718,7 +718,6 @@ test "vm.amd64 shares a persistent cache and removes drive scratch" {
     const stamp = try cache_dir.readFile(io, "stamp", &stamp_buf);
     try std.testing.expectEqualStrings("kept", stamp);
 }
-
 
 test "vm.amd64 attaches a vhost-user-net interface and boots" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;

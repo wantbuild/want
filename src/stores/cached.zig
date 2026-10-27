@@ -80,9 +80,10 @@ pub fn Cached(comptime Slow: type, comptime Fast: type) type {
             return self.get(io, cid, buf);
         }
 
-        fn postImpl(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
+        fn postImpl(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const []const u8) anyerror!stores.CID {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.post(io, key, data);
+            if (comptime Slow == stores.RO) @compileError("read-only cache cannot post");
+            return self.slow.postv(io, key, data);
         }
 
         fn existsImpl(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {

@@ -421,8 +421,7 @@ pub const Executor = struct {
     /// under a path. wantfs.Segment.addPrefix changes only the index's first
     /// key, so no entry or extent blob is read or re-posted.
     pub fn execPlace(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: PlaceTask) !sys.Result {
-        _ = alloc;
-        const seg = try task.segment.addPrefix(jc.io, jc.store.ro(), jc.store.wo(), task.path);
+        const seg = try task.segment.addPrefix(alloc, task.path);
         return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 
@@ -553,7 +552,7 @@ pub const Executor = struct {
     pub fn execEmptyDir(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: EmptyDirTask) !sys.Result {
         _ = task;
         const io = jc.io;
-        var w = wantfs.Writer.init(alloc, jc.store.wo());
+        var w = try wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
         const seg = try w.flush(io);
         return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
@@ -568,7 +567,7 @@ pub const Executor = struct {
         const io = jc.io;
         var it = try wantfs.Iter.init(io, alloc, jc.store.ro(), task.root, .{});
         defer it.deinit();
-        var w = wantfs.Writer.init(alloc, jc.store.wo());
+        var w = try wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
 
         while (try it.next(io)) |entry| {
@@ -586,7 +585,7 @@ pub const Executor = struct {
     /// .want target's whole result takes. The data is posted as extents, so
     /// nothing is copied once it is in the store.
     pub fn execFile(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: FileTask) !sys.Result {
-        var w = wantfs.Writer.init(alloc, jc.store.wo());
+        var w = try wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
         try w.putFile(jc.io, "", task.mode, task.data);
         const seg = try w.flush(jc.io);
@@ -648,7 +647,7 @@ pub const Executor = struct {
         }
         try encoder.finish();
 
-        var w = wantfs.Writer.init(alloc, jc.store.wo());
+        var w = try wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
         try w.putFile(io, "", 0o100644, out.written());
         const seg = try w.flush(io);
@@ -830,7 +829,7 @@ fn readExtents(io: std.Io, ro: stores.RO, alloc: std.mem.Allocator, extents: []c
     var off: usize = 0;
     for (extents) |ext| {
         const n: usize = @intCast(ext.len);
-        const got = try ro.get(io, ext.ref.cid, data[off .. off + n]);
+        const got = try ro.get(io, ext.ref, data[off .. off + n]);
         if (got != n) return error.InvalidLoadSize;
         off += n;
     }

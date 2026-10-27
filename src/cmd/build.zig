@@ -271,7 +271,7 @@ const GeneratedFile = struct {
 /// regular file or symlink; the file's extents are kept with it. The returned
 /// Segment's blobs live in the store.
 fn writeSet(io: std.Io, alloc: std.mem.Allocator, rw: stores.RW, outfs: wantfs.Segment, query: []const want.PathSet, files: *std.array_list.Managed(GeneratedFile)) !wantfs.Segment {
-    var w = wantfs.Writer.init(alloc, rw.wo());
+    var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     var it = try wantfs.Iter.init(io, alloc, rw.ro(), outfs, .{});
     defer it.deinit();
@@ -995,13 +995,13 @@ fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys
     const import_started = startImport(io);
     const root = try gitimp.importCommit(io, alloc, commit_id);
     finishImport(io, import_started);
-    std.log.info("build-git: imported {d} entries, {d} bytes", .{ root.item_count, root.byte_count });
+    std.log.info("build-git: imported {d} entries", .{root.index.cumm_count});
 
     const refs = try gitimp.repo.refsPointingAt(io, alloc, commit_id);
     const tags = try gitimp.repo.tagsPointingAt(io, alloc, commit_id);
 
     const rw = system.store.rw();
-    const segment = try root.segment(io, rw.wo());
+    const segment = root.segment();
     return .{
         .source = .{
             .ro = rw.ro(),
@@ -1406,7 +1406,7 @@ test "generatedPathUnsafe rejects absolute and parent-relative paths" {
 /// regular file (with the byte "x"), or a directory entry when it ends in
 /// "/". Paths must be in strict path order.
 fn treeSegment(io: std.Io, alloc: std.mem.Allocator, rw: stores.RW, paths: []const []const u8) !wantfs.Segment {
-    var w = wantfs.Writer.init(alloc, rw.wo());
+    var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     for (paths) |path| {
         if (std.mem.endsWith(u8, path, "/")) {
@@ -1420,7 +1420,7 @@ fn treeSegment(io: std.Io, alloc: std.mem.Allocator, rw: stores.RW, paths: []con
 
 /// emptySegment posts an empty tree into `rw` and returns its Segment.
 fn emptySegment(io: std.Io, alloc: std.mem.Allocator, rw: stores.RW) !wantfs.Segment {
-    var w = wantfs.Writer.init(alloc, rw.wo());
+    var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     return w.flush(io);
 }
@@ -1436,7 +1436,7 @@ test "writeSet selects query-matched derived files and materializes them" {
     defer system.deinit();
     const rw = system.store.rw();
 
-    var w = wantfs.Writer.init(alloc, rw.wo());
+    var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     try w.startFile(io, "src/", 0o040000 | 0o755);
     try w.putFile(io, "src/a.pb.go", 0o100644, "package a\n");

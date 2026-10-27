@@ -229,7 +229,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
 
     // Build a snapshot root containing a single file.
     const io = std.testing.io;
-    var writer = wantfs.Writer.init(std.testing.allocator, wo);
+    var writer = try wantfs.Writer.init(std.testing.allocator, wo);
     defer writer.deinit();
     try writer.startFile(io, "file.txt", 0o100644);
     try writer.appendData(io, "snapshot-ok\n");
@@ -328,6 +328,7 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
     };
 
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    defer cspawn_result.output.root.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
     try std.testing.expect(cspawn_result.output == .root);
 
@@ -1062,6 +1063,7 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    defer cspawn_result.output.root.deinit(alloc);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 
     var out_tmp = std.testing.tmpDir(.{ .iterate = true });

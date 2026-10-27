@@ -502,7 +502,7 @@ test "serve-http serves files, listings, and errors" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
 
-    var w = wantfs.Writer.init(alloc, store.wo());
+    var w = try wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
     try w.putFile(io, "hello.txt", 0o100644, "hello http\n");
     try w.putFile(io, "sp ace.txt", 0o100644, "spaced\n");

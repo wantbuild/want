@@ -474,7 +474,7 @@ pub fn execOciImage(jc: *sys.Ctx, task: OCIImageTask) !sys.Result {
 
     std.mem.sort(Blob, blobs.items, {}, lessBlob);
 
-    var w = wantfs.Writer.init(jc.allocator, jc.store.wo());
+    var w = try wantfs.Writer.init(jc.allocator, jc.store.wo());
     defer w.deinit();
 
     // Emit the layout directory entries first so materialize creates the
@@ -599,7 +599,7 @@ pub fn execGitCommitTree(cache: *wantfs.GitImporter.Cache, jc: *sys.Ctx, task: G
 
     const imp = wantfs.GitImporter.init(repo, cache, jc.store.wo(), null);
     const root = try imp.importCommit(io, alloc, id);
-    const seg = try root.segment(io, jc.store.wo());
+    const seg = root.segment();
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) } };
 }
 
@@ -1556,7 +1556,7 @@ fn parallelFile(
     expected: stores.CID,
     init_opts: H.Options,
 ) !?wantfs.Segment {
-    var w = wantfs.Writer.init(jc.allocator, jc.store.wo());
+    var w = try wantfs.Writer.init(jc.allocator, jc.store.wo());
     defer w.deinit();
     try w.startFile(jc.io, "", 0o100644);
 

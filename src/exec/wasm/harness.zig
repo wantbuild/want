@@ -240,10 +240,14 @@ fn storeGet(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u3
     return self.get(cid, buf);
 }
 
-fn storePost(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
+fn storePost(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const []const u8) anyerror!stores.CID {
     _ = io;
     const self: *Harness = @ptrCast(@alignCast(ptr));
-    return self.post(key, data);
+    if (data.len == 1) return self.post(key, data[0]);
+    const a = std.heap.page_allocator;
+    const buf = try stores.join(a, data);
+    defer a.free(buf);
+    return self.post(key, buf);
 }
 
 fn storeExists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {

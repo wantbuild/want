@@ -256,7 +256,7 @@ pub const Compiler = struct {
         }
 
         // Build a source tree of the files passed to compile.
-        var src_writer = wantfs.Writer.init(self.allocator, wo);
+        var src_writer = try wantfs.Writer.init(self.allocator, wo);
         defer src_writer.deinit();
         for (package) |file| {
             try src_writer.putFile(io, file.name, 0o100664, file.contents);

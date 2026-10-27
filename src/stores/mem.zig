@@ -121,11 +121,17 @@ pub const Mem = struct {
         return self.get(io, cid, buf);
     }
 
-    fn postFn(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
+    fn postFn(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const []const u8) anyerror!stores.CID {
         const self: *Mem = @ptrCast(@alignCast(ptr));
         // Hash outside the lock so parallel posts don't serialize on it.
-        const cid = stores.hash(key, data);
-        try self.put(io, cid, data);
+        const cid = stores.hashv(key, data);
+        if (data.len == 1) {
+            try self.put(io, cid, data[0]);
+        } else {
+            const buf = try stores.join(self.allocator, data);
+            defer self.allocator.free(buf);
+            try self.put(io, cid, buf);
+        }
         return cid;
     }
 

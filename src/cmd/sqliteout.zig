@@ -384,8 +384,8 @@ fn insertWantfs(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, seg: want
                 try insert_info.exec(.{}, .{ seg_id, entry.key.path, info.mode });
             },
             .extent => |ext| {
-                try self.putStored(io, ro, ext.ref.cid, null);
-                const ext_bytes = cidBlob(ext.ref.cid);
+                try self.putStored(io, ro, ext.ref, null);
+                const ext_bytes = cidBlob(ext.ref);
                 const insert_ext = try self.prepared(&self.stmts.insert_wantfs_ext, "INSERT OR IGNORE INTO wantfs_exts(seg, path, end_at, len, cid) VALUES (?, ?, ?, ?, ?)");
                 try insert_ext.exec(.{}, .{
                     seg_id,
@@ -924,7 +924,7 @@ test "insertWantfs indexes a segment's infos and extents" {
     defer system.deinit();
     const rw = system.store.rw();
 
-    var w = wantfs.Writer.init(alloc, rw.wo());
+    var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     try w.putFile(io, "b.txt", 0o100644, "world");
     try w.putFile(io, "dir/", 0o040000 | 0o755, "");
@@ -980,7 +980,7 @@ test "insertBuild records a build row and jobDone records logs" {
 
     // A build row is keyed by its srcfs segment and is idempotent.
     const empty = blk: {
-        var w = wantfs.Writer.init(alloc, rw.wo());
+        var w = try wantfs.Writer.init(alloc, rw.wo());
         defer w.deinit();
         break :blk try w.flush(io);
     };

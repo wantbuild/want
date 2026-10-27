@@ -89,6 +89,15 @@ pub const Ctx = struct {
         return cid;
     }
 
+    /// postv posts `data`, which may be split across slices. It joins the
+    /// parts and delegates to post so the fingerprint sees the same bytes.
+    pub fn postv(self: *Ctx, io: std.Io, key: stores.CID, data: []const []const u8) !stores.CID {
+        if (data.len == 1) return self.post(io, key, data[0]);
+        const buf = try stores.join(self.alloc, data);
+        defer self.alloc.free(buf);
+        return self.post(io, key, buf);
+    }
+
     /// pull syncs from an untrusted source into the trusted Store.
     pub fn pull(self: *Ctx, io: std.Io, src: stores.RO, T: type, x: T) !void {
         return myc.sync(T, io, self.alloc, src, try self.trusted.getwo(), x);
@@ -145,9 +154,9 @@ pub const Ctx = struct {
         return .{ .ptr = self, .postFn = postImpl, .hashFn = stores.hash, .existsFn = existsImpl };
     }
 
-    fn postImpl(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
+    fn postImpl(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const []const u8) anyerror!stores.CID {
         const self: *Ctx = @ptrCast(@alignCast(ptr));
-        return self.post(io, key, data);
+        return self.postv(io, key, data);
     }
 
     fn getImpl(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {

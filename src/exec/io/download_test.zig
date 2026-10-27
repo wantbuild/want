@@ -149,7 +149,7 @@ test "download.git_commit_tree imports a commit tree from a bare fetch" {
     };
 
     // The imported tree must carry the commit's files.
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, std.heap.page_allocator, rw.ro(), got);
     const hello = try wantfs.readFileAlloc(io, alloc, rw.ro(), root, "hello.txt");
     defer alloc.free(hello);
     try std.testing.expectEqualStrings("hello from git\n", hello);
@@ -212,7 +212,7 @@ test "checked task round-trips" {
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    var w = wantfs.Writer.init(alloc, store.wo());
+    var w = try wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
     try w.putFile(io, "hello.txt", 0o100644, "hi");
     const root = try w.flush(io);
@@ -239,7 +239,7 @@ test "download.checked injects internet and verifies the callback FS" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
-    var w = wantfs.Writer.init(alloc, rw.wo());
+    var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     try w.putFile(io, "hello.txt", 0o100644, "hi");
     const root = try w.flush(io);
@@ -261,8 +261,8 @@ test "download.checked injects internet and verifies the callback FS" {
         .err => return error.Unexpected,
     };
 
-    const got_root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, rw.ro(), got);
-    try std.testing.expectEqual(root.idx.entries.ref.cid, got_root.idx.entries.ref.cid);
+    const got_root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, std.heap.page_allocator, rw.ro(), got);
+    try std.testing.expectEqual(root.index.ref, got_root.index.ref);
 }
 
 test "download.checked reports the actual checksum on mismatch" {
@@ -276,7 +276,7 @@ test "download.checked reports the actual checksum on mismatch" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
-    var w = wantfs.Writer.init(alloc, rw.wo());
+    var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     try w.putFile(io, "hello.txt", 0o100644, "hi");
     const root = try w.flush(io);
@@ -475,7 +475,7 @@ fn downloadFileBytes(
         .err => return error.DownloadFailed,
     };
 
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, alloc, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
     return wantfs.readFileAlloc(std.testing.io, alloc, rw.ro(), root, "");
 }
 
@@ -817,10 +817,8 @@ test "download.tree stitches chunks from multiple URLs" {
         .err => return error.DownloadFailed,
     };
 
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
-    const entries = try zmyc.unmarshal([]wantfs.MEntry, std.testing.allocator, std.testing.io, rw.ro(), root.idx.entries);
-    defer std.testing.allocator.free(entries);
-    try std.testing.expect(entries.len >= 4);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
+    try std.testing.expect(root.index.cumm_count >= 4);
 
     // The parallel path ran: at least one HEAD probe (the probes race) and a
     // range GET, with no full-body GET.
@@ -896,10 +894,8 @@ test "download.tree expands a deb with an explicitly compressed data member" {
         .err => return error.DownloadFailed,
     };
 
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
-    const entries = try zmyc.unmarshal([]wantfs.MEntry, std.testing.allocator, std.testing.io, rw.ro(), root.idx.entries);
-    defer std.testing.allocator.free(entries);
-    try std.testing.expect(entries.len >= 4);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
+    try std.testing.expect(root.index.cumm_count >= 4);
 }
 
 test "download.file fetches go.mod from the pinned blobcache commit" {
@@ -950,7 +946,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
         .err => return error.Unexpected,
     };
 
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
     const content = try wantfs.readFileAlloc(std.testing.io, std.testing.allocator, rw.ro(), root, "");
     defer std.testing.allocator.free(content);
 
@@ -1040,13 +1036,11 @@ test "download.tree expands tar.gz and zip archives through the system" {
             .err => return error.Unexpected,
         };
 
-        const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
+        const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
 
         // The archive must have been expanded into a multi-file tree, not a
         // single flat blob.
-        const entries = try zmyc.unmarshal([]wantfs.MEntry, std.testing.allocator, std.testing.io, rw.ro(), root.idx.entries);
-        defer std.testing.allocator.free(entries);
-        try std.testing.expect(entries.len > 5);
+        try std.testing.expect(root.index.cumm_count > 5);
     }
 }
 
@@ -1095,7 +1089,7 @@ test "download.oci_image pulls a container image from a mock registry" {
             return error.Unexpected;
         },
     };
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
 
     // The pull must have produced a valid OCI image layout.
     var files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), root);
@@ -1191,7 +1185,7 @@ fn collectTree(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, seg: wan
                 const f = cur orelse return error.ExtentWithoutFile;
                 const start = f.data.items.len;
                 try f.data.resize(start + ext.len);
-                const got = try ro.get(io, ext.ref.cid, f.data.items[start..]);
+                const got = try ro.get(io, ext.ref, f.data.items[start..]);
                 if (got != ext.len) return error.ShortRead;
             },
         }
@@ -1308,10 +1302,8 @@ test "extractTar expands xz and zstd compressed archives" {
         var jc = job.ctx();
         const root = try download.extractTar(&jc, case.archive, case.compression);
 
-        const entries = try zmyc.unmarshal([]wantfs.MEntry, std.testing.allocator, std.testing.io, rw.ro(), root.idx.entries);
-        defer std.testing.allocator.free(entries);
         // ./hello.txt, ./sub/, ./sub/nested.txt, plus dir entries.
-        try std.testing.expect(entries.len >= 4);
+        try std.testing.expect(root.index.cumm_count >= 4);
 
         // extractTar normalizes tar names (no leading "./") and stores
         // directories with their trailing slash and the directory type bits,

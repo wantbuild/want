@@ -12,7 +12,7 @@ b = (#import "build")
 	.name    = "protoc-gen-go-grpc"
 	.pkg     = "google.golang.org/grpc/cmd/protoc-gen-go-grpc"
 	.version = "v1.6.2"
-	.hash    = @0f3bc3ed9c16a7a658a908ad75529568a7bd4a62b38f0d238a5944b3e708dbc8
+	.hash    = @6083a10fe385f24338032e8f088663d59754f8ce1011e586653de743fe3644df
 })
 
 /// grpcArgs are the fixed protoc-gen-go-grpc output arguments: generate into

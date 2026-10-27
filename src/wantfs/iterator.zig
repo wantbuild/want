@@ -1,162 +1,307 @@
 const std = @import("std");
 const stores = @import("stores");
-const zmyc = @import("zigcelium");
-const wantfs = @import("wantfs.zig");
-const Span = @import("span.zig").Span;
 
-const MEntry = wantfs.MEntry;
+const wantfs = @import("wantfs.zig");
 const Entry = wantfs.Entry;
 const Value = wantfs.Value;
+const Key = wantfs.Key;
 const Segment = wantfs.Segment;
-const END_AT_RESET = wantfs.END_AT_RESET;
-const PathBuf = wantfs.PathBuf;
-const MAX_PATH_LEN = wantfs.MAX_PATH_LEN;
 
-/// Iter is a stateful iterator over the entries of a wantfs.Segment. It lazily
-/// unmarshals the delta-encoded wire entries from the store and reconstructs
-/// the full path and cumulative end_at for each entry, yielding one decoded
-/// Entry at a time via `next`. The iterator owns the slice of marshalled
-/// MEntries and frees it on deinit. Each Entry's path is decoded into a
-/// fixed-size buffer reused across entries, so it is owned by the iterator
-/// and remains valid only until the subsequent `next` call; callers that
-/// need to retain a path must copy it out before advancing.
-allocator: std.mem.Allocator,
-ro: stores.RO,
-span: wantfs.PathSpan,
+const node = @import("node.zig");
+const Span = @import("misc").Span;
 
-entries: []const MEntry,
-index: usize = 0,
-// cur_buf[0..cur_len] holds the decoded path of the most recent entry; it
-// doubles as the previous path when decoding the next delta (the kept
-// prefix is left in place, only the suffix after it is rewritten).
-// append_buf receives the fetched append suffix.
-cur_buf: PathBuf = undefined,
-cur_len: usize = 0,
-append_buf: PathBuf = undefined,
-prev_end_at: u64 = 0,
-// pending_value holds an entry decoded past the end of a skipPrefix but not
-// yet emitted: its path is cur_buf[0..cur_len] and its end_at is prev_end_at,
-// so next can return it without decoding it again (a decoded entry cannot be
-// un-decoded: its delta is relative to the entry before it, not to itself).
-pending_value: ?Value = null,
+/// MAX_LEVELS bounds the index tree height the iterator will descend.
+const MAX_LEVELS = 16;
 
 pub const PathSpan = Span(wantfs.Path, wantfs.comparePaths);
 
-/// init constructs an Iter over `seg` reading from `ro`. The marshalled
-/// entry slice is owned by the iterator and freed by `deinit`.
-///
-/// `seg.idx.first` is a full key and roots the entries' delta chain: the
-/// iterator seeds its running key from it, so the first entry is a zero delta
-/// and every entry's path is `first` with the intervening deltas applied. This
-/// is what lets a prefix be added to or removed from the whole segment by
-/// changing `first` alone.
-pub fn init(io: std.Io, allocator: std.mem.Allocator, ro: stores.RO, seg: Segment, span: PathSpan) !@This() {
-    const entries = try zmyc.unmarshal([]MEntry, allocator, io, ro, seg.idx.entries);
-    errdefer allocator.free(entries);
+const This = @This();
 
-    const first = seg.idx.first;
-    const first_len: usize = first.append.len;
-    if (first_len > MAX_PATH_LEN) return error.PathTooLong;
+/// Iter is a stateful, depth-first iterator over the entries of a
+/// wantfs.Segment. It descends the index tree from the segment's root, reading
+/// one node blob per level into an EntryReader (leaves) or IndexReader (index
+/// levels), and yields one decoded Entry at a time. Each Entry's path is
+/// decoded into a reader-owned buffer and remains valid only until the next
+/// call to `next`; callers that need to retain a path must copy it out.
+allocator: std.mem.Allocator,
+ro: stores.RO,
+span: PathSpan,
+depth: u8,
+/// readers[level] holds the node currently on the descent path at that level:
+/// level 0 is always an EntryReader, the rest are IndexReaders.
+readers: [MAX_LEVELS]Reader = undefined,
+/// alive is a bitmask of which readers[level] hold a node (and so must be
+/// deinitialized). It is a bitmask rather than a count because when a leaf is
+/// exhausted its slot is dropped while the index levels above stay live.
+alive: u32 = 0,
+done: bool = false,
+/// pending is an entry skipPrefix consumed but must return first.
+pending: ?Entry = null,
 
-    var cur_buf: PathBuf = undefined;
-    if (first_len > 0) {
-        const n: usize = try ro.get(io, first.append.ref.cid, cur_buf[0..first_len]);
-        if (n != first_len) return error.InvalidLoadSize;
-    }
-    const first_end: u64 = if (first.end_at_delta == END_AT_RESET) 0 else first.end_at_delta;
+const Reader = union(enum) {
+    entry: EntryReader,
+    index: IndexReader,
+};
 
-    return .{
-        .allocator = allocator,
-        .ro = ro,
-        .entries = entries,
-        .span = span,
-        .cur_buf = cur_buf,
-        .cur_len = first_len,
-        .prev_end_at = first_end,
-    };
-}
+/// Child is one index entry's child: the node it references and that node's
+/// full first key. `first` borrows the IndexReader's path buffer and is valid
+/// only until the next call to IndexReader.next.
+pub const Child = struct {
+    ref: stores.CID,
+    imm_count: u32,
+    cumm_count: u64,
+    first: Key,
+};
 
-/// deinit releases the marshalled entry slice.
-pub fn deinit(self: *@This()) void {
-    self.allocator.free(self.entries);
-    self.* = undefined;
-}
+/// EntryReader decodes the entries of one Node0. The node's first key is
+/// borrowed from the parent; every entry is a delta off it, so decoding an
+/// entry never depends on the entry before it.
+pub const EntryReader = struct {
+    allocator: std.mem.Allocator,
+    /// bytes owns the node blob; its length may exceed the node (readBlob
+    /// rounds up), which Node0.init tolerates.
+    bytes: []u8,
+    node: node.Node0,
+    first: Key,
+    idx: u32 = 0,
+    acc: ?node.Node0.OffsetAcc = null,
+    path: wantfs.KeyBuf = .{},
+    /// prev is the previously decoded key, the base for the next entry's delta.
+    prev: wantfs.KeyBuf = .{},
 
-/// next returns the next decoded Entry whose path lies within the
-/// iterator's span, or null when the iteration is complete. Entries are
-/// delta-encoded in strictly increasing path order, so every entry must be
-/// decoded to reconstruct later paths: entries before the span are skipped,
-/// and decoding stops early once a path lands at or past the span's end.
-/// The returned Entry's path is decoded into the iterator's fixed buffer and
-/// remains valid only until the next call to `next` or `deinit`.
-pub fn next(self: *@This(), io: std.Io) !?Entry {
-    // An entry skipPrefix stopped on comes first, out of the buffer it was
-    // decoded into.
-    if (self.pending_value) |value| {
-        self.pending_value = null;
-        return Entry{
-            .key = .{ .path = self.cur_buf[0..self.cur_len], .end_at = self.prev_end_at },
-            .value = value,
+    pub fn init(io: std.Io, a: std.mem.Allocator, ro: stores.RO, cid: stores.CID, first: Key) !EntryReader {
+        const bytes = try readBlob(io, a, ro, cid);
+        errdefer a.free(bytes);
+        return .{
+            .allocator = a,
+            .bytes = bytes,
+            .node = try node.Node0.init(bytes),
+            .first = first,
         };
     }
 
-    while (self.index < self.entries.len) {
-        const m = self.entries[self.index];
-        self.index += 1;
-
-        const append_len: usize = @intCast(m.key.append.len);
-        if (append_len > MAX_PATH_LEN) return error.PathTooLong;
-        // Zero-length appends (e.g. extents sharing their file's path) have
-        // no blob to fetch.
-        var n: usize = 0;
-        if (append_len > 0) {
-            n = try self.ro.get(io, m.key.append.ref.cid, &self.append_buf);
-            if (n != append_len) return error.InvalidLoadSize;
-        }
-
-        const keep = self.cur_len - @as(usize, m.key.backup);
-        const path_len = keep + append_len;
-        if (path_len > MAX_PATH_LEN) return error.PathTooLong;
-        if (n > 0) @memcpy(self.cur_buf[keep..path_len], self.append_buf[0..n]);
-        self.cur_len = path_len;
-        const path = self.cur_buf[0..path_len];
-
-        const end_at: u64 = if (m.key.end_at_delta == END_AT_RESET)
-            0
-        else
-            self.prev_end_at + @as(u64, m.key.end_at_delta);
-        self.prev_end_at = end_at;
-
-        if (self.span.contains(path)) {
-            return Entry{
-                .key = .{ .path = path, .end_at = end_at },
-                .value = m.value,
-            };
-        }
-
-        // Paths are strictly increasing, so a path at or past the span's end
-        // means every remaining entry is out of span as well: stop early.
-        if (self.span.spanIsBefore(path)) {
-            self.index = self.entries.len;
-            break;
-        }
-        // Otherwise the entry sits before the span's start; keep scanning.
+    pub fn deinit(self: *EntryReader) void {
+        self.allocator.free(self.bytes);
+        self.* = undefined;
     }
 
-    return null;
+    /// next decodes the next entry, or null at the end of the node.
+    pub fn next(self: *EntryReader) !?Entry {
+        if (self.idx >= self.node.len()) return null;
+        const first_entry = self.idx == 0;
+        const got = try self.node.get(self.idx, self.acc);
+        self.idx += 1;
+        self.acc = got[2];
+
+        const base = if (first_entry) self.first else self.prev.key();
+        self.path.set(base);
+        try self.path.applyOne(got[0]);
+        self.prev.set(self.path.key());
+        return .{
+            .key = self.path.key(),
+            .value = got[1],
+        };
+    }
+};
+
+/// IndexReader decodes the spans of one IndexNode. The node's first key is
+/// borrowed from the parent; each span's first key is a delta off it.
+pub const IndexReader = struct {
+    allocator: std.mem.Allocator,
+    bytes: []u8,
+    node: node.IndexNode,
+    first: Key,
+    idx: u32 = 0,
+    acc: ?u32 = null,
+    /// path is the current span's decoded first key (the returned Child.first).
+    path: wantfs.KeyBuf = .{},
+    /// last is the previous span's last key, the base for the next span's first.
+    last: wantfs.KeyBuf = .{},
+
+    pub fn init(io: std.Io, a: std.mem.Allocator, ro: stores.RO, cid: stores.CID, first: Key) !IndexReader {
+        const bytes = try readBlob(io, a, ro, cid);
+        errdefer a.free(bytes);
+        return .{
+            .allocator = a,
+            .bytes = bytes,
+            .node = try node.IndexNode.init(bytes),
+            .first = first,
+        };
+    }
+
+    pub fn deinit(self: *IndexReader) void {
+        self.allocator.free(self.bytes);
+        self.* = undefined;
+    }
+
+    /// next decodes the next child, or null at the end of the node.
+    pub fn next(self: *IndexReader) !?Child {
+        if (self.idx >= self.node.len()) return null;
+        const first_entry = self.idx == 0;
+        const got = try self.node.get(self.idx, self.acc);
+        self.idx += 1;
+        self.acc = got[3];
+
+        const wi = got[2];
+        const base = if (first_entry) self.first else self.last.key();
+        self.path.set(base);
+        try self.path.applyOne(got[0]); // span first
+        self.last.set(self.path.key());
+        try self.last.applyOne(got[1]); // span last: base for the next span
+        return .{
+            .ref = wi.ref,
+            .imm_count = wi.imm_count,
+            .cumm_count = wi.cumm_count,
+            .first = self.path.key(),
+        };
+    }
+};
+
+/// init constructs an Iter over `seg` reading from `ro`, primed for the first
+/// entry. `seg.depth` selects the root node type: 0 is a leaf Node0, higher
+/// values are IndexNodes. `seg.first_` roots every node's delta chain.
+pub fn init(io: std.Io, allocator: std.mem.Allocator, ro: stores.RO, seg: Segment, span: PathSpan) !This {
+    if (seg.depth >= MAX_LEVELS) return error.TreeTooDeep;
+    var self = This{
+        .allocator = allocator,
+        .ro = ro,
+        .span = span,
+        .depth = seg.depth,
+    };
+    errdefer self.release();
+    try self.makeReader(seg.depth, io, seg.index.ref, seg.first);
+    if (seg.depth > 0) {
+        _ = try self.advance(io, seg.depth);
+    }
+    return self;
 }
 
-/// skipPrefix advances the iterator past every entry whose path starts with
-/// `prefix`: the next entry `next` returns has a path without that prefix (or
-/// the iteration is complete). Matching is by bytes, not path components —
-/// pass "a/b/" to skip a directory's subtree — and an empty prefix skips
-/// everything. Entries are delta-encoded, so each skipped path is decoded on
-/// the way past; the first entry that does not match is kept for the next
-/// call to `next`.
-pub fn skipPrefix(self: *@This(), io: std.Io, prefix: []const u8) !void {
+/// deinit releases every live reader.
+pub fn deinit(self: *This) void {
+    self.release();
+    self.* = undefined;
+}
+
+fn release(self: *This) void {
+    var l: u8 = 0;
+    while (l <= self.depth) : (l += 1) self.dropReader(l);
+}
+
+fn dropReader(self: *This, level: u8) void {
+    const bit = @as(u32, 1) << @intCast(level);
+    if (self.alive & bit == 0) return;
+    if (level == 0) {
+        self.readers[0].entry.deinit();
+    } else {
+        self.readers[level].index.deinit();
+    }
+    self.alive &= ~bit;
+}
+
+fn makeReader(self: *This, level: u8, io: std.Io, cid: stores.CID, first: Key) !void {
+    if (level == 0) {
+        self.readers[0] = .{ .entry = try EntryReader.init(io, self.allocator, self.ro, cid, first) };
+    } else {
+        self.readers[level] = .{ .index = try IndexReader.init(io, self.allocator, self.ro, cid, first) };
+    }
+    self.alive |= @as(u32, 1) << @intCast(level);
+}
+
+/// buildDown creates readers for levels `top-1 .. 0` by taking each new node's
+/// first child in turn. It returns false if some index node has no children
+/// (which the writer never emits).
+fn buildDown(self: *This, io: std.Io, top: u8, child: Child) !bool {
+    var level = top;
+    var ref = child.ref;
+    var first = child.first;
+    while (true) {
+        try self.makeReader(level - 1, io, ref, first);
+        level -= 1;
+        if (level == 0) return true;
+        const next_child = (try self.readers[level].index.next()) orelse return false;
+        ref = next_child.ref;
+        first = next_child.first;
+    }
+}
+
+/// advance moves to the next leaf. It advances the reader at `start`; if that
+/// is exhausted it drops it and tries the level above, rebuilding the readers
+/// below whichever level yields a child. Returns false when the whole tree is
+/// exhausted.
+fn advance(self: *This, io: std.Io, start: u8) !bool {
+    var l: u8 = start;
+    while (l <= self.depth) : (l += 1) {
+        while (try self.readers[l].index.next()) |child| {
+            if (try self.buildDown(io, l, child)) return true;
+        }
+        self.dropReader(l);
+    }
+    return false;
+}
+
+/// next returns the next entry in the iterator's span, or null when the
+/// iteration is complete.
+pub fn next(self: *This, io: std.Io) !?Entry {
+    if (self.pending) |ent| {
+        self.pending = null;
+        return ent;
+    }
+    if (self.done) return null;
+
+    while (true) {
+        if (self.alive & 1 != 0) {
+            if (try self.readers[0].entry.next()) |ent| {
+                if (self.span.contains(ent.key.path)) return ent;
+                // Paths are strictly increasing: a path past the span's end
+                // means every remaining entry is out of span too.
+                if (self.span.spanIsBefore(ent.key.path)) {
+                    self.done = true;
+                    self.release();
+                    return null;
+                }
+                continue; // before the span's start; skip
+            }
+            self.dropReader(0);
+        }
+        if (!try self.advance(io, 1)) {
+            self.done = true;
+            return null;
+        }
+    }
+}
+
+/// skipPrefix advances past every entry whose path starts with `prefix`: the
+/// next entry `next` returns has a path without that prefix (or the iteration
+/// is complete). Matching is by bytes, not path components. An empty prefix
+/// skips everything.
+pub fn skipPrefix(self: *This, io: std.Io, prefix: []const u8) !void {
     while (try self.next(io)) |ent| {
         if (std.mem.startsWith(u8, ent.key.path, prefix)) continue;
-        self.pending_value = ent.value;
+        self.pending = ent;
         return;
+    }
+}
+
+/// readBlob reads the blob at `cid` into a freshly allocated buffer. It retries
+/// with a larger buffer when the store reports ShortBuffer; the returned slice
+/// is the allocation, so its length may exceed the blob and Node0.init /
+/// IndexNode.init tolerate trailing bytes.
+fn readBlob(io: std.Io, a: std.mem.Allocator, ro: stores.RO, cid: stores.CID) ![]u8 {
+    var cap: usize = 512;
+    while (true) {
+        const buf = try a.alloc(u8, cap);
+        _ = ro.get(io, cid, buf) catch |err| switch (err) {
+            error.ShortBuffer => {
+                a.free(buf);
+                if (cap >= stores.MAX_BLOB_SIZE) return error.NodeTooLarge;
+                cap = @min(cap * 2, stores.MAX_BLOB_SIZE);
+                continue;
+            },
+            else => {
+                a.free(buf);
+                return err;
+            },
+        };
+        return buf;
     }
 }

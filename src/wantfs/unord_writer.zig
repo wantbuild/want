@@ -63,7 +63,7 @@ pub fn put(self: *This, io: std.Io, ent: Entry) !void {
 fn checkExtent(self: *This, io: std.Io, value: wantfs.Value) !void {
     switch (value) {
         .extent => |ext| {
-            const exists = try self.dst.existsUnit(io, ext.ref.cid);
+            const exists = try self.dst.existsUnit(io, ext.ref);
             if (!exists) return error.ExtentRefIntegrity;
         },
         else => {},
@@ -84,7 +84,7 @@ pub fn putFile(self: *This, io: std.Io, path: []const u8, mode: u32, data: []con
         end_at += n;
         try self.push(io, .{
             .key = .{ .path = path, .end_at = end_at },
-            .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(n) } },
+            .value = .{ .extent = .{ .ref = cid, .len = @intCast(n) } },
         });
         offset += n;
     }
@@ -105,7 +105,7 @@ pub fn flush(self: *This, io: std.Io) !Segment {
     self.lock.lockUncancelable(io);
     defer self.lock.unlock(io);
 
-    var w = wantfs.Writer.init(self.allocator, self.dst);
+    var w = try wantfs.Writer.init(self.allocator, self.dst);
     defer w.deinit();
     var it = try self.map.iterator();
     defer it.deinit();

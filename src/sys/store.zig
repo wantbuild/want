@@ -295,14 +295,32 @@ pub const Store = struct {
         return cid;
     }
 
+    pub fn postv(self: *Store, io: std.Io, key: stores.CID, data: []const []const u8) anyerror!stores.CID {
+        if (data.len == 1) return self.post(io, key, data[0]);
+        const cid = stores.hashv(key, data);
+        var total: usize = 0;
+        for (data) |part| total += part.len;
+        const buf = try stores.join(self.alloc, data);
+        defer self.alloc.free(buf);
+        if (total < self.getCutoff()) {
+            const one = [_]stores.CID{cid};
+            if (try self.fs.exists(io, &one)) return cid;
+            try self.db.put(io, cid, buf);
+        } else {
+            if (try self.db.exists(cid)) return cid;
+            try self.fs.put(io, cid, buf);
+        }
+        return cid;
+    }
+
     fn getFn(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
         const self: *Store = @ptrCast(@alignCast(ptr));
         return self.get(io, cid, buf);
     }
 
-    fn postFn(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
+    fn postFn(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const []const u8) anyerror!stores.CID {
         const self: *Store = @ptrCast(@alignCast(ptr));
-        return self.post(io, key, data);
+        return self.postv(io, key, data);
     }
 
     fn existsFn(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {

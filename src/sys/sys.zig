@@ -338,7 +338,6 @@ pub const System = struct {
         self.type_ctx.deinit();
     }
 
-
     // gitImporter builds a GitImporter for the repository rooted at `dir`,
     // sharing the system's persistent git blob cache and blob store. `dir` must
     // contain `.git`; the caller must keep the handle open for as long as the

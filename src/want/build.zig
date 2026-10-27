@@ -340,7 +340,7 @@ pub fn filterInputTreeAt(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, src
 
     var it = try wantfs.Iter.init(io, alloc, s.ro(), srcfs, .{});
     defer it.deinit();
-    var w = wantfs.Writer.init(alloc, s.wo());
+    var w = try wantfs.Writer.init(alloc, s.wo());
     defer w.deinit();
     while (try it.next(io)) |entry| {
         var owned: ?[]u8 = null;
@@ -516,7 +516,7 @@ pub fn placeResult(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, t: Target
 
     var it = try wantfs.Iter.init(io, alloc, s.ro(), produced, .{});
     defer it.deinit();
-    var w = wantfs.Writer.init(alloc, s.wo());
+    var w = try wantfs.Writer.init(alloc, s.wo());
     defer w.deinit();
     while (try it.next(io)) |entry| {
         var declared = false;
@@ -541,7 +541,7 @@ pub fn placeResult(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, t: Target
 fn shiftTree(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: wantfs.Segment, prefix: []const u8) !wantfs.Segment {
     var it = try wantfs.Iter.init(io, alloc, s.ro(), seg, .{});
     defer it.deinit();
-    var w = wantfs.Writer.init(alloc, s.wo());
+    var w = try wantfs.Writer.init(alloc, s.wo());
     defer w.deinit();
     while (try it.next(io)) |entry| {
         const rel = entry.key.path;
@@ -668,7 +668,7 @@ fn shapeUnit(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, t: Target, pro
             .extent => |ext| {
                 const start = data.items.len;
                 try data.resize(alloc, start + ext.len);
-                const got = try ro.get(io, ext.ref.cid, data.items[start..]);
+                const got = try ro.get(io, ext.ref, data.items[start..]);
                 if (got != ext.len) return error.ShortRead;
             },
         }
@@ -1291,7 +1291,7 @@ pub const Build = struct {
         self.cfgfs = try wantfs.filter(io, alloc, self.jc.store, gapped, &planningPred);
         // "" names this module, in the module-frame paths used by checkPlan.
         try self.modules.put("", gapped);
-        std.log.info("build: module: {d} entries, {d} planning entries", .{ gapped.idx.item_count, self.cfgfs.idx.item_count });
+        std.log.info("build: module: {d} entries, {d} planning entries", .{ gapped.index.cumm_count, self.cfgfs.index.cumm_count });
     }
 
     /// startSubbuilds starts the want.build job for each submodule this build
@@ -1426,7 +1426,7 @@ pub const Build = struct {
 
         const io = self.jc.io;
         const alloc = self.jc.allocator;
-        var w = wantfs.Writer.init(alloc, self.jc.store.wo());
+        var w = try wantfs.Writer.init(alloc, self.jc.store.wo());
         defer w.deinit();
         var it = try wantfs.Iter.init(io, alloc, self.jc.store.ro(), self.srcfs, .{});
         defer it.deinit();

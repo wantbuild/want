@@ -16,7 +16,7 @@ b = (#import "build")
 	.name    = "protoc-gen-twirp"
 	.pkg     = "github.com/twitchtv/twirp/protoc-gen-twirp"
 	.version = "v8.1.3"
-	.hash    = @cbe2476527ac24e491e4a1955e1a4bfe212886270bb9e0acae5f25c8959692ea
+	.hash = @9f502ea4d050076951d880b74b02050271b961d4234e6b3b77f39ced3106bad9
 })
 
 /// twirpArgs are the fixed protoc-gen-twirp output arguments: generate into

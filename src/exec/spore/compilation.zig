@@ -293,7 +293,7 @@ test "JobCompilation compiles a module and a script through jobs" {
     const alloc = std.testing.allocator;
 
     // A package with one imported file, so the build graph has two nodes.
-    var w = wantfs.Writer.init(alloc, rw.wo());
+    var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     try w.putFile(io, "data.txt", 0o100644, "embedded in a job\n");
     try w.putFile(io, "lib/lib.sp", 0o100644, "a = (#import \"mod/a.sp\")\n.y = 2\n");

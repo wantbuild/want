@@ -50,6 +50,13 @@ pub fn build(b: *std.Build) void {
     const zio_module = zio_dep.module("zio");
     // END outside dependencies
 
+    // `misc` holds small, dependency-free utilities shared across modules. It
+    // is currently just `Lazy`, the delayed-setup wrapper the job system (and
+    // the worktree module) uses.
+    const misc_mod = b.addModule("misc", .{
+        .root_source_file = b.path("src/misc/root.zig"),
+        .target = target,
+    });
     const stores_mod = b.addModule("stores", .{
         .root_source_file = b.path("src/stores/stores.zig"),
         .target = target,
@@ -100,6 +107,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zigcelium", .module = zigcelium_mod },
             .{ .name = "ordered", .module = ordered_module },
             .{ .name = "lmdb", .module = lmdb_module },
+            .{ .name = "misc", .module = misc_mod },
         },
     });
     // The wasm payloads import wantfs only for its pure filesystem code
@@ -193,14 +201,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "stores", .module = stores_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
         },
-    });
-
-    // `misc` holds small, dependency-free utilities shared across modules. It
-    // is currently just `Lazy`, the delayed-setup wrapper the job system (and
-    // the worktree module) uses.
-    const misc_mod = b.addModule("misc", .{
-        .root_source_file = b.path("src/misc/root.zig"),
-        .target = target,
     });
 
     // `sys` is the core system module. It must NOT depend on any UI; only the

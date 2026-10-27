@@ -873,8 +873,7 @@ test "Build applies the module budget to child limits" {
     const fw = fixtures.rw();
     const fro = fw.ro();
 
-    const want_file = try file(io, fw.wo(), "WANT", 0o100644,
-        ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n" ++
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n" ++
         ".budget = {.memory = 1073741824 .cpu = 2000000 .timeout = 120}\n");
     const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "budget me\n");
     const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
@@ -936,8 +935,7 @@ test "Build with a zero budget fails at child spawn" {
     const fw = fixtures.rw();
     const fro = fw.ro();
 
-    const want_file = try file(io, fw.wo(), "WANT", 0o100644,
-        ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n" ++
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n" ++
         ".budget = {.memory = 0 .cpu = 0 .timeout = 0}\n");
     const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "no budget\n");
     const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
@@ -990,7 +988,7 @@ const PlanFixture = struct {
         errdefer self.system.deinit();
 
         const io = sys.testIo();
-        var w = wantfs.Writer.init(alloc, self.system.store.rw().wo());
+        var w = try wantfs.Writer.init(alloc, self.system.store.rw().wo());
         defer w.deinit();
         for (files) |f| try w.putFile(io, f.path, 0o100644, f.data);
         self.root = try w.flush(io);
@@ -1824,7 +1822,7 @@ test "shapeResult rejects an undeclared output path" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
 
-    var w = wantfs.Writer.init(alloc, store.wo());
+    var w = try wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
     try w.putFile(std.testing.io, "other.txt", 0o100644, "surprise");
     const produced = try w.flush(std.testing.io);
@@ -1856,7 +1854,7 @@ test "Build placeResult shifts a unit result and filters a multi result" {
 
     // A unit target's produced FS shifts beneath its derived output path:
     // the flat root file lands exactly there, deeper entries beneath it.
-    var w = wantfs.Writer.init(alloc, store.wo());
+    var w = try wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
     try w.putFile(io, "", 0o100644, "app");
     try w.putFile(io, "blob", 0o100644, "data");
@@ -1880,7 +1878,7 @@ test "Build placeResult shifts a unit result and filters a multi result" {
 
     // A multi target's result keeps only its declared outputs and shifts
     // beneath the .wants file's directory.
-    var pw = wantfs.Writer.init(alloc, store.wo());
+    var pw = try wantfs.Writer.init(alloc, store.wo());
     defer pw.deinit();
     try pw.putFile(io, "out.gen", 0o100644, "gen");
     try pw.putFile(io, "secret.txt", 0o100644, "secret");
@@ -1910,13 +1908,13 @@ test "Build inputTree merges module sources with needed results" {
 
     // The module sources hold one of the target's inputs and an unrelated
     // file; the producer's placed result holds the other input.
-    var w = wantfs.Writer.init(alloc, store.wo());
+    var w = try wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
     try w.putFile(io, "other.txt", 0o100644, "other");
     try w.putFile(io, "seed.txt", 0o100644, "from source");
     const srcfs = try w.flush(io);
 
-    var pw = wantfs.Writer.init(alloc, store.wo());
+    var pw = try wantfs.Writer.init(alloc, store.wo());
     defer pw.deinit();
     try pw.putFile(io, "mid.gen", 0o100644, "from producer");
     const produced = try pw.flush(io);
@@ -1950,7 +1948,7 @@ test "Build inputTree merges module sources with needed results" {
 /// entries must be in ascending key order and every extent ref must already
 /// exist in `wo`.
 fn segment(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, entries: []const wantfs.Entry) !wantfs.Segment {
-    var w = wantfs.Writer.init(alloc, wo);
+    var w = try wantfs.Writer.init(alloc, wo);
     defer w.deinit();
     for (entries) |entry| try w.push(io, entry);
     return try w.flush(io);
@@ -1967,7 +1965,7 @@ fn file(io: std.Io, wo: stores.WO, path: []const u8, mode: u32, data: []const u8
         },
         .{
             .key = .{ .path = path, .end_at = @intCast(data.len) },
-            .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(data.len) } },
+            .value = .{ .extent = .{ .ref = cid, .len = @intCast(data.len) } },
         },
     };
 }

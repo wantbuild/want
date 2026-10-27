@@ -17,7 +17,7 @@ const File = struct { path: []const u8, data: []const u8 };
 /// segment writes `files` (strictly increasing paths) into `wo` and returns
 /// the resulting tree.
 fn segment(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, files: []const File) !wantfs.Segment {
-    var w = wantfs.Writer.init(alloc, wo);
+    var w = try wantfs.Writer.init(alloc, wo);
     defer w.deinit();
     for (files) |f| try w.putFile(io, f.path, 0o100644, f.data);
     return w.flush(io);

@@ -11,7 +11,7 @@ rust  = (#import "want:lang/rust")
 // pkgHash pins the fingerprint of the vendored dependency tree rust.pkg
 // fetches from Cargo.lock. On a mismatch the target faults with the actual
 // checksum, which should be pasted back here.
-pkgHash = (B256 @8ddc536f0ef25df4d536f96fd506de55a9f6d135ad04feb79a0a92e43a256c7c)
+pkgHash = (B256 @66f3d236a7ee536e30e5bb033f218bf359c9ddf191fd5cb2ae64307175421c58)
 
 // smokeLimits is this smoke's container ceiling: one core and enough memory
 // for the fixture. The wantfile's VM session runs under the build's full

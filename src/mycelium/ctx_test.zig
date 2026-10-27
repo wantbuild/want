@@ -13,10 +13,10 @@ const Counting = struct {
         return .{ .ptr = self, .postFn = post, .hashFn = stores.hash, .existsFn = exists };
     }
 
-    fn post(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
+    fn post(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const []const u8) anyerror!stores.CID {
         const self: *Counting = @ptrCast(@alignCast(ptr));
         self.posts += 1;
-        return self.inner.post(io, key, data);
+        return self.inner.postv(io, key, data);
     }
 
     fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {

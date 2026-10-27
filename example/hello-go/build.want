@@ -12,7 +12,7 @@ go    = (#import "want:lang/go")
 // pkgHash pins the fingerprint of the module cache go.pkg fetches for
 // go.mod/go.sum. On a mismatch the target faults with the actual checksum,
 // which should be pasted back here.
-pkgHash = (B256 @1446e751eb658d8feb725d5470104f3ae70d1ecf479be91a5853aeffac435402)
+pkgHash = (B256 @c34fa3d2e92ac3c0c77f99e12445a9f909e8d8d2b774424cf8833376710dff04)
 
 .input = [
 	(paths.unit "./go.mod"),

@@ -202,7 +202,7 @@ fn readFile(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, entries: []cons
         if (!std.mem.eql(u8, entry.key.path, path)) continue;
         switch (entry.value) {
             .extent => |ext| {
-                const n = try ro.get(io, ext.ref.cid, out[off .. off + ext.len]);
+                const n = try ro.get(io, ext.ref, out[off .. off + ext.len]);
                 if (n != ext.len) return error.InvalidLoadSize;
                 off += ext.len;
             },

@@ -1003,9 +1003,9 @@ const AnalysisStore = struct {
         const self: *AnalysisStore = @ptrCast(@alignCast(ptr));
         return self.ro.get(io, cid, buf);
     }
-    fn post(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
+    fn post(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const []const u8) anyerror!stores.CID {
         const self: *AnalysisStore = @ptrCast(@alignCast(ptr));
-        return self.wo.post(io, key, data);
+        return self.wo.postv(io, key, data);
     }
     fn hash(salt: stores.CID, data: []const u8) stores.CID {
         return stores.hash(salt, data);

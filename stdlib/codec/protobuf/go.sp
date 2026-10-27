@@ -39,7 +39,7 @@ debian = (#import "linux/dist/debian")
 	.name    = "protoc-gen-go"
 	.pkg     = "google.golang.org/protobuf/cmd/protoc-gen-go"
 	.version = "v1.36.12"
-	.hash    = @fe2c9ef2a57a593187e5f1fd6513474787817d1290bee0617904e16b81f6e156
+	.hash = @495acbcfadeae8bed997d9399f99536929753d1ec28cc87b5101952a9c2c4ac9
 })
 
 /// GoCtx is a Go protobuf environment: a protobuf.Ctx (protoc pin, job port,

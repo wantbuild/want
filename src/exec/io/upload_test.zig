@@ -123,7 +123,7 @@ test "upload.git_set_ref pushes an ff-only commit over ssh" {
 }
 
 fn makeTree(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, name: []const u8, data: []const u8) !wantfs.Segment {
-    var w = wantfs.Writer.init(alloc, wo);
+    var w = try wantfs.Writer.init(alloc, wo);
     defer w.deinit();
     try w.putFile(io, name, 0o100644, data);
     return w.flush(io);

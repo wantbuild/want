@@ -1472,7 +1472,7 @@ pub fn wantStdLibRoot(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO) !
 
     // The Writer requires paths in strictly increasing byte order, so the
     // sorted key list is written in order.
-    var writer = wantfs.Writer.init(allocator, wo);
+    var writer = try wantfs.Writer.init(allocator, wo);
     defer writer.deinit();
     for (keys.items) |path| {
         try writer.putFile(io, path, 0o100644, obj.get(path).?.string);

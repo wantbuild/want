@@ -1,108 +1,133 @@
-const std = @import("std");
-const stores = @import("stores");
-const wantfs = @import("wantfs.zig");
-const zmyc = @import("zigcelium");
-const myc = @import("mycelium");
-
-const Entry = wantfs.Entry;
-const Segment = wantfs.Segment;
-const MEntry = wantfs.MEntry;
-const MKey = wantfs.MKey;
-const PathBuf = wantfs.PathBuf;
-const MAX_PATH_LEN = wantfs.MAX_PATH_LEN;
-
+//! Writer accumulates a filesystem tree as a sequence of entries and produces
+//! a Segment on flush. Entries are fed to a bottom-level EntryWriter, which
+//! packs them into Node0 blocks; each flushed block feeds an IndexWriter, which
+//! packs the blocks into IndexNode levels. Nothing is serialized through
+//! mycelium: every node is posted as its own wire blob via the builder's
+//! `vec()` slices (`stores.WO.postv`).
+//!
+//! The tree is closed on `flush`: the pending leaf is written, then every index
+//! level is closed bottom-up. The last node flushed is the root, and the
+//! Segment points at it (its `Index`, its full first key, and the root's
+//! depth).
 const This = @This();
 
-/// Writer accumulates a filesystem tree as a sequence of entries and produces
-/// a Segment on flush. Files are added one at a time via `startFile` (which posts
-/// the file's info entry) followed by zero or more `appendData` calls (which
-/// post extents referencing the file's content).
-///
-/// Entries are buffered in their wire form (MEntry): each path is
-/// delta-encoded against the previous entry and its append suffix is posted
-/// to the store as the entry is added. The Writer therefore holds no
-/// per-entry memory — only the previous entry's path, in a fixed-size buffer
-/// reused across entries, which is needed to compute the next delta.
-/// DO NOT use allocator, we only retain it to free the entries during deinit.
+const std = @import("std");
+const stores = @import("stores");
+
+const wantfs = @import("wantfs.zig");
+const Entry = wantfs.Entry;
+const Value = wantfs.Value;
+const Key = wantfs.Key;
+const Segment = wantfs.Segment;
+const MAX_PATH_LEN = wantfs.MAX_PATH_LEN;
+const END_AT_RESET = wantfs.END_AT_RESET;
+
+const node = @import("node.zig");
+
+const Index = wantfs.Index;
+const IndexFn = fn (us: *anyopaque, io: std.Io, idx: *const Index, depth: u8) anyerror!void;
+
+/// ENTRY_MAX_BYTES is the target serialized size of a bottom-level Node0.
+/// EntryWriter flushes once the pending node grows past it.
+pub const ENTRY_MAX_BYTES: u32 = 256 * 1024;
+/// INDEX_MAX_BYTES is the target serialized size of an upper-level IndexNode.
+pub const INDEX_MAX_BYTES: u32 = 16 * 1024;
+/// NODE_HINT is the initial entry-count hint for a pending node builder.
+const NODE_HINT: usize = 1024;
+/// MAX_LEVELS bounds the index tree height.
+const MAX_LEVELS = 16;
+
 allocator: std.mem.Allocator,
 dst: stores.WO,
-entries: std.ArrayList(MEntry) = .empty,
-// The first entry's key, in a fixed-size buffer, used to build the index's
-// `last` delta key on flush (only first_buf[0..first_len] is the path).
-first_buf: PathBuf = undefined,
-first_len: usize = 0,
-first_end_at: u64 = 0,
-// The previous entry's key: its path in a reused fixed-size buffer (only
-// prev_buf[0..prev_len] is the path) and its end_at.
-prev_buf: PathBuf = undefined,
-prev_len: usize = 0,
-prev_end_at: u64 = 0,
-byte_count: u64 = 0,
 
-pub fn init(allocator: std.mem.Allocator, dst: stores.WO) This {
-    return .{ .allocator = allocator, .dst = dst };
+/// entryw is the bottom level; indexws[0] builds the level above it, and so on.
+entryw: EntryWriter,
+indexws: [MAX_LEVELS]IndexWriter = undefined,
+indexw_len: u8 = 0,
+
+/// prev is the most recent key written, used by appendData to place further
+/// extents of the current file.
+prev: wantfs.KeyBuf = .{},
+byte_count: u64 = 0,
+wrote: bool = false,
+
+/// The last Index emitted is the segment root once the tree is drained.
+root_ref: stores.CID = 0,
+root_imm: u32 = 0,
+root_cumm: u64 = 0,
+root_first: wantfs.KeyBuf = .{},
+root_last: wantfs.KeyBuf = .{},
+root_depth: u8 = 0,
+
+pub fn init(allocator: std.mem.Allocator, dst: stores.WO) !This {
+    return .{
+        .allocator = allocator,
+        .dst = dst,
+        .entryw = try EntryWriter.init(allocator, dst, undefined, onIndex, ENTRY_MAX_BYTES),
+    };
 }
 
 pub fn deinit(self: *This) void {
-    self.entries.deinit(self.allocator);
+    self.entryw.deinit();
+    var d: u8 = 0;
+    while (d < self.indexw_len) : (d += 1) self.indexws[d].deinit();
     self.* = undefined;
 }
 
-/// push writes an entry directly to the writer. The entry's path suffix is
-/// posted to the store; the caller's path bytes are not retained.
+/// setup points the bottom writer's callback at this Writer. It cannot be done
+/// in init because the Writer's address is not stable until it is placed.
+fn setup(self: *This) void {
+    self.entryw.userdata = self;
+    self.entryw.on_index = onIndex;
+}
+
+/// onIndex receives every flushed node's Index. It records it as the current
+/// root candidate (the last one wins) and pushes it into the next index level.
+fn onIndex(ud: *anyopaque, io: std.Io, idx: *const Index, depth: u8) anyerror!void {
+    const self: *This = @ptrCast(@alignCast(ud));
+
+    self.root_ref = idx.ref;
+    self.root_imm = idx.imm_count;
+    self.root_cumm = idx.cumm_count;
+    self.root_depth = depth;
+    self.root_first.set(.{
+        .path = idx.first.append,
+        .end_at = if (idx.first.end_at_delta == END_AT_RESET) 0 else idx.first.end_at_delta,
+    });
+    // The node's last key is a delta off its first; recover the full key so the
+    // Segment can re-encode it against first.
+    self.root_last.set(self.root_first.key());
+    try self.root_last.applyOne(idx.last);
+
+    if (depth >= self.indexws.len) return error.TreeTooDeep;
+    if (depth >= self.indexw_len) {
+        self.indexws[depth] = IndexWriter.init(
+            self.allocator,
+            self.dst,
+            self,
+            depth + 1,
+            onIndex,
+            INDEX_MAX_BYTES,
+        );
+        self.indexw_len = depth + 1;
+    }
+    try self.indexws[depth].push(io, idx.*);
+}
+
+/// push writes an entry. The entry's path bytes are not retained.
 pub fn push(self: *This, io: std.Io, ent: Entry) !void {
     if (ent.key.path.len > MAX_PATH_LEN) return error.PathTooLong;
-    const prev_path = self.prev_buf[0..self.prev_len];
-    const is_first = self.entries.items.len == 0;
-    // check ordering, self.prev < ent *must* be true
-    if (!is_first) {
-        const prev = wantfs.Key{ .path = prev_path, .end_at = self.prev_end_at };
-        if (wantfs.Key.compare(prev, ent.key) != .lt) return error.OutOfOrderEntries;
-    }
-    // check that the Value exists in the store.
     switch (ent.value) {
         .extent => |ext| {
-            const exists = try self.dst.existsUnit(io, ext.ref.cid);
-            if (!exists) return error.ExtentRefIntegrity;
-            // byte_count is the total number of file-content bytes in the
-            // segment; every extent is added exactly once, whether it is
-            // pushed directly or via appendData.
+            if (!try self.dst.existsUnit(io, ext.ref)) return error.ExtentRefIntegrity;
             self.byte_count += ext.len;
         },
-        else => {},
+        .info => {},
     }
-
-    // Delta-encode the path against the previous one and post the append
-    // suffix to the store. The first entry is delta-encoded against itself, so
-    // it is a zero delta rooted at the index's full `first` key; this lets a
-    // prefix be added to or removed from the segment by changing `first`
-    // alone.
-    const prev_key = if (is_first) ent.key else wantfs.Key{ .path = prev_path, .end_at = self.prev_end_at };
-    const went = ent.to_wire(prev_key);
-    const append = try zmyc.marshal([]const u8, io, self.dst, went.key.append);
-    if (is_first) {
-        @memcpy(self.first_buf[0..ent.key.path.len], ent.key.path);
-        self.first_len = ent.key.path.len;
-        self.first_end_at = ent.key.end_at;
-    }
-    try self.entries.append(self.allocator, .{
-        .key = .{
-            .append = append,
-            .backup = went.key.backup,
-            .padding = 0,
-            .end_at_delta = went.key.end_at_delta,
-        },
-        .value = ent.value,
-    });
-
-    // The previous key becomes this entry's key. When appendData pushes an
-    // extent it passes prev_path back in; the equality check skips the
-    // self-copy.
-    if (!std.mem.eql(u8, prev_path, ent.key.path)) {
-        @memcpy(self.prev_buf[0..ent.key.path.len], ent.key.path);
-        self.prev_len = ent.key.path.len;
-    }
-    self.prev_end_at = ent.key.end_at;
+    self.setup();
+    try self.entryw.push(io, ent);
+    self.prev.set(ent.key);
+    self.wrote = true;
 }
 
 /// putFile appends a regular file at `path`, posting `data` as extents.
@@ -111,38 +136,31 @@ pub fn putFile(self: *This, io: std.Io, path: []const u8, mode: u32, data: []con
     try self.appendData(io, data);
 }
 
-/// startFile begins a new file at `path`, posting its info entry.
-///
-/// Paths must be added in strictly increasing byte order: the wire format
-/// delta-encodes each path against the previous one, so an out-of-order
-/// path would corrupt the resulting Segment.
+/// startFile begins a new file at `path`, posting its info entry. Paths must be
+/// added in strictly increasing order (the node format delta-encodes them).
 pub fn startFile(self: *This, io: std.Io, path: []const u8, mode: u32) !void {
-    if (self.entries.items.len > 0) {
-        if (wantfs.comparePaths(self.prev_buf[0..self.prev_len], path) != .lt) return error.OutOfOrderPath;
-    }
     try self.push(io, .{
         .key = .{ .path = path, .end_at = 0 },
         .value = .{ .info = .{ .mode = mode } },
     });
 }
 
-/// PostRet is returned by postData
+/// PostRet is returned by postData.
 pub const PostRet = struct {
     ext_count: usize,
     byte_count: u64,
 };
 
-// postData is safe to call concurrently, but it has no effect on the writer state.
-// It writes to the store and returns an extent.
-// this can be used with push for concurrent uploads.
-pub fn postData(self: *@This(), io: std.Io, data: []const u8, exts: []wantfs.Extent) !PostRet {
+// postData posts `data` as raw blobs and returns the extents, without touching
+// the writer state. Safe to call concurrently with other postData calls.
+pub fn postData(self: *This, io: std.Io, data: []const u8, exts: []wantfs.Extent) !PostRet {
     var offset: usize = 0;
     var ext_count = 0;
     while (offset < data.len) {
         if (ext_count >= exts.len) return error.ShortExtentOutputBuffer;
         const n = @min(data.len - offset, stores.MAX_BLOB_SIZE);
-        const ext = try myc.String.init(io, self.dst, data[offset .. offset + n]);
-        exts[ext_count] = ext;
+        const cid = try self.dst.post(io, 0, data[offset .. offset + n]);
+        exts[ext_count] = .{ .ref = cid, .len = @intCast(n) };
         ext_count += 1;
         offset += n;
     }
@@ -153,68 +171,247 @@ pub fn postData(self: *@This(), io: std.Io, data: []const u8, exts: []wantfs.Ext
 }
 
 /// appendData posts `data` as one or more extents of the most recent file.
-pub fn appendData(self: *@This(), io: std.Io, data: []const u8) !void {
+pub fn appendData(self: *This, io: std.Io, data: []const u8) !void {
     if (data.len == 0) return;
-    if (self.entries.items.len == 0) return error.AppendWithoutFile;
-    var end_at = self.prev_end_at;
+    if (!self.wrote) return error.AppendWithoutFile;
     var offset: usize = 0;
     while (offset < data.len) {
         const n = @min(data.len - offset, stores.MAX_BLOB_SIZE);
-        const cid = try wantfs.postBytes(io, self.dst, data[offset .. offset + n]);
-        end_at += n;
+        const cid = try self.dst.post(io, 0, data[offset .. offset + n]);
         try self.push(io, .{
-            .key = .{ .path = self.prev_buf[0..self.prev_len], .end_at = end_at },
-            .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(n) } },
+            .key = .{ .path = self.prev.path.path(), .end_at = self.prev.end_at + n },
+            .value = .{ .extent = .{ .ref = cid, .len = @intCast(n) } },
         });
         offset += n;
     }
 }
 
-/// flush posts the buffered MEntry list and produces a Segment referencing it.
+/// flush closes the tree and returns the Segment rooted at the top node. A
+/// segment always has a root, so an empty writer flushes an empty leaf.
 pub fn flush(self: *This, io: std.Io) !Segment {
-    const entries_list = try zmyc.marshal([]const MEntry, io, self.dst, self.entries.items);
+    self.setup();
+    if (self.entryw.count > 0 or self.indexw_len == 0) {
+        try self.entryw.flush(io);
+    }
 
-    // The index's first key is the writer's tracked first full key; the
-    // entries are deltas rooted at it (see push), so entries[0] is a zero
-    // delta and cannot supply the first key itself.
-    const first_mkey = if (self.entries.items.len > 0) MKey{
-        .append = try zmyc.marshal([]const u8, io, self.dst, self.first_buf[0..self.first_len]),
-        .backup = 0,
-        .padding = 0,
-        .end_at_delta = @intCast(self.first_end_at),
-    } else MKey{
-        .append = try zmyc.marshal([]const u8, io, self.dst, ""),
-        .backup = 0,
-        .padding = 0,
-        .end_at_delta = 0,
-    };
+    // Close the index levels bottom-up. A top level holding a single child is
+    // the root: that child was already emitted and recorded by onIndex, so
+    // wrapping it would add a needless level.
+    var d: u8 = 0;
+    while (d < self.indexw_len) : (d += 1) {
+        if (d == self.indexw_len - 1 and self.indexws[d].count <= 1) break;
+        try self.indexws[d].flush(io);
+    }
 
-    // The last key as a delta from the first (empty when there are no
-    // entries, since both keys are then empty).
-    const first_key = wantfs.Key{ .path = self.first_buf[0..self.first_len], .end_at = self.first_end_at };
-    const last_key = wantfs.Key{ .path = self.prev_buf[0..self.prev_len], .end_at = self.prev_end_at };
-    const last_wire = last_key.delta(first_key);
-    const last_mkey = MKey{
-        .append = try zmyc.marshal([]const u8, io, self.dst, last_wire.append),
-        .backup = last_wire.backup,
-        .padding = 0,
-        .end_at_delta = last_wire.end_at_delta,
-    };
-
-    return Segment{
-        .idx = .{
-            .entries = entries_list,
-            .first = first_mkey,
-            .last = last_mkey,
-            .item_count = self.entries.items.len,
-            .byte_count = self.byte_count,
+    // The returned Segment must outlive this Writer, so its paths are copied
+    // off the writer-owned root buffers. They come from the page allocator:
+    // there is no Segment.deinit yet, and borrowing the writer's buffers would
+    // dangle the moment the caller deinits it.
+    const seg_alloc = std.heap.page_allocator;
+    const first_key = self.root_first.key();
+    const last_key = self.root_last.key();
+    const first_path = try seg_alloc.dupe(u8, first_key.path);
+    errdefer seg_alloc.free(first_path);
+    const first_append = try seg_alloc.dupe(u8, first_key.path);
+    errdefer seg_alloc.free(first_append);
+    const last_delta = last_key.delta(first_key);
+    const last_append = try seg_alloc.dupe(u8, last_delta.append);
+    errdefer seg_alloc.free(last_append);
+    return Segment.init(.{ .path = first_path, .end_at = first_key.end_at }, .{
+        .ref = self.root_ref,
+        .imm_count = self.root_imm,
+        .cumm_count = self.root_cumm,
+        .first = .{
+            .append = first_append,
+            .backup = 0,
+            .end_at_delta = @intCast(first_key.end_at),
         },
-    };
+        .last = .{
+            .append = last_append,
+            .backup = last_delta.backup,
+            .end_at_delta = last_delta.end_at_delta,
+        },
+    }, self.root_depth);
 }
 
-/// copyAll copies all entries from an iterator
-pub fn copyAll(w: *@This(), io: std.Io, it: *wantfs.Iter) !void {
+/// copyAll copies all entries from an iterator.
+pub fn copyAll(w: *This, io: std.Io, it: *wantfs.Iter) !void {
     while (try it.next(io)) |ent| {
         try w.push(io, ent);
     }
 }
+
+/// EntryWriter writes the lowest level of entries (Node0). Every entry in a
+/// node is delta-encoded against that node's first key, so the first entry's
+/// WireKey is all zeros and the node's last entry is exactly the delta off the
+/// first that the parent index stores.
+const EntryWriter = struct {
+    allocator: std.mem.Allocator,
+    dst: stores.WO,
+    userdata: *anyopaque,
+    on_index: *const IndexFn,
+    max_size: u32,
+
+    pending: node.Node0Builder,
+    /// first is the current node's first key (the delta root of every entry).
+    first: wantfs.KeyBuf = .{},
+    /// last is the current node's last key, kept as a full key.
+    last: wantfs.KeyBuf = .{},
+    /// prev is the most recent key written, retained across flushes so push
+    /// can enforce global ordering.
+    prev: wantfs.KeyBuf = .{},
+    count: u32 = 0,
+
+    fn init(a: std.mem.Allocator, dst: stores.WO, ud: *anyopaque, cb: *const IndexFn, max_size: u32) !EntryWriter {
+        return .{
+            .allocator = a,
+            .dst = dst,
+            .userdata = ud,
+            .on_index = cb,
+            .max_size = max_size,
+            .pending = try node.Node0Builder.init(a, NODE_HINT),
+        };
+    }
+
+    fn deinit(self: *EntryWriter) void {
+        self.pending.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// push pushes another entry, flushing the node if it has grown past
+    /// `max_size`. `ent` is not retained after the call.
+    fn push(self: *EntryWriter, io: std.Io, ent: Entry) !void {
+        if (ent.key.path.len > MAX_PATH_LEN) return error.PathTooLong;
+        if (self.count > 0 and Key.compare(self.prev.key(), ent.key) != .lt) return error.OutOfOrderEntries;
+        if (self.count > 0 and self.pending.size() >= self.max_size) try self.flush(io);
+        if (self.count == 0) self.first.set(ent.key);
+        // Delta-encode against the previous entry: the first entry is its own
+        // node's first key, so its WireKey is all zeros. A sequential chain is
+        // required because end_at wraps to END_AT_RESET (0) between files, and
+        // a delta off the node's first would collapse every later extent to 0
+        // whenever the node's first entry happened to be an extent.
+        const base = if (self.count == 0) self.first.key() else self.prev.key();
+        const dk = ent.key.delta(base);
+        try self.pending.add(self.allocator, dk, ent.value);
+        self.last.set(ent.key);
+        self.prev.set(ent.key);
+        self.count += 1;
+    }
+
+    /// flush ends the current node and empties the EntryWriter. It always
+    /// posts, so an empty leaf can serve as the root of an empty segment.
+    fn flush(self: *EntryWriter, io: std.Io) !void {
+        const parts = self.pending.vec();
+        const cid = try self.dst.postv(io, 0, &parts);
+        const first_key = self.first.key();
+        const last_key = self.last.key();
+        var idx = Index{
+            .ref = cid,
+            .imm_count = self.count,
+            .cumm_count = self.count,
+            .first = .{
+                .append = first_key.path,
+                .backup = 0,
+                .end_at_delta = @intCast(first_key.end_at),
+            },
+            .last = last_key.delta(first_key),
+        };
+        try self.on_index(self.userdata, io, &idx, 0);
+
+        // Start a fresh node; the callback has already copied anything it
+        // needs.
+        self.pending.deinit(self.allocator);
+        self.pending = try node.Node0Builder.init(self.allocator, NODE_HINT);
+        self.count = 0;
+    }
+};
+
+/// IndexWriter writes the upper levels of the index (IndexNode). Each span's
+/// first and last keys are deltas off the node's first key, exactly as the
+/// child Index reported them.
+const IndexWriter = struct {
+    allocator: std.mem.Allocator,
+    dst: stores.WO,
+    userdata: *anyopaque,
+    on_index: *const IndexFn,
+    depth: u8,
+    max_size: u32,
+
+    pending: node.IndexNodeBuilder,
+    first: wantfs.KeyBuf = .{},
+    last: wantfs.KeyBuf = .{},
+    count: u32 = 0,
+    cumm_count: u64 = 0,
+
+    fn init(a: std.mem.Allocator, dst: stores.WO, ud: *anyopaque, depth: u8, cb: *const IndexFn, max_size: u32) IndexWriter {
+        return .{
+            .allocator = a,
+            .dst = dst,
+            .userdata = ud,
+            .on_index = cb,
+            .depth = depth,
+            .max_size = max_size,
+            .pending = node.IndexNodeBuilder.init(a, NODE_HINT),
+        };
+    }
+
+    fn deinit(self: *IndexWriter) void {
+        self.pending.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// push adds a child index, flushing if the node has grown past
+    /// `max_size`. `idx` is not retained after the call.
+    fn push(self: *IndexWriter, io: std.Io, idx: Index) !void {
+        if (self.pending.size() >= self.max_size) try self.flush(io);
+
+        const child_first = Key{ .path = idx.first.append, .end_at = idx.first.end_at_delta };
+        if (self.count == 0) self.first.set(child_first);
+
+        // Sequential delta chain: a span's first is a delta off the previous
+        // span's last (the node's first for the first span), and its last is a
+        // delta off its own first.
+        var child_last_buf: wantfs.KeyBuf = .{};
+        child_last_buf.set(child_first);
+        try child_last_buf.applyOne(idx.last);
+        const child_last = child_last_buf.key();
+        const base = if (self.count == 0) self.first.key() else self.last.key();
+        const span_first = child_first.delta(base);
+        const span_last = child_last.delta(child_first);
+
+        try self.pending.add(self.allocator, span_first, span_last, .{
+            .ref = idx.ref,
+            .imm_count = idx.imm_count,
+            .cumm_count = idx.cumm_count,
+        });
+        self.last.set(child_last);
+        self.count += 1;
+        self.cumm_count += idx.cumm_count;
+    }
+
+    /// flush ends the current node and empties the IndexWriter.
+    fn flush(self: *IndexWriter, io: std.Io) !void {
+        if (self.count == 0) return;
+        const parts = self.pending.vec();
+        const cid = try self.dst.postv(io, 0, &parts);
+        const first_key = self.first.key();
+        const last_key = self.last.key();
+        var idx = Index{
+            .ref = cid,
+            .imm_count = self.count,
+            .cumm_count = self.cumm_count,
+            .first = .{
+                .append = first_key.path,
+                .backup = 0,
+                .end_at_delta = @intCast(first_key.end_at),
+            },
+            .last = last_key.delta(first_key),
+        };
+        try self.on_index(self.userdata, io, &idx, self.depth);
+
+        self.pending.deinit(self.allocator);
+        self.pending = node.IndexNodeBuilder.init(self.allocator, NODE_HINT);
+        self.count = 0;
+        self.cumm_count = 0;
+    }
+};

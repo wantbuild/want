@@ -145,7 +145,7 @@ checkExit = \(code: B8) Unit {
 }
 
 // netSmokeHash pins the output tree: result.txt holding "ok\n".
-netSmokeHash = (B256 @abf9b13750db8266d02381ea58327d0d1931d099bed5c53842fb2e4234338835)
+netSmokeHash = (B256 @5470f6dd2586eb0d2cc620bd477e83a0eec82151bf43e9a04f34065613ffaf92)
 
 .input = []
 

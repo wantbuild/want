@@ -2838,7 +2838,7 @@ test "cross-package String into an AnyValue parameter erases without BitLengthMi
     // package "b" imports it and passes a concrete String through the AnyValue
     // slot. The descriptor-driven call site erases the String into a real
     // AnyValue cell, so the apply must not BitLengthMismatch.
-    var w = wantfs.Writer.init(allocator, store.wo());
+    var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(std.testing.io, "a/a.sp", 0o100644, ".process = \\(ctx: String, op: String, input: AnyValue) String { op }\n");
     try w.putFile(std.testing.io, "b/b.sp", 0o100644, "a = (#import \"a\")\n" ++

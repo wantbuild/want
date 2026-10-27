@@ -525,7 +525,7 @@ pub fn serve(alloc: std.mem.Allocator, listener_fd: i32, cfg: Config, stop_fd: i
         const size = std.mem.readInt(u32, buf[8..12], .little);
         if (r.n < 12 + size) return error.ShortMessage;
         const body = buf[12 .. 12 + size];
-        const req: Req = @enumFromInt(request);
+        const req: Req = @fromBackingInt(@intCast(request));
 
         switch (req) {
             // SET_* requests are not acknowledged: REPLY_ACK is not negotiated,
@@ -655,7 +655,7 @@ fn serviceLoop(conn: i32, backend: *Backend, stop_fd: i32) !void {
                     const size = std.mem.readInt(u32, buf[8..12], .little);
                     if (r.n >= 12 + size) {
                         const body = buf[12 .. 12 + size];
-                        const req: Req = @enumFromInt(request);
+                        const req: Req = @fromBackingInt(@intCast(request));
                         if (req == .get_config) {
                             handleGetConfig(conn, request, body) catch {};
                         } else if (req == .set_vring_enable) {

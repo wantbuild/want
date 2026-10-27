@@ -27,7 +27,7 @@ test "session builds a simple multi-file module" {
     defer store.deinit();
 
     // Build a wantfs.Segment containing the sources.
-    var w = wantfs.Writer.init(allocator, store.wo());
+    var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "a.sp", 0o100644, ".Symbol1 = \"hello from a.sp\"\n");
     try w.putFile(io, "b.sp", 0o100644, ".Symbol2 = \"hello from b.sp\"\n");
@@ -163,7 +163,7 @@ test "WantFSSource embeds a file via #embedFile" {
 
     // The embedded file is not a spore source, so it is invisible to imports
     // but readable by #embedFile.
-    var w = wantfs.Writer.init(allocator, store.wo());
+    var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "data/hello.txt", 0o100644, "hello, embedded\n");
     const root = try w.flush(io);
@@ -192,7 +192,7 @@ test "#embedFile resolves through a prefixed source" {
     var store = stores.Mem.init(allocator);
     defer store.deinit();
 
-    var w = wantfs.Writer.init(allocator, store.wo());
+    var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "data.txt", 0o100644, "prefixed bytes");
     const root = try w.flush(io);
@@ -284,7 +284,7 @@ test "session resolves imports and references alias definitions" {
     // main.sp imports the stdlib "bits" package and aliases one of its symbols.
     // The file lives in a package directory, so building "pkg" compiles it as a
     // module.
-    var w = wantfs.Writer.init(allocator, store.wo());
+    var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "pkg/main.sp", 0o100644, "bits = (#import \"core:bits\")\n.B8 = bits.B8\n.Alias = bits.B16\n");
     const root = try w.flush(io);
@@ -316,7 +316,7 @@ test "session import binding symbol is user-chosen" {
 
     // The binding symbol need not match the import path: `alias` names the
     // module and `alias.B8` resolves to the bits package's B8.
-    var w = wantfs.Writer.init(allocator, store.wo());
+    var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "pkg/main.sp", 0o100644, "alias = (#import \"core:bits\")\n.B8 = alias.B8\n.B16 = alias.B16\n");
     const root = try w.flush(io);
@@ -454,7 +454,7 @@ test "lambda body calls an imported ns.get without a local alias" {
     // top-level `(def ns_get ns.get)` alias. The call head resolves from the
     // file scope's imported `ns.get` entry. The package directory makes this a
     // module build.
-    var w = wantfs.Writer.init(allocator, store.wo());
+    var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "pkg/main.sp", 0o100644, "ns = (#import \"core:ns\")\n.lookup = \\(ns: ns.NS, name: String) (Maybe AnyValue) {\n    (ns.get ns name)\n}\n");
     const root = try w.flush(io);
@@ -477,7 +477,7 @@ test "session rejects import cycles" {
     defer store.deinit();
     const io = std.testing.io;
 
-    var w = wantfs.Writer.init(allocator, store.wo());
+    var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "pkg/a.sp", 0o100644, "b = (#import \"pkg/b.sp\")\n.A = 1\n");
     try w.putFile(io, "pkg/b.sp", 0o100644, "a = (#import \"pkg/a.sp\")\n.B = 2\n");
@@ -505,7 +505,7 @@ test "imported type alias resolves in a type position" {
     // annotation only types it as a Product (so `(x 0)` compiles as a field
     // access) when a.SomeType actually resolves across the boundary — a broken
     // resolve leaves x untyped and records an "undefined symbol" diag.
-    var w = wantfs.Writer.init(allocator, store.wo());
+    var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "a/a.sp", 0o100644, ".SomeType = (#Product B32)\n");
     try w.putFile(io, "b/b.sp", 0o100644, "a = (#import \"a\")\n" ++
@@ -538,7 +538,7 @@ test "cross-package typed product compiles cleanly" {
     // name-keyed table against the imported Struct-typed return — the
     // cross-package type resolution path (layout rebuilt from the
     // descriptor's base + mark) must not integer-overflow.
-    var w = wantfs.Writer.init(allocator, store.wo());
+    var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "a/a.sp", 0o100644, ".FS = (#Product)\n" ++
         ".MountSrc = (#Sum Unit Unit FS)\n" ++
@@ -582,7 +582,7 @@ test "build_test includes _test.sp sources" {
     const io = std.testing.io;
 
     // A package directory with a test file next to its source.
-    var w = wantfs.Writer.init(allocator, store.wo());
+    var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.startFile(io, "lib/", 0o040000);
     try w.putFile(io, "lib/a.sp", 0o100644, ".X = 1\n");
@@ -749,7 +749,7 @@ test "session build compiles a file path as a script" {
 
     // The source root holds a single .sp file; building it by name compiles a
     // one-file module, whose unassigned expression becomes the `""` entry.
-    var w = wantfs.Writer.init(allocator, store.wo());
+    var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "app.sp", 0o100644, "bits = (#import \"core:bits\")\n\\() bits.B8 {9}\n");
     const root = try w.flush(io);

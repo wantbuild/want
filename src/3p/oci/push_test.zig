@@ -59,7 +59,7 @@ fn layoutSegment(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, corrupt_co
 
     // The Writer requires strictly increasing paths: the layout directories
     // come first, then the blobs in digest order, then the two root files.
-    var w = wantfs.Writer.init(alloc, wo);
+    var w = try wantfs.Writer.init(alloc, wo);
     defer w.deinit();
     try w.startFile(io, "blobs/", 0o040000 | 0o755);
     try w.startFile(io, "blobs/sha256/", 0o040000 | 0o755);

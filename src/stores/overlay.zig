@@ -87,9 +87,9 @@ pub const OverlayRW = struct {
         return self.b.get(io, cid, buf);
     }
 
-    pub fn post(ptr: *anyopaque, io: std.Io, key: CID, data: []const u8) anyerror!CID {
+    pub fn post(ptr: *anyopaque, io: std.Io, key: CID, data: []const []const u8) anyerror!CID {
         const self: *OverlayRW = @ptrCast(@alignCast(ptr));
-        return self.a.post(io, key, data);
+        return self.a.postv(io, key, data);
     }
 
     pub fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool {
@@ -122,9 +122,9 @@ pub const OverlayROWO = struct {
         return self.src.get(io, cid, buf);
     }
 
-    fn post(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
+    fn post(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const []const u8) anyerror!stores.CID {
         const self: *OverlayROWO = @ptrCast(@alignCast(ptr));
-        return self.dst.post(io, key, data);
+        return self.dst.postv(io, key, data);
     }
 
     fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {

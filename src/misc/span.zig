@@ -7,6 +7,7 @@ pub fn CompareFunc(T: type) type {
 
 pub fn Span(comptime T: type, comptime cmp: *const CompareFunc(T)) type {
     return struct {
+        pub const CompareFn = CompareFunc(T);
         pub const Bound = union(enum) {
             none,
             include: T,
@@ -14,6 +15,20 @@ pub fn Span(comptime T: type, comptime cmp: *const CompareFunc(T)) type {
         };
         beg: Bound = .none,
         end: Bound = .none,
+
+        pub fn initGtLteq(beg: T, end: T) @This() {
+            return .{
+                .beg = .{ .include = beg },
+                .end = .{ .exclude = end },
+            };
+        }
+
+        pub fn initIncl(first: T, last: T) @This() {
+            return .{
+                .beg = .{ .include = first },
+                .end = .{ .include = last },
+            };
+        }
 
         pub fn contains(self: @This(), x: T) bool {
             switch (self.beg) {

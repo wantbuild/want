@@ -32,7 +32,6 @@ const timeout_s = 60;
 /// the test path.
 const rt_options: zio.RuntimeOptions = .{ .dns = .{ .custom_resolver = false } };
 
-
 /// runBounded runs one test body on its own OS thread and fails the test with
 /// error.TestTimeout when it has not finished within `timeout_s`.
 ///

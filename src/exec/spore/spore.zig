@@ -722,7 +722,7 @@ test "spore.build Task marshals and unmarshals" {
     defer store.deinit();
 
     const io = std.testing.io;
-    var w = wantfs.Writer.init(alloc, store.wo());
+    var w = try wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
     try w.putFile(io, "a.sp", 0o100644, ".x = 1\n");
     const root = try w.flush(io);
@@ -746,7 +746,7 @@ test "spore.build Task syncs across stores" {
     defer dst.deinit();
 
     const io = std.testing.io;
-    var w = wantfs.Writer.init(alloc, src.wo());
+    var w = try wantfs.Writer.init(alloc, src.wo());
     defer w.deinit();
     try w.putFile(io, "a.sp", 0o100644, ".x = 1\n");
     const root = try w.flush(io);
@@ -761,7 +761,7 @@ test "spore.build Task syncs across stores" {
     try root.myceliumSync(std.testing.io, alloc, src.ro(), dst.wo());
     try zigcelium.sync(sys.Task, std.testing.io, alloc, src.ro(), dst.wo(), stask);
 
-    var cids = [_]stores.CID{root.idx.entries.ref.cid};
+    var cids = [_]stores.CID{root.index.ref};
     try std.testing.expect(try dst.ro().exists(std.testing.io, &cids));
 }
 
@@ -792,7 +792,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
-    var w = wantfs.Writer.init(alloc, rw.wo());
+    var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     try w.putFile(io, "mod/app.sp", 0o100644, ".entry = \\() B8 {42}\nentry\n");
     const root = try w.flush(io);
@@ -839,7 +839,7 @@ test "spore.run executes an entry point and returns a bit pattern" {
 
     const rw = system.store.rw();
     const io = std.testing.io;
-    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
+    var w = try wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     try w.putFile(io, "mod/app.sp", 0o100644, ".entry = \\() B8 {42}\nentry\n");
     const root = try w.flush(io);
@@ -871,7 +871,7 @@ test "spore.run reports a literal module main as not a proc" {
 
     const io = std.testing.io;
     const rw = system.store.rw();
-    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
+    var w = try wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     // A module's main can be any value; this one is a string, so run fails.
     try w.putFile(io, "mod/app.sp", 0o100644, "\"hello\"\n");
@@ -909,7 +909,7 @@ test "spore.run fails when the module has no main" {
 
     const io = std.testing.io;
     const rw = system.store.rw();
-    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
+    var w = try wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     try w.putFile(io, "mod/app.sp", 0o100644, ".x = 1\n");
     const source = try w.flush(io);
@@ -938,7 +938,7 @@ test "spore.run reports a non-proc script result" {
 
     const io = std.testing.io;
     const rw = system.store.rw();
-    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
+    var w = try wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     // A single-file path is a one-file module; this one's unassigned
     // expression is a literal, so its entrypoint is not a Proc.
@@ -979,7 +979,7 @@ test "spore.eval Task syncs a directory tree across stores" {
     defer dst.deinit();
 
     const io = std.testing.io;
-    var w = wantfs.Writer.init(alloc, src.wo());
+    var w = try wantfs.Writer.init(alloc, src.wo());
     defer w.deinit();
     try w.startFile(io, "mod/", 0o040000);
     try w.putFile(io, "mod/a.sp", 0o100644, ".a = 1\n");
@@ -995,19 +995,15 @@ test "spore.eval Task syncs a directory tree across stores" {
     try root.myceliumSync(std.testing.io, alloc, src.ro(), dst.wo());
     try zigcelium.sync(sys.Task, std.testing.io, alloc, src.ro(), dst.wo(), stask);
 
-    const mentries = try zigcelium.unmarshal([]wantfs.MEntry, alloc, std.testing.io, src.ro(), root.idx.entries);
-    defer alloc.free(mentries);
-    for (mentries) |me| {
-        switch (me.value) {
+    var it = try wantfs.Iter.init(std.testing.io, alloc, src.ro(), root, .{});
+    defer it.deinit();
+    while (try it.next(std.testing.io)) |ent| {
+        switch (ent.value) {
             .extent => |ext| {
-                var cids = [_]stores.CID{ext.ref.cid};
+                var cids = [_]stores.CID{ext.ref};
                 try std.testing.expect(try dst.ro().exists(std.testing.io, &cids));
             },
             .info => {},
-        }
-        if (me.key.append.ref.cid != 0) {
-            var cids = [_]stores.CID{me.key.append.ref.cid};
-            try std.testing.expect(try dst.ro().exists(std.testing.io, &cids));
         }
     }
 }
@@ -1022,7 +1018,7 @@ test "spore.run with multiple source files" {
     const rw = system.store.rw();
 
     const io = std.testing.io;
-    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
+    var w = try wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     try w.startFile(io, "mod/", 0o040000);
     try w.putFile(io, "mod/app.sp", 0o100644, ".entry = \\() B8 {77}\nentry\n");
@@ -1056,7 +1052,7 @@ test "spore.build surfaces diagnostics in the failure value" {
 
     const io = std.testing.io;
     const rw = system.store.rw();
-    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
+    var w = try wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     try w.putFile(io, "mod/app.sp", 0o100644, ".bad = \\() B8 {missing}\n");
     const root = try w.flush(io);
@@ -1089,7 +1085,7 @@ test "spore.run spawns a compile child and an mvm.apply child" {
 
     const io = std.testing.io;
     const rw = system.store.rw();
-    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
+    var w = try wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     try w.putFile(io, "mod/app.sp", 0o100644, ".entry = \\() B8 {7}\nentry\n");
     const root = try w.flush(io);
@@ -1125,7 +1121,7 @@ test "spore.build returns a marshalled Module" {
 
     const rw = system.store.rw();
     const io = std.testing.io;
-    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
+    var w = try wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     try w.putFile(io, "mod/app.sp", 0o100644, ".entry = \\() B8 {1}\nentry\n");
     const root = try w.flush(io);
@@ -1153,7 +1149,7 @@ test "spore.build compiles a module through a cached spore.compile job" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
-    var w = wantfs.Writer.init(alloc, rw.wo());
+    var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     try w.startFile(io, "app/", 0o040000);
     try w.putFile(io, "app/app.sp", 0o100644, "d = (#import \"dep\")\n.use = d.sentinel\n");
@@ -1200,7 +1196,7 @@ const runSnippet = struct {
         defer system.deinit();
         const rw = system.store.rw();
         const io = std.testing.io;
-        var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
+        var w = try wantfs.Writer.init(std.testing.allocator, rw.wo());
         defer w.deinit();
         try w.putFile(io, "mod/app.sp", 0o100644, source);
         const root = try w.flush(io);
@@ -1357,7 +1353,7 @@ test "spore.run_tests runs passing and failing tests" {
     const alloc = std.testing.allocator;
 
     // A package with two tests: one passes, one panics at runtime.
-    var w = wantfs.Writer.init(alloc, rw.wo());
+    var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     try w.startFile(io, "lib/", 0o040000);
     try w.putFile(io, "lib/t.sp", 0o100644, "(#test \"passes\" \\() Unit {42})\n" ++
@@ -1410,7 +1406,7 @@ test "spore.run_all_tests walks modules and runs every module's tests" {
     const alloc = std.testing.allocator;
 
     // Two modules with tests: a passes, b has one passing and one failing.
-    var w = wantfs.Writer.init(alloc, rw.wo());
+    var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     try w.startFile(io, "a/", 0o040000);
     try w.putFile(io, "a/a_test.sp", 0o100644, "(#test \"a passes\" \\() Unit {1})\n");
@@ -1538,7 +1534,7 @@ fn materializeStdlibSegment(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO,
             return std.mem.order(u8, a, b) == .lt;
         }
     }.lt);
-    var writer = wantfs.Writer.init(alloc, wo);
+    var writer = try wantfs.Writer.init(alloc, wo);
     defer writer.deinit();
     for (keys.items) |path| {
         try writer.putFile(io, path, 0o100644, obj.get(path).?.string);

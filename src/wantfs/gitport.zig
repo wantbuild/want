@@ -77,9 +77,10 @@ pub const Importer = struct {
         const tree_tag: u8 = 1;
 
         /// root_value_len is the fixed encoded size of a cached root: the
-        /// entries list's data ref (u256) and length (u32), then item and byte
-        /// counts (u64 each).
-        const root_value_len = @sizeOf(u256) + @sizeOf(u32) + 2 * @sizeOf(u64);
+        /// root node's data ref (u256), its immediate and cumulative entry
+        /// counts (u32/u64), and the tree depth (u8). A git root always starts
+        /// at the empty path, so `first_` need not be stored.
+        const root_value_len = @sizeOf(u256) + @sizeOf(u32) + @sizeOf(u64) + 1;
 
         /// header_len is the fixed size of a cached value's header: the extent
         /// count (u32).
@@ -243,7 +244,7 @@ pub const Importer = struct {
             for (exts) |*ext| {
                 const cid: u256 = @bitCast(raw[off..][0..@sizeOf(u256)].*);
                 const len = std.mem.readInt(u32, raw[off + @sizeOf(u256) ..][0..@sizeOf(u32)], .little);
-                ext.* = .{ .ref = .{ .cid = cid }, .len = len };
+                ext.* = .{ .ref = cid, .len = len };
                 off += extent_len;
             }
             return exts;
@@ -258,7 +259,7 @@ pub const Importer = struct {
 
             var off: usize = header_len;
             for (extents) |ext| {
-                const cid: [@sizeOf(u256)]u8 = @bitCast(ext.ref.cid);
+                const cid: [@sizeOf(u256)]u8 = @bitCast(ext.ref);
                 @memcpy(buf[off..][0..@sizeOf(u256)], &cid);
                 std.mem.writeInt(u32, buf[off + @sizeOf(u256) ..][0..@sizeOf(u32)], ext.len, .little);
                 off += extent_len;
@@ -271,24 +272,39 @@ pub const Importer = struct {
         /// wrote to; only its ref and length travel here.
         fn encodeRoot(buf: []u8, root: wantfs.Root) []const u8 {
             std.debug.assert(buf.len >= root_value_len);
-            const cid: [@sizeOf(u256)]u8 = @bitCast(root.entries.ref.cid);
+            const cid: [@sizeOf(u256)]u8 = @bitCast(root.index.ref);
             @memcpy(buf[0..@sizeOf(u256)], &cid);
-            std.mem.writeInt(u32, buf[@sizeOf(u256)..][0..@sizeOf(u32)], root.entries.len, .little);
-            std.mem.writeInt(u64, buf[@sizeOf(u256) + @sizeOf(u32) ..][0..@sizeOf(u64)], root.item_count, .little);
-            std.mem.writeInt(u64, buf[@sizeOf(u256) + @sizeOf(u32) + @sizeOf(u64) ..][0..@sizeOf(u64)], root.byte_count, .little);
+            var off: usize = @sizeOf(u256);
+            std.mem.writeInt(u32, buf[off..][0..@sizeOf(u32)], root.index.imm_count, .little);
+            off += @sizeOf(u32);
+            std.mem.writeInt(u64, buf[off..][0..@sizeOf(u64)], root.index.cumm_count, .little);
+            off += @sizeOf(u64);
+            buf[off] = root.depth;
             return buf[0..root_value_len];
         }
 
         /// decodeRoot parses an encoded root. The returned root borrows the
-        /// store (it holds only refs).
+        /// store (it holds only refs); a git root always starts at the empty
+        /// path.
         fn decodeRoot(raw: []const u8) !wantfs.Root {
             if (raw.len != root_value_len) return error.InvalidGitRootCacheValue;
             const cid = std.mem.readInt(u256, raw[0..@sizeOf(u256)], .little);
-            const len = std.mem.readInt(u32, raw[@sizeOf(u256)..][0..@sizeOf(u32)], .little);
-            const item_count = std.mem.readInt(u64, raw[@sizeOf(u256) + @sizeOf(u32) ..][0..@sizeOf(u64)], .little);
-            const byte_count = std.mem.readInt(u64, raw[@sizeOf(u256) + @sizeOf(u32) + @sizeOf(u64) ..][0..@sizeOf(u64)], .little);
-            const entries: @TypeOf(@as(wantfs.Root, undefined).entries) = .{ .ref = .{ .cid = cid }, .len = len };
-            return .{ .entries = entries, .item_count = item_count, .byte_count = byte_count };
+            var off: usize = @sizeOf(u256);
+            const imm_count = std.mem.readInt(u32, raw[off..][0..@sizeOf(u32)], .little);
+            off += @sizeOf(u32);
+            const cumm_count = std.mem.readInt(u64, raw[off..][0..@sizeOf(u64)], .little);
+            off += @sizeOf(u64);
+            const depth = raw[off];
+            return .{
+                .index = .{
+                    .ref = cid,
+                    .imm_count = imm_count,
+                    .cumm_count = cumm_count,
+                    .first = .{ .append = "", .backup = 0, .end_at_delta = 0 },
+                    .last = .{ .append = "", .backup = 0, .end_at_delta = 0 },
+                },
+                .depth = depth,
+            };
         }
 
         /// taggedId writes `tag` then the raw object ID bytes into `buf` and
@@ -554,7 +570,7 @@ fn importBlob(ctx: BlobCtx) anyerror!void {
     while (offset < data.len) {
         const n = @min(data.len - offset, stores.MAX_BLOB_SIZE);
         const cid = try wantfs.postBytes(ctx.io, ctx.w.dst, data[offset .. offset + n]);
-        try extents.append(a, .{ .ref = .{ .cid = cid }, .len = @intCast(n) });
+        try extents.append(a, .{ .ref = cid, .len = @intCast(n) });
         offset += n;
     }
 

@@ -45,7 +45,7 @@ test "pick task round-trips" {
     defer arena.deinit();
     const aalloc = arena.allocator();
     const io = std.testing.io;
-    var w = wantfs.Writer.init(alloc, store.wo());
+    var w = try wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
     try w.putFile(io, "a", 0o100644, "hello");
     const root = try w.flush(io);
@@ -60,7 +60,7 @@ test "pick task round-trips" {
 // etc/passwd, returning its Segment.
 fn buildTree(wo: stores.WO) !wantfs.Segment {
     const io = std.testing.io;
-    var w = wantfs.Writer.init(std.heap.page_allocator, wo);
+    var w = try wantfs.Writer.init(std.heap.page_allocator, wo);
     defer w.deinit();
     try w.putFile(io, "etc/passwd", 0o100644, "root:x:0:0:\n");
     try w.putFile(io, "usr/bin/bash", 0o100755, "bash-content");
@@ -100,7 +100,7 @@ fn collectTree(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, seg: wan
                 const f = cur orelse return error.ExtentWithoutFile;
                 const start = f.data.items.len;
                 try f.data.resize(start + ext.len);
-                const got = try ro.get(io, ext.ref.cid, f.data.items[start..]);
+                const got = try ro.get(io, ext.ref, f.data.items[start..]);
                 if (got != ext.len) return error.ShortRead;
             },
         }
@@ -135,7 +135,7 @@ fn runPick(system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs.Segmen
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, ro, got);
+    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, ro, got);
 }
 
 test "want.pick shifts a file to the root" {
@@ -195,7 +195,7 @@ test "want.pick skips a sibling that extends the target name" {
     const wo = rw.wo();
 
     const io = std.testing.io;
-    var w = wantfs.Writer.init(std.heap.page_allocator, wo);
+    var w = try wantfs.Writer.init(std.heap.page_allocator, wo);
     defer w.deinit();
     // "usr.txt" sorts between the target "usr" and its subtree "usr/..."
     // ('\x2e' < '/'), the same shape as a planning file beside its output
@@ -227,7 +227,7 @@ test "want.pick keeps a directory entry with its children past a sibling" {
     const wo = rw.wo();
 
     const io = std.testing.io;
-    var w = wantfs.Writer.init(std.heap.page_allocator, wo);
+    var w = try wantfs.Writer.init(std.heap.page_allocator, wo);
     defer w.deinit();
     // The directory's stored entry ("usr/"), a sibling that sorts before it
     // ("usr.txt": '.' orders before '/'), then the children. The scan must
@@ -286,7 +286,7 @@ fn runAssembleFS(system: *sys.System, ro: stores.RO, wo: stores.WO, ents: []cons
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, ro, got);
+    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, ro, got);
 }
 
 test "want.assemblefs mounts files at names, in name order" {
@@ -301,12 +301,12 @@ test "want.assemblefs mounts files at names, in name order" {
     const io = std.testing.io;
 
     // Two single-file Segments, each rooted at the empty path.
-    var w1 = wantfs.Writer.init(std.testing.allocator, wo);
+    var w1 = try wantfs.Writer.init(std.testing.allocator, wo);
     defer w1.deinit();
     try w1.putFile(io, "", 0o100644, "alpha");
     const f1 = try w1.flush(io);
 
-    var w2 = wantfs.Writer.init(std.testing.allocator, wo);
+    var w2 = try wantfs.Writer.init(std.testing.allocator, wo);
     defer w2.deinit();
     try w2.putFile(io, "", 0o100755, "beta");
     const f2 = try w2.flush(io);
@@ -356,7 +356,7 @@ fn runPlace(system: *sys.System, ro: stores.RO, wo: stores.WO, segment: wantfs.S
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, ro, got);
+    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, ro, got);
 }
 
 test "want.place mounts a segment under a path, the inverse of pick" {
@@ -371,7 +371,7 @@ test "want.place mounts a segment under a path, the inverse of pick" {
     const io = std.testing.io;
 
     // A flat single-file Segment, then place it under a directory path.
-    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    var w = try wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(io, "", 0o100644, "hello");
     const file = try w.flush(io);
@@ -456,13 +456,13 @@ test "want.plan parses a target per planning file" {
 
     // Build a planning tree in the system store so the op can read it. The
     // stdlib tree is empty: the snippets only import the spore stdlib (ns).
-    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    var w = try wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644, planningSnippet);
     try w.putFile(std.testing.io, "lib/gen.wants", 0o100644, multiSnippet);
     const cfgfs = try w.flush(std.testing.io);
-    var sw = wantfs.Writer.init(std.testing.allocator, wo);
+    var sw = try wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
     _ = try sw.flush(std.testing.io);
 
@@ -505,7 +505,7 @@ test "want.plan parses a target's needs specs" {
     // (also in build/) imports it explicitly as "want:build/paths". The
     // package's Set cases mirror PathSet's (empty/unit/prefix/suffix, in
     // order).
-    var sw = wantfs.Writer.init(std.testing.allocator, wo);
+    var sw = try wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
     try sw.putFile(std.testing.io, "build/paths/paths.sp", 0o100644,
         \\.Set = (#TaggedUnion {.empty = Unit .all = Unit .unit = String .prefix = String .suffix = String})
@@ -522,7 +522,7 @@ test "want.plan parses a target's needs specs" {
     );
     _ = try sw.flush(std.testing.io);
 
-    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    var w = try wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "WANT", 0o100644,
         \\.deps = [
@@ -570,7 +570,7 @@ test "want.plan derives a .wants file's targets" {
     // The module tree holds a paths package under proto/, imported with the
     // module-relative path "proto/paths", declaring the empty/unit/prefix/
     // suffix spec cases.
-    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    var w = try wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     try w.putFile(std.testing.io, "proto/api.wants", 0o100644,
@@ -633,7 +633,7 @@ test "want.plan makes ./ inputs relative to the planning file" {
     const rw = system.store.rw();
     const wo = rw.wo();
 
-    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    var w = try wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
@@ -643,7 +643,7 @@ test "want.plan makes ./ inputs relative to the planning file" {
         \\
     );
     const cfgfs = try w.flush(std.testing.io);
-    var sw = wantfs.Writer.init(std.testing.allocator, wo);
+    var sw = try wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
     _ = try sw.flush(std.testing.io);
 
@@ -671,7 +671,7 @@ test "want.plan rejects an absolute input path" {
     const rw = system.store.rw();
     const wo = rw.wo();
 
-    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    var w = try wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
@@ -681,7 +681,7 @@ test "want.plan rejects an absolute input path" {
         \\
     );
     const cfgfs = try w.flush(std.testing.io);
-    var sw = wantfs.Writer.init(std.testing.allocator, wo);
+    var sw = try wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
     _ = try sw.flush(std.testing.io);
 
@@ -730,7 +730,7 @@ test "want.plan rejects a .. input path" {
     const rw = system.store.rw();
     const wo = rw.wo();
 
-    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    var w = try wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
@@ -740,7 +740,7 @@ test "want.plan rejects a .. input path" {
         \\
     );
     const cfgfs = try w.flush(std.testing.io);
-    var sw = wantfs.Writer.init(std.testing.allocator, wo);
+    var sw = try wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
     _ = try sw.flush(std.testing.io);
 
@@ -787,7 +787,7 @@ test "want.plan reports a planning file's compile diagnostics" {
     const wo = rw.wo();
 
     // A body whose do export does not compile.
-    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    var w = try wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
@@ -796,7 +796,7 @@ test "want.plan reports a planning file's compile diagnostics" {
         \\
     );
     const cfgfs = try w.flush(std.testing.io);
-    var sw = wantfs.Writer.init(std.testing.allocator, wo);
+    var sw = try wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
     _ = try sw.flush(std.testing.io);
 
@@ -833,7 +833,7 @@ test "want.plan reports a planning file's compile diagnostics" {
 // "sub" containing "sub/b.txt", and an empty directory "empty".
 fn buildLsTree(wo: stores.WO) !wantfs.Segment {
     const io = std.testing.io;
-    var w = wantfs.Writer.init(std.heap.page_allocator, wo);
+    var w = try wantfs.Writer.init(std.heap.page_allocator, wo);
     defer w.deinit();
     try w.putFile(io, "a.txt", 0o100644, "hello");
     try w.startFile(io, "empty/", 0o040000);
@@ -952,8 +952,8 @@ test "want.emptyDir returns a root with no entries" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
-    try std.testing.expectEqual(@as(u64, 0), seg.idx.item_count);
+    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
+    try std.testing.expectEqual(@as(u64, 0), seg.index.cumm_count);
 }
 
 test "want.file makes a single-file FS from bytes and mode" {
@@ -978,7 +978,7 @@ test "want.file makes a single-file FS from bytes and mode" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, rw.ro(), got);
+    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, std.heap.page_allocator, rw.ro(), got);
 
     // The result is a flat single-file FS: the bytes read back at the root
     // path, and the root's info entry carries the mode.
@@ -1008,7 +1008,7 @@ test "want.cpio serializes a tree into a newc archive" {
     // A tree with an explicit directory, a symlink, a top-level file, and a
     // nested file whose parent directories are not recorded (so the op must
     // synthesize them for the kernel's unpacker).
-    var w = wantfs.Writer.init(alloc, wo);
+    var w = try wantfs.Writer.init(alloc, wo);
     defer w.deinit();
     try w.push(io, .{ .key = .{ .path = "bin/", .end_at = 0 }, .value = .{ .info = .{ .mode = 0o040755 } } });
     try w.putFile(io, "bin/sh", 0o120777, "busybox");
@@ -1025,7 +1025,7 @@ test "want.cpio serializes a tree into a newc archive" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, rw.ro(), got);
+    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, std.heap.page_allocator, rw.ro(), got);
 
     const bytes = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "");
     defer alloc.free(bytes);
@@ -1076,7 +1076,7 @@ test "want.uncpio expands a newc archive, normalizing names" {
     try enc.addFile("init", "#!/bin/sh\n", 0o755);
     try enc.finish();
 
-    var w = wantfs.Writer.init(alloc, wo);
+    var w = try wantfs.Writer.init(alloc, wo);
     defer w.deinit();
     try w.putFile(io, "", 0o100644, abuf.written());
     const archive = try w.flush(io);
@@ -1090,7 +1090,7 @@ test "want.uncpio expands a newc archive, normalizing names" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, rw.ro(), got);
+    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, std.heap.page_allocator, rw.ro(), got);
 
     // Names lose the "./" prefix, directories gain their trailing slash, and
     // the tree comes out in wantfs order with the type bits preserved.
@@ -1136,7 +1136,7 @@ test "want.merge overlays trees, later roots winning whole files" {
     const rw = system.store.rw();
     const wo = rw.wo();
 
-    var bw = wantfs.Writer.init(alloc, wo);
+    var bw = try wantfs.Writer.init(alloc, wo);
     defer bw.deinit();
     try bw.push(io, .{ .key = .{ .path = "bin/", .end_at = 0 }, .value = .{ .info = .{ .mode = 0o040755 } } });
     try bw.putFile(io, "bin/sh", 0o120777, "busybox");
@@ -1144,7 +1144,7 @@ test "want.merge overlays trees, later roots winning whole files" {
     try bw.putFile(io, "keep", 0o100644, "keep\n");
     const base = try bw.flush(io);
 
-    var ow = wantfs.Writer.init(alloc, wo);
+    var ow = try wantfs.Writer.init(alloc, wo);
     defer ow.deinit();
     try ow.putFile(io, "added", 0o100644, "added\n");
     try ow.putFile(io, "init", 0o100755, "new\n");
@@ -1159,7 +1159,7 @@ test "want.merge overlays trees, later roots winning whole files" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, rw.ro(), got);
+    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, std.heap.page_allocator, rw.ro(), got);
 
     // The later root replaces init whole: the new bytes win and the old file's
     // extent is not spliced in.
@@ -1197,7 +1197,7 @@ fn runFilterPaths(system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, ro, got);
+    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, ro, got);
 }
 
 test "want.filterPaths keeps only the path a unit spec names" {
@@ -1306,7 +1306,7 @@ test "want.filterPaths yields an empty tree when nothing matches" {
 
     const root = try buildTree(wo);
     const filtered = try runFilterPaths(&system, rw.ro(), wo, root, .{ .suffix = ".nope" });
-    try std.testing.expectEqual(@as(u64, 0), filtered.idx.item_count);
+    try std.testing.expectEqual(@as(u64, 0), filtered.index.cumm_count);
 }
 
 test "want.plan rejects unsorted submodule paths" {
@@ -1323,7 +1323,7 @@ test "want.plan rejects unsorted submodule paths" {
     const rw = system.store.rw();
     const wo = rw.wo();
 
-    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    var w = try wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     const cfgfs = try w.flush(std.testing.io);

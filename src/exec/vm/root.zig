@@ -467,7 +467,7 @@ fn stageFile(jc: *sys.Ctx, alloc: std.mem.Allocator, ro: stores.RO, seg: wantfs.
             .extent => |ext| ext,
             .info => return error.UnexpectedInfoEntry,
         };
-        const n = try ro.get(io, ext.ref.cid, buf[0..ext.len]);
+        const n = try ro.get(io, ext.ref, buf[0..ext.len]);
         if (n != ext.len) return error.InvalidLoadSize;
         try file.writeStreamingAll(io, buf[0..n]);
     }

@@ -17,10 +17,35 @@ pub fn hash(salt: CID, data: []const u8) CID {
     return @bitCast(digest);
 }
 
+/// hashv hashes the concatenation of `data` with a streaming Blake3, so the
+/// parts never need to be flattened.
+pub fn hashv(salt: CID, data: []const []const u8) CID {
+    @setEvalBranchQuota(1_000_000);
+    var h = std.crypto.hash.Blake3.init(.{ .key = @bitCast(salt) });
+    for (data) |part| h.update(part);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return @bitCast(digest);
+}
+
+/// join allocates and returns the concatenation of `data`.
+pub fn join(a: std.mem.Allocator, data: []const []const u8) ![]u8 {
+    var total: usize = 0;
+    for (data) |part| total += part.len;
+    const buf = try a.alloc(u8, total);
+    errdefer a.free(buf);
+    var off: usize = 0;
+    for (data) |part| {
+        @memcpy(buf[off..][0..part.len], part);
+        off += part.len;
+    }
+    return buf;
+}
+
 pub const HashFn = *const fn (salt: CID, data: []const u8) CID;
 pub const GetFn = *const fn (ptr: *anyopaque, io: std.Io, cid: CID, buf: []u8) anyerror!u32;
 pub const ExistsFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool;
-pub const PostFn = *const fn (ptr: *anyopaque, io: std.Io, key: CID, buf: []const u8) anyerror!CID;
+pub const PostFn = *const fn (ptr: *anyopaque, io: std.Io, key: CID, data: []const []const u8) anyerror!CID;
 pub const DeleteFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!void;
 
 pub const RO = struct {
@@ -55,6 +80,10 @@ pub const RW = struct {
     existsFn: ExistsFn,
 
     pub fn post(self: RW, io: std.Io, key: CID, data: []const u8) !CID {
+        return self.postFn(self.ptr, io, key, &.{data});
+    }
+
+    pub fn postv(self: RW, io: std.Io, key: CID, data: []const []const u8) !CID {
         return self.postFn(self.ptr, io, key, data);
     }
 
@@ -96,6 +125,12 @@ pub const WO = struct {
     existsFn: ExistsFn,
 
     pub fn post(self: WO, io: std.Io, key: CID, data: []const u8) !CID {
+        return self.postFn(self.ptr, io, key, &.{data});
+    }
+
+    /// postv posts `data` (which may be split across several slices) without
+    /// flattening it; the implementation hashes the parts incrementally.
+    pub fn postv(self: WO, io: std.Io, key: CID, data: []const []const u8) !CID {
         return self.postFn(self.ptr, io, key, data);
     }
 
@@ -135,6 +170,10 @@ pub const RWD = struct {
     }
 
     pub fn post(self: RWD, io: std.Io, key: CID, data: []const u8) !CID {
+        return self.postFn(self.ptr, io, key, &.{data});
+    }
+
+    pub fn postv(self: RWD, io: std.Io, key: CID, data: []const []const u8) !CID {
         return self.postFn(self.ptr, io, key, data);
     }
 
@@ -202,10 +241,10 @@ pub const Null = struct {
         };
     }
 
-    fn post(ptr: *anyopaque, io: std.Io, key: CID, data: []const u8) anyerror!CID {
+    fn post(ptr: *anyopaque, io: std.Io, key: CID, data: []const []const u8) anyerror!CID {
         _ = ptr;
         _ = io;
-        return hash(key, data);
+        return hashv(key, data);
     }
 
     fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool {
