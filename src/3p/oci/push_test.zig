@@ -70,7 +70,7 @@ fn layoutSegment(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, corrupt_co
     }
     try w.putFile(io, "index.json", 0o100644, index);
     try w.putFile(io, "oci-layout", 0o100644, "{\"imageLayoutVersion\":\"1.0.0\"}");
-    return w.flush(io);
+    return (try w.flush(io)).clone(std.testing.allocator);
 }
 
 test "layout.load resolves the document graph and verifies blobs" {

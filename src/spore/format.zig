@@ -24,7 +24,7 @@ pub fn formatSource(alloc: std.mem.Allocator, source: []const u8, diags: *std.Ar
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try print.printAST(&out.writer, source, nodes.items, nodes.items[nodes.items.len - 1]);
+    try print.printAST(&out.writer, alloc, source, nodes.items, nodes.items[nodes.items.len - 1]);
     return try alloc.dupe(u8, out.written());
 }
 

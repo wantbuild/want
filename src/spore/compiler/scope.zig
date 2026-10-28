@@ -512,9 +512,9 @@ pub const TypeName = union(enum) {
 /// used as the mark of a Struct or TaggedUnion Distinct type. The returned
 /// slice is page-allocated; free `info.fields` after annotatedType has
 /// marshalled it.
-fn buildTypeInfo(fields: []const StructLayoutField) anyerror!myccanon.TypeInfo {
-    const infos = try std.heap.page_allocator.alloc(myccanon.FieldInfo, fields.len);
-    errdefer std.heap.page_allocator.free(infos);
+fn buildTypeInfo(alloc: std.mem.Allocator, fields: []const StructLayoutField) anyerror!myccanon.TypeInfo {
+    const infos = try alloc.alloc(myccanon.FieldInfo, fields.len);
+    errdefer alloc.free(infos);
     for (fields, 0..) |f, i| {
         infos[i] = .{ .name = f.name, .index = @intCast(i) };
     }
@@ -798,15 +798,15 @@ pub fn resolveStructLayoutDepth(allocator: std.mem.Allocator, io: std.Io, wo: st
 /// buildStructType resolves a Struct layout into its Distinct value: base is
 /// the product of the fields' types (in declaration order), mark is the
 /// myccanon TypeInfo. The returned AnyType is the posted Distinct descriptor.
-pub fn buildStructType(io: std.Io, wo: stores.WO, layout: StructLayout) anyerror!struct { d: myc.DistinctType, at: myc.AnyType } {
-    var fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, layout.fields.len, std.mem.Alignment.@"1", null);
-    defer std.heap.page_allocator.free(fields);
+pub fn buildStructType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, layout: StructLayout) anyerror!struct { d: myc.DistinctType, at: myc.AnyType } {
+    var fields = try alloc.allocWithOptions(myc.AnyType, layout.fields.len, std.mem.Alignment.@"1", null);
+    defer alloc.free(fields);
     for (layout.fields, 0..) |f, i| fields[i] = try anyTypeFor(io, wo, f.ty);
-    const base = try structAnyType(io, wo, .product, fields);
-    const info = try buildTypeInfo(layout.fields);
-    defer std.heap.page_allocator.free(info.fields);
-    const d = try myccanon.annotatedType(io, wo, std.heap.page_allocator, info, base);
-    return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
+    const base = try structAnyType(alloc, io, wo, .product, fields);
+    const info = try buildTypeInfo(alloc, layout.fields);
+    defer alloc.free(info.fields);
+    const d = try myccanon.annotatedType(io, wo, alloc, info, base);
+    return .{ .d = d, .at = try distinctAnyType(alloc, io, wo, d) };
 }
 
 /// UnionLayout is the compile-time description of a `(TaggedUnion {name: T,
@@ -869,15 +869,15 @@ pub fn resolveUnionLayoutDepth(allocator: std.mem.Allocator, io: std.Io, wo: sto
 /// buildUnionType resolves a TaggedUnion layout into its Distinct value: base
 /// is the Sum of the cases' types (in declaration order), mark is the
 /// myccanon TypeInfo. The returned AnyType is the posted Distinct descriptor.
-pub fn buildUnionType(io: std.Io, wo: stores.WO, layout: UnionLayout) anyerror!struct { d: myc.DistinctType, at: myc.AnyType } {
-    var fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, layout.fields.len, std.mem.Alignment.@"1", null);
-    defer std.heap.page_allocator.free(fields);
+pub fn buildUnionType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, layout: UnionLayout) anyerror!struct { d: myc.DistinctType, at: myc.AnyType } {
+    var fields = try alloc.allocWithOptions(myc.AnyType, layout.fields.len, std.mem.Alignment.@"1", null);
+    defer alloc.free(fields);
     for (layout.fields, 0..) |f, i| fields[i] = try anyTypeFor(io, wo, f.ty);
-    const base = try structAnyType(io, wo, .sum, fields);
-    const info = try buildTypeInfo(layout.fields);
-    defer std.heap.page_allocator.free(info.fields);
-    const d = try myccanon.annotatedType(io, wo, std.heap.page_allocator, info, base);
-    return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
+    const base = try structAnyType(alloc, io, wo, .sum, fields);
+    const info = try buildTypeInfo(alloc, layout.fields);
+    defer alloc.free(info.fields);
+    const d = try myccanon.annotatedType(io, wo, alloc, info, base);
+    return .{ .d = d, .at = try distinctAnyType(alloc, io, wo, d) };
 }
 
 /// ClosureParts is a resolved closure type: the Distinct and its posted
@@ -893,18 +893,18 @@ pub const ClosureParts = struct {
 /// AnyType descriptors: the base is `Product[Ctx, Proc[Product[Ctx, In],
 /// Out]]` and the mark is the closure kind. The returned `.at` is the posted
 /// Distinct descriptor.
-pub fn buildClosureType(io: std.Io, wo: stores.WO, in_at: myc.AnyType, out_at: myc.AnyType, ctx_at: myc.AnyType) !ClosureParts {
+pub fn buildClosureType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, in_at: myc.AnyType, out_at: myc.AnyType, ctx_at: myc.AnyType) !ClosureParts {
     const proc_at = try myc.AnyType.init(myc.ProcType, io, wo, .{
-        .in = try structAnyType(io, wo, .product, &.{ ctx_at, in_at }),
+        .in = try structAnyType(alloc, io, wo, .product, &.{ ctx_at, in_at }),
         .out = out_at,
     });
-    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
-    defer std.heap.page_allocator.free(fields);
+    const fields = try alloc.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+    defer alloc.free(fields);
     fields[0] = ctx_at;
     fields[1] = proc_at;
-    const base = try structAnyType(io, wo, .product, fields);
+    const base = try structAnyType(alloc, io, wo, .product, fields);
     const d = try myccanon.annotatedClosureType(io, wo, base);
-    return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
+    return .{ .d = d, .at = try distinctAnyType(alloc, io, wo, d) };
 }
 
 /// EnumValueLayout is one allowed value of an Enum: its name and its value in
@@ -936,24 +936,24 @@ pub fn enumBaseType(io: std.Io, wo: stores.WO, n: u32) !myc.DynType {
 /// buildEnumType resolves an Enum layout into its Distinct value: base is
 /// `Array[Bit, nbits]` and mark is the myccanon EnumInfo. The returned AnyType
 /// is the posted Distinct descriptor.
-pub fn buildEnumType(io: std.Io, wo: stores.WO, nbits: u32, layout: EnumLayout) anyerror!BuiltEnum {
+pub fn buildEnumType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, nbits: u32, layout: EnumLayout) anyerror!BuiltEnum {
     inline for (0..myccanon.enum_max_width + 1) |k| {
-        if (nbits == k) return buildEnumTypeN(k, io, wo, layout);
+        if (nbits == k) return buildEnumTypeN(alloc, k, io, wo, layout);
     }
     return error.InvalidTypeExpr;
 }
 
-fn buildEnumTypeN(comptime n: comptime_int, io: std.Io, wo: stores.WO, layout: EnumLayout) anyerror!BuiltEnum {
+fn buildEnumTypeN(alloc: std.mem.Allocator, comptime n: comptime_int, io: std.Io, wo: stores.WO, layout: EnumLayout) anyerror!BuiltEnum {
     const Base = myccanon.EnumBase(n);
     const base = try anyTypeFor(io, wo, try enumBaseType(io, wo, n));
-    const infos = try std.heap.page_allocator.alloc(myccanon.EnumValue(Base), layout.values.len);
-    defer std.heap.page_allocator.free(infos);
+    const infos = try alloc.alloc(myccanon.EnumValue(Base), layout.values.len);
+    defer alloc.free(infos);
     for (layout.values, 0..) |v, i| {
         infos[i] = .{ .name = v.name, .value = @intCast(v.value) };
     }
     const info = myccanon.EnumInfo(Base){ .values = infos };
     const d = try myccanon.annotatedEnumType(Base, io, wo, info, base);
-    return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
+    return .{ .d = d, .at = try distinctAnyType(alloc, io, wo, d) };
 }
 
 /// fileScopeAnyType resolves `s` in the file scope and unwraps a value whose
@@ -1133,7 +1133,7 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
                 else => return error.InvalidTypeExpr,
             }, depth);
             defer allocator.free(fields);
-            const built = try buildStructType(io, wo, .{ .fields = fields });
+            const built = try buildStructType(allocator, io, wo, .{ .fields = fields });
             return .{ .distinct = built.d };
         },
         .@"union" => {
@@ -1147,7 +1147,7 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
                 else => return error.InvalidTypeExpr,
             }, depth);
             defer allocator.free(fields);
-            const built = try buildUnionType(io, wo, .{ .fields = fields });
+            const built = try buildUnionType(allocator, io, wo, .{ .fields = fields });
             return .{ .distinct = built.d };
         },
         .@"enum" => {
@@ -1207,7 +1207,7 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
                     if (v.value >= limit) return error.InvalidTypeExpr;
                 }
             }
-            const built = try buildEnumType(io, wo, nbits, .{ .values = values.items });
+            const built = try buildEnumType(allocator, io, wo, nbits, .{ .values = values.items });
             return .{ .distinct = built.d };
         },
         .proc => {
@@ -1224,7 +1224,7 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
             const in_ty = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[1], depth);
             const out_ty = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[2], depth);
             const ctx_ty = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[3], depth);
-            const built = try buildClosureType(io, wo, try anyTypeFor(io, wo, in_ty), try anyTypeFor(io, wo, out_ty), try anyTypeFor(io, wo, ctx_ty));
+            const built = try buildClosureType(allocator, io, wo, try anyTypeFor(io, wo, in_ty), try anyTypeFor(io, wo, out_ty), try anyTypeFor(io, wo, ctx_ty));
             return .{ .distinct = built.d };
         },
         .base => {
@@ -1263,11 +1263,11 @@ fn collectFieldsDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, r
 /// The special return symbols (AnyValue/Unit/B<n>) keep retExpected's exact
 /// behavior; a named type alias (e.g. a def'd `Mount`) resolves to its full
 /// type, so a lambda-valued def's Proc carries a real return descriptor.
-pub fn resolveRetType(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, ab: *astx.Builder, macros: *const MacroIndex, ret: ast_mod.Node) anyerror!?myc.DynType {
+pub fn resolveRetType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, ab: *astx.Builder, macros: *const MacroIndex, ret: ast_mod.Node) anyerror!?myc.DynType {
     const tree = ab.tree();
     // A qualified name (`ns.NS`) is always a named type: resolve it directly.
     if (ret.tag == .DotPair) {
-        return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, tree, ret) catch null;
+        return resolveType(alloc, io, wo, ro, file_scope, ast_index, tree, ret) catch null;
     }
     if (ret.tag == .Symbol) {
         const s = tree.symbolText(ret) orelse return null;
@@ -1275,12 +1275,12 @@ pub fn resolveRetType(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *con
         if (std.mem.eql(u8, s, "Unit")) return null;
         // A `B<n>` symbol constrains the body to a bit string of that width;
         // resolveTypeSym expands it to Bit (n == 1) or Array[Bit, n].
-        return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, tree, ret) catch null;
+        return resolveType(alloc, io, wo, ro, file_scope, ast_index, tree, ret) catch null;
     }
     // A bare type primitive (`#Bit`, `#AST`, `#Product`, ...) resolves like a
     // named type.
     if (ret.tag == .Prim) {
-        return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, tree, ret) catch null;
+        return resolveType(alloc, io, wo, ro, file_scope, ast_index, tree, ret) catch null;
     }
     if (ret.tag != .SExpr) return null;
     const expanded: ?ast_mod.Node = try expandMacroSyntax(ab, macros, ret);
@@ -1288,7 +1288,7 @@ pub fn resolveRetType(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *con
     const ty_tree = ab.tree();
     const tag = ty_node.tag;
     if (tag != .SExpr and tag != .Symbol and tag != .DotPair) return null;
-    return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, ty_tree, ty_node) catch null;
+    return resolveType(alloc, io, wo, ro, file_scope, ast_index, ty_tree, ty_node) catch null;
 }
 
 /// retExpected derives an expected mycelium type from a lambda's return-type
@@ -1296,7 +1296,7 @@ pub fn resolveRetType(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *con
 /// `B<n>` symbol constrains the body to a bit string of that width. Unknown
 /// or unsupported widths yield null (no constraint), falling back to the
 /// normal translation rules.
-pub fn retExpected(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, ret: ast_mod.Node) !?myc.DynType {
+pub fn retExpected(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, ret: ast_mod.Node) !?myc.DynType {
     // A `(Port M S)` return type resolves to the structural Port type with
     // M/S as the motor/sensor descriptors.
     if (ret.tag == .SExpr) {
@@ -1307,7 +1307,7 @@ pub fn retExpected(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const 
                 else => false,
             };
             if (head) {
-                return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, tree, ret) catch null;
+                return resolveType(alloc, io, wo, ro, file_scope, ast_index, tree, ret) catch null;
             }
         }
         return null;
@@ -1515,7 +1515,7 @@ pub fn macroCall(tree: Tree, macros: *const MacroIndex, node: ast_mod.Node) ?Mac
 /// definition. The head must already resolve to the `#fnr` primitive. `#fnr`
 /// requires exactly two arguments; the first must be an SExpr list of
 /// symbols, the second is the (unexpanded) template body.
-pub fn fnrDefn(tree: Tree, value: ast_mod.Node) anyerror!FnrDef {
+pub fn fnrDefn(alloc: std.mem.Allocator, tree: Tree, value: ast_mod.Node) anyerror!FnrDef {
     const children = tree.asUnion(value).SExpr;
     if (children.len != 3) return error.FnrArity;
     const params = switch (children[1].asUnion(tree.buf, tree.nodes)) {
@@ -1531,7 +1531,7 @@ pub fn fnrDefn(tree: Tree, value: ast_mod.Node) anyerror!FnrDef {
     // Symbol leaves, whose Nodes index the append-only buffer, so copying the
     // Nodes preserves them. The page allocator owns the copy for the life of
     // the compiler process, matching the other long-lived compile-time data.
-    const stable = try std.heap.page_allocator.dupe(ast_mod.Node, params);
+    const stable = try alloc.dupe(ast_mod.Node, params);
     return .{ .params = stable, .body = children[2] };
 }
 

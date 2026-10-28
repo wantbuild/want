@@ -100,7 +100,9 @@ pub fn startFile(self: *This, io: std.Io, path: []const u8, mode: u32) !void {
 }
 
 /// flush encodes the buffered entries in strictly increasing key order and
-/// produces a Segment referencing them.
+/// produces a Segment referencing them. The writer deinits itself, so the
+/// Segment's paths are cloned into the writer's allocator: the caller owns
+/// the returned Segment and frees it with `Segment.deinit(alloc)`.
 pub fn flush(self: *This, io: std.Io) !Segment {
     self.lock.lockUncancelable(io);
     defer self.lock.unlock(io);
@@ -113,5 +115,6 @@ pub fn flush(self: *This, io: std.Io) !Segment {
     while (try it.next()) |kv| {
         try w.push(io, .{ .key = kv.key, .value = kv.value });
     }
-    return try w.flush(io);
+    const seg = try w.flush(io);
+    return try seg.clone(self.allocator);
 }

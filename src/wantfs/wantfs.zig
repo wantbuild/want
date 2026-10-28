@@ -374,7 +374,9 @@ pub const freeEntries = porting.freeEntries;
 /// directory tree.
 pub const Importer = porting.Importer;
 
-/// filter applies a predicate over all the entries in the segment, producing a new Segment in dst.
+/// filter applies a predicate over all the entries in the segment, producing a
+/// new Segment in dst. The returned Segment's paths are allocated from `alloc`;
+/// the caller owns it and frees it with `Segment.deinit(alloc)`.
 pub fn filter(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: Segment, pred: *const FilterFn) !Segment {
     var it = try Iter.init(io, alloc, s.ro(), seg, .{});
     defer it.deinit();
@@ -384,21 +386,23 @@ pub fn filter(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: Segment, 
         if (!pred(entry)) continue;
         try w.push(io, entry);
     }
-    return w.flush(io);
+    return (try w.flush(io)).clone(alloc);
 }
 
 /// merge merges a stack of segments, with later segments taking precedence:
 /// an entry from a later segment replaces an earlier entry under the same
 /// key. The merge is a streaming k-way merge over the segments' iterators, so
 /// entries are written once, in order, without buffering the whole result or
-/// sorting it.
+/// sorting it. One input transfers directly (the caller then owns that input);
+/// zero or two-or-more inputs return a new Segment whose paths are allocated
+/// from `a`, which the caller frees with `Segment.deinit(a)`.
 pub fn merge(io: std.Io, a: std.mem.Allocator, s: stores.RW, segs: []const Segment) !Segment {
     // Merging nothing is the empty tree; merging one segment is that segment
     // (a later segment can only replace an earlier one, and there is none).
     if (segs.len == 0) {
         var w = try Writer.init(a, s.wo());
         defer w.deinit();
-        return w.flush(io);
+        return (try w.flush(io)).clone(a);
     }
     if (segs.len == 1) return segs[0];
 
@@ -472,10 +476,11 @@ pub fn merge(io: std.Io, a: std.mem.Allocator, s: stores.RW, segs: []const Segme
             }
         }
     }
-    return w.flush(io);
+    return (try w.flush(io)).clone(a);
 }
 
-/// mergeOD merges ordered, disjoint segments
+/// mergeOD merges ordered, disjoint segments. The returned Segment's paths are
+/// allocated from `a`; the caller owns it and frees it with `Segment.deinit(a)`.
 pub fn mergeOD(io: std.Io, a: std.mem.Allocator, s: stores.RW, segs: []const Segment) !Segment {
     var spans = try a.alloc(KeySpan, segs.len);
     defer a.free(spans);
@@ -501,7 +506,7 @@ pub fn mergeOD(io: std.Io, a: std.mem.Allocator, s: stores.RW, segs: []const Seg
         defer it.deinit();
         try w.copyAll(io, &it);
     }
-    return w.flush(io);
+    return (try w.flush(io)).clone(a);
 }
 
 /// spanLessThan orders spans by KeySpan.compare for std.sort: `x` strictly

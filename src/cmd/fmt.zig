@@ -142,7 +142,7 @@ fn collect(io: std.Io, alloc: std.mem.Allocator, dir_arg: []const u8, scope: Sco
 /// git is unavailable or the directory is not a repository, so the caller can
 /// fall back to a walk.
 fn gitList(io: std.Io, alloc: std.mem.Allocator, dir_arg: []const u8, scope: Scope, out: *std.ArrayList([]u8)) bool {
-    const page = std.heap.page_allocator;
+    const page = alloc;
     const argv = &[_][]const u8{ "git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", dir_arg };
     const res = std.process.run(page, io, .{ .argv = argv }) catch return false;
     defer {
@@ -224,7 +224,7 @@ fn printDiff(io: std.Io, alloc: std.mem.Allocator, path: []const u8, source: []c
     if (std.fs.path.dirname(b_path)) |d| try tmp.createDirPath(io, d);
     try tmp.writeFile(io, .{ .sub_path = b_path, .data = canonical });
 
-    const page = std.heap.page_allocator;
+    const page = alloc;
     const argv = &[_][]const u8{ "git", "diff", "--no-index", "--no-prefix", "--color=always", a_path, b_path };
     const res = try std.process.run(page, io, .{ .argv = argv, .cwd = .{ .path = tmp_path } });
     defer {

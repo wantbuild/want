@@ -26,7 +26,8 @@ test "writer -> iterator round-trip" {
     defer w.deinit();
     try w.putFile(std.testing.io, "a", 0o644, "hello");
     try w.putFile(std.testing.io, "b", 0o755, "world!!");
-    const seg = try w.flush(std.testing.io);
+    const seg = try (try w.flush(std.testing.io)).clone(std.testing.allocator);
+    defer seg.deinit(std.testing.allocator);
 
     var out: std.ArrayList(wantfs.Entry) = .empty;
     try run(a, &mem, seg, &out);
@@ -55,13 +56,15 @@ test "merge keeps later segments" {
     defer w1.deinit();
     try w1.putFile(std.testing.io, "a", 0o644, "one");
     try w1.putFile(std.testing.io, "b", 0o644, "two");
-    const seg1 = try w1.flush(std.testing.io);
+    const seg1 = try (try w1.flush(std.testing.io)).clone(std.testing.allocator);
+    defer seg1.deinit(std.testing.allocator);
 
     var w2 = try wantfs.Writer.init(a, mem.wo());
     defer w2.deinit();
     try w2.putFile(std.testing.io, "b", 0o644, "TWO");
     try w2.putFile(std.testing.io, "c", 0o644, "three");
-    const seg2 = try w2.flush(std.testing.io);
+    const seg2 = try (try w2.flush(std.testing.io)).clone(std.testing.allocator);
+    defer seg2.deinit(std.testing.allocator);
 
     const merged = try wantfs.merge(std.testing.io, a, mem.rw(), &.{ seg1, seg2 });
 
@@ -88,12 +91,14 @@ test "assemble mounts files at names and spanAlloc covers them" {
     var w1 = try wantfs.Writer.init(a, mem.wo());
     defer w1.deinit();
     try w1.putFile(io, "", 0o100644, "alpha");
-    const f1 = try w1.flush(io);
+    const f1 = try (try w1.flush(io)).clone(std.testing.allocator);
+    defer f1.deinit(std.testing.allocator);
 
     var w2 = try wantfs.Writer.init(a, mem.wo());
     defer w2.deinit();
     try w2.putFile(io, "", 0o100755, "beta");
-    const f2 = try w2.flush(io);
+    const f2 = try (try w2.flush(io)).clone(std.testing.allocator);
+    defer f2.deinit(std.testing.allocator);
 
     const ents = [_]wantfs.AssembleEnt{
         .{ .name = "bin/beta", .file = f2 },
@@ -121,7 +126,8 @@ test "addPrefix/removePrefix/clone are constant-time and reversible" {
     defer w.deinit();
     try w.putFile(io, "a", 0o644, "one");
     try w.putFile(io, "b", 0o644, "two");
-    const seg = try w.flush(io);
+    const seg = try (try w.flush(io)).clone(std.testing.allocator);
+    defer seg.deinit(std.testing.allocator);
 
     // clone copies the paths to another allocator; the node ref is shared.
     var other = std.heap.ArenaAllocator.init(std.testing.allocator);

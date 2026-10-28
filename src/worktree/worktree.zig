@@ -128,7 +128,7 @@ pub const WorkTree = struct {
         var ignore = try wantignore.WantIgnore.load(io, alloc, self.dir);
         defer ignore.deinit(alloc);
 
-        var imp = try wantfs.Importer.init(io, cache, mctx.wo(), self.dir, ignore.filter());
+        var imp = try wantfs.Importer.init(alloc, io, cache, mctx.wo(), self.dir, ignore.filter());
         return imp.importDir(io, alloc);
     }
 

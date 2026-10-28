@@ -616,7 +616,7 @@ fn spawnProxy(backend: *Backend, stop_fd: i32, cfg: Config) !std.Thread {
         .log_fd = cfg.log_fd,
         .forward = cfg.forward,
     };
-    const th = try std.Thread.spawn(.{}, usnet.run, .{ t, stop_fd, ucfg });
+    const th = try std.Thread.spawn(.{}, usnet.run, .{ backend.alloc, t, stop_fd, ucfg });
     return th;
 }
 

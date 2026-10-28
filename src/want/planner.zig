@@ -1477,5 +1477,5 @@ pub fn wantStdLibRoot(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO) !
     for (keys.items) |path| {
         try writer.putFile(io, path, 0o100644, obj.get(path).?.string);
     }
-    return try writer.flush(io);
+    return try (try writer.flush(io)).clone(allocator);
 }

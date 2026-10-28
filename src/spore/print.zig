@@ -9,11 +9,12 @@ const Diagnostic = @import("diag.zig").Diagnostic;
 /// stays empty).
 pub fn printAST(
     writer: *std.Io.Writer,
+    alloc: std.mem.Allocator,
     buf: []const u8,
     nodes: []const ast.Node,
     root: ast.Node,
 ) anyerror!void {
-    var p = Printer{ .w = writer, .buf = buf, .nodes = nodes };
+    var p = Printer{ .w = writer, .alloc = alloc, .buf = buf, .nodes = nodes };
     if (root.tag == .Spore) {
         const spore = root.asUnion(buf, nodes).Spore;
         if (spore.nodes.len == 0) return;
@@ -44,6 +45,7 @@ const BodyKind = enum {
 
 const Printer = struct {
     w: *std.Io.Writer,
+    alloc: std.mem.Allocator,
     buf: []const u8,
     nodes: []const ast.Node,
     indent: usize = 0,
@@ -171,7 +173,7 @@ const Printer = struct {
     }
 
     fn writeBodyStatements(self: *Printer, spore: ast.Spore) anyerror!void {
-        const pa = std.heap.page_allocator;
+        const pa = self.alloc;
         const elems = try pa.alloc(ast.Spore.Element, sporeElementCount(spore));
         defer pa.free(elems);
         collectElements(spore, elems);
@@ -468,10 +470,11 @@ const Printer = struct {
         }
 
         // Try the one-line form and keep it only if it fits.
-        var measure_buf: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+        var measure_buf: std.Io.Writer.Allocating = .init(self.alloc);
         defer measure_buf.deinit();
         var mp = Printer{
             .w = &measure_buf.writer,
+            .alloc = self.alloc,
             .buf = self.buf,
             .nodes = self.nodes,
             .indent = self.indent,
@@ -566,10 +569,11 @@ const Printer = struct {
             return self.writeVerticalPairs(rows);
         }
 
-        var measure_buf: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+        var measure_buf: std.Io.Writer.Allocating = .init(self.alloc);
         defer measure_buf.deinit();
         var mp = Printer{
             .w = &measure_buf.writer,
+            .alloc = self.alloc,
             .buf = self.buf,
             .nodes = self.nodes,
             .indent = self.indent,
@@ -1321,14 +1325,14 @@ test "formatting is idempotent" {
 
     var out1: std.Io.Writer.Allocating = .init(allocator);
     defer out1.deinit();
-    try printAST(&out1.writer, source, nodes.items, nodes.items[nodes.items.len - 1]);
+    try printAST(&out1.writer, allocator, source, nodes.items, nodes.items[nodes.items.len - 1]);
 
     var nodes2: std.ArrayList(ast.Node) = .empty;
     defer nodes2.deinit(allocator);
     try parser.parse(allocator, out1.written(), &nodes2, &diags);
     var out2: std.Io.Writer.Allocating = .init(allocator);
     defer out2.deinit();
-    try printAST(&out2.writer, out1.written(), nodes2.items, nodes2.items[nodes2.items.len - 1]);
+    try printAST(&out2.writer, allocator, out1.written(), nodes2.items, nodes2.items[nodes2.items.len - 1]);
 
     try std.testing.expectEqualStrings(out1.written(), out2.written());
 }
@@ -1343,7 +1347,7 @@ fn expectFormat(allocator: std.mem.Allocator, source: []const u8, expected: []co
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    try printAST(&out.writer, source, nodes.items, nodes.items[nodes.items.len - 1]);
+    try printAST(&out.writer, allocator, source, nodes.items, nodes.items[nodes.items.len - 1]);
     try std.testing.expectEqualStrings(expected, out.written());
 
     // Formatting the output again must be a no-op.
@@ -1353,6 +1357,6 @@ fn expectFormat(allocator: std.mem.Allocator, source: []const u8, expected: []co
     try std.testing.expectEqual(@as(usize, 0), diags.items.len);
     var out2: std.Io.Writer.Allocating = .init(allocator);
     defer out2.deinit();
-    try printAST(&out2.writer, out.written(), nodes2.items, nodes2.items[nodes2.items.len - 1]);
+    try printAST(&out2.writer, allocator, out.written(), nodes2.items, nodes2.items[nodes2.items.len - 1]);
     try std.testing.expectEqualStrings(out.written(), out2.written());
 }

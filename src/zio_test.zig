@@ -145,11 +145,11 @@ test "runtime: process.run inside a task" {
 fn processBody() anyerror!void {
     const H = struct {
         fn run(io: Io, out: *bool) !void {
-            const res = try std.process.run(std.heap.page_allocator, io, .{
+            const res = try std.process.run(std.testing.allocator, io, .{
                 .argv = &.{ "/bin/echo", "zio child" },
             });
-            defer std.heap.page_allocator.free(res.stdout);
-            defer std.heap.page_allocator.free(res.stderr);
+            defer std.testing.allocator.free(res.stdout);
+            defer std.testing.allocator.free(res.stderr);
             if (!std.mem.eql(u8, res.stdout, "zio child\n")) return error.BadStdout;
             out.* = true;
         }

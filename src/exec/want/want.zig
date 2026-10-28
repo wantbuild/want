@@ -554,7 +554,7 @@ pub const Executor = struct {
         const io = jc.io;
         var w = try wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
-        const seg = try w.flush(io);
+        const seg = try (try w.flush(io)).clone(w.allocator);
         return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 
@@ -575,7 +575,7 @@ pub const Executor = struct {
             try w.push(io, entry);
         }
 
-        const seg = try w.flush(io);
+        const seg = try (try w.flush(io)).clone(w.allocator);
         return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 
@@ -588,7 +588,7 @@ pub const Executor = struct {
         var w = try wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
         try w.putFile(jc.io, "", task.mode, task.data);
-        const seg = try w.flush(jc.io);
+        const seg = try (try w.flush(jc.io)).clone(w.allocator);
         return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 
@@ -650,7 +650,7 @@ pub const Executor = struct {
         var w = try wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
         try w.putFile(io, "", 0o100644, out.written());
-        const seg = try w.flush(io);
+        const seg = try (try w.flush(io)).clone(w.allocator);
         return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, io, seg) } };
     }
 

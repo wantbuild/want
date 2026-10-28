@@ -630,7 +630,7 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
         return at.ref.cid;
     }
 
-    pub fn init(io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
         const av_size = @bitSizeOf(AnyValue) / 8;
         const total = av_size + nodes.len * @sizeOf(u32);
         if (total > stores.MAX_BLOB_SIZE) return error.BlobTooLarge;
@@ -639,9 +639,9 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
         // MAX_BLOB_SIZE on the stack makes Debug poison 4 MB per program.
         var stack_buf: [4096]u8 = undefined;
         var heap: ?[]u8 = null;
-        defer if (heap) |h| std.heap.page_allocator.free(h);
+        defer if (heap) |h| alloc.free(h);
         const buf: []u8 = if (total <= stack_buf.len) stack_buf[0..total] else blk: {
-            const h = try std.heap.page_allocator.alloc(u8, total);
+            const h = try alloc.alloc(u8, total);
             heap = h;
             break :blk h;
         };

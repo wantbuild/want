@@ -188,6 +188,12 @@ pub fn appendData(self: *This, io: std.Io, data: []const u8) !void {
 
 /// flush closes the tree and returns the Segment rooted at the top node. A
 /// segment always has a root, so an empty writer flushes an empty leaf.
+///
+/// The returned Segment is owned by this writer: its `first` and index
+/// `first`/`last` paths point into the writer's root key buffers, so it is
+/// valid only until the writer is deinited. A caller that needs the Segment
+/// to outlive the writer must `clone` it (before deiniting the writer) to copy
+/// every path into an allocator the caller owns.
 pub fn flush(self: *This, io: std.Io) !Segment {
     self.setup();
     if (self.entryw.count > 0 or self.indexw_len == 0) {
@@ -203,31 +209,22 @@ pub fn flush(self: *This, io: std.Io) !Segment {
         try self.indexws[d].flush(io);
     }
 
-    // The returned Segment must outlive this Writer, so its paths are copied
-    // off the writer-owned root buffers. They come from the page allocator:
-    // there is no Segment.deinit yet, and borrowing the writer's buffers would
-    // dangle the moment the caller deinits it.
-    const seg_alloc = std.heap.page_allocator;
+    // The returned Segment borrows this writer's root key buffers (see the
+    // doc comment): no path is copied here, and the writer owns the memory.
     const first_key = self.root_first.key();
     const last_key = self.root_last.key();
-    const first_path = try seg_alloc.dupe(u8, first_key.path);
-    errdefer seg_alloc.free(first_path);
-    const first_append = try seg_alloc.dupe(u8, first_key.path);
-    errdefer seg_alloc.free(first_append);
     const last_delta = last_key.delta(first_key);
-    const last_append = try seg_alloc.dupe(u8, last_delta.append);
-    errdefer seg_alloc.free(last_append);
-    return Segment.init(.{ .path = first_path, .end_at = first_key.end_at }, .{
+    return Segment.init(.{ .path = first_key.path, .end_at = first_key.end_at }, .{
         .ref = self.root_ref,
         .imm_count = self.root_imm,
         .cumm_count = self.root_cumm,
         .first = .{
-            .append = first_append,
+            .append = first_key.path,
             .backup = 0,
             .end_at_delta = @intCast(first_key.end_at),
         },
         .last = .{
-            .append = last_append,
+            .append = last_delta.append,
             .backup = last_delta.backup,
             .end_at_delta = last_delta.end_at_delta,
         },

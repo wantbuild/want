@@ -116,7 +116,7 @@ test "download.git_commit_tree imports a commit tree from a bare fetch" {
         "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "init",
     });
 
-    const src_repo = try git.Repo.open(src_tmp.dir, io);
+    const src_repo = try git.Repo.open(std.testing.allocator, src_tmp.dir, io);
     const head = try src_repo.resolve(io, alloc, "HEAD");
     var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
     const head_hex = head.hex(&hex_buf);
@@ -149,7 +149,8 @@ test "download.git_commit_tree imports a commit tree from a bare fetch" {
     };
 
     // The imported tree must carry the commit's files.
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, std.heap.page_allocator, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, std.testing.allocator, rw.ro(), got);
+    defer root.deinit(std.testing.allocator);
     const hello = try wantfs.readFileAlloc(io, alloc, rw.ro(), root, "hello.txt");
     defer alloc.free(hello);
     try std.testing.expectEqualStrings("hello from git\n", hello);
@@ -215,7 +216,8 @@ test "checked task round-trips" {
     var w = try wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
     try w.putFile(io, "hello.txt", 0o100644, "hi");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     const fs = try checkedProcReturningSegment(alloc, io, store.wo(), root);
     const input = try unitInputAnyValue(io, store.wo());
@@ -242,7 +244,8 @@ test "download.checked injects internet and verifies the callback FS" {
     var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     try w.putFile(io, "hello.txt", 0o100644, "hi");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     // The expected hash is the fingerprint of the same AnyValue the op will
     // test: the callback returns the Segment wrapped by makeAnyValue.
@@ -261,7 +264,8 @@ test "download.checked injects internet and verifies the callback FS" {
         .err => return error.Unexpected,
     };
 
-    const got_root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, std.heap.page_allocator, rw.ro(), got);
+    const got_root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, std.testing.allocator, rw.ro(), got);
+    defer got_root.deinit(std.testing.allocator);
     try std.testing.expectEqual(root.index.ref, got_root.index.ref);
 }
 
@@ -279,7 +283,8 @@ test "download.checked reports the actual checksum on mismatch" {
     var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
     try w.putFile(io, "hello.txt", 0o100644, "hi");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     const expected = (try zmyc.makeAnyValue(wantfs.Segment, io, rw.wo(), root)).fingerprint();
     const fs = try checkedProcReturningSegment(alloc, io, rw.wo(), root);
@@ -475,7 +480,8 @@ fn downloadFileBytes(
         .err => return error.DownloadFailed,
     };
 
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
+    defer root.deinit(std.testing.allocator);
     return wantfs.readFileAlloc(std.testing.io, alloc, rw.ro(), root, "");
 }
 
@@ -817,7 +823,8 @@ test "download.tree stitches chunks from multiple URLs" {
         .err => return error.DownloadFailed,
     };
 
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
+    defer root.deinit(std.testing.allocator);
     try std.testing.expect(root.index.cumm_count >= 4);
 
     // The parallel path ran: at least one HEAD probe (the probes race) and a
@@ -894,7 +901,8 @@ test "download.tree expands a deb with an explicitly compressed data member" {
         .err => return error.DownloadFailed,
     };
 
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
+    defer root.deinit(std.testing.allocator);
     try std.testing.expect(root.index.cumm_count >= 4);
 }
 
@@ -946,7 +954,8 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
         .err => return error.Unexpected,
     };
 
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
+    defer root.deinit(std.testing.allocator);
     const content = try wantfs.readFileAlloc(std.testing.io, std.testing.allocator, rw.ro(), root, "");
     defer std.testing.allocator.free(content);
 
@@ -1036,7 +1045,8 @@ test "download.tree expands tar.gz and zip archives through the system" {
             .err => return error.Unexpected,
         };
 
-        const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
+        const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
+    defer root.deinit(std.testing.allocator);
 
         // The archive must have been expanded into a multi-file tree, not a
         // single flat blob.
@@ -1089,7 +1099,8 @@ test "download.oci_image pulls a container image from a mock registry" {
             return error.Unexpected;
         },
     };
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.heap.page_allocator, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
+    defer root.deinit(std.testing.allocator);
 
     // The pull must have produced a valid OCI image layout.
     var files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), root);
@@ -1301,6 +1312,7 @@ test "extractTar expands xz and zstd compressed archives" {
     for (cases) |case| {
         var jc = job.ctx();
         const root = try download.extractTar(&jc, case.archive, case.compression);
+        defer root.deinit(jc.allocator);
 
         // ./hello.txt, ./sub/, ./sub/nested.txt, plus dir entries.
         try std.testing.expect(root.index.cumm_count >= 4);

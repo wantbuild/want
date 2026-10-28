@@ -142,8 +142,9 @@ pub const System = struct {
     /// testingRuntime is the process-wide zio runtime shared by every test
     /// System in a test binary. It is never deinited: the process exits when
     /// the suite finishes, and one runtime per System would spawn an executor
-    /// set per test. Its allocator is the page allocator rather than
-    /// std.testing.allocator so a shutdown leak check does not flag it.
+    /// set per test. Its allocator is the standard SMP allocator rather than
+    /// std.testing.allocator so a shutdown leak check does not flag a runtime
+    /// the suite intentionally keeps alive for the whole binary.
     var testing_runtime: ?*zio.Runtime = null;
     fn testingRuntime() !*zio.Runtime {
         if (testing_runtime) |rt| return rt;
@@ -153,7 +154,7 @@ pub const System = struct {
         // handle: zio's blocking path has foreign-thread rough edges (a
         // canceled blocking task's group wait can panic in zio's group.cancel),
         // and the regular path is what ships.
-        const rt = try zio.Runtime.init(std.heap.page_allocator, .{
+        const rt = try zio.Runtime.init(std.heap.smp_allocator, .{
             .executors = .exact(4),
             .enable_main_executor = true,
             .stack_pool = runtime_options.stack_pool,
@@ -345,7 +346,7 @@ pub const System = struct {
     // and is borrowed (see wantfs.Importer.Filter); pass null to import the
     // whole tree.
     pub fn gitImporter(self: *System, dir: std.Io.Dir, filter: ?wantfs.Importer.Filter) !wantfs.GitImporter {
-        const repo = try git.Repo.open(dir, self.io);
+        const repo = try git.Repo.open(self.alloc, dir, self.io);
         return wantfs.GitImporter.init(repo, &self.git_import_cache, self.store.rw().wo(), filter);
     }
 

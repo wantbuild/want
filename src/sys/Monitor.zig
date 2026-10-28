@@ -72,7 +72,7 @@ pub fn addJob(self: *Self, job: *sys.Job) !void {
 fn poller(self: *Self, root: *sys.Job) void {
     while (true) {
         std.Io.checkCancel(self.io) catch return;
-        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var scratch = std.heap.ArenaAllocator.init(self.alloc.child_allocator);
         defer scratch.deinit();
         self.walk(scratch.allocator(), root);
         std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(refresh_interval_ms), .awake) catch return;

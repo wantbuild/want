@@ -109,13 +109,13 @@ fn tunSend(ctx: ?*anyopaque, fd: std.posix.fd_t, pkt: []const u8) void {
 
 /// run owns the transport for the lifetime of the guest. It returns when the
 /// stop eventfd is signalled (the guest has exited) or on a fatal error.
-pub fn run(transport: Transport, stop_fd: i32, cfg: Config) void {
+pub fn run(alloc: std.mem.Allocator, transport: Transport, stop_fd: i32, cfg: Config) void {
     // One bounded, pooled allocator backs the entire proxy. Buffers are
     // recycled through per-size-class free lists, so per-packet buffer growth
     // never calls into a general-purpose allocator; the total is capped
     // (PROXY_MEM_LIMIT) so a download cannot grow without bound; and deinit
     // returns every page at once when the container exits.
-    var pool = Pool.init(std.heap.page_allocator, PROXY_MEM_LIMIT);
+    var pool = Pool.init(alloc, PROXY_MEM_LIMIT);
     defer pool.deinit();
 
     var proxy = Proxy.init(pool.allocator(), transport, stop_fd, cfg) catch return;

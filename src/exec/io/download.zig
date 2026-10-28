@@ -345,6 +345,9 @@ pub fn execFile(jc: *sys.Ctx, task: FileTask) !sys.Result {
     defer jc.unhook();
 
     const root = try downloadMatching(jc, &progress, task.urls, task.hash, task.algo, task.compression);
+    // makeAnyValue marshals the segment's index into the store, so its cloned
+    // path buffers are not needed once the value exists.
+    defer root.deinit(jc.allocator);
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
 }
 
@@ -502,7 +505,10 @@ pub fn execOciImage(jc: *sys.Ctx, task: OCIImageTask) !sys.Result {
 
     try w.putFile(jc.io, "oci-layout", 0o100644, "{\"imageLayoutVersion\":\"1.0.0\"}");
 
-    const root = try w.flush(jc.io);
+    const root = try (try w.flush(jc.io)).clone(w.allocator);
+    // makeAnyValue marshals the segment's index into the store, so its cloned
+    // path buffers are not needed once the value exists.
+    defer root.deinit(w.allocator);
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
 }
 
@@ -598,8 +604,8 @@ pub fn execGitCommitTree(cache: *wantfs.GitImporter.Cache, jc: *sys.Ctx, task: G
     defer repo.dir.close(io);
 
     const imp = wantfs.GitImporter.init(repo, cache, jc.store.wo(), null);
-    const root = try imp.importCommit(io, alloc, id);
-    const seg = root.segment();
+    const seg = try imp.importCommit(io, alloc, id);
+    defer seg.deinit(alloc);
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) } };
 }
 
@@ -705,6 +711,9 @@ fn treeResult(jc: *sys.Ctx, archive: []const u8, format: ArchiveFormat, compress
         .ZIP => try extractZip(jc, archive, compression),
         .DEB => try extractDeb(jc, archive, compression),
     };
+    // makeAnyValue marshals the segment's index into the store, so its cloned
+    // path buffers are not needed once the value exists.
+    defer root.deinit(jc.allocator);
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
 }
 
@@ -905,7 +914,7 @@ fn expandTar(jc: *sys.Ctx, reader: *std.Io.Reader) !wantfs.Segment {
         }
     }
 
-    return w.flush(jc.io);
+    return try w.flush(jc.io);
 }
 
 // extractDeb expands a Debian binary package (.deb) into a wantfs tree. A
@@ -976,7 +985,7 @@ fn extractZip(jc: *sys.Ctx, archive: []const u8, compression: CompressionFormat)
     while (try it.next()) |entry| {
         try extractZipEntry(jc, &fr, &w, names.allocator(), entry, &name_buf);
     }
-    return w.flush(jc.io);
+    return try w.flush(jc.io);
 }
 
 fn extractZipEntry(
@@ -1574,7 +1583,7 @@ fn parallelFile(
         .ctx = &sink,
         .consume = Sink.consume,
     })) return null;
-    return try w.flush(jc.io);
+    return try (try w.flush(jc.io)).clone(jc.allocator);
 }
 
 // parallelBytes attempts the multi-URL chunked download of one file into
@@ -1662,7 +1671,7 @@ fn streamFile(
     try inflater.start(jc.allocator, &hashed.reader, compression);
     defer inflater.deinit();
 
-    const root = try wantfs.importStream(jc.io, jc.store.wo(), inflater.reader());
+    const root = try wantfs.importStream(jc.allocator, jc.io, jc.store.wo(), inflater.reader());
 
     // A decompressor stops at the end of its compressed stream, which may
     // leave trailing bytes (stream padding, a further frame); drain them

@@ -244,7 +244,7 @@ fn storePost(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const []const
     _ = io;
     const self: *Harness = @ptrCast(@alignCast(ptr));
     if (data.len == 1) return self.post(key, data[0]);
-    const a = std.heap.page_allocator;
+    const a = std.heap.wasm_allocator;
     const buf = try stores.join(a, data);
     defer a.free(buf);
     return self.post(key, buf);

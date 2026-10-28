@@ -442,7 +442,7 @@ pub const Executor = struct {
     // failed read is treated as a miss (best-effort, matching Cache's
     // contract): the op still executes.
     fn cacheLookup(self: *Executor, op: []const u8, io: std.Io, task: sys.Task) ?Cache.Entry {
-        const hit = self.cache.get(io, task) catch |err| {
+        const hit = self.cache.get(self.alloc, io, task) catch |err| {
             logCacheError("get", err);
             return null;
         };

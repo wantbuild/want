@@ -163,7 +163,13 @@ pub const MVM = codegen.MVM;
 
 pub const Compiler = struct {
     const Self = @This();
+    /// allocator backs the compiler's own long-lived state; the arena backs
+    /// the type descriptors and other data that must outlive the compile call
+    /// (Gen and file-scope allocations). The arena is heap-allocated so its
+    /// allocator stays valid however this struct is moved; both are released
+    /// by deinit.
     allocator: std.mem.Allocator,
+    arena: *std.heap.ArenaAllocator,
     builder: astx.Builder,
     preamble: []const u8,
     /// mvm is the VM the compiler constant-folds against. It is borrowed from
@@ -198,15 +204,18 @@ pub const Compiler = struct {
     /// (e.g. an imported module) is analyzed only once.
     analyzer: myc.Analyzer,
 
-    pub fn init(allocator: std.mem.Allocator, preamble_text: []const u8, imports: ImportMap, mvm: MVM) Self {
+    pub fn init(allocator: std.mem.Allocator, preamble_text: []const u8, imports: ImportMap, mvm: MVM) !Self {
+        const arena = try allocator.create(std.heap.ArenaAllocator);
+        arena.* = std.heap.ArenaAllocator.init(allocator);
         return .{
             .allocator = allocator,
+            .arena = arena,
             .builder = astx.Builder.init(allocator),
             .preamble = preamble_text,
             .imports = imports,
             .mvm = mvm,
             .analyzer = myc.Analyzer.init(allocator),
-            .preamble_scope = FileScope.init(allocator),
+            .preamble_scope = FileScope.init(arena.allocator()),
         };
     }
 
@@ -214,6 +223,8 @@ pub const Compiler = struct {
         self.builder.deinit();
         self.analyzer.deinit();
         self.preamble_scope.deinit();
+        self.arena.deinit();
+        self.allocator.destroy(self.arena);
     }
 
     fn treeView(self: *const Self) astx.Tree {
@@ -870,7 +881,7 @@ pub const Compiler = struct {
                 else => continue,
             };
             const md: MacroDef = switch (prim) {
-                .fnr => .{ .fnr = try fnrDefn(tree, b.value) },
+                .fnr => .{ .fnr = try fnrDefn(self.arena.allocator(), tree, b.value) },
                 .macro => .{ .func = try macroFnDefn(alloc, io, wo, ro, tree, &self.preamble_scope, &empty_index, b.value) },
                 else => continue,
             };
@@ -901,7 +912,7 @@ pub const Compiler = struct {
             else => null,
         };
         const md: MacroDef = switch (prim orelse return) {
-            .fnr => .{ .fnr = try fnrDefn(tree, value) },
+            .fnr => .{ .fnr = try fnrDefn(self.arena.allocator(), tree, value) },
             .macro => .{ .func = try macroFnDefn(alloc, io, wo, ro, tree, scope, ast_index, value) },
             else => return,
         };
@@ -924,7 +935,7 @@ pub const Compiler = struct {
         if (is_macro) return;
 
         const expected_at = self.expected.get(name);
-        const any_val = if (resolveType(std.heap.page_allocator, io, wo, self.ro, scope, ast_index, tree, value)) |ty| blk: {
+        const any_val = if (resolveType(self.arena.allocator(), io, wo, self.ro, scope, ast_index, tree, value)) |ty| blk: {
             // A type alias: export the symbol as a value whose dynamic type is an
             // AnyType wrapping the resolved descriptor, so a package that imports
             // this one can reference `{pkg}.{name}` in a type position (see
@@ -1002,7 +1013,7 @@ pub const Compiler = struct {
             }
         }
         const spans = self.treeView().diagSpan(node);
-        const lazy_av = try codegen.compileScriptProgramAt(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, spans[0], spans[1], values_index, builtins, scope, macro_index, asts, expected_at, &self.analyzer, true, self.mvm);
+        const lazy_av = try codegen.compileScriptProgramAt(self.ro, zctx, io, wo, self.arena.allocator(), diags, &self.builder, node, spans[0], spans[1], values_index, builtins, scope, macro_index, asts, expected_at, &self.analyzer, true, self.mvm);
         const got = try self.evalLazyAny(io, wo, lazy_av);
         const at = expected_at orelse return got;
         if (got._type.type2 == at.type2 and got._type.ref.cid == at.ref.cid) return got;
@@ -1020,7 +1031,7 @@ pub const Compiler = struct {
     /// (an un-inferable expression is an error).
     fn compileLazy(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.Node, asts: *const AstIndex, expected_at: ?myc.AnyType) anyerror!myc.AnyValue {
         const spans = self.treeView().diagSpan(node);
-        return codegen.compileScriptProgramAt(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, spans[0], spans[1], values_index, builtins, scope, macro_index, asts, expected_at, &self.analyzer, expected_at == null, self.mvm);
+        return codegen.compileScriptProgramAt(self.ro, zctx, io, wo, self.arena.allocator(), diags, &self.builder, node, spans[0], spans[1], values_index, builtins, scope, macro_index, asts, expected_at, &self.analyzer, expected_at == null, self.mvm);
     }
 
     /// resolveMain finds the package's single unassigned top-level
@@ -1131,8 +1142,8 @@ pub const Compiler = struct {
                 diags.setDetail(error.UndefinedSymbol, "undefined symbol '{s}'", .{s});
                 return error.UndefinedSymbol;
             },
-            .Lambda => try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, values_index, builtins, scope, macro_index, asts, .auto, null, &self.analyzer, self.mvm),
-            .LUT => try codegen.compileLut(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, values_index, builtins, scope, macro_index, asts, &self.analyzer, null, null, self.mvm),
+            .Lambda => try codegen.compileLambda(self.ro, zctx, io, wo, self.arena.allocator(), diags, &self.builder, node, values_index, builtins, scope, macro_index, asts, .auto, null, &self.analyzer, self.mvm),
+            .LUT => try codegen.compileLut(self.ro, zctx, io, wo, self.arena.allocator(), diags, &self.builder, node, values_index, builtins, scope, macro_index, asts, &self.analyzer, null, null, self.mvm),
             else => blk: {
                 // An SExpr whose head is a defined macro is expanded one level
                 // and the result encoded (recursing), so `(def X (Maybe B8))`
@@ -1157,7 +1168,7 @@ pub const Compiler = struct {
                             else => false,
                         };
                         if (!bare_ctor) {
-                            const ty = resolveType(std.heap.page_allocator, io, wo, self.ro, scope, asts, tree, c[0]) catch |e| switch (e) {
+                            const ty = resolveType(self.arena.allocator(), io, wo, self.ro, scope, asts, tree, c[0]) catch |e| switch (e) {
                                 error.InvalidTypeExpr => null,
                                 else => return e,
                             };
@@ -1200,7 +1211,7 @@ pub const Compiler = struct {
                 const want = try astvalue.anyType(io, wo);
                 const got = try anyTypeFor(io, wo, ty);
                 if (want.type2 != got.type2 or want.ref.cid != got.ref.cid) return error.UnsupportedConst;
-                return astvalue.makeAnyValue(zctx, io, wo, self.treeView(), quote.body);
+                return astvalue.makeAnyValue(self.arena.allocator(), zctx, io, wo, self.treeView(), quote.body);
             },
             .String => {
                 // `(SmallString "lit")` packs the bytes into the inline
@@ -1238,8 +1249,8 @@ pub const Compiler = struct {
                 if (size == 0 or size > 64) return error.UnsupportedConst;
                 const v = astx.parseInt(u64, s, 0) catch return error.UnsupportedConst;
                 const nbytes = (size + 7) / 8;
-                const buf = try std.heap.page_allocator.alloc(u8, nbytes);
-                defer std.heap.page_allocator.free(buf);
+                const buf = try self.allocator.alloc(u8, nbytes);
+                defer self.allocator.free(buf);
                 @memset(buf, 0);
                 var tmp: [8]u8 = undefined;
                 std.mem.writeInt(u64, &tmp, v, .little);
@@ -1271,7 +1282,7 @@ pub const Compiler = struct {
                     zctx,
                     io,
                     wo,
-                    self.allocator,
+                    self.arena.allocator(),
                     diags,
                     &self.builder,
                     v_node,
@@ -1306,7 +1317,7 @@ pub const Compiler = struct {
         const stride: usize = @intCast(elem_ty.x.sizeOf(io, self.allocator, self.ro) catch return error.UnsupportedConst);
         if (stride == 0) return error.UnsupportedConst;
 
-        const page = std.heap.page_allocator;
+        const page = self.allocator;
         const buf = try page.alloc(u8, (stride * items.len + 7) / 8);
         defer page.free(buf);
         @memset(buf, 0);
@@ -1341,7 +1352,7 @@ pub const Compiler = struct {
     /// string literal encodes a string-typed element (a list of bytes); a
     /// tuple encodes a product element field-by-field.
     fn constElemBits(self: *Self, io: std.Io, wo: stores.WO, elem_ty: myc.DynType, item: ast_mod.Node) anyerror![]u8 {
-        const page = std.heap.page_allocator;
+        const page = self.allocator;
         switch (elem_ty) {
             .list => |l| {
                 // A string-typed element (the element type is a list whose
@@ -1462,7 +1473,7 @@ pub const Compiler = struct {
             // A quote encodes as its #AST value: macro templates and
             // macro-generated values that reach here keep the quoted node as
             // data.
-            .Quote => |quote| return astvalue.makeAnyValue(zctx, io, wo, self.treeView(), quote.body),
+            .Quote => |quote| return astvalue.makeAnyValue(self.arena.allocator(), zctx, io, wo, self.treeView(), quote.body),
             else => return error.UnsupportedExpr,
         }
     }

@@ -938,6 +938,7 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
     try tmp.dir.createDirPath(io, "lower");
     try tmp.dir.writeFile(io, .{ .sub_path = "lower/seed.txt", .data = "seeded\n" });
     const lower = try importTmpFile(io, alloc, wo, tmp.dir, "lower");
+    defer lower.deinit(alloc);
     const rlayer = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask.Mount.Src, io, wo, linux.CSpawnTask.Mount.Src{ .snapshot = lower });
     const wlayer = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask.Mount.Src, io, wo, linux.CSpawnTask.Mount.Src{ .tmpfs = 64 * 1024 * 1024 });
 

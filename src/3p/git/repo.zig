@@ -17,9 +17,9 @@ bare: bool = false,
 /// already contain .git (error.NotAGitRepository otherwise). With
 /// `should_create` true, `git init -q` runs in `dir` first, using the git
 /// binary on PATH.
-pub fn init(dir: std.Io.Dir, io: std.Io, should_create: bool) !Repo {
+pub fn init(alloc: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, should_create: bool) !Repo {
     if (should_create) {
-        try initGit(dir, io);
+        try initGit(alloc, dir, io);
     } else {
         _ = dir.statFile(io, ".git", .{}) catch return error.NotAGitRepository;
     }
@@ -28,8 +28,8 @@ pub fn init(dir: std.Io.Dir, io: std.Io, should_create: bool) !Repo {
 
 /// open returns a Repo for the existing repository rooted at `dir`. It
 /// returns error.NotAGitRepository when `dir` has no .git.
-pub fn open(dir: std.Io.Dir, io: std.Io) !Repo {
-    return init(dir, io, false);
+pub fn open(alloc: std.mem.Allocator, dir: std.Io.Dir, io: std.Io) !Repo {
+    return init(alloc, dir, io, false);
 }
 
 /// openBare returns a Repo for the bare repository rooted at `dir` (a
@@ -43,14 +43,14 @@ pub fn openBare(dir: std.Io.Dir, io: std.Io) !Repo {
 
 /// create initializes a new repository in `dir` by shelling out to
 /// `git init -q`, and returns a Repo for it.
-pub fn create(dir: std.Io.Dir, io: std.Io) !Repo {
-    return init(dir, io, true);
+pub fn create(alloc: std.mem.Allocator, dir: std.Io.Dir, io: std.Io) !Repo {
+    return init(alloc, dir, io, true);
 }
 
 /// initGit runs `git init -q` with `dir` as the working directory. The
 /// command's output is discarded; a nonzero exit is error.GitCommandFailed.
-fn initGit(dir: std.Io.Dir, io: std.Io) !void {
-    const page = std.heap.page_allocator;
+fn initGit(alloc: std.mem.Allocator, dir: std.Io.Dir, io: std.Io) !void {
+    const page = alloc;
     const res = try std.process.run(page, io, .{
         .argv = &[_][]const u8{ "git", "init", "-q" },
         .cwd = .{ .dir = dir },
@@ -64,7 +64,7 @@ fn initGit(dir: std.Io.Dir, io: std.Io) !void {
 
 pub fn getFirstRemoteUrl(self: Repo, alloc: std.mem.Allocator, io: std.Io) !?[]const u8 {
     _ = self;
-    const page_alloc = std.heap.page_allocator;
+    const page_alloc = alloc;
 
     const argv_remote = &[_][]const u8{ "git", "remote" };
     const res_remote = std.process.run(page_alloc, io, .{ .argv = argv_remote }) catch {
@@ -346,12 +346,12 @@ test "Repo.create initializes a repository in an empty dir" {
     defer tmp.cleanup();
 
     // A fresh directory is not a repository.
-    try std.testing.expectError(error.NotAGitRepository, Repo.open(tmp.dir, io));
+    try std.testing.expectError(error.NotAGitRepository, Repo.open(std.testing.allocator, tmp.dir, io));
 
     // create shells out to `git init`, after which open finds it.
-    const repo = try Repo.create(tmp.dir, io);
+    const repo = try Repo.create(std.testing.allocator, tmp.dir, io);
     _ = try repo.dir.statFile(io, ".git", .{});
-    _ = try Repo.open(tmp.dir, io);
+    _ = try Repo.open(std.testing.allocator, tmp.dir, io);
 }
 
 test "openBare reads a bare repository's loose objects" {
@@ -442,7 +442,7 @@ test "refsPointingAt and tagsPointingAt report the refs and tags at a commit" {
         "-c", "user.email=test@example.com", "-c", "user.name=Test", "tag", "-a", "annotated", "-m", "annotated",
     });
 
-    const repo = try Repo.open(tmp.dir, io);
+    const repo = try Repo.open(std.testing.allocator, tmp.dir, io);
     const head = try repo.resolve(io, alloc, "HEAD");
 
     // Refs: every ref at the commit except tags, which have their own field.

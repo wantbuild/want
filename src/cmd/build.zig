@@ -291,7 +291,7 @@ fn writeSet(io: std.Io, alloc: std.mem.Allocator, rw: stores.RW, outfs: wantfs.S
         }
         try w.push(io, entry);
     }
-    return w.flush(io);
+    return (try w.flush(io)).clone(alloc);
 }
 
 /// queryContains reports whether any of the query's specs contains `path`
@@ -437,6 +437,7 @@ pub const Workspace = struct {
     ro: stores.RO,
 
     pub fn deinit(self: *Workspace, io: std.Io, alloc: std.mem.Allocator) void {
+        self.segment.deinit(alloc);
         self.wt.deinit(io);
         alloc.destroy(self.wt);
     }
@@ -993,15 +994,14 @@ fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys
     const hex = commit_id.hex(&hex_buf);
     std.log.info("build-git: importing {s}...", .{hex});
     const import_started = startImport(io);
-    const root = try gitimp.importCommit(io, alloc, commit_id);
+    const segment = try gitimp.importCommit(io, alloc, commit_id);
     finishImport(io, import_started);
-    std.log.info("build-git: imported {d} entries", .{root.index.cumm_count});
+    std.log.info("build-git: imported {d} entries", .{segment.index.cumm_count});
 
     const refs = try gitimp.repo.refsPointingAt(io, alloc, commit_id);
     const tags = try gitimp.repo.tagsPointingAt(io, alloc, commit_id);
 
     const rw = system.store.rw();
-    const segment = root.segment();
     return .{
         .source = .{
             .ro = rw.ro(),
@@ -1415,14 +1415,14 @@ fn treeSegment(io: std.Io, alloc: std.mem.Allocator, rw: stores.RW, paths: []con
             try w.putFile(io, path, 0o100644, "x");
         }
     }
-    return w.flush(io);
+    return (try w.flush(io)).clone(alloc);
 }
 
 /// emptySegment posts an empty tree into `rw` and returns its Segment.
 fn emptySegment(io: std.Io, alloc: std.mem.Allocator, rw: stores.RW) !wantfs.Segment {
     var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
-    return w.flush(io);
+    return (try w.flush(io)).clone(alloc);
 }
 
 test "writeSet selects query-matched derived files and materializes them" {
@@ -1451,6 +1451,7 @@ test "writeSet selects query-matched derived files and materializes them" {
         files.deinit();
     }
     const tree = try writeSet(io, alloc, rw, outfs, &query, &files);
+    defer tree.deinit(alloc);
 
     // The directory entry and the non-matching file are not written; the
     // matching file is, with its data.
@@ -1458,6 +1459,7 @@ test "writeSet selects query-matched derived files and materializes them" {
     try std.testing.expectEqualStrings("src/a.pb.go", files.items[0].path);
 
     const srcfs = try emptySegment(io, alloc, rw);
+    defer srcfs.deinit(alloc);
     const conflicts = try sourceConflicts(io, alloc, rw.ro(), srcfs, files.items);
     defer {
         for (conflicts) |p| alloc.free(p);
@@ -1498,6 +1500,7 @@ test "sourceConflicts refuses entries at, under, and above a generated path" {
     };
     for (cases) |case| {
         const srcfs = try treeSegment(io, alloc, rw, case.src);
+        defer srcfs.deinit(alloc);
         const conflicts = try sourceConflicts(io, alloc, rw.ro(), srcfs, &files);
         defer {
             for (conflicts) |p| alloc.free(p);

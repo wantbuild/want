@@ -17,6 +17,7 @@ test "Writer emits ordered entries across multiple files" {
         const path = try std.fmt.allocPrint(a, "f{d}", .{i});
         try w.putFile(std.testing.io, path, 0o644, "x");
     }
+    // seg is freed with w.deinit()
     const seg = try w.flush(std.testing.io);
 
     var it = try wantfs.Iter.init(std.testing.io, a, mem.ro(), seg, .{});

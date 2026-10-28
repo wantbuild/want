@@ -229,7 +229,7 @@ fn apply(self: *Executor, jc: *sys.Ctx, t: ApplyTask) !sys.Result {
     // `main` must be a Proc value; its type descriptor carries the Proc's
     // In/Out types.
     if (t.main._type.type2.code != .PROC) return error.NotAProc;
-    var ht = try myc.ManagedType.init(io, std.heap.page_allocator, ro, t.main._type);
+    var ht = try myc.ManagedType.init(io, jc.allocator, ro, t.main._type);
     defer ht.deinit();
     const pd = switch (ht.x) {
         .proc => |p| p,

@@ -64,7 +64,7 @@ fn layoutSegment(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO) !wantfs.Se
     }
     try w.putFile(io, "index.json", 0o100644, index);
     try w.putFile(io, "oci-layout", 0o100644, "{\"imageLayoutVersion\":\"1.0.0\"}");
-    return w.flush(io);
+    return (try w.flush(io)).clone(std.testing.allocator);
 }
 
 /// credsPort interns a `.secrets` map carrying `username` under the push
@@ -116,6 +116,7 @@ test "push_oci_image pushes a layout, then skips everything the registry holds" 
 
     const rw = system.store.rw();
     const image = try layoutSegment(io, aalloc, rw.wo());
+    defer image.deinit(std.testing.allocator);
     const port = try credsPort(&system, aalloc, "test-user", "test-pass");
     defer system.drop_port(port);
 
@@ -179,6 +180,7 @@ test "push_oci_image requires the credentials map" {
 
     const rw = system.store.rw();
     const image = try layoutSegment(io, aalloc, rw.wo());
+    defer image.deinit(std.testing.allocator);
 
     // A map with only the username has no password.
     var user_only = std.StringHashMap([]const u8).init(aalloc);
@@ -260,6 +262,7 @@ test "push_oci_image surfaces API failures" {
 
     const rw = system.store.rw();
     const image = try layoutSegment(io, aalloc, rw.wo());
+    defer image.deinit(std.testing.allocator);
     const port = try credsPort(&system, aalloc, "test-user", "wrong-password");
     defer system.drop_port(port);
 

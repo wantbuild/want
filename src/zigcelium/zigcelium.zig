@@ -568,8 +568,8 @@ fn marshalString(io: std.Io, wo: stores.WO, str: []const u8) !values.String {
 fn marshalListCtx(comptime self: Marshaller, comptime T: type, io: std.Io, wo: stores.WO, xs: []const T) !values.List(typeOfMarshalCtx(self, T)) {
     const MT = comptime typeOfMarshalCtx(self, T);
     if (xs.len > std.math.maxInt(u32)) return error.ListTooLong;
-    const ms = try std.heap.page_allocator.alloc(MT, xs.len);
-    defer std.heap.page_allocator.free(ms);
+    const ms = try std.heap.smp_allocator.alloc(MT, xs.len);
+    defer std.heap.smp_allocator.free(ms);
     for (xs, 0..) |x, i| {
         ms[i] = try marshalCtx(self, T, io, wo, x);
     }
@@ -580,7 +580,7 @@ fn marshalListCtx(comptime self: Marshaller, comptime T: type, io: std.Io, wo: s
     {
         return try values.List(MT).init(io, wo, ms);
     }
-    return try values.List(MT).initPacked(io, std.heap.page_allocator, wo, ms);
+    return try values.List(MT).initPacked(io, std.heap.smp_allocator, wo, ms);
 }
 
 // ---------------------------------------------------------------------------

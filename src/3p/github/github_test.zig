@@ -17,7 +17,7 @@ fn segment(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, files: []const F
     var w = try wantfs.Writer.init(alloc, wo);
     defer w.deinit();
     for (files) |f| try w.putFile(io, f.path, 0o100644, f.data);
-    return w.flush(io);
+    return (try w.flush(io)).clone(std.testing.allocator);
 }
 
 /// credsPort interns a `.secrets` map carrying `token` under the GITHUB_TOKEN
@@ -74,6 +74,7 @@ test "github release upload uploads every file as an asset" {
         .{ .path = "tool.tar.gz", .data = "tarball" },
     };
     const assets = try segment(io, aalloc, rw.wo(), &files);
+    defer assets.deinit(std.testing.allocator);
     const port = try credsPort(&system, aalloc, "test-token");
     defer system.drop_port(port);
 
@@ -200,6 +201,7 @@ test "github release upload rejects nested files and empty directories" {
     defer system.drop_port(port);
 
     const nested = try segment(io, aalloc, rw.wo(), &.{.{ .path = "sub/file.bin", .data = "x" }});
+    defer nested.deinit(std.testing.allocator);
     const nested_job = try spawnUpload(&system, .{
         .owner = "acme",
         .repo = "proj",
@@ -215,6 +217,7 @@ test "github release upload rejects nested files and empty directories" {
     _ = try expectFailure(&system, aalloc, nested_val, "NestedAsset");
 
     const empty = try segment(io, aalloc, rw.wo(), &.{});
+    defer empty.deinit(std.testing.allocator);
     const empty_job = try spawnUpload(&system, .{
         .owner = "acme",
         .repo = "proj",
@@ -244,6 +247,7 @@ test "github release upload requires the GITHUB_TOKEN map" {
 
     const rw = system.store.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "index.html", .data = "hi" }});
+    defer assets.deinit(std.testing.allocator);
 
     // A map without the token key fails before any network call, and the
     // message names the preferred --secrets solution.
@@ -308,6 +312,7 @@ test "github release upload surfaces API errors" {
 
     const rw = system.store.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "app.bin", .data = "x" }});
+    defer assets.deinit(std.testing.allocator);
     const port = try credsPort(&system, aalloc, "test-token");
     defer system.drop_port(port);
 
@@ -348,6 +353,7 @@ test "github release upload surfaces asset list API errors" {
 
     const rw = system.store.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "app.bin", .data = "x" }});
+    defer assets.deinit(std.testing.allocator);
     const port = try credsPort(&system, aalloc, "test-token");
     defer system.drop_port(port);
 

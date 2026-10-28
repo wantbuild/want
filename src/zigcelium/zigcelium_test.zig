@@ -432,7 +432,7 @@ test "sync copies a Proc across stores" {
     const P = mycelium.Product(&.{ u8, mycelium.Ref(u32) });
     const pointee = try mycelium.post(u32, std.testing.io, src.wo(), 42);
     const data = try mycelium.AnyValue.init(P, std.testing.io, src.wo(), P{ .data = .{ .@"0" = 1, .@"1" = mycelium.Ref(u32){ .cid = pointee.cid } } });
-    const prog = try mycelium.AnyProg.init(std.testing.io, src.wo(), data, &.{});
+    const prog = try mycelium.AnyProg.init(std.testing.allocator, std.testing.io, src.wo(), data, &.{});
     const proc = mycelium.Proc(u8, u8){ .prog = prog };
 
     try zigcelium.sync(mycelium.Proc(u8, u8), std.testing.io, std.testing.allocator, src.ro(), dst.wo(), proc);

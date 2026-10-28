@@ -150,14 +150,14 @@ fn dotSegments(alloc: std.mem.Allocator, tree: astx.Tree, node: ast_mod.Node, ou
 /// ...), and a parameter whose annotation fails to resolve (or is AnyValue)
 /// becomes an opaque 544-bit AnyValue cell. It is the user-visible In of a
 /// multi-parameter proc (and of a closure's In field).
-pub fn declaredParamsAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, params: []const [2]ast_mod.Node) !myc.AnyType {
-    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, params.len, std.mem.Alignment.@"1", null);
-    defer std.heap.page_allocator.free(fields);
+pub fn declaredParamsAt(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, params: []const [2]ast_mod.Node) !myc.AnyType {
+    const fields = try alloc.allocWithOptions(myc.AnyType, params.len, std.mem.Alignment.@"1", null);
+    defer alloc.free(fields);
     for (params, 0..) |pair, k| {
-        const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, tree, pair[1]) catch myc.DynType{ .any_value = .{} };
+        const ty = resolveType(alloc, io, wo, ro, file_scope, asts, tree, pair[1]) catch myc.DynType{ .any_value = .{} };
         fields[k] = try anyTypeFor(io, wo, ty);
     }
-    return structAnyType(io, wo, .product, fields);
+    return structAnyType(alloc, io, wo, .product, fields);
 }
 
 /// paramCellAt resolves a single parameter's declared type to its AnyType
@@ -165,8 +165,8 @@ pub fn declaredParamsAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *c
 /// mvm apply hands the marshalled argument as the proc's whole input), so the
 /// "product" is not nested for a single parameter. A parameter whose annotation
 /// fails to resolve (or is AnyValue) becomes an opaque AnyValue cell.
-pub fn paramCellAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, pair: [2]ast_mod.Node) !myc.AnyType {
-    const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, tree, pair[1]) catch myc.DynType{ .any_value = .{} };
+pub fn paramCellAt(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, pair: [2]ast_mod.Node) !myc.AnyType {
+    const ty = resolveType(alloc, io, wo, ro, file_scope, asts, tree, pair[1]) catch myc.DynType{ .any_value = .{} };
     return anyTypeFor(io, wo, ty);
 }
 
@@ -178,24 +178,24 @@ pub fn paramCellAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const 
 /// captured variables' types (the empty product when nothing is captured).
 /// A parameter whose annotation fails to resolve (or is AnyValue) becomes an
 /// opaque AnyValue cell.
-pub fn declaredInputAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, params: []const [2]ast_mod.Node, closure: bool, captures: []const Capture) !myc.AnyType {
+pub fn declaredInputAt(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, params: []const [2]ast_mod.Node, closure: bool, captures: []const Capture) !myc.AnyType {
     const in_at = if (params.len == 1)
-        try paramCellAt(io, wo, ro, file_scope, asts, tree, params[0])
+        try paramCellAt(alloc, io, wo, ro, file_scope, asts, tree, params[0])
     else
-        try declaredParamsAt(io, wo, ro, file_scope, asts, tree, params);
+        try declaredParamsAt(alloc, io, wo, ro, file_scope, asts, tree, params);
     if (!closure) return in_at;
     const k = captures.len;
-    const ctx_fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, k, std.mem.Alignment.@"1", null);
-    defer std.heap.page_allocator.free(ctx_fields);
+    const ctx_fields = try alloc.allocWithOptions(myc.AnyType, k, std.mem.Alignment.@"1", null);
+    defer alloc.free(ctx_fields);
     for (captures, 0..) |cap, i| ctx_fields[i] = capType(io, wo, cap) catch try anyTypeFor(io, wo, .{ .any_value = .{} });
     // A one-capture context is the capture cell itself; every other arity is
     // a product (the empty product for zero captures).
-    const ctx_at = if (k == 1) ctx_fields[0] else try structAnyType(io, wo, .product, ctx_fields);
-    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
-    defer std.heap.page_allocator.free(fields);
+    const ctx_at = if (k == 1) ctx_fields[0] else try structAnyType(alloc, io, wo, .product, ctx_fields);
+    const fields = try alloc.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+    defer alloc.free(fields);
     fields[0] = ctx_at;
     fields[1] = in_at;
-    return structAnyType(io, wo, .product, fields);
+    return structAnyType(alloc, io, wo, .product, fields);
 }
 
 /// MaxParams bounds the number of parameters a lambda may declare; the
@@ -348,12 +348,12 @@ pub fn bitWidthTy(io: std.Io, wo: stores.WO, width: u32) !myc.DynType {
 
 /// canonicalListDynType is the canonical cell a List[T] casts to (and from):
 /// Product[Ref[Run[T]], Array[Bit, 32]].
-fn canonicalListDynType(io: std.Io, wo: stores.WO, elem: myc.AnyType) !myc.DynType {
+fn canonicalListDynType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, elem: myc.AnyType) !myc.DynType {
     const run = try anyTypeFor(io, wo, .{ .run = .{ .elem = elem } });
     const ref = try myc.AnyType.init(myc.RefType, io, wo, .{ .elem = run });
     // The slice outlives the compile; allocate from the page allocator, as
     // the other resolved-type fields do.
-    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+    const fields = try alloc.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
     fields[0] = ref;
     fields[1] = try anyTypeFor(io, wo, try bitWidthTy(io, wo, 32));
     return .{ .product = fields };
@@ -388,10 +388,10 @@ pub fn tightBytes(comptime T: type, x: *const T) []const u8 {
 
 /// structAnyType packs `fields` into a Product/Sum type descriptor and returns
 /// the resulting AnyType.
-pub fn structAnyType(io: std.Io, wo: stores.WO, comptime kind: enum { product, sum }, fields: []align(1) const myc.AnyType) !myc.AnyType {
+pub fn structAnyType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, comptime kind: enum { product, sum }, fields: []align(1) const myc.AnyType) !myc.AnyType {
     const n = fields.len;
-    const buf = try std.heap.page_allocator.alloc(u8, n * anyTypeBytes);
-    defer std.heap.page_allocator.free(buf);
+    const buf = try alloc.alloc(u8, n * anyTypeBytes);
+    defer alloc.free(buf);
     for (fields, 0..) |f, i| {
         const fb = std.mem.asBytes(&f);
         @memcpy(buf[i * anyTypeBytes ..][0..anyTypeBytes], fb[0..anyTypeBytes]);
@@ -507,9 +507,9 @@ pub const distinctTypeBytes = @bitSizeOf(myc.DistinctType) / 8;
 /// distinctAnyType posts a Distinct descriptor (base type plus StructDesc
 /// mark) and returns the AnyType for it. The descriptor is a plain blob
 /// posted directly, since types.post does not recognize Distinct.
-pub fn distinctAnyType(io: std.Io, wo: stores.WO, d: myc.DistinctType) !myc.AnyType {
-    const buf = try std.heap.page_allocator.alloc(u8, distinctTypeBytes);
-    defer std.heap.page_allocator.free(buf);
+pub fn distinctAnyType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, d: myc.DistinctType) !myc.AnyType {
+    const buf = try alloc.alloc(u8, distinctTypeBytes);
+    defer alloc.free(buf);
     @memcpy(buf, std.mem.asBytes(&d)[0..distinctTypeBytes]);
     // The descriptor payload is keyed by the cid of posting its Type2 tag.
     const sk = stores.hash(0, std.mem.asBytes(&myc.Type2.Distinct));
@@ -572,15 +572,15 @@ pub fn typeFromAnyType(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, at: 
 /// parameter types, or null when any annotation is unresolvable. Call sites of
 /// 3+ parameter procs cast their concat-built input into this shape so the
 /// callee's FIELD parameter bindings (flat indices) resolve correctly.
-pub fn flatParamType(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: astx.Tree, params: []const [2]ast_mod.Node) ?myc.AnyType {
+pub fn flatParamType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: astx.Tree, params: []const [2]ast_mod.Node) ?myc.AnyType {
     if (params.len < 2) return null;
-    const fields = std.heap.page_allocator.allocWithOptions(myc.AnyType, params.len, std.mem.Alignment.@"1", null) catch return null;
-    defer std.heap.page_allocator.free(fields);
+    const fields = alloc.allocWithOptions(myc.AnyType, params.len, std.mem.Alignment.@"1", null) catch return null;
+    defer alloc.free(fields);
     for (params, 0..) |pair, k| {
-        const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, tree, pair[1]) catch return null;
+        const ty = resolveType(alloc, io, wo, ro, file_scope, ast_index, tree, pair[1]) catch return null;
         fields[k] = anyTypeFor(io, wo, ty) catch return null;
     }
-    return structAnyType(io, wo, .product, fields) catch null;
+    return structAnyType(alloc, io, wo, .product, fields) catch null;
 }
 
 /// fitsWidth reports whether value `v` can be represented at bit width `w`
@@ -598,7 +598,7 @@ pub fn fitsWidth(v: u64, w: u16) bool {
 /// resolve to their container type; a Port annotation carries the Port type
 /// so the token can be used as an Input/Output sum payload. Any other (or
 /// unresolvable) annotation leaves the binding untyped.
-pub fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, node: myc.Builder.Node, annot: ast_mod.Node) !Code {
+pub fn boundParam(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, node: myc.Builder.Node, annot: ast_mod.Node) !Code {
     const bits = paramWidth(tree, annot);
     if (bits) |w| {
         return .{ .node = node, .bits = w, .ty = try bitWidthTy(io, wo, w) };
@@ -609,7 +609,7 @@ pub fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const F
     // structs and tagged unions.
     // The resolved type closure outlives the binding; allocate from the
     // page allocator so per-test leak checking does not flag it.
-    const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, tree, annot) catch return .{ .node = node, .bits = null, .ty = null };
+    const ty = resolveType(alloc, io, wo, ro, file_scope, asts, tree, annot) catch return .{ .node = node, .bits = null, .ty = null };
     return switch (ty) {
         // A Bit annotation carries the leaf Bit (its width is 1), so
         // `#check`, `#eq` and call sites can see the parameter's type.
@@ -733,6 +733,7 @@ pub const Gen = struct {
     }
 
     fn deinit(self: *Gen) void {
+        for (self.consts.items) |c| self.alloc.free(c.bytes);
         self.consts.deinit(self.alloc);
     }
 
@@ -757,7 +758,7 @@ pub const Gen = struct {
     /// index is a u32 (indexConst emits it as a size literal, or a concat
     /// chain of 4-bit literals), so any index fits.
     fn addConst(self: *Gen, bytes: []const u8, ty: myc.AnyType) !myc.Builder.Node {
-        const owned = try std.heap.page_allocator.alloc(u8, bytes.len);
+        const owned = try self.alloc.alloc(u8, bytes.len);
         @memcpy(owned, bytes);
         const i = self.consts.items.len;
         try self.consts.append(self.alloc, .{ .bytes = owned, .ty = ty });
@@ -801,7 +802,7 @@ pub const Gen = struct {
     /// static type must be `list_ty.list`): it casts the list to its
     /// canonical cell Product[Ref[Run[T]], B32] and reads the length field.
     fn listLenNode(self: *Gen, io: std.Io, wo: stores.WO, list: myc.Builder.Node, list_ty: myc.DynType) !myc.Builder.Node {
-        const cell_ty = try canonicalListDynType(io, wo, list_ty.list.elem);
+        const cell_ty = try canonicalListDynType(self.alloc, io, wo, list_ty.list.elem);
         const exemplar = try self.typeNode(io, wo, try anyTypeFor(io, wo, cell_ty));
         const cell = try self.pb.cast(exemplar, list);
         return self.pb.field(cell, try self.pb.indexConst(1));
@@ -827,16 +828,18 @@ pub const Gen = struct {
     /// into a single Product data value and returns it.
     fn buildConstProduct(self: *Gen, io: std.Io, wo: stores.WO) !myc.AnyValue {
         const n = self.consts.items.len;
-        const tys = try std.heap.page_allocator.allocWithOptions(myc.AnyType, n, std.mem.Alignment.@"1", null);
+        const tys = try self.alloc.allocWithOptions(myc.AnyType, n, std.mem.Alignment.@"1", null);
+        defer self.alloc.free(tys);
         for (0..n) |i| tys[i] = self.consts.items[i].ty;
-        const prod_type = try structAnyType(io, wo, .product, tys);
+        const prod_type = try structAnyType(self.alloc, io, wo, .product, tys);
 
         // Constant fields are bit-packed into the data product, matching the
         // VM's bit-sliced FIELD reads (opField/sliceBits slice a Product at
         // bit offsets). Byte-aligned constants coincide with bit-packing; a
         // non-byte-aligned constant (a narrow 4-bit or single-bit value) does
         // not, so pack by bit size.
-        const sizes = try std.heap.page_allocator.alloc(myc.Size, n);
+        const sizes = try self.alloc.alloc(myc.Size, n);
+        defer self.alloc.free(sizes);
         var total_bits: myc.Size = 0;
         for (0..n) |i| {
             var ht = try myc.ManagedType.init(io, self.alloc, self.ro, self.consts.items[i].ty);
@@ -844,7 +847,8 @@ pub const Gen = struct {
             sizes[i] = try ht.x.sizeOf(io, self.alloc, self.ro);
             total_bits += sizes[i];
         }
-        const value = try std.heap.page_allocator.alloc(u8, (total_bits + 7) / 8);
+        const value = try self.alloc.alloc(u8, (total_bits + 7) / 8);
+        defer self.alloc.free(value);
         @memset(value, 0);
         var bit_off: myc.Size = 0;
         for (0..n) |i| {
@@ -870,7 +874,7 @@ pub const Gen = struct {
         defer ht.deinit();
         // The loaded structure outlives the loader's arena; allocate from
         // the page allocator so per-test leak checking does not flag it.
-        return try dupDynType(std.heap.page_allocator, ht.x);
+        return try dupDynType(self.alloc, ht.x);
     }
 
     /// atSize computes the packed bit width of a type descriptor, recursively
@@ -1054,13 +1058,13 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
                     switch (b) {
                         .product => |fs| {
                             if (try structLayoutFromMark(io, wo, gen, exp.distinct, fs, StructLayout)) |layout| {
-                                defer std.heap.page_allocator.free(layout.fields);
+                                defer gen.alloc.free(layout.fields);
                                 return finishBodyProgram(io, wo, gen, diags, &.{}, try compileStructLiteral(io, wo, gen, scope, diags, body, layout, null, top), false, ctx, diag_beg, diag_end);
                             }
                         },
                         .sum => |cases| {
                             if (try structLayoutFromMark(io, wo, gen, exp.distinct, cases, UnionLayout)) |layout| {
-                                defer std.heap.page_allocator.free(layout.fields);
+                                defer gen.alloc.free(layout.fields);
                                 return finishBodyProgram(io, wo, gen, diags, &.{}, try compileUnionLiteral(io, wo, gen, scope, diags, body, layout, null, top), false, ctx, diag_beg, diag_end);
                             }
                         },
@@ -1295,12 +1299,12 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
     // output, and the table's keys are matched against that input. The
     // parameters name the input fields but are not otherwise referenced.
     if (lam.body.tag == .LUT) {
-        const in_at = try declaredInputAt(io, wo, ro, file_scope, asts, ab.tree(), params, false, &.{});
+        const in_at = try declaredInputAt(alloc, io, wo, ro, file_scope, asts, ab.tree(), params, false, &.{});
         // The return annotation is mandatory. `resolveRetType` handles named
         // types, B<n>, and macros; the fallback resolves a bare type Prim
         // (`#Bit`) and the AnyValue/Unit special symbols.
-        const out_ty = (try resolveRetType(io, wo, ro, file_scope, asts, ab, macros, lam.out_type)) orelse
-            (resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, ab.tree(), lam.out_type) catch null) orelse
+        const out_ty = (try resolveRetType(alloc, io, wo, ro, file_scope, asts, ab, macros, lam.out_type)) orelse
+            (resolveType(alloc, io, wo, ro, file_scope, asts, ab.tree(), lam.out_type) catch null) orelse
             return error.CannotInfer;
         const out_at = try anyTypeFor(io, wo, out_ty);
         return compileLut(ro, zctx, io, wo, alloc, diags, ab, lam.body, values, builtins, file_scope, macros, asts, analyzer, in_at, out_at, mvm);
@@ -1313,8 +1317,8 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
     // AnyValue, Port) when the return type constrains one, else the fully
     // resolved return type (named products, sums, structs, unions, ...), so
     // a def body's tail literal is typed by its declared return type.
-    const expected = try retExpected(io, wo, ro, file_scope, asts, ab.tree(), lam.out_type);
-    const ret_ty = try resolveRetType(io, wo, ro, file_scope, asts, ab, macros, lam.out_type);
+    const expected = try retExpected(alloc, io, wo, ro, file_scope, asts, ab.tree(), lam.out_type);
+    const ret_ty = try resolveRetType(alloc, io, wo, ro, file_scope, asts, ab, macros, lam.out_type);
     const captures = try collectCaptures(alloc, ab.tree(), lambda_node, parent);
     defer alloc.free(captures);
     if (captures.len > MaxParams) return error.TooManyParameters;
@@ -1349,7 +1353,7 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
     gen.mvm = mvm;
     gen.ret_ty = ret_ty;
     if (!closure and n >= 2) {
-        gen.input_flat = flatParamType(io, wo, gen.ro, gen.file_scope, asts, ab.tree(), params);
+        gen.input_flat = flatParamType(gen.alloc, io, wo, gen.ro, gen.file_scope, asts, ab.tree(), params);
     }
     defer gen.deinit();
 
@@ -1387,7 +1391,7 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
                     else
                         try pb.field(in_prod, try pb.indexConst(@intCast(k)));
                     // Parameters are exempt from the usage check.
-                    try scope.put(nm, try boundParam(io, wo, gen.ro, gen.file_scope, asts, tree, nd, pair[1]), false, 0, 0);
+                    try scope.put(nm, try boundParam(gen.alloc, io, wo, gen.ro, gen.file_scope, asts, tree, nd, pair[1]), false, 0, 0);
                 }
             }
         } else {
@@ -1398,14 +1402,14 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
                     input_node
                 else
                     try pb.field(input_node, try pb.indexConst(@intCast(k)));
-                try scope.put(nm, try boundParam(io, wo, gen.ro, gen.file_scope, asts, tree, nd, pair[1]), false, 0, 0);
+                try scope.put(nm, try boundParam(gen.alloc, io, wo, gen.ro, gen.file_scope, asts, tree, nd, pair[1]), false, 0, 0);
             }
         }
     }
 
     // The declared input/output descriptors. Callers cast their inputs
     // against `in_at`, and `ctx` types the program's SELF and recursion.
-    const in_at = try declaredInputAt(io, wo, gen.ro, gen.file_scope, asts, ab.tree(), params, closure, captures);
+    const in_at = try declaredInputAt(gen.alloc, io, wo, gen.ro, gen.file_scope, asts, ab.tree(), params, closure, captures);
     const out_at = try lambdaOutType(io, wo, ret_ty, expected);
     const ctx: myc.ProgCtx = .{ .proc = .{ .in = in_at, .out = out_at } };
     // When neither the simple expected type nor the resolved return type
@@ -1481,13 +1485,13 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
                         switch (base) {
                             .product => |fs| {
                                 if (try structLayoutFromMark(io, wo, gen, exp.distinct, fs, StructLayout)) |layout| {
-                                    defer std.heap.page_allocator.free(layout.fields);
+                                    defer gen.alloc.free(layout.fields);
                                     break :blk try compileStructLiteral(io, wo, gen, scope, diags, node, layout, expected, false);
                                 }
                             },
                             .sum => |cases| {
                                 if (try structLayoutFromMark(io, wo, gen, exp.distinct, cases, UnionLayout)) |layout| {
-                                    defer std.heap.page_allocator.free(layout.fields);
+                                    defer gen.alloc.free(layout.fields);
                                     break :blk try compileUnionLiteral(io, wo, gen, scope, diags, node, layout, expected, false);
                                 }
                             },
@@ -1558,7 +1562,7 @@ pub fn anyTypeBox(io: std.Io, wo: stores.WO, gen: *Gen, ty: myc.DynType) anyerro
 /// value constant, and the node rides on the Code so #compileAST and
 /// #TypeOfEval can compile it directly, keeping its source spans.
 pub fn compileQuote(io: std.Io, wo: stores.WO, gen: *Gen, quote: ast_mod.Quote) anyerror!Code {
-    const av = try astvalue.makeAnyValue(gen.zctx, io, wo, gen.ab.tree(), quote.body);
+    const av = try astvalue.makeAnyValue(gen.alloc, gen.zctx, io, wo, gen.ab.tree(), quote.body);
     return .{
         .node = try gen.refConst(io, av),
         .ty = try gen.loadDynType(io, wo, av._type),
@@ -1778,7 +1782,7 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
         // by dumpModule is a mycelium value; reference it directly, carrying
         // its static type when it has one.
         if (gen.file_scope.get(s)) |v| {
-            const ty = typeFromAnyType(std.heap.page_allocator, io, gen.ro, v._type) catch null;
+            const ty = typeFromAnyType(gen.alloc, io, gen.ro, v._type) catch null;
             if (expected) |exp| {
                 if (ty) |got| {
                     if (!typesMatch(got, exp)) {
@@ -1796,7 +1800,7 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
         // file, or a preamble constant): reference it directly, carrying its
         // static type so the position's expected type is checked against it.
         if (gen.values.get(s) orelse gen.builtins.get(s)) |v| {
-            const ty = typeFromAnyType(std.heap.page_allocator, io, gen.ro, v._type) catch null;
+            const ty = typeFromAnyType(gen.alloc, io, gen.ro, v._type) catch null;
             return .{ .node = try gen.refConst(io, v), .bits = if (ty) |t| dynTypeBits(t) else null, .ty = ty, .ast = try astConst(io, gen, v) };
         }
         diags.setDetail(error.UndefinedSymbol, "undefined symbol '{s}'", .{s});
@@ -1839,7 +1843,7 @@ pub fn compileEnumValue(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     const n = try gen.imm(io, wo, info.width, value orelse return error.UnknownEnumValue);
     // Cast the base bits into the Enum Distinct so the runtime value carries
     // the Distinct descriptor (the base bits are layout-identical).
-    const at = try distinctAnyType(io, wo, d);
+    const at = try distinctAnyType(gen.alloc, io, wo, d);
     const type_node = try gen.typeNode(io, wo, at);
     const cast = try gen.pb.cast(type_node, n);
     const result: Code = .{ .node = cast, .bits = @intCast(info.width), .ty = .{ .distinct = d } };
@@ -1896,9 +1900,9 @@ pub fn closurePartsAt(io: std.Io, wo: stores.WO, gen: *Gen, d: myc.DistinctType)
         .in_at = pin_fs[1],
         .out_at = p.out,
         .proc_in_at = p.in,
-        .ctx_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, ctx_at),
-        .in_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, pin_fs[1]),
-        .out_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, p.out),
+        .ctx_ty = try typeFromAnyType(gen.alloc, io, gen.ro, ctx_at),
+        .in_ty = try typeFromAnyType(gen.alloc, io, gen.ro, pin_fs[1]),
+        .out_ty = try typeFromAnyType(gen.alloc, io, gen.ro, p.out),
     };
 }
 
@@ -1956,15 +1960,15 @@ pub fn buildClosureValue(io: std.Io, wo: stores.WO, gen: *Gen, proc_value: myc.A
     const inner_in_at = in_fs[1];
     const out_at = proc_dyn.proc.out;
 
-    const ctx_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, ctx_at);
+    const ctx_ty = try typeFromAnyType(gen.alloc, io, gen.ro, ctx_at);
     const ctx_node = try buildCtxNode(io, wo, gen, ctx_at, captures);
-    const proc_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, proc_value._type);
+    const proc_ty = try typeFromAnyType(gen.alloc, io, gen.ro, proc_value._type);
     const proc_node = try gen.refConst(io, proc_value);
     const pair_bits = try gen.pb.concat(
         try wrapCellAsUnit(io, wo, gen, ctx_node, ctx_ty),
         try wrapCellAsUnit(io, wo, gen, proc_node, proc_ty),
     );
-    const built = try buildClosureType(io, wo, inner_in_at, out_at, ctx_at);
+    const built = try buildClosureType(gen.alloc, io, wo, inner_in_at, out_at, ctx_at);
     const exemplar = try gen.typeNode(io, wo, built.at);
     return .{ .node = try gen.pb.cast(exemplar, pair_bits), .ty = .{ .distinct = built.d } };
 }
@@ -2007,7 +2011,7 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
     if (captures.len > 0 or actual_kind == .closure) {
         return buildClosureValue(io, wo, gen, proc_value, captures);
     }
-    const proc_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, proc_value._type);
+    const proc_ty = try typeFromAnyType(gen.alloc, io, gen.ro, proc_value._type);
     return .{ .node = try gen.refConst(io, proc_value), .bits = null, .ty = proc_ty };
 }
 
@@ -2018,7 +2022,7 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
 pub fn compileLazyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
     _ = scope;
     const lazy = gen.ab.tree().asUnion(node).Lazy;
-    var out_ty = try resolveRetType(io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab, gen.macros, lazy.out_type) orelse return error.CannotInfer;
+    var out_ty = try resolveRetType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab, gen.macros, lazy.out_type) orelse return error.CannotInfer;
     if (expected) |e| {
         if (std.meta.activeTag(e) == .lazy) {
             out_ty = gen.loadDynType(io, wo, e.lazy.out) catch out_ty;
@@ -2400,7 +2404,13 @@ pub fn eraseToAnyValue(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerro
 /// Only the constant/exemplar helpers are used, so the AST-context fields of
 /// the Gen are never touched.
 pub fn wrapAnyValue(ro: stores.RO, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, inner: myc.AnyValue, in_at: myc.AnyType) anyerror!myc.AnyProg {
-    var mt = try myc.ManagedType.init(io, alloc, ro, inner._type);
+    // The adapter's Gen state (constants and the type slices it resolves) is
+    // transient: the returned program references only the posted store, so an
+    // arena releases all of it when the call returns.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mt = try myc.ManagedType.init(io, a, ro, inner._type);
     defer mt.deinit();
     const proc_ty = switch (mt.x) {
         .proc => |p| p,
@@ -2408,11 +2418,11 @@ pub fn wrapAnyValue(ro: stores.RO, io: std.Io, wo: stores.WO, alloc: std.mem.All
     };
     const out_at = proc_ty.out;
 
-    const pb = try alloc.create(myc.Builder);
-    defer alloc.destroy(pb);
-    pb.* = myc.Builder.init(alloc);
+    const pb = try a.create(myc.Builder);
+    defer a.destroy(pb);
+    pb.* = myc.Builder.init(a);
     defer pb.deinit();
-    var gen = Gen.init(alloc, pb, undefined, undefined, undefined, undefined, undefined, undefined, undefined, ro, undefined);
+    var gen = Gen.init(a, pb, undefined, undefined, undefined, undefined, undefined, undefined, undefined, ro, undefined);
     defer gen.deinit();
 
     // in = UNWRAP(T_in, input). The cell's descriptor is T_in, so the check
@@ -2475,14 +2485,14 @@ fn compileNaturalProduct(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
         field_at[i] = try anyTypeFor(io, wo, ty);
         codes[i] = c;
     }
-    const fields = try dupAnyTypeSlice(std.heap.page_allocator, field_at[0..items.len]);
+    const fields = try dupAnyTypeSlice(gen.alloc, field_at[0..items.len]);
     var bits: ?myc.Builder.Node = null;
     for (codes[0..items.len], fields) |c, at| {
         const ft = try gen.loadDynType(io, wo, at);
         const field_node = try wrapCellAsUnit(io, wo, gen, c.node, ft);
         bits = if (bits) |b| try gen.pb.concat(b, field_node) else field_node;
     }
-    const prod_at = try structAnyType(io, wo, .product, fields);
+    const prod_at = try structAnyType(gen.alloc, io, wo, .product, fields);
     const type_node = try gen.typeNode(io, wo, prod_at);
     const cast = try gen.pb.cast(type_node, bits.?);
     return .{ .node = cast, .ty = .{ .product = fields } };
@@ -2516,12 +2526,12 @@ fn structLayoutFromMark(io: std.Io, wo: stores.WO, gen: *Gen, dt: myc.DistinctTy
     };
     defer myccanon.freeTypeInfo(gen.alloc, info);
     if (info.fields.len != base_fields.len) return null;
-    const fields = try std.heap.page_allocator.alloc(StructLayoutField, info.fields.len);
-    errdefer std.heap.page_allocator.free(fields);
+    const fields = try gen.alloc.alloc(StructLayoutField, info.fields.len);
+    errdefer gen.alloc.free(fields);
     for (info.fields) |e| {
         if (e.index >= base_fields.len) return null;
         fields[e.index] = .{
-            .name = try std.heap.page_allocator.dupe(u8, e.name),
+            .name = try gen.alloc.dupe(u8, e.name),
             .ty = try gen.loadDynType(io, wo, base_fields[e.index]),
         };
     }
@@ -2551,7 +2561,7 @@ pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
         }
         field_bits = if (field_bits) |b| try gen.pb.concat(b, field_node) else field_node;
     }
-    const prod_type = try structAnyType(io, wo, .product, fields);
+    const prod_type = try structAnyType(gen.alloc, io, wo, .product, fields);
     const type_node = try gen.typeNode(io, wo, prod_type);
     const cast = try gen.pb.cast(type_node, field_bits.?);
     return conform(io, wo, gen, scope, diags, .{ .node = cast, .ty = .{ .product = fields } }, expected, node);
@@ -2656,7 +2666,7 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
         bits = if (bits) |b| try gen.pb.concat(b, node) else node;
     }
 
-    const built = try buildStructType(io, wo, layout);
+    const built = try buildStructType(gen.alloc, io, wo, layout);
     const type_node = try gen.typeNode(io, wo, built.at);
     const cast = try gen.pb.cast(type_node, bits.?);
     try reportUnusedLocals(&body_scope, diags, gen.alloc);
@@ -2775,7 +2785,7 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     // MAKE_SUM assembles the sum's payload+tag; the result is typed as the
     // union's base Sum, then cast into the Distinct so the value carries
     // the union's descriptor.
-    const built = try buildUnionType(io, wo, layout);
+    const built = try buildUnionType(gen.alloc, io, wo, layout);
     const sum_exemplar = try gen.typeNode(io, wo, built.d.base);
     const sum_node = try gen.pb.makeSum(sum_exemplar, try gen.pb.indexConst(@intCast(sel_u)), payload);
     const type_node = try gen.typeNode(io, wo, built.at);
@@ -2812,7 +2822,7 @@ pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
     else
         try gen.imm(io, wo, 0, 0);
 
-    const sum_at = try structAnyType(io, wo, .sum, fields);
+    const sum_at = try structAnyType(gen.alloc, io, wo, .sum, fields);
     const type_node = try gen.typeNode(io, wo, sum_at);
     const built = try gen.pb.makeSum(type_node, try gen.pb.indexConst(@intCast(sel)), payload);
     return conform(io, wo, gen, scope, diags, .{ .node = built, .ty = .{ .sum = fields } }, expected, node);
@@ -2850,16 +2860,16 @@ fn compileTypeApp(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     // take the tree only after it.
     const tree = gen.ab.tree();
     // A Struct type compiles its value as a name-keyed body literal.
-    if (try resolveStructLayout(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, tree, type_expr)) |layout| {
-        defer std.heap.page_allocator.free(layout.fields);
+    if (try resolveStructLayout(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, tree, type_expr)) |layout| {
+        defer gen.alloc.free(layout.fields);
         return try compileStructLiteral(io, wo, gen, scope, diags, children[1], layout, expected, false);
     }
     // A TaggedUnion compiles its value as a single-case, name-keyed body.
-    if (try resolveUnionLayout(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, tree, type_expr)) |layout| {
-        defer std.heap.page_allocator.free(layout.fields);
+    if (try resolveUnionLayout(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, tree, type_expr)) |layout| {
+        defer gen.alloc.free(layout.fields);
         return try compileUnionLiteral(io, wo, gen, scope, diags, children[1], layout, expected, false);
     }
-    const ty = resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, tree, type_expr) catch |e| switch (e) {
+    const ty = resolveType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, tree, type_expr) catch |e| switch (e) {
         error.InvalidTypeExpr => return null,
         else => return e,
     };
@@ -3058,7 +3068,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 if (kids.len != 3) return error.UnsupportedBody;
                 const expanded: ?ast_mod.Node = try expandMacroSyntax(gen.ab, gen.macros, kids[1]);
                 const ty_node = expanded orelse kids[1];
-                const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), ty_node);
+                const ty = try resolveType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), ty_node);
                 const type_node = try gen.typeNode(io, wo, try anyTypeFor(io, wo, ty));
                 // A composite literal operand (e.g. `#cast D {.field = v}`)
                 // needs the target type to resolve its shape: a Struct body
@@ -3106,7 +3116,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 if (kids.len != 2) return error.UnsupportedBody;
                 const expanded: ?ast_mod.Node = try expandMacroSyntax(gen.ab, gen.macros, kids[1]);
                 const ty_node = expanded orelse kids[1];
-                const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), ty_node);
+                const ty = try resolveType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), ty_node);
                 if (ty != .distinct) return error.InvalidTypeExpr;
                 const box_ty: myc.DynType = .{ .any_type = .{} };
                 var base_at = ty.distinct.base;
@@ -3210,7 +3220,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             // descriptor of T. A mismatch panics at runtime.
             .unwrap => {
                 if (kids.len != 3) return error.UnsupportedBody;
-                const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), kids[1]);
+                const ty = try resolveType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), kids[1]);
                 const x = try compileAST(io, wo, gen, scope, diags, kids[2], null);
                 // The output type is exactly the type arg0 denotes, like CAST.
                 // An AnyValue is unwrapped as the named type T; an AnyType is
@@ -3245,7 +3255,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             // recovers the descriptor at runtime.
             .anyType => {
                 if (kids.len != 2) return error.UnsupportedBody;
-                const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), kids[1]);
+                const ty = try resolveType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), kids[1]);
                 const at = try anyTypeFor(io, wo, ty);
                 const box_ty: myc.DynType = .{ .any_type = .{} };
                 const box_node = try gen.addConst(tightBytes(myc.AnyType, &at), try anyTypeFor(io, wo, box_ty));
@@ -3703,8 +3713,8 @@ pub fn compileLut(
     }
     if (n_cases == 0 and default_raw == null) return error.EmptyLut;
 
-    var in_ty: ?myc.DynType = if (in_at) |at| try typeFromAnyType(std.heap.page_allocator, io, ro, at) else null;
-    var out_ty: ?myc.DynType = if (out_at) |at| try typeFromAnyType(std.heap.page_allocator, io, ro, at) else null;
+    var in_ty: ?myc.DynType = if (in_at) |at| try typeFromAnyType(alloc, io, ro, at) else null;
+    var out_ty: ?myc.DynType = if (out_at) |at| try typeFromAnyType(alloc, io, ro, at) else null;
 
     // Keys compile against the input type once it is known; the first key
     // (when inferring) fixes the common input type, and a later key that
@@ -3806,7 +3816,7 @@ fn compileLutExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         }
     }
     const proc_value = try compileLut(gen.ro, gen.zctx, io, wo, gen.alloc, diags, gen.ab, node, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, gen.analyzer, in_at, out_at, gen.mvm);
-    const ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, proc_value._type);
+    const ty = try typeFromAnyType(gen.alloc, io, gen.ro, proc_value._type);
     return .{ .node = try gen.refConst(io, proc_value), .bits = null, .ty = ty };
 }
 
@@ -3946,8 +3956,8 @@ pub fn compileXor(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
                 const in_ex = try gen.typeNode(io, wo, out_at);
                 const a_arr = try gen.pb.cast(in_ex, a.node);
                 const b_arr = try gen.pb.cast(in_ex, b.node);
-                const nodes = try std.heap.page_allocator.alloc(myc.Builder.Node, n);
-                defer std.heap.page_allocator.free(nodes);
+                const nodes = try gen.alloc.alloc(myc.Builder.Node, n);
+                defer gen.alloc.free(nodes);
                 var k: u32 = 0;
                 while (k < n) : (k += 1) {
                     const ai = try gen.pb.slot(a_arr, try gen.pb.indexConst(k));
@@ -4016,7 +4026,7 @@ fn resolveProcOut(io: std.Io, wo: stores.WO, gen: *Gen, ret: ast_mod.Node) anyer
         .SExpr, .Symbol, .DotPair, .Prim => {},
         else => return null,
     }
-    return resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), ast) catch null;
+    return resolveType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), ast) catch null;
 }
 
 /// procWithOut returns `base` with its Proc descriptor's out replaced by
@@ -4114,11 +4124,11 @@ fn procParts(io: std.Io, wo: stores.WO, gen: *Gen, op: ProcOperand) anyerror!Pro
     switch (dyn) {
         .proc => |p| {
             const out_at = op.out_at orelse p.out;
-            const out_ty = op.out_ty orelse try typeFromAnyType(std.heap.page_allocator, io, gen.ro, out_at);
+            const out_ty = op.out_ty orelse try typeFromAnyType(gen.alloc, io, gen.ro, out_at);
             return .{
                 .in_at = p.in,
                 .out_at = out_at,
-                .in_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, p.in),
+                .in_ty = try typeFromAnyType(gen.alloc, io, gen.ro, p.in),
                 .out_ty = out_ty,
             };
         },
@@ -4165,8 +4175,8 @@ pub fn applyOperand(ng: *Gen, io: std.Io, wo: stores.WO, fn_node: myc.Builder.No
 /// concatTree bit-joins nodes left-to-right as a balanced binary tree, so the
 /// CONCAT nesting depth is logarithmic in the number of leaves.
 fn concatTree(gen: *Gen, nodes: []const myc.Builder.Node) anyerror!myc.Builder.Node {
-    const buf = try std.heap.page_allocator.alloc(myc.Builder.Node, nodes.len);
-    defer std.heap.page_allocator.free(buf);
+    const buf = try gen.alloc.alloc(myc.Builder.Node, nodes.len);
+    defer gen.alloc.free(buf);
     @memcpy(buf, nodes);
     var len = buf.len;
     while (len > 1) {
@@ -4190,7 +4200,7 @@ fn concatTree(gen: *Gen, nodes: []const myc.Builder.Node) anyerror!myc.Builder.N
 /// Arrays), so every non-Product cell packed into an engine's input product is
 /// wrapped here; a later CAST to the enclosing product flattens it away.
 fn wrapUnitAt(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.Builder.Node, at: myc.AnyType) anyerror!myc.Builder.Node {
-    const ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, at);
+    const ty = try typeFromAnyType(gen.alloc, io, gen.ro, at);
     return wrapCellAsUnit(io, wo, gen, node, ty);
 }
 
@@ -4436,8 +4446,8 @@ pub fn compileLoop(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
     const init = try compileArgSoft(io, wo, gen, scope, diags, children[1], T_ty);
 
     // The engine's input is { shouldRun, transition, state }.
-    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 3, std.mem.Alignment.@"1", null);
-    defer std.heap.page_allocator.free(fields);
+    const fields = try gen.alloc.allocWithOptions(myc.AnyType, 3, std.mem.Alignment.@"1", null);
+    defer gen.alloc.free(fields);
     fields[0] = should_run.at;
     fields[1] = transition.at;
     fields[2] = T_at;
@@ -4537,8 +4547,8 @@ fn compileFlattenArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
     if (n == 0) {
         bits = try gen.imm(io, wo, 0, 0);
     } else {
-        const nodes = try std.heap.page_allocator.alloc(myc.Builder.Node, n);
-        defer std.heap.page_allocator.free(nodes);
+        const nodes = try gen.alloc.alloc(myc.Builder.Node, n);
+        defer gen.alloc.free(nodes);
         var k: u32 = 0;
         while (k < n) : (k += 1) {
             const slot = try gen.pb.slot(container.node, try gen.pb.indexConst(k));
@@ -4559,8 +4569,8 @@ fn compileFlattenList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
     const out_at = try anyTypeFor(io, wo, out_ty);
 
     // The engine's input is { src, out, i }.
-    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 3, std.mem.Alignment.@"1", null);
-    defer std.heap.page_allocator.free(fields);
+    const fields = try gen.alloc.allocWithOptions(myc.AnyType, 3, std.mem.Alignment.@"1", null);
+    defer gen.alloc.free(fields);
     fields[0] = list_at;
     fields[1] = out_at;
     fields[2] = try anyTypeFor(io, wo, try bitWidthTy(io, wo, 32));
@@ -4612,8 +4622,8 @@ pub fn compileZip(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     // The proc's declared input must be the product of the two element
     // types. typesMatch is the compiler's coarse model, so a same-shape but
     // different-typed product is caught later by the analyzer's APPLY check.
-    const pair_fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
-    defer std.heap.page_allocator.free(pair_fields);
+    const pair_fields = try gen.alloc.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+    defer gen.alloc.free(pair_fields);
     pair_fields[0] = a_ty.array.elem;
     pair_fields[1] = b_ty.array.elem;
     if (!typesMatch(fp.in_ty, myc.DynType{ .product = pair_fields })) return error.ZipElemMismatch;
@@ -4623,8 +4633,8 @@ pub fn compileZip(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     if (n == 0) {
         bits = try gen.imm(io, wo, 0, 0);
     } else {
-        const nodes = try std.heap.page_allocator.alloc(myc.Builder.Node, @intCast(n));
-        defer std.heap.page_allocator.free(nodes);
+        const nodes = try gen.alloc.alloc(myc.Builder.Node, @intCast(n));
+        defer gen.alloc.free(nodes);
         for (0..n) |i| {
             const sa = try gen.pb.slot(a.node, try gen.pb.indexConst(@intCast(i)));
             const sb = try gen.pb.slot(b.node, try gen.pb.indexConst(@intCast(i)));
@@ -4683,7 +4693,7 @@ fn identityProcValue(io: std.Io, wo: stores.WO, gen: *Gen, at: myc.AnyType) anye
 fn compileMapArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, container: Code, elem_at: myc.AnyType, n: u32, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
     const map_fn = try compileProcOperand(io, wo, gen, scope, diags, children[2]);
     const fp = try procParts(io, wo, gen, map_fn);
-    const elem_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, elem_at);
+    const elem_ty = try typeFromAnyType(gen.alloc, io, gen.ro, elem_at);
     if (!typesMatch(fp.in_ty, elem_ty)) return error.MapElemMismatch;
 
     const elem = try gen.pb.mapEnter(container.node);
@@ -4701,15 +4711,15 @@ fn compileMapArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
 fn compileMapList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, container: Code, list_at: myc.AnyType, elem_at: myc.AnyType, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
     const map_fn = try compileProcOperand(io, wo, gen, scope, diags, children[2]);
     const fp = try procParts(io, wo, gen, map_fn);
-    const elem_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, elem_at);
+    const elem_ty = try typeFromAnyType(gen.alloc, io, gen.ro, elem_at);
     if (!typesMatch(fp.in_ty, elem_ty)) return error.MapElemMismatch;
 
     const out_ty: myc.DynType = .{ .list = .{ .elem = fp.out_at } };
     const out_at = try anyTypeFor(io, wo, out_ty);
 
     // The engine's input is { mapFn, src, out, i }.
-    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 4, std.mem.Alignment.@"1", null);
-    defer std.heap.page_allocator.free(fields);
+    const fields = try gen.alloc.allocWithOptions(myc.AnyType, 4, std.mem.Alignment.@"1", null);
+    defer gen.alloc.free(fields);
     fields[0] = map_fn.at;
     fields[1] = list_at;
     fields[2] = out_at;
@@ -4742,7 +4752,7 @@ fn compileMapList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
 fn compileFilterList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, container: Code, list_at: myc.AnyType, elem_at: myc.AnyType, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
     const pred_fn = try compileProcOperand(io, wo, gen, scope, diags, children[2]);
     const fp = try procParts(io, wo, gen, pred_fn);
-    const elem_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, elem_at);
+    const elem_ty = try typeFromAnyType(gen.alloc, io, gen.ro, elem_at);
     if (!typesMatch(fp.in_ty, elem_ty)) return error.FilterElemMismatch;
     if (std.meta.activeTag(fp.out_ty) != .bit) return error.FilterPredicateMismatch;
 
@@ -4751,8 +4761,8 @@ fn compileFilterList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags:
     const out_at = try anyTypeFor(io, wo, out_ty);
 
     // The engine's input is { predFn, src, out, i }.
-    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 4, std.mem.Alignment.@"1", null);
-    defer std.heap.page_allocator.free(fields);
+    const fields = try gen.alloc.allocWithOptions(myc.AnyType, 4, std.mem.Alignment.@"1", null);
+    defer gen.alloc.free(fields);
     fields[0] = pred_fn.at;
     fields[1] = list_at;
     fields[2] = out_at;
@@ -4948,7 +4958,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     }
     if (callee_dyn != .proc) return error.NotAProc;
     const pd = callee_dyn.proc;
-    const out_ty: ?myc.DynType = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, pd.out);
+    const out_ty: ?myc.DynType = try typeFromAnyType(gen.alloc, io, gen.ro, pd.out);
     const out_bits = if (out_ty) |t| dynTypeBits(t) else null;
 
     // Newline and Comment nodes are layout between arguments.
@@ -4966,7 +4976,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     // closure context (empty at a call site). The user-visible arguments
     // are passed as In, exactly as before; a def'd lambda supplies declared
     // parameter types to nudge literal widths.
-    const param_types = calleeParamTypes(io, wo, gen.ro, gen.asts, gen.ab.tree(), head);
+    const param_types = calleeParamTypes(gen.alloc, io, wo, gen.ro, gen.asts, gen.ab.tree(), head);
     var args: [MaxParams]myc.Builder.Node = undefined;
     var arg_codes: [MaxParams]Code = undefined;
     for (children[1..], 0..) |arg, i| {
@@ -4987,16 +4997,16 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     // call-site input must be a two-field product [ctx, in]. Derive both field
     // descriptors from the callee so the context's shape matches exactly (an
     // empty context is the empty product `Product[]`, not a zero-bit array).
-    const in_dyn = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, pd.in);
+    const in_dyn = try typeFromAnyType(gen.alloc, io, gen.ro, pd.in);
     const DeclaredIn = struct { ctx: myc.AnyType, in: myc.AnyType };
     const decl: DeclaredIn = switch (in_dyn) {
         .product => |fs| if (fs.len >= 2)
             .{ .ctx = fs[0], .in = fs[1] }
         else
-            .{ .ctx = try structAnyType(io, wo, .product, &.{}), .in = pd.in },
-        else => .{ .ctx = try structAnyType(io, wo, .product, &.{}), .in = pd.in },
+            .{ .ctx = try structAnyType(gen.alloc, io, wo, .product, &.{}), .in = pd.in },
+        else => .{ .ctx = try structAnyType(gen.alloc, io, wo, .product, &.{}), .in = pd.in },
     };
-    const ctx_wrap_at = try structAnyType(io, wo, .product, &.{decl.ctx});
+    const ctx_wrap_at = try structAnyType(gen.alloc, io, wo, .product, &.{decl.ctx});
     const ctx_ex = try gen.typeNode(io, wo, ctx_wrap_at);
     const ctx_unit = try gen.pb.cast(ctx_ex, try gen.imm(io, wo, 0, 0));
     const in_node = if (nargs == 1)
@@ -5004,7 +5014,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     else if (nargs == 0) blk: {
         // Zero arguments: the callee's In is the empty product; cast an
         // empty cell typed as that declared In so it forms a single field.
-        const in_wrap_at = try structAnyType(io, wo, .product, &.{decl.in});
+        const in_wrap_at = try structAnyType(gen.alloc, io, wo, .product, &.{decl.in});
         const in_ex = try gen.typeNode(io, wo, in_wrap_at);
         break :blk try gen.pb.cast(in_ex, try gen.imm(io, wo, 0, 0));
     } else blk: {
@@ -5012,7 +5022,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         for (2..nargs) |i| acc = try gen.pb.concat(acc, try wrapCellAsUnit(io, wo, gen, args[i], arg_codes[i].ty orelse return error.CannotInfer));
         // Re-nest the flat parameter product: the closure's declared input
         // is Product[Ctx, In] with In the parameters product.
-        if (argsFlatType(io, wo, arg_codes[0..nargs])) |flat_at| {
+        if (argsFlatType(gen.alloc, io, wo, arg_codes[0..nargs])) |flat_at| {
             break :blk try wrapCellAsUnit(io, wo, gen, acc, try gen.loadDynType(io, wo, flat_at));
         }
         break :blk acc;
@@ -5029,7 +5039,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         // The callee's declaration (an imported closure: no parameter table
         // in this file) is unavailable, so shape the flat product from the
         // compiled arguments' static types.
-        if (argsFlatType(io, wo, arg_codes[0..nargs])) |flat| {
+        if (argsFlatType(gen.alloc, io, wo, arg_codes[0..nargs])) |flat| {
             const exemplar = try gen.typeNode(io, wo, flat);
             return conform(io, wo, gen, scope, diags, try emitApply(io, wo, gen, kind, try gen.refConst(io, callee_v), try gen.pb.cast(exemplar, input_node), out_bits, out_ty), expected, node);
         }
@@ -5048,7 +5058,7 @@ fn emitApply(io: std.Io, wo: stores.WO, gen: *Gen, kind: ApplyKind, callee_node:
         return .{
             .node = try gen.pb.braceApply(callee_node, input_node),
             .bits = null,
-            .ty = try braceResultType(io, wo, out_ty),
+            .ty = try braceResultType(gen.alloc, io, wo, out_ty),
         };
     }
     return .{
@@ -5061,9 +5071,9 @@ fn emitApply(io: std.Io, wo: stores.WO, gen: *Gen, kind: ApplyKind, callee_node:
 /// braceResultType builds the static result of a #brace call over a callee
 /// with output `out_ty`: Sum[Out, AnyValue], case 0 the callee's result and
 /// case 1 the panic payload. Null when the output is not statically known.
-fn braceResultType(io: std.Io, wo: stores.WO, out_ty: ?myc.DynType) !?myc.DynType {
+fn braceResultType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, out_ty: ?myc.DynType) !?myc.DynType {
     const out = out_ty orelse return null;
-    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+    const fields = try alloc.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
     fields[0] = try anyTypeFor(io, wo, out);
     fields[1] = try anyTypeFor(io, wo, .{ .any_value = .{} });
     return .{ .sum = fields };
@@ -5085,7 +5095,7 @@ fn braceResultType(io: std.Io, wo: stores.WO, out_ty: ?myc.DynType) !?myc.DynTyp
 /// whole `in` descriptor is that parameter's type. Without the declaration
 /// (an imported callee) the descriptor's product fields stand in.
 pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, head: []const u8, callee_v: myc.AnyValue, in_descriptor: myc.AnyType, nargs: usize, args: []const ast_mod.Node, out_bits: ?u16, out_ty: ?myc.DynType, kind: ApplyKind) anyerror!Code {
-    const in_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, in_descriptor);
+    const in_ty = try typeFromAnyType(gen.alloc, io, gen.ro, in_descriptor);
     // The per-argument types: the callee's declared lambda (a def in this
     // file) is authoritative for its parameter count; a one-parameter
     // callee's input is the parameter cell itself, so a Product-typed input
@@ -5172,7 +5182,7 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
 pub fn calleeFlatInput(io: std.Io, wo: stores.WO, gen: *Gen, head: []const u8) ?myc.AnyType {
     const lam = calleeLambda(gen.asts, head) orelse return null;
     const tree = gen.ab.tree();
-    return flatParamType(io, wo, gen.ro, gen.file_scope, gen.asts, tree, tree.inputs(tree.lambda(lam).input));
+    return flatParamType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, tree, tree.inputs(tree.lambda(lam).input));
 }
 
 /// argsFlatType builds the flat Product descriptor from the compiled
@@ -5182,15 +5192,15 @@ pub fn calleeFlatInput(io: std.Io, wo: stores.WO, gen: *Gen, head: []const u8) ?
 /// the arguments' natural widths match the callee's declared parameter
 /// types, so casting the input to this shape lets the callee's FIELD
 /// bindings slice the right cells.
-pub fn argsFlatType(io: std.Io, wo: stores.WO, codes: []const Code) ?myc.AnyType {
+pub fn argsFlatType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, codes: []const Code) ?myc.AnyType {
     if (codes.len < 3) return null;
     for (codes) |c| if (c.ty == null) return null;
-    const fields = std.heap.page_allocator.allocWithOptions(myc.AnyType, codes.len, std.mem.Alignment.@"1", null) catch return null;
-    defer std.heap.page_allocator.free(fields);
+    const fields = alloc.allocWithOptions(myc.AnyType, codes.len, std.mem.Alignment.@"1", null) catch return null;
+    defer alloc.free(fields);
     for (codes, 0..) |c, i| {
         fields[i] = anyTypeFor(io, wo, c.ty.?) catch return null;
     }
-    return structAnyType(io, wo, .product, fields) catch null;
+    return structAnyType(alloc, io, wo, .product, fields) catch null;
 }
 
 /// compileContainerCall lowers call syntax on a statically-typed
@@ -5326,7 +5336,7 @@ fn compileTypeMemberAccess(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     while (prefix_end >= 1) : (prefix_end -= 1) {
         var buf: [astx.symbol_name_buf_len]u8 = undefined;
         const name = joinSegs(tree, segs[0..prefix_end], &buf) orelse continue;
-        const ty = sc.resolveTypeSym(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, tree, name) catch |e| switch (e) {
+        const ty = sc.resolveTypeSym(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, tree, name) catch |e| switch (e) {
             error.InvalidTypeExpr => continue,
             else => return e,
         };
@@ -5504,12 +5514,12 @@ pub fn calleeLambda(asts: *const AstIndex, head: []const u8) ?ast_mod.Node {
 /// from another file sees the same types the declaring file compiled. Returns
 /// null when the head is not a def'd lambda. The returned slice is allocated
 /// from the page allocator (it outlives the gen).
-pub fn calleeParamTypes(io: std.Io, wo: stores.WO, ro: stores.RO, asts: *const AstIndex, tree: astx.Tree, head: []const u8) ?[]const ?myc.DynType {
+pub fn calleeParamTypes(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, asts: *const AstIndex, tree: astx.Tree, head: []const u8) ?[]const ?myc.DynType {
     const def = asts.get(head) orelse return null;
     if (def.node.tag != .Lambda) return null;
     const lam = def.node;
     const params = tree.inputs(tree.lambda(lam).input);
-    const page = std.heap.page_allocator;
+    const page = alloc;
     const types = page.alloc(?myc.DynType, params.len) catch return null;
     for (params, types) |pair, *t| {
         t.* = resolveType(page, io, wo, ro, def.scope, asts, tree, pair[1]) catch null;
@@ -5538,7 +5548,7 @@ test "descriptorFor round-trips every DynType through staticTypeOfDescriptor" {
     defer store.deinit();
     const wo = store.wo();
     const rw = store.rw();
-    const page = std.heap.page_allocator;
+    const page = alloc;
 
     // The decoder allocates the per-variant field slices and loadType seeds an
     // arena that is intentionally never freed per call; scope them all here.
@@ -5553,8 +5563,8 @@ test "descriptorFor round-trips every DynType through staticTypeOfDescriptor" {
     defer page.free(fields);
     fields[0] = bit_at;
     fields[1] = b32_at;
-    const prod_at = try structAnyType(io, wo, .product, fields);
-    const sum_at = try structAnyType(io, wo, .sum, fields);
+    const prod_at = try structAnyType(alloc, io, wo, .product, fields);
+    const sum_at = try structAnyType(alloc, io, wo, .sum, fields);
 
     const unit_av = try myc.AnyValue.init(myc.Unit, io, wo, myc.Unit{ .data = .{} });
 

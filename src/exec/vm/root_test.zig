@@ -229,6 +229,7 @@ test "vm.amd64 rejects a tree segment as the kernel" {
     try tmp.dir.createDirPath(io, "tree");
     try tmp.dir.writeFile(io, .{ .sub_path = "tree/file", .data = "not a kernel" });
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "tree");
+    defer kernel.deinit(alloc);
 
     const vtask = vm.AMD64Task{
         .kernel = kernel,

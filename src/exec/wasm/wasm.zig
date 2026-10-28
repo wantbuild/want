@@ -43,7 +43,7 @@ pub const Executor = struct {
     pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
         _ = self;
 
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
 

@@ -747,8 +747,8 @@ pub fn mountRootfsForConfig(io: std.Io, alloc: std.mem.Allocator, root: []const 
 }
 
 fn chdirPath(path: []const u8) !void {
-    const z = try std.heap.page_allocator.dupeSentinel(u8, path, 0);
-    defer std.heap.page_allocator.free(z);
+    const z = try std.heap.smp_allocator.dupeSentinel(u8, path, 0);
+    defer std.heap.smp_allocator.free(z);
     try checkSyscall(linux.chdir(z.ptr));
 }
 
@@ -1026,10 +1026,10 @@ fn applyMountsAfterEnter(io: std.Io, _: std.mem.Allocator, mounts: []const Mount
             .symlink => |target| {
                 const parent = std.fs.path.dirname(dst) orelse return error.InvalidMountDestination;
                 try std.Io.Dir.cwd().createDirPath(io, parent);
-                const target_z = try std.heap.page_allocator.dupeSentinel(u8, target, 0);
-                defer std.heap.page_allocator.free(target_z);
-                const dst_z = try std.heap.page_allocator.dupeSentinel(u8, dst, 0);
-                defer std.heap.page_allocator.free(dst_z);
+                const target_z = try std.heap.smp_allocator.dupeSentinel(u8, target, 0);
+                defer std.heap.smp_allocator.free(target_z);
+                const dst_z = try std.heap.smp_allocator.dupeSentinel(u8, dst, 0);
+                defer std.heap.smp_allocator.free(dst_z);
                 try checkSyscall(linux.symlink(target_z.ptr, dst_z.ptr));
             },
             else => {},
@@ -1076,25 +1076,25 @@ fn enterRoot(io: std.Io, root: []const u8) !void {
     // pivot_root(".", ".") shorthand leaves the process rooted on the detached
     // old root, which makes subsequent mounts (e.g. procfs) fail with EPERM; a
     // named put_old directory avoids that.
-    const old_rel = try std.heap.page_allocator.dupeSentinel(u8, ".oldroot", 0);
-    defer std.heap.page_allocator.free(old_rel);
+    const old_rel = try std.heap.smp_allocator.dupeSentinel(u8, ".oldroot", 0);
+    defer std.heap.smp_allocator.free(old_rel);
     try std.Io.Dir.cwd().createDirPath(io, old_rel);
 
-    const root_z = try std.heap.page_allocator.dupeSentinel(u8, root, 0);
-    defer std.heap.page_allocator.free(root_z);
+    const root_z = try std.heap.smp_allocator.dupeSentinel(u8, root, 0);
+    defer std.heap.smp_allocator.free(root_z);
     try checkSyscall(linux.chdir(root_z.ptr));
 
-    const dot_z = try std.heap.page_allocator.dupeSentinel(u8, ".", 0);
-    defer std.heap.page_allocator.free(dot_z);
+    const dot_z = try std.heap.smp_allocator.dupeSentinel(u8, ".", 0);
+    defer std.heap.smp_allocator.free(dot_z);
     try checkSyscall(linux.pivot_root(dot_z.ptr, old_rel.ptr));
 
-    const old_abs = try std.heap.page_allocator.dupeSentinel(u8, "/.oldroot", 0);
-    defer std.heap.page_allocator.free(old_abs);
+    const old_abs = try std.heap.smp_allocator.dupeSentinel(u8, "/.oldroot", 0);
+    defer std.heap.smp_allocator.free(old_abs);
     try checkSyscall(linux.umount2(old_abs.ptr, linux.MNT.DETACH));
     _ = linux.rmdir(old_abs.ptr);
 
-    const slash_z = try std.heap.page_allocator.dupeSentinel(u8, "/", 0);
-    defer std.heap.page_allocator.free(slash_z);
+    const slash_z = try std.heap.smp_allocator.dupeSentinel(u8, "/", 0);
+    defer std.heap.smp_allocator.free(slash_z);
     try checkSyscall(linux.chdir(slash_z.ptr));
 }
 
@@ -1167,8 +1167,8 @@ fn copyDirContentsFromFd(fd: i32, dst: []const u8) !void {
     while (try iter.next()) |ent| {
         const name = ent.name;
         if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-        const dst_path = try std.fmt.allocPrint(std.heap.page_allocator, "{s}/{s}", .{ dst, name });
-        defer std.heap.page_allocator.free(dst_path);
+        const dst_path = try std.fmt.allocPrint(std.heap.smp_allocator, "{s}/{s}", .{ dst, name });
+        defer std.heap.smp_allocator.free(dst_path);
         switch (ent.type) {
             linux.DT.DIR => {
                 const sub_fd = try openatFd(fd, name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true });
@@ -1190,7 +1190,7 @@ fn copyDirContentsFromFd(fd: i32, dst: []const u8) !void {
                 // /lib64 -> usr/lib64) resolves, otherwise the payload's ELF
                 // interpreter and shared libraries are unreachable.
                 const target = try readLinkAtFd(fd, name);
-                defer std.heap.page_allocator.free(target);
+                defer std.heap.smp_allocator.free(target);
                 try symlinkAtRaw(target, dst_path);
             },
             else => {}, // other special files are skipped.
@@ -1199,19 +1199,19 @@ fn copyDirContentsFromFd(fd: i32, dst: []const u8) !void {
 }
 
 fn readLinkAtFd(fd: i32, name: []const u8) ![]u8 {
-    const z = try std.heap.page_allocator.dupeSentinel(u8, name, 0);
-    defer std.heap.page_allocator.free(z);
+    const z = try std.heap.smp_allocator.dupeSentinel(u8, name, 0);
+    defer std.heap.smp_allocator.free(z);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = linux.readlinkat(fd, z.ptr, &buf, buf.len);
     try checkSyscall(n);
-    return std.heap.page_allocator.dupe(u8, buf[0..@intCast(n)]);
+    return std.heap.smp_allocator.dupe(u8, buf[0..@intCast(n)]);
 }
 
 fn symlinkAtRaw(target: []const u8, dst_path: []const u8) !void {
-    const target_z = try std.heap.page_allocator.dupeSentinel(u8, target, 0);
-    defer std.heap.page_allocator.free(target_z);
-    const dst_z = try std.heap.page_allocator.dupeSentinel(u8, dst_path, 0);
-    defer std.heap.page_allocator.free(dst_z);
+    const target_z = try std.heap.smp_allocator.dupeSentinel(u8, target, 0);
+    defer std.heap.smp_allocator.free(target_z);
+    const dst_z = try std.heap.smp_allocator.dupeSentinel(u8, dst_path, 0);
+    defer std.heap.smp_allocator.free(dst_z);
     try checkSyscall(linux.symlinkat(target_z.ptr, linux.AT.FDCWD, dst_z.ptr));
 }
 
@@ -1257,8 +1257,8 @@ const DirIter = struct {
 fn reopenFd(fd: i32) !i32 {
     var proc_buf: [64]u8 = undefined;
     const proc_path = try std.fmt.bufPrint(&proc_buf, "/proc/self/fd/{d}", .{fd});
-    const proc_z = try std.heap.page_allocator.dupeSentinel(u8, proc_path, 0);
-    defer std.heap.page_allocator.free(proc_z);
+    const proc_z = try std.heap.smp_allocator.dupeSentinel(u8, proc_path, 0);
+    defer std.heap.smp_allocator.free(proc_z);
     var link_buf: [std.fs.max_path_bytes]u8 = undefined;
     const link_n = linux.readlinkat(linux.AT.FDCWD, proc_z.ptr, &link_buf, link_buf.len);
     try checkSyscall(link_n);
@@ -1269,8 +1269,8 @@ fn reopenFd(fd: i32) !i32 {
 }
 
 fn openatFd(dirfd: i32, path: []const u8, flags: linux.O) !i32 {
-    const z = try std.heap.page_allocator.dupeSentinel(u8, path, 0);
-    defer std.heap.page_allocator.free(z);
+    const z = try std.heap.smp_allocator.dupeSentinel(u8, path, 0);
+    defer std.heap.smp_allocator.free(z);
     const rc = linux.openat(dirfd, z.ptr, flags, 0);
     try checkSyscall(rc);
     return @intCast(rc);
@@ -1357,8 +1357,8 @@ fn execFromFd(alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
     // The container's working directory: applied after chroot and all mounts,
     // just before exec. An empty wd stays at the container root.
     if (cfg.wd.len > 0) {
-        const wd_z = try std.heap.page_allocator.dupeSentinel(u8, cfg.wd, 0);
-        defer std.heap.page_allocator.free(wd_z);
+        const wd_z = try std.heap.smp_allocator.dupeSentinel(u8, cfg.wd, 0);
+        defer std.heap.smp_allocator.free(wd_z);
         try checkSyscall(linux.chdir(wd_z.ptr));
     }
 
@@ -1376,8 +1376,8 @@ fn execFromFd(alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
             // Exec the file at its absolute path within the container root:
             // /proc/self/exe names a real, openable file, which self
             // re-execing payloads (e.g. zig's linker driver) require.
-            const p_z = try std.heap.page_allocator.dupeSentinel(u8, p, 0);
-            defer std.heap.page_allocator.free(p_z);
+            const p_z = try std.heap.smp_allocator.dupeSentinel(u8, p, 0);
+            defer std.heap.smp_allocator.free(p_z);
             const rc = linux.execve(p_z.ptr, @ptrCast(argv.items.ptr), @ptrCast(envp.items.ptr));
             try checkSyscall(rc);
         },
@@ -1385,17 +1385,17 @@ fn execFromFd(alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
 }
 
 fn mountRaw(source: ?[]const u8, target: []const u8, fstype: ?[]const u8, flags: u32, data: ?[]const u8) !void {
-    const source_z = if (source) |s| try std.heap.page_allocator.dupeSentinel(u8, s, 0) else null;
-    defer if (source_z) |s| std.heap.page_allocator.free(s);
+    const source_z = if (source) |s| try std.heap.smp_allocator.dupeSentinel(u8, s, 0) else null;
+    defer if (source_z) |s| std.heap.smp_allocator.free(s);
 
-    const target_z = try std.heap.page_allocator.dupeSentinel(u8, target, 0);
-    defer std.heap.page_allocator.free(target_z);
+    const target_z = try std.heap.smp_allocator.dupeSentinel(u8, target, 0);
+    defer std.heap.smp_allocator.free(target_z);
 
-    const fstype_z = if (fstype) |t| try std.heap.page_allocator.dupeSentinel(u8, t, 0) else null;
-    defer if (fstype_z) |t| std.heap.page_allocator.free(t);
+    const fstype_z = if (fstype) |t| try std.heap.smp_allocator.dupeSentinel(u8, t, 0) else null;
+    defer if (fstype_z) |t| std.heap.smp_allocator.free(t);
 
-    const data_z = if (data) |d| try std.heap.page_allocator.dupeSentinel(u8, d, 0) else null;
-    defer if (data_z) |d| std.heap.page_allocator.free(d);
+    const data_z = if (data) |d| try std.heap.smp_allocator.dupeSentinel(u8, d, 0) else null;
+    defer if (data_z) |d| std.heap.smp_allocator.free(d);
 
     const rc = linux.mount(
         if (source_z) |s| s.ptr else null,

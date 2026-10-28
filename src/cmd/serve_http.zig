@@ -509,7 +509,8 @@ test "serve-http serves files, listings, and errors" {
     // Directories come from the files' paths; no explicit "sub/" entry.
     try w.putFile(io, "sub/deep/more.txt", 0o100644, "deep\n");
     try w.putFile(io, "sub/nested.txt", 0o100644, "nested\n");
-    const seg = try w.flush(io);
+    const seg = try (try w.flush(io)).clone(alloc);
+    defer seg.deinit(alloc);
 
     var listener = try (try parseListenAddress("127.0.0.1:0")).listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);

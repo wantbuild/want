@@ -25,10 +25,10 @@ const Iter = wantfs.Iter;
 // Allocation is split in two. Every temporary allocation the import makes —
 // the scratch extent cache, the directory walk, the wire-encoding buffers —
 // comes from an arena created here over the caller's allocator `a`, and the
-// arena is cleared when the call returns. The returned Segment references only
-// blobs posted to `dst` (store-owned, content-addressed) plus value bytes on
-// the stack, so nothing it references lives in the arena or the cache: the
-// caller frees nothing and keeps only the store.
+// arena is cleared when the call returns. The returned Segment's paths,
+// however, are cloned into `a` (the arena is about to die), so the caller owns
+// them and frees them with `Segment.deinit(a)`. The store retains the blobs
+// the Segment references; the arena and cache retain nothing.
 pub fn importPath(io: std.Io, a: std.mem.Allocator, dst: stores.WO, p: wantfs.Path) !Segment {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -41,8 +41,10 @@ pub fn importPath(io: std.Io, a: std.mem.Allocator, dst: stores.WO, p: wantfs.Pa
     var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
 
-    var imp = try Importer.init(io, null, dst, dir, null);
-    return imp.importPath(io, tmp, base);
+    var imp = try Importer.init(tmp, io, null, dst, dir, null);
+    // The returned Segment's paths must outlive the arena, so take ownership
+    // through the caller's allocator, not the import's scratch arena.
+    return imp.importPath(io, a, base);
 }
 
 // importStream imports a single regular file into the store and returns
@@ -51,8 +53,8 @@ pub fn importPath(io: std.Io, a: std.mem.Allocator, dst: stores.WO, p: wantfs.Pa
 // MAX_BLOB_SIZE bytes, each posted as an extent, until end of stream. This
 // avoids materializing the whole file in memory or writing it out to disk
 // before it is imported.
-pub fn importStream(io: std.Io, dst: stores.WO, reader: *std.Io.Reader) !Segment {
-    var w = try Writer.init(std.heap.page_allocator, dst);
+pub fn importStream(alloc: std.mem.Allocator, io: std.Io, dst: stores.WO, reader: *std.Io.Reader) !Segment {
+    var w = try Writer.init(alloc, dst);
     defer w.deinit();
 
     // Info entry for the file path.
@@ -65,7 +67,7 @@ pub fn importStream(io: std.Io, dst: stores.WO, reader: *std.Io.Reader) !Segment
         if (n == 0) break;
         try w.appendData(io, buf[0..n]);
     }
-    return w.flush(io);
+    return (try w.flush(io)).clone(alloc);
 }
 
 // materialize reconstructs the filesystem tree described by `seg` into the
@@ -391,13 +393,13 @@ pub const Importer = struct {
         /// put records `extents` under `key` for a file of `size` bytes with
         /// the given `mtime_ns`. Writes are serialized because LMDB allows only
         /// one write transaction at a time.
-        pub fn put(self: *Cache, io: std.Io, key: []const u8, size: u64, mtime_ns: i96, extents: []const Extent) !void {
+        pub fn put(self: *Cache, alloc: std.mem.Allocator, io: std.Io, key: []const u8, size: u64, mtime_ns: i96, extents: []const Extent) !void {
             self.lock.lockUncancelable(io);
             defer self.lock.unlock(io);
 
             const total = header_len + extents.len * extent_len;
-            const buf = try std.heap.page_allocator.alloc(u8, total);
-            defer std.heap.page_allocator.free(buf);
+            const buf = try alloc.alloc(u8, total);
+            defer alloc.free(buf);
             const value = encode(buf, size, mtime_ns, extents);
 
             const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
@@ -462,6 +464,9 @@ pub const Importer = struct {
     /// cache is the persistent per-file extent cache, or null for a one-shot
     /// import that has no environment to persist into.
     cache: ?*Cache,
+    /// alloc backs the importer's transient buffers (extent lists and cache
+    /// values). It must outlive the importer and its scans.
+    alloc: std.mem.Allocator,
     wo: stores.WO,
     /// dir is the import root: import methods take paths relative to it.
     dir: std.Io.Dir,
@@ -476,8 +481,8 @@ pub const Importer = struct {
     post_lock: std.Io.Mutex = .init,
     cache_lock: std.Io.Mutex = .init,
 
-    pub fn init(io: std.Io, cache: ?*Cache, wo: stores.WO, dir: std.Io.Dir, filter: ?Filter) !Importer {
-        var self = Importer{ .cache = cache, .wo = wo, .dir = dir, .filter = filter };
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, cache: ?*Cache, wo: stores.WO, dir: std.Io.Dir, filter: ?Filter) !Importer {
+        var self = Importer{ .alloc = alloc, .cache = cache, .wo = wo, .dir = dir, .filter = filter };
         self.root_len = try std.Io.Dir.realPath(dir, io, &self.root);
         return self;
     }
@@ -502,10 +507,9 @@ pub const Importer = struct {
     /// importPath imports the regular file or directory at `rel`, relative to
     /// the Importer's root `dir`, returning a Segment. A file yields a flat
     /// single-file Segment; a directory yields its subtree rooted at "".
-    /// `tmp` is the caller's arena for all temporary work of the import; it is
-    /// the caller's responsibility to clear it afterwards. Nothing the
-    /// returned Segment references is allocated from `tmp`: entry and extent
-    /// blobs are posted to `wo`, and the Segment itself is a value.
+    /// The returned Segment's paths are allocated from `a`; the caller owns it
+    /// and frees it with `Segment.deinit(a)`. Entry and extent blobs are posted
+    /// to `wo` (the store owns those).
     pub fn importPath(self: *Importer, io: std.Io, a: std.mem.Allocator, rel: []const u8) !Segment {
         var f = try self.dir.openFile(io, rel, .{ .allow_directory = true });
         defer f.close(io);
@@ -525,14 +529,15 @@ pub const Importer = struct {
     /// returns a flat Segment referencing it. The first entry is an Info entry
     /// with an empty path. The contents are split into extents of at most
     /// MAX_BLOB_SIZE bytes each. importFile has no path to cache under, so it
-    /// always reads. `tmp` is the arena allocator for the call's staging
-    /// (the entry list); it is cleared by the caller.
-    fn importFile(self: *Importer, io: std.Io, tmp: std.mem.Allocator, f: std.Io.File) !Segment {
+    /// always reads. `alloc` backs the writer's staging and the returned
+    /// Segment's paths; the caller owns the Segment and frees it with
+    /// `Segment.deinit(alloc)`.
+    fn importFile(self: *Importer, io: std.Io, alloc: std.mem.Allocator, f: std.Io.File) !Segment {
         const stat = try f.stat(io);
         const exts = try self.fileExtents(io, f);
-        defer std.heap.page_allocator.free(exts);
+        defer self.alloc.free(exts);
 
-        var w = try Writer.init(tmp, self.wo);
+        var w = try Writer.init(alloc, self.wo);
         defer w.deinit();
 
         // Info entry for the file path.
@@ -546,18 +551,20 @@ pub const Importer = struct {
                 .value = .{ .extent = ext },
             });
         }
-        return w.flush(io);
+        return (try w.flush(io)).clone(alloc);
     }
 
     /// importDir imports the Importer's whole root subtree into the store,
-    /// skipping paths matched by the filter.
+    /// skipping paths matched by the filter. The returned Segment's paths are
+    /// allocated from `alloc`; the caller owns it and frees it with
+    /// `Segment.deinit(alloc)`.
     pub fn importDir(self: *Importer, io: std.Io, alloc: std.mem.Allocator) !Segment {
         const entries = try self.importEntries(io, alloc, "");
         defer freeEntries(alloc, entries);
         var w = try Writer.init(alloc, self.wo);
         defer w.deinit();
         for (entries) |e| try w.push(io, e);
-        return w.flush(io);
+        return (try w.flush(io)).clone(alloc);
     }
 
     /// importEntries walks the subtree at `rel` (relative to the root `dir`)
@@ -595,7 +602,7 @@ pub const Importer = struct {
         }
 
         std.mem.sort(PathEntry, collected.items, {}, lessPathEntry);
-        var scan = Scan{};
+        var scan = Scan{ .alloc = self.alloc };
         defer scan.deinit();
         try self.importFiles(io, tmp, self.dir, collected.items, &scan);
         return self.buildEntries(alloc, collected.items, &scan);
@@ -613,7 +620,7 @@ pub const Importer = struct {
         var collected = std.ArrayList(PathEntry).empty;
         try collectPathEntries(io, tmp, dir, "", &collected, null);
         std.mem.sort(PathEntry, collected.items, {}, lessPathEntry);
-        var scan = Scan{};
+        var scan = Scan{ .alloc = self.alloc };
         defer scan.deinit();
         try self.importFiles(io, tmp, dir, collected.items, &scan);
 
@@ -621,7 +628,7 @@ pub const Importer = struct {
         var w = try Writer.init(alloc, self.wo);
         defer w.deinit();
         for (entries) |e| try w.push(io, e);
-        return w.flush(io);
+        return (try w.flush(io)).clone(alloc);
     }
 
     /// importFiles imports the contents of every file/symlink in `collected`
@@ -639,7 +646,9 @@ pub const Importer = struct {
                     var cache_key: ?[]const u8 = null;
                     if (self.cache) |c| {
                         cache_key = try self.cacheKey(alloc, e.path);
-                        if (try c.lookup(std.heap.page_allocator, cache_key.?, e.size, e.mtime_ns)) |exts| {
+                        // The scan frees every extent with the importer's
+                        // allocator, so a cache hit must allocate there too.
+                        if (try c.lookup(self.alloc, cache_key.?, e.size, e.mtime_ns)) |exts| {
                             try scan.put(io, e.path, exts);
                             continue;
                         }
@@ -732,7 +741,7 @@ pub const Importer = struct {
 
     /// fileExtents returns the extents of the contents of the open file `f`,
     /// reading and posting them. The returned slice is page-allocated; the
-    /// caller owns it and frees it with std.heap.page_allocator.
+    /// caller owns it and frees it with the importer allocator.
     pub fn fileExtents(self: *Importer, io: std.Io, f: std.Io.File) ![]const Extent {
         const st = try f.stat(io);
         return self.readAndPost(io, f, st.size);
@@ -753,27 +762,28 @@ pub const Importer = struct {
 
     /// readAndPost reads the open file `f` (expected to hold `total_size`
     /// bytes) and posts its contents to the store as extents, in chunks of at
-    /// most MAX_BLOB_SIZE bytes. The returned slice is page-allocated.
+    /// most MAX_BLOB_SIZE bytes. The returned slice is allocated from the importer allocator.
     fn readAndPost(self: *Importer, io: std.Io, f: std.Io.File, total_size: u64) ![]const Extent {
+        const alloc = self.alloc;
         var extents: std.ArrayList(Extent) = .empty;
-        errdefer extents.deinit(std.heap.page_allocator);
+        errdefer extents.deinit(alloc);
 
         // Size the chunk buffer to the file (bounded by MAX_BLOB_SIZE) so
         // parallel tasks do not each pin a full 4 MiB for small files.
         const chunk_len: usize = @intCast(@min(total_size, stores.MAX_BLOB_SIZE));
-        if (chunk_len == 0) return try extents.toOwnedSlice(std.heap.page_allocator);
-        const buf = try std.heap.page_allocator.alloc(u8, chunk_len);
-        defer std.heap.page_allocator.free(buf);
+        if (chunk_len == 0) return try extents.toOwnedSlice(alloc);
+        const buf = try alloc.alloc(u8, chunk_len);
+        defer alloc.free(buf);
 
         var offset: u64 = 0;
         while (true) {
             const n = try f.readPositionalAll(io, buf, offset);
             if (n == 0) break;
             const cid = try self.post(io, buf[0..n]);
-            try extents.append(std.heap.page_allocator, .{ .ref = cid, .len = @intCast(n) });
+            try extents.append(alloc, .{ .ref = cid, .len = @intCast(n) });
             offset += n;
         }
-        return try extents.toOwnedSlice(std.heap.page_allocator);
+        return try extents.toOwnedSlice(alloc);
     }
 };
 
@@ -783,14 +793,15 @@ pub const Importer = struct {
 /// scan's working set: an entry comes either from the persistent cache or from
 /// a fresh read and post, and buildEntries reads both back through it.
 const Scan = struct {
+    alloc: std.mem.Allocator,
     extents: std.StringHashMapUnmanaged([]const Extent) = .{},
     lock: std.Io.Mutex = .init,
 
     fn put(self: *Scan, io: std.Io, key: []const u8, exts: []const Extent) !void {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
-        const gop = try self.extents.getOrPut(std.heap.page_allocator, key);
-        if (gop.found_existing) std.heap.page_allocator.free(gop.value_ptr.*);
+        const gop = try self.extents.getOrPut(self.alloc, key);
+        if (gop.found_existing) self.alloc.free(gop.value_ptr.*);
         gop.value_ptr.* = exts;
     }
 
@@ -800,8 +811,8 @@ const Scan = struct {
 
     fn deinit(self: *Scan) void {
         var it = self.extents.valueIterator();
-        while (it.next()) |v| std.heap.page_allocator.free(v.*);
-        self.extents.deinit(std.heap.page_allocator);
+        while (it.next()) |v| self.alloc.free(v.*);
+        self.extents.deinit(self.alloc);
     }
 };
 
@@ -849,7 +860,7 @@ fn importPathData(ctx: ImportCtx) !void {
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const n = try ctx.dir.readLink(ctx.io, ctx.open_path, &buf);
         const cid = try ctx.imp.post(ctx.io, buf[0..n]);
-        const one = try std.heap.page_allocator.alloc(Extent, 1);
+        const one = try ctx.imp.alloc.alloc(Extent, 1);
         one[0] = .{ .ref = cid, .len = @intCast(n) };
         exts = one;
     } else {
@@ -860,11 +871,11 @@ fn importPathData(ctx: ImportCtx) !void {
 
     // The scan takes ownership; on failure free the extents ourselves.
     ctx.scan.put(ctx.io, ctx.open_path, exts) catch |err| {
-        std.heap.page_allocator.free(exts);
+        ctx.imp.alloc.free(exts);
         return err;
     };
     if (ctx.cache_key) |key| {
-        if (ctx.imp.cache) |c| try c.put(ctx.io, key, ctx.size, ctx.mtime_ns, exts);
+        if (ctx.imp.cache) |c| try c.put(ctx.imp.alloc, ctx.io, key, ctx.size, ctx.mtime_ns, exts);
     }
 }
 

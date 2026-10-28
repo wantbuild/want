@@ -20,6 +20,7 @@ const Self = Writer;
 pub const Db = sqlite.Db;
 
 db: *sqlite.Db,
+alloc: std.mem.Allocator,
 tx_depth: usize = 0,
 
 stmts: struct {
@@ -44,12 +45,13 @@ stmts: struct {
     insert_build_target_output: ?sqlite.DynamicStatement = null,
 } = .{},
 
-pub fn init(db: *sqlite.Db) !Self {
+pub fn init(db: *sqlite.Db, alloc: std.mem.Allocator) !Self {
     // foreign_keys is a per-connection setting; enable it every time a
     // connection is wrapped, including when its schema already exists.
     try db.exec("PRAGMA foreign_keys = ON", .{}, .{});
     return .{
         .db = db,
+        .alloc = alloc,
     };
 }
 
@@ -147,14 +149,16 @@ pub fn open(alloc: std.mem.Allocator, dsn: []const u8) !sqlite.Db {
 pub const Exporter = struct {
     db: sqlite.Db,
     writer: Writer,
+    alloc: std.mem.Allocator,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, dsn: []const u8) !*Exporter {
         const self = try alloc.create(Exporter);
         errdefer alloc.destroy(self);
 
+        self.alloc = alloc;
         self.db = try open(alloc, dsn);
         errdefer self.db.deinit();
-        self.writer = try Writer.init(&self.db);
+        self.writer = try Writer.init(&self.db, alloc);
         errdefer self.writer.deinit();
 
         if (try self.writer.isEmpty()) try self.writer.initTables(io);
@@ -184,7 +188,7 @@ pub fn initTables(self: Self, io: std.Io) !void {
     _ = io;
     // execMulti stops only at a NUL after a statement, not at whitespace, so
     // hand it a trimmed, sentinel-terminated copy of the schema.
-    const alloc = std.heap.page_allocator;
+    const alloc = self.alloc;
     const schema = try alloc.dupeSentinel(u8, std.mem.trim(u8, init_sql, " \t\r\n"), 0);
     defer alloc.free(schema);
     try self.db.execMulti(schema, .{});
@@ -374,7 +378,7 @@ fn insertWantfs(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, seg: want
     const select_seg = try self.prepared(&self.stmts.select_wantfs_seg, "SELECT id FROM wantfs_segs WHERE cid = ?");
     const seg_id = (try select_seg.one(i64, .{}, .{sqlite.Blob{ .data = &cid_bytes }})).?;
 
-    const alloc = std.heap.page_allocator;
+    const alloc = self.alloc;
     var it = try wantfs.Iter.init(io, alloc, ro, seg, .{});
     defer it.deinit();
     while (try it.next(io)) |entry| {
@@ -497,7 +501,7 @@ fn buildDone(self: *Self, io: std.Io, store: stores.RO, info: sys.JobInfo, job: 
 /// jobLogsDone records every completed log stream of `job` in job_logs_done,
 /// uncompressed (`compress = ""`). A job with no logs records nothing.
 fn jobLogsDone(self: *Self, io: std.Io, job: *sys.Job) !void {
-    const alloc = std.heap.page_allocator;
+    const alloc = self.alloc;
     const names = job.logNames(alloc) catch return;
     defer {
         for (names) |name| alloc.free(name);
@@ -588,7 +592,7 @@ fn putRaw(self: *Self, cid: stores.CID, type_cid: ?stores.CID, data: []const u8)
 fn putStored(self: *Self, io: std.Io, store: stores.RO, cid: stores.CID, type_cid: ?stores.CID) !void {
     if (try self.hasValue(cid)) return;
 
-    const alloc = std.heap.page_allocator;
+    const alloc = self.alloc;
     const buf = try alloc.alloc(u8, stores.MAX_BLOB_SIZE);
     defer alloc.free(buf);
     const n = try store.get(io, cid, buf);
@@ -771,7 +775,7 @@ test "lifecycle methods populate their tables" {
     var db = try open(std.testing.allocator, ":memory:");
     defer db.deinit();
 
-    var out = try init(&db);
+    var out = try init(&db, std.testing.allocator);
     defer out.deinit();
     try out.initTables(std.testing.io);
 
@@ -846,7 +850,7 @@ test "lifecycle writes join an explicit transaction and roll back" {
     var db = try open(std.testing.allocator, ":memory:");
     defer db.deinit();
 
-    var out = try init(&db);
+    var out = try init(&db, std.testing.allocator);
     defer out.deinit();
     try out.initTables(std.testing.io);
 
@@ -894,7 +898,7 @@ test "initTables creates the export schema" {
     var db = try open(std.testing.allocator, ":memory:");
     defer db.deinit();
 
-    var out = try init(&db);
+    var out = try init(&db, std.testing.allocator);
     defer out.deinit();
     try std.testing.expect(try out.isEmpty());
     try out.initTables(std.testing.io);
@@ -903,7 +907,7 @@ test "initTables creates the export schema" {
     // Re-wrapping an already-initialized connection still enables foreign
     // keys, without touching its schema.
     try db.exec("PRAGMA foreign_keys = OFF", .{}, .{});
-    _ = try init(&db);
+    _ = try init(&db, std.testing.allocator);
     const foreign_keys = (try db.one(i64, "PRAGMA foreign_keys", .{}, .{})).?;
     try std.testing.expectEqual(@as(i64, 1), foreign_keys);
 }
@@ -914,7 +918,7 @@ test "insertWantfs indexes a segment's infos and extents" {
 
     var db = try open(alloc, ":memory:");
     defer db.deinit();
-    var out = try init(&db);
+    var out = try init(&db, std.testing.allocator);
     defer out.deinit();
     try out.initTables(io);
 
@@ -929,7 +933,8 @@ test "insertWantfs indexes a segment's infos and extents" {
     try w.putFile(io, "b.txt", 0o100644, "world");
     try w.putFile(io, "dir/", 0o040000 | 0o755, "");
     try w.putFile(io, "dir/a.txt", 0o100644, "hello");
-    const seg = try w.flush(io);
+    const seg = try (try w.flush(io)).clone(alloc);
+    defer seg.deinit(alloc);
 
     try out.begin();
     const row = try out.insertWantfs(io, rw.ro(), rw.wo(), seg);
@@ -968,7 +973,7 @@ test "insertBuild records a build row and jobDone records logs" {
 
     var db = try open(alloc, ":memory:");
     defer db.deinit();
-    var out = try init(&db);
+    var out = try init(&db, std.testing.allocator);
     defer out.deinit();
     try out.initTables(io);
 
@@ -982,8 +987,9 @@ test "insertBuild records a build row and jobDone records logs" {
     const empty = blk: {
         var w = try wantfs.Writer.init(alloc, rw.wo());
         defer w.deinit();
-        break :blk try w.flush(io);
+        break :blk try (try w.flush(io)).clone(alloc);
     };
+    defer empty.deinit(alloc);
     try out.begin();
     const build = try out.insertBuild(io, rw.ro(), rw.wo(), empty);
     const same = try out.insertBuild(io, rw.ro(), rw.wo(), empty);

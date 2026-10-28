@@ -357,7 +357,7 @@ pub fn filterInputTreeAt(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, src
         if (try outputContains(alloc, t, full)) continue;
         try w.push(io, .{ .key = .{ .path = full, .end_at = entry.key.end_at }, .value = entry.value });
     }
-    return w.flush(io);
+    return (try w.flush(io)).clone(alloc);
 }
 
 /// boundPath returns the path a span bound names ("" for an unbounded edge).
@@ -529,9 +529,13 @@ pub fn placeResult(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, t: Target
         if (!declared) continue;
         try w.push(io, entry);
     }
-    const filtered = try w.flush(io);
+    const filtered = try (try w.flush(io)).clone(alloc);
     if (frame.len == 0) return filtered;
-    return shiftTree(io, alloc, s, filtered, frame);
+    // shiftTree reads `filtered` and builds its own segment; the intermediate
+    // clone is no longer needed once the shift is done.
+    const shifted = try shiftTree(io, alloc, s, filtered, frame);
+    filtered.deinit(alloc);
+    return shifted;
 }
 
 /// shiftTree re-roots `seg` beneath the directory `prefix`: the entry at ""
@@ -558,7 +562,7 @@ fn shiftTree(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: wantfs.Seg
         defer alloc.free(full);
         try w.push(io, .{ .key = .{ .path = full, .end_at = entry.key.end_at }, .value = entry.value });
     }
-    return w.flush(io);
+    return (try w.flush(io)).clone(alloc);
 }
 
 /// shapeResult folds one finished target's produced FS into module-frame
@@ -1031,8 +1035,10 @@ pub const Build = struct {
         // Compose this module's output: every successful target's placed
         // result, plus every submodule's output placed at its root (a
         // submodule's output already contains its own submodules'). Sources
-        // are not copied in; srcfs stays the original files.
-        var out_parts = std.array_list.Managed(wantfs.Segment).init(alloc);
+        // are not copied in; srcfs stays the original files. The merged output
+        // outlives the build call (execBuild marshals it after run returns),
+        // so it belongs to the build's state arena, not the job allocator.
+        var out_parts = std.array_list.Managed(wantfs.Segment).init(self.state);
         defer out_parts.deinit();
         for (self.target_states[0..planned.len]) |state| {
             if (state.produced) |produced| try out_parts.append(produced);
@@ -1040,7 +1046,7 @@ pub const Build = struct {
         for (self.submodules.items) |sm| {
             if (sm.outfs) |outfs| try out_parts.append(outfs);
         }
-        const outfs = try wantfs.merge(io, alloc, self.jc.store, out_parts.items);
+        const outfs = try wantfs.merge(io, self.state, self.jc.store, out_parts.items);
 
         const modcfg = self.modcfg orelse return error.NotAModule;
         return .{
@@ -1276,7 +1282,9 @@ pub const Build = struct {
         // started later, by startSubbuilds: only then does the plan say whether
         // the build query reaches the submodule or a selected target reads it.
         for (roots.items) |root| {
-            const sub_srcfs = try self.srcfs.pick(io, alloc, self.jc.store.ro(), self.jc.store.wo(), root);
+            // The picked segment is kept in `modules` for the whole build, so
+            // it lives in the build's state arena.
+            const sub_srcfs = try self.srcfs.pick(io, self.state, self.jc.store.ro(), self.jc.store.wo(), root);
             // The map owns the key.
             const key = try self.state.dupe(u8, root);
             errdefer self.state.free(key);
@@ -1288,7 +1296,7 @@ pub const Build = struct {
         // This module's tree leaves a gap at each submodule root, and its
         // cfgfs is the planning-relevant part of it.
         const gapped = try self.gapTree(roots.items);
-        self.cfgfs = try wantfs.filter(io, alloc, self.jc.store, gapped, &planningPred);
+        self.cfgfs = try wantfs.filter(io, self.state, self.jc.store, gapped, &planningPred);
         // "" names this module, in the module-frame paths used by checkPlan.
         try self.modules.put("", gapped);
         std.log.info("build: module: {d} entries, {d} planning entries", .{ gapped.index.cumm_count, self.cfgfs.index.cumm_count });
@@ -1425,7 +1433,9 @@ pub const Build = struct {
         if (subroots.len == 0) return self.srcfs;
 
         const io = self.jc.io;
-        const alloc = self.jc.allocator;
+        // The returned segment is stored in `modules` alongside the state arena
+        // that owns the module map, so its paths belong to the arena too.
+        const alloc = self.state;
         var w = try wantfs.Writer.init(alloc, self.jc.store.wo());
         defer w.deinit();
         var it = try wantfs.Iter.init(io, alloc, self.jc.store.ro(), self.srcfs, .{});
@@ -1441,7 +1451,8 @@ pub const Build = struct {
             defer alloc.free(prefix);
             try it.skipPrefix(io, prefix);
         }
-        return w.flush(io);
+        const seg = try w.flush(io);
+        return try seg.clone(alloc);
     }
 
     /// applyBudget applies this module's `.budget` to the running build job.
@@ -1488,7 +1499,7 @@ pub const Build = struct {
         // task too: the Planner uses it as the WANT preamble's LATEST and as
         // the bootstrap "want:" source, and its content keys the plan job's
         // cache (a new stdlib invalidates cached plans).
-        const stdlib = try planner.wantStdLibRoot(self.jc.allocator, io, self.jc.store.wo());
+        const stdlib = try planner.wantStdLibRoot(self.state, io, self.jc.store.wo());
 
         const task = sys.Task{
             .op_name = try myccanon.SmallString.init(exec.want_exec.OP_PLAN),
@@ -1563,7 +1574,9 @@ pub const Build = struct {
     /// files from it).
     fn ensureSubmodule(self: *Build, index: u32) !void {
         const io = self.jc.io;
-        const alloc = self.jc.allocator;
+        // The shifted output is stored in this submodule's slot for the rest
+        // of the build, so it belongs to the build's state arena.
+        const alloc = self.state;
 
         if (index >= self.submodules.items.len) return error.UnknownSubmodule;
         // A target only reaches a submodule startSubbuilds started for it, so a
@@ -1851,7 +1864,9 @@ pub const Build = struct {
     /// caller can read the raw result from the returned id (see shapeResult).
     fn makeTarget(self: *Build, index: u32, target: Target) anyerror!sys.Ctx.JobHandle {
         const io = self.jc.io;
-        const alloc = self.jc.allocator;
+        // The input tree and the placed result live in this target's state for
+        // its dependents, so they belong to the build's state arena.
+        const alloc = self.state;
 
         // A failure anywhere below (a bad need, a failed spawn) marks this
         // target finished too, so the targets that need it never wait on a

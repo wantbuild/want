@@ -1199,7 +1199,9 @@ const runSnippet = struct {
         var w = try wantfs.Writer.init(std.testing.allocator, rw.wo());
         defer w.deinit();
         try w.putFile(io, "mod/app.sp", 0o100644, source);
-        const root = try w.flush(io);
+        const seg = try w.flush(io);
+        const root = try seg.clone(std.testing.allocator);
+        defer root.deinit(std.testing.allocator);
         const ns = try myccanon.makeNS(io, rw.wo(), &.{});
         const task = RunTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod", .ns = ns };
         const stask = sys.Task{
@@ -1476,6 +1478,7 @@ test "spore.run_all_tests runs the stdlib modules' tests" {
     // pass: a failure here is a broken primitive, not a broken test (the
     // stdlib tests check primitives with #check).
     const stdlib_seg = try materializeStdlibSegment(alloc, io, rw.wo(), spore.Session.StdLib.data);
+    defer stdlib_seg.deinit(alloc);
     const task = RunAllTestsTask{ .srcs = &.{.{ .prefix = "", .root = stdlib_seg }}, .path = "" };
     const stask = sys.Task{
         .op_name = try myccanon.SmallString.init(OP_RUN_ALL_TESTS),
@@ -1539,5 +1542,5 @@ fn materializeStdlibSegment(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO,
     for (keys.items) |path| {
         try writer.putFile(io, path, 0o100644, obj.get(path).?.string);
     }
-    return try writer.flush(io);
+    return try (try writer.flush(io)).clone(alloc);
 }

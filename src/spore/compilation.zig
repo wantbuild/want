@@ -174,7 +174,7 @@ pub const LocalCompilation = struct {
         _ = io;
         var empty = compiler.ImportMap.init(alloc);
         defer empty.deinit();
-        var comp = compiler.Compiler.init(alloc, compiler.preamble, empty, self.mvm);
+        var comp = try compiler.Compiler.init(alloc, compiler.preamble, empty, self.mvm);
         defer comp.deinit();
         return comp.scanImports(alloc, files);
     }
@@ -184,7 +184,7 @@ pub const LocalCompilation = struct {
         _ = io;
         var empty = compiler.ImportMap.init(alloc);
         defer empty.deinit();
-        var comp = compiler.Compiler.init(alloc, compiler.preamble, empty, self.mvm);
+        var comp = try compiler.Compiler.init(alloc, compiler.preamble, empty, self.mvm);
         defer comp.deinit();
         return comp.scanEmbeds(alloc, files);
     }
@@ -205,7 +205,7 @@ pub const LocalCompilation = struct {
         const self: *LocalCompilation = @ptrCast(@alignCast(data));
         var map = try importMap(alloc, imports);
         defer map.deinit();
-        var comp = compiler.Compiler.init(alloc, compiler.preamble, map, self.mvm);
+        var comp = try compiler.Compiler.init(alloc, compiler.preamble, map, self.mvm);
         defer comp.deinit();
         comp.bindings = bindings;
         comp.embeds = embeds;

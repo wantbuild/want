@@ -449,7 +449,13 @@ pub const Executor = struct {
         };
 
         const result = VmResult{ .exit_code = exit_code, .output = output };
-        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(VmResult, io, wo, result) } };
+        const value = try exec_root.task_marshaller.makeAnyValue(VmResult, io, wo, result);
+        // The output Segment's paths were only needed to marshal the result.
+        switch (output) {
+            .none => {},
+            .block, .virtiofs => |seg| seg.deinit(alloc),
+        }
+        return .{ .ok = .{ .value = value } };
     }
 };
 
@@ -548,7 +554,9 @@ fn selectOutput(task: AMD64Task) !OutputSel {
 /// into the store, as a flat Segment for a file and a tree Segment for a
 /// directory.
 fn importStaged(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, job_abs: []const u8, name: []const u8) !wantfs.Segment {
-    return wantfs.importPath(io, alloc, wo, try std.fs.path.join(alloc, &.{ job_abs, name }));
+    const full = try std.fs.path.join(alloc, &.{ job_abs, name });
+    defer alloc.free(full);
+    return wantfs.importPath(io, alloc, wo, full);
 }
 
 /// createSparse creates an empty file of `size` bytes in `dir`: the output

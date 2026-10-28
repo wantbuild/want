@@ -63,15 +63,15 @@ pub fn anyType(io: std.Io, wo: stores.WO) !myc.AnyType {
 
 /// makeAnyValue encodes `node` and wraps it as an AnyValue of the #AST type.
 /// It is the value a quote evaluates to.
-pub fn makeAnyValue(zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, tree: astx.Tree, node: ast.Node) anyerror!myc.AnyValue {
-    return zmyc.makeAnyValueCtx(zctx, AstValue, io, try encode(zctx, io, wo, tree, node));
+pub fn makeAnyValue(alloc: std.mem.Allocator, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, tree: astx.Tree, node: ast.Node) anyerror!myc.AnyValue {
+    return zmyc.makeAnyValueCtx(zctx, AstValue, io, try encode(alloc, zctx, io, wo, tree, node));
 }
 
 /// encode translates `node` of `tree` into an AstValue, posting each child
 /// as its own AnyValue. The result's slices are page-allocated and live for
 /// the process, like the compiler's other compile-time data: the compiler is
 /// not a long-lived server and frees no per-node compile temporaries.
-pub fn encode(zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, tree: astx.Tree, node: ast.Node) anyerror!AstValue {
+pub fn encode(alloc: std.mem.Allocator, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, tree: astx.Tree, node: ast.Node) anyerror!AstValue {
     return switch (tree.asUnion(node)) {
         .Fail => |s| .{ .fail = try myc.String.init(io, wo, s) },
         .Newline => |n| .{ .newline = n },
@@ -84,37 +84,37 @@ pub fn encode(zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, tree: astx.Tree, node:
             .@"1" = node.backticks,
         } } },
         .Number => |s| .{ .number = try myc.String.init(io, wo, s) },
-        .SExpr => |kids| .{ .sexpr = try encodeKids(zctx, io, wo, tree, kids) },
-        .Tuple => |kids| .{ .tuple = try encodeKids(zctx, io, wo, tree, kids) },
-        .Array => |kids| .{ .array = try encodeKids(zctx, io, wo, tree, kids) },
-        .LUT => |cases| .{ .lut = try encodePairs(zctx, io, wo, tree, cases) },
-        .Inputs => |pairs| .{ .inputs = try encodePairs(zctx, io, wo, tree, pairs) },
-        .DotPair => |pair| .{ .dotpair = try encodeKids(zctx, io, wo, tree, &pair) },
-        .ColonPair => |pair| .{ .colonpair = try encodeKids(zctx, io, wo, tree, &pair) },
-        .Bind => |bind| .{ .bind = try encodeKids(zctx, io, wo, tree, &.{ bind.label, bind.value }) },
-        .Lambda => |lam| .{ .lambda = try encodeKids(zctx, io, wo, tree, &.{ lam.input, lam.out_type, lam.body }) },
-        .Lazy => |lazy| .{ .lazy = try encodeKids(zctx, io, wo, tree, &.{ lazy.out_type, lazy.body }) },
-        .Spore => |spore| .{ .spore = try encodeSpore(zctx, io, wo, tree, spore) },
-        .Quote => |quote| .{ .quote = try encodeKids(zctx, io, wo, tree, &.{quote.body}) },
+        .SExpr => |kids| .{ .sexpr = try encodeKids(alloc, zctx, io, wo, tree, kids) },
+        .Tuple => |kids| .{ .tuple = try encodeKids(alloc, zctx, io, wo, tree, kids) },
+        .Array => |kids| .{ .array = try encodeKids(alloc, zctx, io, wo, tree, kids) },
+        .LUT => |cases| .{ .lut = try encodePairs(alloc, zctx, io, wo, tree, cases) },
+        .Inputs => |pairs| .{ .inputs = try encodePairs(alloc, zctx, io, wo, tree, pairs) },
+        .DotPair => |pair| .{ .dotpair = try encodeKids(alloc, zctx, io, wo, tree, &pair) },
+        .ColonPair => |pair| .{ .colonpair = try encodeKids(alloc, zctx, io, wo, tree, &pair) },
+        .Bind => |bind| .{ .bind = try encodeKids(alloc, zctx, io, wo, tree, &.{ bind.label, bind.value }) },
+        .Lambda => |lam| .{ .lambda = try encodeKids(alloc, zctx, io, wo, tree, &.{ lam.input, lam.out_type, lam.body }) },
+        .Lazy => |lazy| .{ .lazy = try encodeKids(alloc, zctx, io, wo, tree, &.{ lazy.out_type, lazy.body }) },
+        .Spore => |spore| .{ .spore = try encodeSpore(alloc, zctx, io, wo, tree, spore) },
+        .Quote => |quote| .{ .quote = try encodeKids(alloc, zctx, io, wo, tree, &.{quote.body}) },
     };
 }
 
-fn encodeKids(zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, tree: astx.Tree, kids: []const ast.Node) anyerror![]const myc.AnyValue {
-    const page = std.heap.page_allocator;
+fn encodeKids(alloc: std.mem.Allocator, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, tree: astx.Tree, kids: []const ast.Node) anyerror![]const myc.AnyValue {
+    const page = alloc;
     const out = try page.alloc(myc.AnyValue, kids.len);
-    for (kids, 0..) |kid, i| out[i] = try makeAnyValue(zctx, io, wo, tree, kid);
+    for (kids, 0..) |kid, i| out[i] = try makeAnyValue(alloc, zctx, io, wo, tree, kid);
     return out;
 }
 
 /// encodePairs flattens the pair-valued composites (LUT cases and Lambda
 /// inputs) into one child list, two entries per pair, matching the compact
 /// AST's storage order.
-fn encodePairs(zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, tree: astx.Tree, pairs: []const [2]ast.Node) anyerror![]const myc.AnyValue {
-    const page = std.heap.page_allocator;
+fn encodePairs(alloc: std.mem.Allocator, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, tree: astx.Tree, pairs: []const [2]ast.Node) anyerror![]const myc.AnyValue {
+    const page = alloc;
     const out = try page.alloc(myc.AnyValue, pairs.len * 2);
     for (pairs, 0..) |pair, i| {
-        out[i * 2] = try makeAnyValue(zctx, io, wo, tree, pair[0]);
-        out[i * 2 + 1] = try makeAnyValue(zctx, io, wo, tree, pair[1]);
+        out[i * 2] = try makeAnyValue(alloc, zctx, io, wo, tree, pair[0]);
+        out[i * 2 + 1] = try makeAnyValue(alloc, zctx, io, wo, tree, pair[1]);
     }
     return out;
 }
@@ -123,15 +123,15 @@ fn encodePairs(zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, tree: astx.Tree, pair
 /// `bind` case carrying its label and value, and each loose expression its
 /// own node. The compact form's Bind pseudo-nodes exist only inside the
 /// Spore's child range, so the element iterator is the way to read them.
-fn encodeSpore(zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, tree: astx.Tree, spore: ast.Spore) anyerror![]const myc.AnyValue {
-    const page = std.heap.page_allocator;
+fn encodeSpore(alloc: std.mem.Allocator, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, tree: astx.Tree, spore: ast.Spore) anyerror![]const myc.AnyValue {
+    const page = alloc;
     var out: std.ArrayList(myc.AnyValue) = .empty;
     defer out.deinit(page);
     var it = astx.ElementIterator{ .tree = tree, .spore = spore };
     while (it.next()) |elem| {
         const v: AstValue = switch (elem) {
-            .bind => |b| .{ .bind = try encodeKids(zctx, io, wo, tree, &.{ b.label, b.value }) },
-            .loose => |n| try encode(zctx, io, wo, tree, n),
+            .bind => |b| .{ .bind = try encodeKids(alloc, zctx, io, wo, tree, &.{ b.label, b.value }) },
+            .loose => |n| try encode(alloc, zctx, io, wo, tree, n),
         };
         try out.append(page, try zmyc.makeAnyValueCtx(zctx, AstValue, io, v));
     }

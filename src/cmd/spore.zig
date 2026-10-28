@@ -118,7 +118,7 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
         var diags: std.ArrayList(spore.Diagnostic) = .empty;
         defer diags.deinit(allocator);
         try spore.parse(allocator, file.contents, &nodes, &diags);
-        try spore.printAST(w, file.contents, nodes.items, nodes.items[nodes.items.len - 1]);
+        try spore.printAST(w, allocator, file.contents, nodes.items, nodes.items[nodes.items.len - 1]);
     }
     try stdout_writer.flush();
 }

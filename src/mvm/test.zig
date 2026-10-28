@@ -10,9 +10,11 @@ const VM = vmmod.VM;
 const Translator = @import("Translator.zig");
 
 /// test_store holds every program the cases build. It is content-addressed, so
-/// sharing it across tests is safe, and it lives for the whole test run.
-/// page_allocator keeps the leak checker from flagging the shared store.
-var test_store = stores.Mem.init(std.heap.page_allocator);
+/// sharing it across tests is safe, and it lives for the whole test run. It
+/// cannot use std.testing.allocator: the test runner re-initializes and
+/// deinits that per test, so a store spanning tests would outlive its backing
+/// allocator. smp_allocator is the process-lifetime global allocator here.
+var test_store = stores.Mem.init(std.heap.smp_allocator);
 
 fn ApplyCase(comptime In_: type, comptime Out_: type) type {
     return struct {

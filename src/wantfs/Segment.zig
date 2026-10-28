@@ -104,8 +104,9 @@ pub fn clone(seg: Segment, alloc: std.mem.Allocator) !Segment {
 }
 
 /// deinit frees the paths that `myceliumUnmarshal`, `clone`, `addPrefix`, or
-/// `removePrefix` allocated. Callers that built the Segment through the writer
-/// (whose paths come from the page allocator) need not call it.
+/// `removePrefix` allocated. A Segment returned directly by `Writer.flush`
+/// borrows the writer's buffers and must NOT be deinited; `clone` it first
+/// (before the writer is deinited) if it must outlive the writer.
 pub fn deinit(seg: Segment, alloc: std.mem.Allocator) void {
     alloc.free(seg.first.path);
     alloc.free(seg.index.first.append);
@@ -150,7 +151,10 @@ pub fn removePrefix(seg: Segment, alloc: std.mem.Allocator, prefix: wantfs.Path)
 }
 
 /// pick re-roots the segment at `path`: it keeps the target and its subtree,
-/// rewriting each kept path by stripping the target prefix.
+/// rewriting each kept path by stripping the target prefix. An empty path
+/// returns the input segment itself (borrowed); otherwise the returned
+/// Segment's paths are allocated from `alloc` and the caller frees them with
+/// `Segment.deinit(alloc)`.
 pub fn pick(seg: Segment, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, path: []const u8) !Segment {
     const target = std.mem.trim(u8, path, "/");
     if (target.len == 0) return seg;
@@ -171,11 +175,13 @@ pub fn pick(seg: Segment, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, w
         try w.push(io, .{ .key = .{ .path = s, .end_at = ent.key.end_at }, .value = ent.value });
     }
     if (!found) return error.FileNotFound;
-    return w.flush(io);
+    return (try w.flush(io)).clone(alloc);
 }
 
 /// assemble mounts each single-file segment at its name by prefixing every
-/// path, then merges them in name order.
+/// path, then merges them in name order. The returned Segment's paths are
+/// allocated from `alloc`; the caller owns it and frees it with
+/// `Segment.deinit(alloc)`.
 pub fn assemble(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, ents: []const wantfs.AssembleEnt) !Segment {
     const sorted = try alloc.dupe(wantfs.AssembleEnt, ents);
     defer alloc.free(sorted);
@@ -194,7 +200,7 @@ pub fn assemble(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.
             try w.push(io, .{ .key = .{ .path = buf[0..len], .end_at = ent.key.end_at }, .value = ent.value });
         }
     }
-    return w.flush(io);
+    return (try w.flush(io)).clone(alloc);
 }
 
 fn lessAssembleEnt(_: void, a: wantfs.AssembleEnt, b: wantfs.AssembleEnt) bool {

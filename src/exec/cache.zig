@@ -30,13 +30,13 @@ pub const Cache = struct {
     }
 
     // get returns the cached entry for `task`, or null if absent.
-    pub fn get(self: *Cache, io: std.Io, task: sys.Task) !?Entry {
+    pub fn get(self: *Cache, alloc: std.mem.Allocator, io: std.Io, task: sys.Task) !?Entry {
         var t = task;
         const key = myc.asBytes(sys.Task, &t);
         const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
         defer txn.abort();
         const value = (try txn.get(key)) orelse return null;
-        return try deserialize(io, value);
+        return try deserialize(alloc, io, value);
     }
 
     // put stores the entry for `task`. Writes are serialized because LMDB
@@ -75,14 +75,14 @@ pub const Cache = struct {
     // deserialize unmarshals the packed Product bytes back into an Entry.
     // All fields are stationary, so unmarshal neither allocates nor reads the
     // store; a scratch Mem store satisfies the RO parameter.
-    fn deserialize(io: std.Io, bytes: []const u8) !Entry {
+    fn deserialize(alloc: std.mem.Allocator, io: std.Io, bytes: []const u8) !Entry {
         const MT = zigcelium.typeOfMarshal(Entry);
         if (bytes.len != @sizeOf(MT)) return error.InvalidCacheValue;
         var marshaled: MT = undefined;
         @memcpy(std.mem.asBytes(&marshaled), bytes);
-        var mem = stores.Mem.init(std.heap.page_allocator);
+        var mem = stores.Mem.init(alloc);
         defer mem.deinit();
-        return zigcelium.unmarshal(Entry, std.heap.page_allocator, io, mem.ro(), marshaled);
+        return zigcelium.unmarshal(Entry, alloc, io, mem.ro(), marshaled);
     }
 };
 
@@ -118,11 +118,11 @@ test "put/get round-trips an entry" {
     const fqid = sys.FQJobID{ .created_at = 1, .random = 2 };
     const result = myc.AnyValue{ .ref = .{ .cid = 0xdead }, ._type = .{ .ref = .{ .cid = 0xbeef }, .type2 = .AnyValue } };
 
-    try std.testing.expectEqual(@as(?Cache.Entry, null), try cache.get(io, task));
+    try std.testing.expectEqual(@as(?Cache.Entry, null), try cache.get(std.testing.allocator, io, task));
 
     try cache.put(io, task, fqid, result);
 
-    const got = (try cache.get(io, task)).?;
+    const got = (try cache.get(std.testing.allocator, io, task)).?;
     try std.testing.expectEqual(fqid, got.fqid);
     try std.testing.expectEqual(result, got.result);
 }
@@ -143,7 +143,7 @@ test "get returns null for an absent task" {
         .op_name = try myccanon.SmallString.init(""),
         .input = .{ .ref = .{ .cid = 0x2 }, ._type = .{ .ref = .{ .cid = 0x3 }, .type2 = .AnyValue } },
     };
-    try std.testing.expectEqual(@as(?Cache.Entry, null), try cache.get(io, task));
+    try std.testing.expectEqual(@as(?Cache.Entry, null), try cache.get(std.testing.allocator, io, task));
 }
 
 test "entries persist across reopen" {
@@ -172,7 +172,7 @@ test "entries persist across reopen" {
         const env = try lmdb.Environment.init(path, .{});
         var cache = try Cache.init(env);
         defer cache.deinit();
-        const got = (try cache.get(io, task)).?;
+        const got = (try cache.get(std.testing.allocator, io, task)).?;
         try std.testing.expectEqual(fqid, got.fqid);
         try std.testing.expectEqual(result, got.result);
     }

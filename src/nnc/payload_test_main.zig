@@ -122,8 +122,8 @@ pub fn main(init: std.process.Init) !void {
         // memory cap the kernel OOM-kills the process instead.
         if (args.len < 3) return error.InvalidArguments;
         const mib = try std.fmt.parseInt(usize, args[2], 10);
-        const buf = try std.heap.page_allocator.alloc(u8, mib * 1024 * 1024);
-        defer std.heap.page_allocator.free(buf);
+        const buf = try alloc.alloc(u8, mib * 1024 * 1024);
+        defer alloc.free(buf);
         var i: usize = 0;
         while (i < buf.len) : (i += 4096) buf[i] = 1;
         std.mem.doNotOptimizeAway(buf);

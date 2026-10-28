@@ -458,7 +458,7 @@ pub const Executor = struct {
         for (tuns.items) |*t| {
             t.tun_fd = try recvFd(t.host_end);
             t.stop_fd = try makeEventfd();
-            t.thread = try std.Thread.spawn(.{}, net.run, .{ net.tunTransport(t.tun_fd), t.stop_fd, t.cfg });
+            t.thread = try std.Thread.spawn(.{}, net.run, .{ alloc, net.tunTransport(t.tun_fd), t.stop_fd, t.cfg });
         }
 
         // Register the container's process group so cancellation (a cancelled
@@ -502,7 +502,13 @@ pub const Executor = struct {
             .exit_code = exit_code,
             .output = output,
         };
-        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(CSpawnResult, io, wo, result) } };
+        const value = try exec_root.task_marshaller.makeAnyValue(CSpawnResult, io, wo, result);
+        // The output Segment's paths were only needed to marshal the result.
+        switch (output) {
+            .none => {},
+            .root => |seg| seg.deinit(alloc),
+        }
+        return .{ .ok = .{ .value = value } };
     }
 };
 

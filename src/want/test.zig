@@ -648,6 +648,7 @@ test "module config parses deps with the WANT preamble" {
     // The WANT preamble as the planner builds it: Ctx and FS are type
     // aliases, LATEST is the compiled-in want stdlib as an FS value.
     const stdlib = try want.STDLIB_WANTFS(alloc, io, store.wo());
+    defer stdlib.deinit(alloc);
     const ctx_at = try zigcelium.deriveAnyType(zigcelium.typeOfMarshal(want.BuildCtx), io, store.wo());
     const fs_at = try zigcelium.deriveAnyType(zigcelium.typeOfMarshal(wantfs.Segment), io, store.wo());
     const prelude = [_]spore.Binding{
@@ -882,6 +883,7 @@ test "Build applies the module budget to child limits" {
         unit_file[0],  unit_file[1],
         input_file[0], input_file[1],
     });
+    defer srcfs.deinit(alloc);
 
     const rw = system.store.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
@@ -944,6 +946,7 @@ test "Build with a zero budget fails at child spawn" {
         unit_file[0],  unit_file[1],
         input_file[0], input_file[1],
     });
+    defer srcfs.deinit(alloc);
 
     const rw = system.store.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
@@ -975,6 +978,7 @@ const PlanFixture = struct {
     submods: []const []const u8 = &.{},
 
     fn deinit(self: *PlanFixture) void {
+        self.root.deinit(std.testing.allocator);
         self.system.deinit();
         self.tmp.cleanup();
     }
@@ -991,7 +995,7 @@ const PlanFixture = struct {
         var w = try wantfs.Writer.init(alloc, self.system.store.rw().wo());
         defer w.deinit();
         for (files) |f| try w.putFile(io, f.path, 0o100644, f.data);
-        self.root = try w.flush(io);
+        self.root = try (try w.flush(io)).clone(std.testing.allocator);
         return self;
     }
 
@@ -1008,6 +1012,7 @@ const PlanFixture = struct {
         const io = sys.testIo();
         const rw = self.system.store.rw();
         const stdlib = try want.STDLIB_WANTFS(alloc, io, rw.wo());
+        defer stdlib.deinit(alloc);
         const task = sys.Task{
             .op_name = try myccanon.SmallString.init(exec.want_exec.OP_PLAN),
             .input = try exec.task_marshaller.makeAnyValue(exec.want_exec.PlanTask, io, rw.wo(), .{
@@ -1825,7 +1830,8 @@ test "shapeResult rejects an undeclared output path" {
     var w = try wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
     try w.putFile(std.testing.io, "other.txt", 0o100644, "surprise");
-    const produced = try w.flush(std.testing.io);
+    const produced = try (try w.flush(std.testing.io)).clone(std.testing.allocator);
+    defer produced.deinit(alloc);
 
     const zero_proc = exec.want_exec.Work{
         .prog = std.mem.zeroes(myc.AnyProg),
@@ -1858,7 +1864,8 @@ test "Build placeResult shifts a unit result and filters a multi result" {
     defer w.deinit();
     try w.putFile(io, "", 0o100644, "app");
     try w.putFile(io, "blob", 0o100644, "data");
-    const produced = try w.flush(io);
+    const produced = try (try w.flush(io)).clone(std.testing.allocator);
+    defer produced.deinit(alloc);
 
     const unit_target = want.Target{
         .input = &.{},
@@ -1869,6 +1876,7 @@ test "Build placeResult shifts a unit result and filters a multi result" {
         .needs = &.{},
     };
     const placed = try want.placeResult(io, alloc, store.rw(), unit_target, produced);
+    defer placed.deinit(alloc);
     const app = try wantfs.readFileAlloc(io, alloc, store.ro(), placed, "build/app");
     defer alloc.free(app);
     try std.testing.expectEqualStrings("app", app);
@@ -1882,7 +1890,8 @@ test "Build placeResult shifts a unit result and filters a multi result" {
     defer pw.deinit();
     try pw.putFile(io, "out.gen", 0o100644, "gen");
     try pw.putFile(io, "secret.txt", 0o100644, "secret");
-    const produced2 = try pw.flush(io);
+    const produced2 = try (try pw.flush(io)).clone(std.testing.allocator);
+    defer produced2.deinit(alloc);
 
     const multi_target = want.Target{
         .input = &.{},
@@ -1893,6 +1902,7 @@ test "Build placeResult shifts a unit result and filters a multi result" {
         .needs = &.{},
     };
     const placed2 = try want.placeResult(io, alloc, store.rw(), multi_target, produced2);
+    defer placed2.deinit(alloc);
     const gen = try wantfs.readFileAlloc(io, alloc, store.ro(), placed2, "sub/out.gen");
     defer alloc.free(gen);
     try std.testing.expectEqualStrings("gen", gen);
@@ -1912,12 +1922,14 @@ test "Build inputTree merges module sources with needed results" {
     defer w.deinit();
     try w.putFile(io, "other.txt", 0o100644, "other");
     try w.putFile(io, "seed.txt", 0o100644, "from source");
-    const srcfs = try w.flush(io);
+    const srcfs = try (try w.flush(io)).clone(std.testing.allocator);
+    defer srcfs.deinit(alloc);
 
     var pw = try wantfs.Writer.init(alloc, store.wo());
     defer pw.deinit();
     try pw.putFile(io, "mid.gen", 0o100644, "from producer");
-    const produced = try pw.flush(io);
+    const produced = try (try pw.flush(io)).clone(std.testing.allocator);
+    defer produced.deinit(alloc);
 
     const zero_proc = want.Work{ .prog = std.mem.zeroes(myc.AnyProg) };
     const consumer = want.Target{
@@ -1929,7 +1941,12 @@ test "Build inputTree merges module sources with needed results" {
         .needs = &.{},
     };
 
-    const input = try want.inputTree(io, alloc, store.rw(), srcfs, consumer, &.{.{ .seg = produced }});
+    // inputTree's filtered parts and merged result are transient; an arena
+    // frees them together (their allocator is the Build's state arena in
+    // production).
+    var tree_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer tree_arena.deinit();
+    const input = try want.inputTree(io, tree_arena.allocator(), store.rw(), srcfs, consumer, &.{.{ .seg = produced }});
 
     // Only the declared inputs are visible: seed.txt from the source tree and
     // mid.gen from the producer; other.txt is filtered out.
@@ -1951,7 +1968,7 @@ fn segment(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, entries: []const
     var w = try wantfs.Writer.init(alloc, wo);
     defer w.deinit();
     for (entries) |entry| try w.push(io, entry);
-    return try w.flush(io);
+    return (try w.flush(io)).clone(alloc);
 }
 
 /// file builds the entries naming a regular file at `path` — its info entry,
@@ -2106,6 +2123,7 @@ test "Build caches the root task and keys it by build environment" {
         unit_file[0],  unit_file[1],
         input_file[0], input_file[1],
     });
+    defer srcfs.deinit(alloc);
 
     const rw = system.store.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
@@ -2128,28 +2146,28 @@ test "Build caches the root task and keys it by build environment" {
 
     const env = exec.want_exec.buildEnvID(io);
     const task = try buildTask(io, &system, srcfs, env, 0);
-    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, task)) == null);
+    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(std.testing.allocator, io, task)) == null);
 
     const out = try runBuildOutput(&system, srcfs, &.{}, false);
     try std.testing.expect(out.all_ok);
 
     // The successful build stored its Output under the task, so a second
     // invocation is served from the cache.
-    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, task)) != null);
+    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(std.testing.allocator, io, task)) != null);
 
     // A different build environment (i.e. a different want binary or stdlib)
     // must not reuse that entry.
     const other = try buildTask(io, &system, srcfs, env ^ 1, 0);
-    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, other)) == null);
+    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(std.testing.allocator, io, other)) == null);
 
     // A publish build must never store its result: a repeated publish has to
     // run its sinks again. A unit file with a sink publishes; even a sink-less
     // publish build is keyed separately and marked do_not_cache.
     const publish_task = try buildTask(io, &system, srcfs, env, 1);
-    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, publish_task)) == null);
+    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(std.testing.allocator, io, publish_task)) == null);
     const pub_out = try runBuildOutput(&system, srcfs, &.{}, true);
     try std.testing.expect(pub_out.all_ok);
-    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, publish_task)) == null);
+    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(std.testing.allocator, io, publish_task)) == null);
 }
 
 const missingInputSnippet =
@@ -2957,6 +2975,10 @@ test "Build" {
         },
     };
 
+    // Each row's srcfs is a test-owned fixture; free them all once the table
+    // has run (runBuildCase only borrows them).
+    defer for (&cases) |*c| c.srcfs.deinit(alloc);
+
     // Rows are independent (each owns a System and a tmp dir), so run them a
     // few at a time: a batch of six keeps the suite's memory bounded while
     // still filling the machine with the builds' internal parallelism.
@@ -2989,6 +3011,7 @@ test "publish checks and attaches secret grants" {
         want_file[0], want_file[1],
         sink_file[0], sink_file[1],
     });
+    defer srcfs.deinit(alloc);
 
     const rw = system.store.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fw.ro(), rw.wo(), srcfs);
@@ -3065,6 +3088,7 @@ test "a failing sink reports its child's failure, not the panic mechanism" {
         want_file[0], want_file[1],
         sink_file[0], sink_file[1],
     });
+    defer srcfs.deinit(alloc);
 
     const rw = system.store.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fw.ro(), rw.wo(), srcfs);

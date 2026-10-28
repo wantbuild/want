@@ -485,9 +485,10 @@ pub fn parseInt(comptime T: type, s: []const u8, base: u8) !T {
         return std.fmt.parseInt(T, s, base);
     }
 
-    const alloc = std.heap.page_allocator;
-    const buf = try alloc.alloc(u8, s.len);
-    defer alloc.free(buf);
+    // A literal that does not fit this buffer cannot fit any integer type we
+    // parse into, so overflow is the correct outcome for it.
+    var buf: [256]u8 = undefined;
+    if (s.len > buf.len) return error.Overflow;
 
     var n: usize = 0;
     for (s) |ch| {

@@ -20,7 +20,7 @@ fn segment(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, files: []const F
     var w = try wantfs.Writer.init(alloc, wo);
     defer w.deinit();
     for (files) |f| try w.putFile(io, f.path, 0o100644, f.data);
-    return w.flush(io);
+    return (try w.flush(io)).clone(std.testing.allocator);
 }
 
 /// credsPort interns a `.secrets` map carrying `account` under the account
@@ -101,6 +101,7 @@ test "cloudflare pages deploy uploads assets and creates a preview deployment" {
         .{ .path = "index.html", .data = "hello <b>world</b>" },
     };
     const assets = try segment(io, aalloc, rw.wo(), &files);
+    defer assets.deinit(std.testing.allocator);
     const port = try credsPort(&system, aalloc, "acct", "test-token");
     defer system.drop_port(port);
 
@@ -189,6 +190,7 @@ test "cloudflare pages deploy with an empty branch deploys production" {
 
     const rw = system.store.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "index.html", .data = "hi" }});
+    defer assets.deinit(std.testing.allocator);
     const port = try credsPort(&system, aalloc, "acct", "test-token");
     defer system.drop_port(port);
 
@@ -234,6 +236,7 @@ test "cloudflare pages deploy requires the account and token map" {
 
     const rw = system.store.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "index.html", .data = "hi" }});
+    defer assets.deinit(std.testing.allocator);
 
     // A map with only the token has no account id.
     var token_only = std.StringHashMap([]const u8).init(aalloc);
@@ -311,6 +314,7 @@ test "cloudflare pages deploy rejects function files" {
         .{ .path = "404.html", .data = "not found" },
         .{ .path = "_worker.js", .data = "export default {}" },
     });
+    defer fn_assets.deinit(std.testing.allocator);
     const port = try credsPort(&system, aalloc, "acct", "test-token");
     defer system.drop_port(port);
     const fn_job = try spawnDeploy(&system, .{
@@ -348,6 +352,7 @@ test "cloudflare pages deploy surfaces API errors" {
 
     const rw = system.store.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "index.html", .data = "hi" }});
+    defer assets.deinit(std.testing.allocator);
     const port = try credsPort(&system, aalloc, "acct", "test-token");
     defer system.drop_port(port);
 

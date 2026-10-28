@@ -31,7 +31,8 @@ test "session builds a simple multi-file module" {
     defer w.deinit();
     try w.putFile(io, "a.sp", 0o100644, ".Symbol1 = \"hello from a.sp\"\n");
     try w.putFile(io, "b.sp", 0o100644, ".Symbol2 = \"hello from b.sp\"\n");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     // Set up the Session backed by that Segment.
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -166,7 +167,8 @@ test "WantFSSource embeds a file via #embedFile" {
     var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "data/hello.txt", 0o100644, "hello, embedded\n");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
@@ -195,7 +197,8 @@ test "#embedFile resolves through a prefixed source" {
     var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "data.txt", 0o100644, "prefixed bytes");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     // The source is namespaced under "my:", so a raw path must be qualified
     // to resolve, but the embed table is keyed by the raw spelling the source
@@ -287,7 +290,8 @@ test "session resolves imports and references alias definitions" {
     var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "pkg/main.sp", 0o100644, "bits = (#import \"core:bits\")\n.B8 = bits.B8\n.Alias = bits.B16\n");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
@@ -319,7 +323,8 @@ test "session import binding symbol is user-chosen" {
     var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "pkg/main.sp", 0o100644, "alias = (#import \"core:bits\")\n.B8 = alias.B8\n.B16 = alias.B16\n");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
@@ -457,7 +462,8 @@ test "lambda body calls an imported ns.get without a local alias" {
     var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "pkg/main.sp", 0o100644, "ns = (#import \"core:ns\")\n.lookup = \\(ns: ns.NS, name: String) (Maybe AnyValue) {\n    (ns.get ns name)\n}\n");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
@@ -481,7 +487,8 @@ test "session rejects import cycles" {
     defer w.deinit();
     try w.putFile(io, "pkg/a.sp", 0o100644, "b = (#import \"pkg/b.sp\")\n.A = 1\n");
     try w.putFile(io, "pkg/b.sp", 0o100644, "a = (#import \"pkg/a.sp\")\n.B = 2\n");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
@@ -512,7 +519,8 @@ test "imported type alias resolves in a type position" {
         ".Use = (#List a.SomeType)\n" ++
         ".MountSrc = (#Sum a.SomeType Unit)\n" ++
         ".f = \\(x: a.SomeType) B32 {(x 0)}\n");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
@@ -552,7 +560,8 @@ test "cross-package typed product compiles cleanly" {
         "    .wd     = \"/\"\n" ++
         "    .mounts = []\n" ++
         "}\n");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
@@ -587,7 +596,8 @@ test "build_test includes _test.sp sources" {
     try w.startFile(io, "lib/", 0o040000);
     try w.putFile(io, "lib/a.sp", 0o100644, ".X = 1\n");
     try w.putFile(io, "lib/a_test.sp", 0o100644, "(#test \"a\" \\() Unit {42})\n");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
@@ -752,7 +762,8 @@ test "session build compiles a file path as a script" {
     var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "app.sp", 0o100644, "bits = (#import \"core:bits\")\n\\() bits.B8 {9}\n");
-    const root = try w.flush(io);
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });

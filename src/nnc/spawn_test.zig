@@ -392,6 +392,7 @@ test "wantfs materialize/importPath roundtrip" {
     var src_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const src_path_len = try src.dir.realPath(io, &src_path_buf);
     const root = try wantfs.importPath(io, alloc, mem.wo(), src_path_buf[0..src_path_len]);
+    defer root.deinit(alloc);
 
     var dst = std.testing.tmpDir(.{ .iterate = true });
     defer dst.cleanup();

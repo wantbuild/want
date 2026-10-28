@@ -332,7 +332,7 @@ test "sync chains from src through dst1 to dst2" {
     // (the shape spore's ApplyTask.main takes), which route through the
     // dynamic .proc payload path.
     const prog_data = try mycelium.AnyValue.init(P, std.testing.io, src.wo(), P{ .data = .{ .@"0" = 1, .@"1" = mycelium.Ref(u32){ .cid = ref_pointee.cid } } });
-    const prog = try mycelium.AnyProg.init(std.testing.io, src.wo(), prog_data, &.{});
+    const prog = try mycelium.AnyProg.init(std.testing.allocator, std.testing.io, src.wo(), prog_data, &.{});
     const lazy = mycelium.Lazy(u8){ .prog = prog };
     const proc = mycelium.Proc(u8, u8){ .prog = prog };
     const proc_av = try mycelium.AnyValue.init(mycelium.Proc(u8, u8), std.testing.io, src.wo(), proc);
@@ -383,7 +383,7 @@ test "sync copies a prog's data dependencies" {
     const P = mycelium.Product(&.{ u8, mycelium.Ref(u32) });
     const pointee = try values.post(u32, std.testing.io, src.wo(), 42);
     const data = try mycelium.AnyValue.init(P, std.testing.io, src.wo(), P{ .data = .{ .@"0" = 1, .@"1" = mycelium.Ref(u32){ .cid = pointee.cid } } });
-    const prog = try mycelium.AnyProg.init(std.testing.io, src.wo(), data, &.{});
+    const prog = try mycelium.AnyProg.init(std.testing.allocator, std.testing.io, src.wo(), data, &.{});
 
     try mycelium.sync(@TypeOf(prog), std.testing.io, std.testing.allocator, src.ro(), dst.wo(), prog);
     try expectExists(dst.ro(), prog.ref.cid);

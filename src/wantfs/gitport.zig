@@ -136,7 +136,7 @@ pub const Importer = struct {
 
         /// put records `extents` for the blob `id`. Writes are serialized
         /// because LMDB allows only one write transaction at a time.
-        pub fn put(self: *Cache, io: std.Io, id: git.ID, extents: []const Extent) !void {
+        pub fn put(self: *Cache, alloc: std.mem.Allocator, io: std.Io, id: git.ID, extents: []const Extent) !void {
             self.lock.lockUncancelable(io);
             defer self.lock.unlock(io);
 
@@ -144,8 +144,8 @@ pub const Importer = struct {
             const key = idBytes(id, &key_buf);
 
             const total = header_len + extents.len * extent_len;
-            const buf = try std.heap.page_allocator.alloc(u8, total);
-            defer std.heap.page_allocator.free(buf);
+            const buf = try alloc.alloc(u8, total);
+            defer alloc.free(buf);
             const value = encode(buf, extents);
 
             const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
@@ -210,7 +210,7 @@ pub const Importer = struct {
 
         /// putTree records the parsed tree `tree` under `tree_id`. The entries
         /// are copied from `tree`; the caller keeps ownership of it.
-        pub fn putTree(self: *Cache, io: std.Io, tree_id: git.ID, tree: git.Tree) !void {
+        pub fn putTree(self: *Cache, alloc: std.mem.Allocator, io: std.Io, tree_id: git.ID, tree: git.Tree) !void {
             self.lock.lockUncancelable(io);
             defer self.lock.unlock(io);
 
@@ -218,8 +218,8 @@ pub const Importer = struct {
             const key = taggedId(tree_tag, tree_id, &key_buf);
 
             const total = encodedTreeLen(tree);
-            const buf = try std.heap.page_allocator.alloc(u8, total);
-            defer std.heap.page_allocator.free(buf);
+            const buf = try alloc.alloc(u8, total);
+            defer alloc.free(buf);
             const value = encodeTree(buf, tree);
 
             const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
@@ -402,13 +402,16 @@ pub const Importer = struct {
         return if (self.filter) |f| f.ignores(path, is_dir) else false;
     }
 
-    /// importCommit imports the tree of `commit_id` as a wantfs.Root rooted at
-    /// the empty path. Paths matched by the filter are skipped and not
-    /// descended into. A cached import for the same commit returns immediately
-    /// when no filter is set; git trees are immutable and the import is
-    /// deterministic, so the mapping never goes stale, but a filtered import
-    /// is never served from (or stored in) the commit-keyed root cache.
-    pub fn importCommit(self: Importer, io: std.Io, a: std.mem.Allocator, commit_id: git.ID) !wantfs.Root {
+    /// importCommit imports the tree of `commit_id` as a rooted Segment (its
+    /// first key is the empty path). Paths matched by the filter are skipped
+    /// and not descended into. A cached import for the same commit returns
+    /// immediately when no filter is set; git trees are immutable and the
+    /// import is deterministic, so the mapping never goes stale, but a filtered
+    /// import is never served from (or stored in) the commit-keyed root cache.
+    ///
+    /// The returned Segment's paths are allocated from `a`; the caller owns it
+    /// and frees it with `Segment.deinit(a)`.
+    pub fn importCommit(self: Importer, io: std.Io, a: std.mem.Allocator, commit_id: git.ID) !wantfs.Segment {
         // The root cache is keyed by commit ID alone, so it can only hold the
         // unfiltered import: a filtered import cached under the same key would
         // later be served to an unfiltered caller (or vice versa). When a
@@ -416,7 +419,11 @@ pub const Importer = struct {
         // are filter-independent and still apply.
         if (self.filter == null) {
             if (self.cache) |cache| {
-                if (try cache.lookupRoot(io, commit_id)) |root| return root;
+                if (try cache.lookupRoot(io, commit_id)) |root| {
+                    // The cached root borrows no paths (its appends are empty);
+                    // clone so every caller receives an owned Segment.
+                    return try root.segment().clone(a);
+                }
             }
         }
 
@@ -446,12 +453,17 @@ pub const Importer = struct {
         try self.importTree(io, a, paths.allocator(), &w, &window, "", commit.tree);
         try window.drainAll();
 
-        const seg = try w.flush(io);
-        const root = seg.asRoot() catch |err| return err;
+        // UnorderedWriter.flush already returns a Segment whose paths are
+        // owned by `a` (the writer's allocator), so no extra clone is needed.
+        const owned = try w.flush(io);
+        const root = owned.asRoot() catch |err| {
+            owned.deinit(a);
+            return err;
+        };
         if (self.filter == null) {
             if (self.cache) |cache| try cache.putRoot(io, commit_id, root);
         }
-        return root;
+        return owned;
     }
 
     /// importTree imports the tree `tree_id` as the directory `prefix` (empty
@@ -482,6 +494,7 @@ pub const Importer = struct {
                 0o100000, 0o120000 => try window.submit(.{
                     .repo = self.repo,
                     .io = io,
+                    .alloc = a,
                     .cache = self.cache,
                     .w = w,
                     .path = path,
@@ -519,7 +532,7 @@ pub const Importer = struct {
             .tree => |tree| tree,
             else => return error.ExpectedTree,
         };
-        if (self.cache) |cache| try cache.putTree(io, id, tree);
+        if (self.cache) |cache| try cache.putTree(a, io, id, tree);
         return tree;
     }
 };
@@ -529,6 +542,7 @@ pub const Importer = struct {
 const BlobCtx = struct {
     repo: git.Repo,
     io: std.Io,
+    alloc: std.mem.Allocator,
     /// cache is the persistent blob cache, or null for a one-shot import.
     cache: ?*Importer.Cache,
     w: *wantfs.UnorderedWriter,
@@ -545,13 +559,13 @@ fn importBlob(ctx: BlobCtx) anyerror!void {
     // Git blobs are content-addressed, so a cached entry never goes stale;
     // reuse its extents without fetching the object at all.
     if (ctx.cache) |cache| {
-        if (try cache.lookup(std.heap.page_allocator, ctx.id)) |extents| {
-            defer std.heap.page_allocator.free(extents);
+        if (try cache.lookup(ctx.alloc, ctx.id)) |extents| {
+            defer ctx.alloc.free(extents);
             return pushExtents(ctx.io, ctx.w, ctx.path, ctx.mode, extents);
         }
     }
 
-    const a = std.heap.page_allocator;
+    const a = ctx.alloc;
     const obj = try ctx.repo.getObject(ctx.io, a, ctx.id);
     const data = switch (obj) {
         .blob => |data| data,
@@ -575,7 +589,7 @@ fn importBlob(ctx: BlobCtx) anyerror!void {
     }
 
     try pushExtents(ctx.io, ctx.w, ctx.path, ctx.mode, extents.items);
-    if (ctx.cache) |cache| try cache.put(ctx.io, ctx.id, extents.items);
+    if (ctx.cache) |cache| try cache.put(ctx.alloc, ctx.io, ctx.id, extents.items);
 }
 
 /// pushExtents writes the file at `path` with `mode`, buffering its info entry

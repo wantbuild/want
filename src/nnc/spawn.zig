@@ -197,7 +197,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
 
     const main: config.Main = switch (cfg.main) {
         .memfd => |bytes| blk: {
-            const payload_fd = try createExecutableMemfd("want-payload", bytes);
+            const payload_fd = try createExecutableMemfd(alloc, "want-payload", bytes);
             errdefer closeFd(payload_fd);
             // Move the payload onto a host-free slot. The candidate check and
             // the move cannot be atomic: another thread can open the candidate
@@ -240,7 +240,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         }
     }
 
-    const shim_fd = try createExecutableMemfd("want-shim", shim_binary);
+    const shim_fd = try createExecutableMemfd(alloc, "want-shim", shim_binary);
     defer closeFd(shim_fd);
 
     var shim_path_buf: [64]u8 = undefined;
@@ -276,7 +276,7 @@ pub fn cleanup(io: std.Io, alloc: std.mem.Allocator, paths: []const []const u8) 
     defer json_buf.deinit();
     try std.json.Stringify.value(.{ .paths = paths }, .{}, &json_buf.writer);
 
-    const shim_fd = try createExecutableMemfd("want-shim", shim_binary);
+    const shim_fd = try createExecutableMemfd(alloc, "want-shim", shim_binary);
     defer closeFd(shim_fd);
 
     var shim_path_buf: [64]u8 = undefined;
@@ -363,9 +363,9 @@ fn replaceFd(payload_fd: i32, target_fd: i32) !FdRestore {
     };
 }
 
-fn createExecutableMemfd(name: []const u8, content: []const u8) !i32 {
-    const name_z = try std.heap.page_allocator.dupeSentinel(u8, name, 0);
-    defer std.heap.page_allocator.free(name_z);
+fn createExecutableMemfd(alloc: std.mem.Allocator, name: []const u8, content: []const u8) !i32 {
+    const name_z = try alloc.dupeSentinel(u8, name, 0);
+    defer alloc.free(name_z);
 
     const fd: i32 = fd: {
         const rc = linux.memfd_create(name_z.ptr, 0);

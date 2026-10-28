@@ -102,9 +102,9 @@ pub const Type = union(enum) {
                 if (total > stores.MAX_BLOB_SIZE) return error.BlobTooLarge;
                 var stack_buf: [4096]u8 = undefined;
                 var heap: ?[]u8 = null;
-                defer if (heap) |h| std.heap.page_allocator.free(h);
+                defer if (heap) |h| std.heap.smp_allocator.free(h);
                 const buf: []u8 = if (total <= stack_buf.len) stack_buf[0..total] else blk: {
-                    const h = try std.heap.page_allocator.alloc(u8, total);
+                    const h = try std.heap.smp_allocator.alloc(u8, total);
                     heap = h;
                     break :blk h;
                 };
