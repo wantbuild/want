@@ -1005,8 +1005,17 @@ fn applyMountConfigsBeforeEnter(io: std.Io, alloc: std.mem.Allocator, root: []co
                 for (nodes) |node| {
                     const dst = try std.mem.concat(alloc, u8, &.{ dst_in_root, "/", node.name });
                     defer alloc.free(dst);
-                    try prepareMountTarget(io, node.src, dst);
-                    try mountRaw(node.src, dst, null, linux.MS.BIND, null);
+                    // A host may lack one of the standard nodes (a minimal
+                    // sandbox often has no /dev/full). Bind /dev/null in its
+                    // place so the container still gets the expected path
+                    // instead of failing the whole run; /dev/tty is already
+                    // substituted for the same reason.
+                    const src = blk: {
+                        _ = std.Io.Dir.cwd().statFile(io, node.src, .{}) catch break :blk "/dev/null";
+                        break :blk node.src;
+                    };
+                    try prepareMountTarget(io, src, dst);
+                    try mountRaw(src, dst, null, linux.MS.BIND, null);
                 }
                 const mqueue = try std.mem.concat(alloc, u8, &.{ dst_in_root, "/mqueue" });
                 defer alloc.free(mqueue);

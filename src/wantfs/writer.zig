@@ -377,7 +377,7 @@ const IndexWriter = struct {
         const span_last = child_last.delta(child_first);
 
         try self.pending.add(self.allocator, span_first, span_last, .{
-            .ref = idx.ref,
+            .ref = @bitCast(idx.ref),
             .imm_count = idx.imm_count,
             .cumm_count = idx.cumm_count,
         });

@@ -59,7 +59,7 @@ pub const Node0Builder = struct {
                 try self.is_exts.push(0);
             },
             .extent => |ext| {
-                try self.exts.append(a, .{ .ref = ext.ref, .len = ext.len });
+                try self.exts.append(a, .{ .ref = @bitCast(ext.ref), .len = ext.len });
                 try self.is_exts.push(1);
             },
         }
@@ -116,36 +116,40 @@ pub const Node0Builder = struct {
 
 /// WireKey is the format of a key stored in a node.
 /// It corresponds to one DeltaKey
-const WireKey = packed struct(u64) {
-    path_len: u16,
-    path_backspace: u16,
-    end_at_delta: u32,
+const WireKey = extern struct {
+    path_len: u16 align(1),
+    path_backspace: u16 align(1),
+    end_at_delta: u32 align(1),
 };
 
-const WireInfo = packed struct(u32) {
-    mode: u32,
+comptime {
+    std.debug.assert(@alignOf(WireKey) == 1);
+    std.debug.assert(@alignOf(WireInfo) == 1);
+    std.debug.assert(@alignOf(WireExtent) == 1);
+}
+
+const WireInfo = extern struct {
+    mode: u32 align(1),
 };
 
-const WireExtent = packed struct(u288) {
-    ref: stores.CID,
-    len: u32,
+const WireExtent = extern struct {
+    ref: [32]u8 align(1),
+    len: u32 align(1),
 };
 
-const NodeRoot = packed struct(u64) {
+const NodeRoot = extern struct {
     /// heap_end is the end index (exclusive) of the packed heap data.
-    heap_end: u32,
+    heap_end: u32 align(1),
     /// len is the number of entries in this node.
-    len: u32,
+    len: u32 align(1),
 };
 
 /// slice returns x[beg..end], allowing empty ranges.
-fn slice(x: []const u8, beg: u32, end: u32) ![]const u8 {
-    const b: usize = beg;
-    const e: usize = end;
-    if (b > x.len) return error.OutOfBounds;
-    if (e > x.len) return error.OutOfBounds;
-    if (b > e) return error.InvalidRange;
-    return x[b..e];
+fn slice(x: []const u8, beg: usize, end: usize) ![]const u8 {
+    if (beg > x.len) return error.OutOfBounds;
+    if (end > x.len) return error.OutOfBounds;
+    if (beg > end) return error.InvalidRange;
+    return x[beg..end];
 }
 
 /// bytesAsSlice reinterprets little-endian-packed bytes as `[]align(1) T`.
@@ -182,15 +186,15 @@ pub const Node0 = struct {
         if (buf.len < @sizeOf(u32) + @sizeOf(NodeRoot)) return error.ShortBuffer;
         const root_ptr = std.mem.readInt(u32, buf[0..4], .little);
 
-        const root_buf = try slice(buf, root_ptr, root_ptr + @sizeOf(NodeRoot));
+        const root_buf = try slice(buf, root_ptr, @as(usize, root_ptr) + @sizeOf(NodeRoot));
         const root: *align(1) const NodeRoot = @ptrCast(root_buf.ptr);
         const heap_end = root.heap_end;
         const l = root.len;
 
-        const key_beg = heap_end;
-        const key_end = key_beg + l * @sizeOf(WireKey);
+        const key_beg = @as(usize, heap_end);
+        const key_end = key_beg + @as(usize, l) * @sizeOf(WireKey);
         const is_ext_beg = key_end;
-        const is_ext_end = is_ext_beg + @divCeil(l, 8);
+        const is_ext_end = is_ext_beg + @divCeil(@as(usize, l), 8);
         const is_exts = try slice(buf, is_ext_beg, is_ext_end);
 
         // The infos and exts are packed separately, so their sizes are the
@@ -200,9 +204,9 @@ pub const Node0 = struct {
         const n_infos = l - n_exts;
 
         const info_beg = is_ext_end;
-        const info_end = info_beg + n_infos * @sizeOf(WireInfo);
+        const info_end = info_beg + @as(usize, n_infos) * @sizeOf(WireInfo);
         const ext_beg = info_end;
-        const ext_end = ext_beg + n_exts * @sizeOf(WireExtent);
+        const ext_end = ext_beg + @as(usize, n_exts) * @sizeOf(WireExtent);
         return .{
             .heap = try slice(buf, @sizeOf(u32), heap_end),
             .keys = bytesAsSlice(WireKey, try slice(buf, key_beg, key_end)),
@@ -254,7 +258,7 @@ pub const Node0 = struct {
         };
         const value: Value = if (is_ext) blk: {
             const ext = self.extents[@as(usize, acc.exts_seen)];
-            break :blk .{ .extent = .{ .ref = ext.ref, .len = ext.len } };
+            break :blk .{ .extent = .{ .ref = @bitCast(ext.ref), .len = ext.len } };
         } else blk: {
             const info = self.infos[@as(usize, acc.infos_seen)];
             break :blk .{ .info = .{ .mode = info.mode } };
@@ -280,17 +284,17 @@ pub const Node0 = struct {
 /// WireSpan is the key portion of an index entry: the first and last keys of
 /// the child subtree. Each key carries its own heap string, so the accumulator
 /// counts both.
-pub const WireSpan = packed struct(u128) {
-    first: WireKey,
-    last: WireKey,
+pub const WireSpan = extern struct {
+    first: WireKey align(1),
+    last: WireKey align(1),
 };
 
 /// WireIndex is the value stored in an index entry: a reference to the child
 /// node plus the counts needed to skip its subtree.
-pub const WireIndex = packed struct(u352) {
-    ref: stores.CID,
-    imm_count: u32,
-    cumm_count: u64,
+pub const WireIndex = extern struct {
+    ref: [32]u8 align(1),
+    imm_count: u32 align(1),
+    cumm_count: u64 align(1),
 };
 
 /// IndexNodeBuilder builds an IndexNode: a run of (span, index) entries laid
@@ -397,15 +401,15 @@ pub const IndexNode = struct {
         if (buf.len < @sizeOf(u32) + @sizeOf(NodeRoot)) return error.ShortBuffer;
         const root_ptr = std.mem.readInt(u32, buf[0..4], .little);
 
-        const root_buf = try slice(buf, root_ptr, root_ptr + @sizeOf(NodeRoot));
+        const root_buf = try slice(buf, root_ptr, @as(usize, root_ptr) + @sizeOf(NodeRoot));
         const root: *align(1) const NodeRoot = @ptrCast(root_buf.ptr);
         const heap_end = root.heap_end;
         const l = root.len;
 
-        const span_beg = heap_end;
-        const span_end = span_beg + l * @sizeOf(WireSpan);
+        const span_beg = @as(usize, heap_end);
+        const span_end = span_beg + @as(usize, l) * @sizeOf(WireSpan);
         const idx_beg = span_end;
-        const idx_end = idx_beg + l * @sizeOf(WireIndex);
+        const idx_end = idx_beg + @as(usize, l) * @sizeOf(WireIndex);
         return .{
             .heap = try slice(buf, @sizeOf(u32), heap_end),
             .spans = bytesAsSlice(WireSpan, try slice(buf, span_beg, span_end)),

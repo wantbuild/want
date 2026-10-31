@@ -12,7 +12,7 @@ rust  = (#import "want:lang/rust")
 // pkgHash pins the fingerprint of the vendored dependency tree rust.pkg
 // fetches for Cargo.toml/Cargo.lock. On a mismatch the target faults with the
 // actual checksum, which should be pasted back here.
-pkgHash = (B256 @aa1a35d16684955cd2a8a83ee7c7f6fadbf50fe2d670e8439f340f45778d93be)
+pkgHash = (B256 @92edb91aa1e628bc84cc9c97543c5644952df69774a19882800dd37a06b276bf)
 
 .input = [
 	(paths.unit "./Cargo.toml"),

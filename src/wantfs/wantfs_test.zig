@@ -172,8 +172,8 @@ test "IndexReader chains each span's first off the previous span's last" {
 
     var b = node.IndexNodeBuilder.init(a, 2);
     defer b.deinit(a);
-    try b.add(a, c0_first.delta(c0_first), c0_last.delta(c0_first), .{ .ref = @as(u256, 0x10), .imm_count = 2, .cumm_count = 2 });
-    try b.add(a, c1_first.delta(c0_last), c1_last.delta(c1_first), .{ .ref = @as(u256, 0x20), .imm_count = 2, .cumm_count = 2 });
+    try b.add(a, c0_first.delta(c0_first), c0_last.delta(c0_first), .{ .ref = @bitCast(@as(u256, 0x10)), .imm_count = 2, .cumm_count = 2 });
+    try b.add(a, c1_first.delta(c0_last), c1_last.delta(c1_first), .{ .ref = @bitCast(@as(u256, 0x20)), .imm_count = 2, .cumm_count = 2 });
     const parts = b.vec();
     const cid = try mem.wo().postv(io, 0, &parts);
 

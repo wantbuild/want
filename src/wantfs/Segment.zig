@@ -13,20 +13,83 @@ const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs.zig");
 const node = @import("node.zig");
 
-/// Wire is the mycelium value an opaque Segment ref points at: the segment's
-/// first key and its root node's index.
-const Wire = packed struct {
-    first: packed struct {
-        path: myc.String,
-        end_at: u64,
-    },
-    last: packed struct {
-        append: myc.String,
-        backup: u16,
-        end_at_delta: u32,
-    },
-    index: node.WireIndex,
-    depth: u8,
+/// Wire is the data at the Ref used to represent the Segment.
+/// It is kept in the store.
+const Wire = struct {
+    root_ptr: u32,
+    heap: []const u8,
+    root: RootV1,
+
+    const RootV1 = extern struct {
+        version: u8 align(1) = 1,
+        heap_size: u32 align(1),
+        first: Key align(1),
+        last: DeltaKey align(1),
+        index: node.WireIndex align(1),
+        depth: u8 align(1),
+    };
+    const Key = extern struct {
+        path_len: u16 align(1),
+        end_at: u64 align(1),
+    };
+    const DeltaKey = extern struct {
+        append_len: u16 align(1),
+        backup: u16 align(1),
+        end_at_delta: u64 align(1),
+    };
+    const MAX_SIZE = 3 * wantfs.MAX_PATH_LEN;
+    const ROOT_BYTES = @sizeOf(RootV1);
+
+    /// load reads ROOT_BYTES of root. A buffer larger than the serialized Wire
+    /// is tolerated (the extra bytes are ignored); a smaller one is an error.
+    pub fn load(buf: []const u8) !Wire {
+        if (buf.len < 4) return error.ShortBuffer;
+        const root_ptr = std.mem.readInt(u32, buf[0..4], .little);
+        const end = @as(usize, root_ptr) + ROOT_BYTES;
+        if (buf.len < end) return error.ShortBuffer;
+        var bytes: [ROOT_BYTES]u8 = undefined;
+        @memcpy(&bytes, buf[root_ptr..end]);
+        const root = std.mem.bytesToValue(RootV1, &bytes);
+        const heap_end = @as(usize, 4) + root.heap_size;
+        if (heap_end > buf.len) return error.ShortBuffer;
+        return .{
+            .root_ptr = root_ptr,
+            .heap = buf[4..heap_end],
+            .root = root,
+        };
+    }
+
+    /// scratch holds the heap, and Wire references into it. The serialized
+    /// root bytes are derived here so no padding ever reaches the store.
+    pub fn init(scratch: []u8, first_: wantfs.Key, last_: wantfs.DeltaKey, index: node.WireIndex, depth: u8) !Wire {
+        const heap_size = first_.path.len + last_.append.len;
+        @memcpy(scratch[0..first_.path.len], first_.path);
+        @memcpy(scratch[first_.path.len..heap_size], last_.append);
+        const root = RootV1{
+            .version = 1,
+            .heap_size = @intCast(heap_size),
+            .first = .{ .path_len = @intCast(first_.path.len), .end_at = first_.end_at },
+            .last = .{ .append_len = @intCast(last_.append.len), .backup = last_.backup, .end_at_delta = last_.end_at_delta },
+            .index = index,
+            .depth = depth,
+        };
+        return .{
+            .root_ptr = @intCast(heap_size + 4),
+            .heap = scratch[0..heap_size],
+            .root = root,
+        };
+    }
+
+    /// vec is a slice of slices, suitable for being written out to the store.
+    /// The pointer receiver avoids copying the packed root by value, which
+    /// Zig 0.17 miscompiles.
+    pub fn vec(self: *const Wire) [3][]const u8 {
+        return .{
+            std.mem.asBytes(&self.root_ptr),
+            self.heap,
+            std.mem.asBytes(&self.root),
+        };
+    }
 };
 
 first: wantfs.Key,
@@ -207,62 +270,57 @@ fn lessAssembleEnt(_: void, a: wantfs.AssembleEnt, b: wantfs.AssembleEnt) bool {
     return wantfs.comparePaths(a.name, b.name) == .lt;
 }
 
+const store_key = stores.hash(0, "wantfs");
+
 /// myceliumMarshal encodes this segment as an opaque ref: the Wire value is
 /// posted together with the first key's bytes, and the returned ref names it.
 pub fn myceliumMarshal(seg: Segment, io: std.Io, wo: stores.WO) !myc.Ref(myc.Opaque) {
-    const path = try myc.String.init(io, wo, seg.first.path);
-    const last_append = try myc.String.init(io, wo, seg.index.last.append);
-    const wire = Wire{
-        .first = .{ .path = path, .end_at = seg.first.end_at },
-        .last = .{
-            .append = last_append,
-            .backup = seg.index.last.backup,
-            .end_at_delta = seg.index.last.end_at_delta,
-        },
-        .index = .{
-            .ref = seg.index.ref,
-            .imm_count = seg.index.imm_count,
-            .cumm_count = seg.index.cumm_count,
-        },
-        .depth = seg.depth,
-    };
-    const MT = zmyc.typeOfMarshal(Wire);
-    const inner = try zmyc.marshal(Wire, io, wo, wire);
-    return (try myc.post(MT, io, wo, inner)).castOpaque();
+    var scratch: [Wire.MAX_SIZE]u8 = undefined;
+    var wire = try Wire.init(&scratch, seg.first, seg.index.last, .{
+        .ref = @bitCast(seg.index.ref),
+        .imm_count = seg.index.imm_count,
+        .cumm_count = seg.index.cumm_count,
+    }, seg.depth);
+    const parts = wire.vec();
+    const cid = try wo.postv(io, store_key, &parts);
+    return myc.Ref(myc.Opaque){ .cid = cid };
 }
 
 /// myceliumUnmarshal reverses myceliumMarshal. The decoded segment's first
 /// path is allocated with `alloc`; its index carries only the fields the Wire
 /// records (first/last deltas are empty).
 pub fn myceliumUnmarshal(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, ref: myc.Ref(myc.Opaque)) !Segment {
-    const MT = zmyc.typeOfMarshal(Wire);
-    const inner = try myc.load(MT, io, ro, ref.cast(MT));
-    const wire = try zmyc.unmarshal(Wire, alloc, io, ro, inner);
+    var scratch: [Wire.MAX_SIZE]u8 = undefined;
+    const n = try ro.get(io, ref.cid, &scratch);
+    const wire = try Wire.load(scratch[0..n]);
+    // The heap must hold both key byte ranges. A malformed Wire could name a
+    // range past the heap, so validate before slicing it.
+    const paths_len = @as(usize, wire.root.first.path_len) + wire.root.last.append_len;
+    if (paths_len > wire.heap.len) return error.ShortBuffer;
+    const last_end_at_delta = std.math.cast(u32, wire.root.last.end_at_delta) orelse return error.InvalidWire;
     // The first/last paths are owned by `alloc`: addPrefix/removePrefix free
     // and replace them through the same allocator.
-    const first_path = try alloc.alloc(u8, wire.first.path.len);
-    if (wire.first.path.len > 0) {
-        const n = try ro.get(io, wire.first.path.ref.cid, first_path);
-        if (n != wire.first.path.len) return error.InvalidLoadSize;
+    const first_path = try alloc.alloc(u8, wire.root.first.path_len);
+    if (wire.root.first.path_len > 0) {
+        @memcpy(first_path, wire.heap[0..wire.root.first.path_len]);
     }
-    const last_append = try alloc.alloc(u8, wire.last.append.len);
-    if (wire.last.append.len > 0) {
-        const n = try ro.get(io, wire.last.append.ref.cid, last_append);
-        if (n != wire.last.append.len) return error.InvalidLoadSize;
+    const last_append = try alloc.alloc(u8, wire.root.last.append_len);
+    if (wire.root.last.append_len > 0) {
+        @memcpy(last_append, wire.heap[wire.root.first.path_len..][0..wire.root.last.append_len]);
     }
     return .{
-        .first = .{ .path = first_path, .end_at = wire.first.end_at },
+        .first = .{ .path = first_path, .end_at = wire.root.first.end_at },
         .index = .{
-            .ref = wire.index.ref,
-            .imm_count = wire.index.imm_count,
-            .cumm_count = wire.index.cumm_count,
+            .ref = @bitCast(wire.root.index.ref),
+            .imm_count = wire.root.index.imm_count,
+            .cumm_count = wire.root.index.cumm_count,
             // The Wire does not carry the index's own first delta (nothing
             // reads it), so leave it empty; deinit then frees only the paths
             // that were actually allocated.
             .first = .{ .append = "", .backup = 0, .end_at_delta = 0 },
-            .last = .{ .append = last_append, .backup = wire.last.backup, .end_at_delta = wire.last.end_at_delta },
+            .last = .{ .append = last_append, .backup = wire.root.last.backup, .end_at_delta = last_end_at_delta },
         },
-        .depth = wire.depth,
+        .depth = wire.root.depth,
     };
 }
 
@@ -304,7 +362,7 @@ fn syncNode(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO
         var child_first: wantfs.KeyBuf = .{};
         child_first.set(span_last.key());
         try child_first.applyOne(got[0]);
-        try syncNode(io, alloc, src, dst, got[2].ref, child_first.key(), depth - 1);
+        try syncNode(io, alloc, src, dst, @bitCast(got[2].ref), child_first.key(), depth - 1);
         span_last.set(child_first.key());
         try span_last.applyOne(got[1]);
     }

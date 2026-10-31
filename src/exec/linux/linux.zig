@@ -95,7 +95,13 @@ pub const Executor = struct {
         // for this executor's own Ctx.allocator scratch.
         const limits = sys.executorClaim(jc.limits);
         try jc.claim(limits);
-        defer jc.release(limits);
+        // The claim is released as soon as the container has exited, before the
+        // output tree is imported: the import is host scratch that can be much
+        // larger than the 10% reserve executorClaim leaves under the job limit
+        // (a big rootfs like Arch's needs a couple hundred MiB), while the
+        // container is no longer using its share.
+        var container_claimed = true;
+        defer if (container_claimed) jc.release(limits);
 
         // A cspawn may declare at most one output mount. Count before any
         // staging, snapshotting, or forking so the error is observable without
@@ -491,10 +497,19 @@ pub const Executor = struct {
             else => return error.UnexpectedExit,
         };
 
+        // The container is gone; return its budget before capturing the output
+        // so the import can use the whole job limit.
+        jc.release(limits);
+        container_claimed = false;
+
         // Capture the output staging dir into wantfs, if the task declared one.
+        // The import's scratch and staging are allocated from jc.allocator,
+        // not the task arena: the arena never frees, so a large tree's node
+        // buffers would accumulate and blow the job's host-scratch budget
+        // (the container already claimed most of it).
         const wo = jc.store.wo();
         const output: OutputRoot = if (output_dir_path) |path|
-            .{ .root = try wantfs.importPath(io, alloc, wo, path) }
+            .{ .root = try wantfs.importPath(io, jc.allocator, wo, path) }
         else
             .none;
 
@@ -506,7 +521,7 @@ pub const Executor = struct {
         // The output Segment's paths were only needed to marshal the result.
         switch (output) {
             .none => {},
-            .root => |seg| seg.deinit(alloc),
+            .root => |seg| seg.deinit(jc.allocator),
         }
         return .{ .ok = .{ .value = value } };
     }
@@ -910,7 +925,11 @@ fn setupTun(
     const peer = try parseIpv4(tun_peer);
     const netmask = try parseIpv4(tun_netmask);
     var pair: [2]i32 = undefined;
-    switch (std.posix.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0, &pair))) {
+    // A stream socketpair, not a datagram one: the host blocks in recvFd until
+    // the shim sends the tun fd, and only a stream pair reports EOF when the
+    // shim dies before sending (a datagram pair just blocks forever, leaving
+    // the host hung and the shim a zombie). See recvFd.
+    switch (std.posix.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair))) {
         .SUCCESS => {},
         else => return error.SocketPairFailed,
     }

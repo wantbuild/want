@@ -11,7 +11,7 @@ go    = (#import "want:lang/go")
 // pkgHash pins the fingerprint of the module cache go.pkg fetches from the
 // fixture's dependency graph. On a mismatch the target faults with the actual
 // checksum, which should be pasted back here.
-pkgHash = (B256 @c34fa3d2e92ac3c0c77f99e12445a9f909e8d8d2b774424cf8833376710dff04)
+pkgHash = (B256 @ee27f0fa465561618d3527ea4bb8122a966f410e88da8479769e4b30f7c07831)
 
 // smokeLimits is this smoke's container ceiling: one core and enough memory
 // for the fixture. The wantfile's VM session runs under the build's full

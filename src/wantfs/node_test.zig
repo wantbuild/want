@@ -102,6 +102,15 @@ test "Node0Builder: vec/init round-trips every entry" {
     }
 }
 
+test "Node0Builder stores extents without alignment padding" {
+    const a = std.testing.allocator;
+    var b = try build(a);
+    defer b.deinit(a);
+    try std.testing.expect(b.exts.items.len > 0);
+    const T = @TypeOf(b.exts.items[0]);
+    try std.testing.expectEqual(@sizeOf(u256) + @sizeOf(u32), @sizeOf(T));
+}
+
 test "Node0Builder.node() exposes the same entries without serializing" {
     const a = std.testing.allocator;
     var b = try build(a);
@@ -191,6 +200,15 @@ test "Node0.init rejects short and out-of-range buffers" {
     var bad = std.mem.zeroes([@sizeOf(u32) + @sizeOf(u64)]u8);
     std.mem.writeInt(u32, bad[0..4], 0xFFFF, .little);
     try std.testing.expectError(error.OutOfBounds, node.Node0.init(&bad));
+
+    // A huge entry count must fail the range check, not overflow the u32
+    // offset arithmetic (`len * @sizeOf(WireKey)`).
+    var huge = std.mem.zeroes([@sizeOf(u32) + @sizeOf(u64)]u8);
+    std.mem.writeInt(u32, huge[0..4], @sizeOf(u32), .little);
+    std.mem.writeInt(u32, huge[4..8], 0, .little);
+    std.mem.writeInt(u32, huge[8..12], std.math.maxInt(u32), .little);
+    try std.testing.expectError(error.OutOfBounds, node.Node0.init(&huge));
+    try std.testing.expectError(error.InvalidRange, node.IndexNode.init(&huge));
 }
 
 // ---------------------------------------------------------------------------
@@ -209,17 +227,17 @@ const index_ents = [_]IndexEnt{
     .{
         .first = .{ .append = "a", .backup = 0, .end_at_delta = 0 },
         .last = .{ .append = "c", .backup = 0, .end_at_delta = 7 },
-        .index = .{ .ref = @as(u256, 0xAA), .imm_count = 2, .cumm_count = 2 },
+        .index = .{ .ref = @bitCast(@as(u256, 0xAA)), .imm_count = 2, .cumm_count = 2 },
     },
     .{
         .first = .{ .append = "d", .backup = 0, .end_at_delta = 0 },
         .last = .{ .append = "f", .backup = 0, .end_at_delta = 9 },
-        .index = .{ .ref = @as(u256, 0xBB), .imm_count = 3, .cumm_count = 5 },
+        .index = .{ .ref = @bitCast(@as(u256, 0xBB)), .imm_count = 3, .cumm_count = 5 },
     },
     .{
         .first = .{ .append = "", .backup = 0, .end_at_delta = END_AT_RESET },
         .last = .{ .append = "z", .backup = 1, .end_at_delta = 4 },
-        .index = .{ .ref = @as(u256, 0xCC), .imm_count = 1, .cumm_count = 6 },
+        .index = .{ .ref = @bitCast(@as(u256, 0xCC)), .imm_count = 1, .cumm_count = 6 },
     },
 };
 
@@ -266,6 +284,15 @@ test "IndexNodeBuilder: vec/init round-trips every span" {
     while (i < n.len()) : (i += 1) {
         try expectIndexEntry(n, i, &acc);
     }
+}
+
+test "IndexNodeBuilder stores indexes without alignment padding" {
+    const a = std.testing.allocator;
+    var b = try buildIndex(a);
+    defer b.deinit(a);
+    try std.testing.expect(b.indexes.items.len > 0);
+    const T = @TypeOf(b.indexes.items[0]);
+    try std.testing.expectEqual(@sizeOf(u256) + @sizeOf(u32) + @sizeOf(u64), @sizeOf(T));
 }
 
 test "IndexNodeBuilder.node() exposes the same spans without serializing" {

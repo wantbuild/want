@@ -149,7 +149,7 @@ pub const IndexReader = struct {
         self.last.set(self.path.key());
         try self.last.applyOne(got[1]); // span last: base for the next span
         return .{
-            .ref = wi.ref,
+            .ref = @bitCast(wi.ref),
             .imm_count = wi.imm_count,
             .cumm_count = wi.cumm_count,
             .first = self.path.key(),
