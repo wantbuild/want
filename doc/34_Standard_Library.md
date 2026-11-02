@@ -407,6 +407,28 @@ offline) and link through gcc rather than the toolchain's rust-lld.
   changes, the build faults with the actual checksum, which should be pasted
   back.
 
+## `vm/qemu`
+Pins and fetches a QEMU distribution (`stdlib/vm/qemu`), mirroring the
+`lang/zig` and `lang/go` toolchain packages for versions and fetching.  QEMU
+publishes no prebuilt Linux binaries (qemu.org serves source tarballs and
+points Linux users at distribution packages), so the pinned release is the
+official source tarball and `dist` re-roots the expanded source tree.  A build
+that compiles it into a runnable VMM is future work.
+
+- `Ctx`: the qemu environment (`(#Struct {.jc = JobCtx .limits = Limits
+  .platform = Platform .version = Version})`).
+- `new jc limits platform version -> Ctx`: set up the environment once, then
+  hand it to `dist`; `platform`/`version` select the distribution, `jc` and
+  `limits` are the resources a build runs under.
+- `dist ctx -> FS`: download the source distribution pinned by `ctx.version`
+  (checked against its sha256), expand the xz-compressed tar, and re-root it so
+  its top-level directory (e.g. `qemu-11.1.2`) is the tree root; mount it at
+  /src.
+- `versions.sp` pins the QEMU release tag and the sha256 of its source
+  tarball; `LATEST` names the tracked release.  QEMU ships only a detached GPG
+  signature, so the hash is computed here and a mismatch faults with the
+  actual checksum to paste back.
+
 ## `zig`
 The pinned Zig toolchain.
 
