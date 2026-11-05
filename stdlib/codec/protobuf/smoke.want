@@ -13,7 +13,7 @@ protobuf = (#import "want:codec/protobuf")
 // fixture's dependency graph (the protobuf and grpc runtimes). On a mismatch
 // the target faults with the actual checksum, which should be pasted back
 // here.
-pkgHash = (B256 @dd7dbe2cc327521c22f9082474ab8bf1c2d6467357893c71eb33d2ef48b476ae)
+pkgHash = (B256 @c46b1099e429918e2253521e9671cccb0d074838b15b87e643ce707c6245bb7d)
 
 // smokeLimits is this smoke's container ceiling: one core and enough memory
 // for the fixture. The wantfile's VM session runs under the build's full

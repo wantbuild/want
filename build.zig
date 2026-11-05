@@ -346,6 +346,19 @@ pub fn build(b: *std.Build) void {
     // import after the fact since cpio is declared below the exec module.
     exec_mod.addImport("cpio", cpio_mod);
 
+    // `dirhash` is the directory-tree hashing library, a Zig port of Go's
+    // sumdb/dirhash. It is standalone (std only). download.checked uses its
+    // BLAKE3 variant to audit a callback's filesystem independently of the
+    // wantfs serialization.
+    const dirhash_mod = b.addModule("dirhash", .{
+        .root_source_file = b.path("src/3p/dirhash/dirhash.zig"),
+        .target = target,
+    });
+    // The io executor (src/exec/io/download.zig) audits checked downloads with
+    // the dirhash module; wire the import after the fact since dirhash is
+    // declared below the exec module.
+    exec_mod.addImport("dirhash", dirhash_mod);
+
     // `git` is the git worktree discovery helper used by `cmd` and `wantfs`.
     const git_mod = b.addModule("git", .{
         .root_source_file = b.path("src/3p/git/git.zig"),
@@ -637,6 +650,9 @@ pub fn build(b: *std.Build) void {
     const cpio_tests = b.addTest(.{
         .root_module = cpio_mod,
     });
+    const dirhash_tests = b.addTest(.{
+        .root_module = dirhash_mod,
+    });
     // `github` and `cloudflare` tests exercise their third-party clients and
     // the corresponding io executor ops. They build the full System (and thus
     // the embedded shim/payload binaries), so they depend on `embedded_bins`.
@@ -814,6 +830,9 @@ pub fn build(b: *std.Build) void {
     const cpio_step = b.step("cpio", "build and test the cpio module");
     cpio_step.dependOn(&b.addRunArtifact(cpio_tests).step);
 
+    const dirhash_step = b.step("dirhash", "Build and test the dirhash module");
+    dirhash_step.dependOn(&b.addRunArtifact(dirhash_tests).step);
+
     const github_step = b.step("github", "Build and test the GitHub Releases client");
     github_step.dependOn(&b.addRunArtifact(github_tests).step);
 
@@ -884,6 +903,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(stores_step);
     test_step.dependOn(git_step);
+    test_step.dependOn(dirhash_step);
     test_step.dependOn(github_step);
     test_step.dependOn(cloudflare_step);
     test_step.dependOn(mycelium_step);
@@ -918,6 +938,7 @@ pub fn build(b: *std.Build) void {
     // before committing.
     const test_fast_step = b.step("test-fast", "Run the fast module tests (no containers or build integration)");
     test_fast_step.dependOn(stores_step);
+    test_fast_step.dependOn(dirhash_step);
     test_fast_step.dependOn(mycelium_step);
     test_fast_step.dependOn(mvm_step);
     test_fast_step.dependOn(spore_step);
@@ -953,6 +974,7 @@ pub fn build(b: *std.Build) void {
     // generated shim/payload binaries, hence the `embedded_bins` dependency.
     const check_test_modules = [_]*std.Build.Module{
         stores_tests.root_module,
+        dirhash_tests.root_module,
         github_tests.root_module,
         cloudflare_tests.root_module,
         mycelium_tests.root_module,

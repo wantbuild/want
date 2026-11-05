@@ -11,9 +11,11 @@ ns = (#import "core:ns")
 
 /// CheckedTask is the input to the download.checked operator: a callback Proc,
 /// the opaque input handed to it alongside the DownloadCtx, and the checksum
-/// the callback's returned FS must fingerprint to. The callback input is
-/// `(#Product DownloadCtx AnyValue)`; recover the opaque input with
-/// `#unwrap`. The field order mirrors download.CheckedTask.
+/// the callback's returned FS must match. The checksum is a dirhash/BLAKE3
+/// over the filesystem's file names and contents, not the wantfs
+/// serialization, so the fingerprint is stable across wantfs format changes.
+/// The callback input is `(#Product DownloadCtx AnyValue)`; recover the opaque
+/// input with `#unwrap`. The field order mirrors download.CheckedTask.
 .CheckedTask = (#Struct {
 	.fs    = (#Proc (#Product DownloadCtx AnyValue) FS)
 	.input = AnyValue

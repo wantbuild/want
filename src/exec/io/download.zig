@@ -9,6 +9,7 @@ const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
 const oci = @import("oci");
 const git = @import("git");
+const dirhash = @import("dirhash");
 const connect_timeout = @import("connect_timeout.zig");
 
 const sha2 = std.crypto.hash.sha2;
@@ -198,10 +199,13 @@ pub const CheckedInput = myc.Product(&.{ DownloadCtxM, myc.AnyValue });
 /// CheckedTask runs a build-context callback that produces a filesystem and
 /// verifies the result against `hash`. The callback is applied to
 /// `Product[DownloadCtx, input]` with an internet capability port injected
-/// into its context; the resulting filesystem must fingerprint to `hash`.
-/// This lets a spore program implement a download whose output is audited
-/// against a pinned content-address, with any inputs to the callback carried
-/// as an opaque AnyValue.
+/// into its context; the resulting filesystem is dirhashed with BLAKE3 (see
+/// segmentDirhash) and must match `hash`. Because the dirhash covers file
+/// names and contents rather than the wantfs serialization, a wantfs format
+/// change does not invalidate a pinned checksum. This lets a spore program
+/// implement a download whose output is audited against a pinned
+/// content-address, with any inputs to the callback carried as an opaque
+/// AnyValue.
 pub const CheckedTask = struct {
     /// fs is a Proc from a `Product[DownloadCtx, input]` to a wantfs
     /// filesystem.
@@ -210,8 +214,8 @@ pub const CheckedTask = struct {
     /// executor treats it as opaque; the callback unwraps it to the shape it
     /// expects.
     input: myc.AnyValue,
-    /// hash is the fingerprint (see myc.fingerprint) the returned filesystem
-    /// must match.
+    /// hash is the dirhash/BLAKE3 checksum of the returned filesystem's file
+    /// names and contents.
     hash: stores.CID,
 };
 
@@ -512,19 +516,88 @@ pub fn execOciImage(jc: *sys.Ctx, task: OCIImageTask) !sys.Result {
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
 }
 
+/// segmentIsDir reports whether a wantfs entry is a directory: an explicit
+/// directory entry (mode 0o040000) or a tar-style entry whose name ends in
+/// '/' with no file-type bits set. Everything else (regular files and
+/// symlinks, whose stored content is the link target) is hashed as a file.
+fn segmentIsDir(path: []const u8, mode: u32) bool {
+    const type_bits = mode & 0o170000;
+    if (type_bits == 0o040000) return true;
+    return type_bits == 0 and std.mem.endsWith(u8, path, "/");
+}
+
+/// segmentDirhash fingerprints a wantfs tree with dirhash/BLAKE3: it hashes
+/// every non-directory file's name and contents. The names and contents are
+/// read straight from the segment, so the digest does not depend on the
+/// segment's serialization and a wantfs format change does not invalidate a
+/// pinned checksum.
+pub fn segmentDirhash(io: std.Io, allocator: std.mem.Allocator, ro: stores.RO, seg: wantfs.Segment) !stores.CID {
+    // One pass over the tree: an `.info` entry opens a file, the following
+    // `.extent` entries stream its bytes into that file's hasher, and the
+    // next `.info` closes it. Walking once and hashing extents in place is
+    // what keeps this linear; looking each name up again with readFileAlloc
+    // would re-walk the index from the root per file.
+    var entries = std.array_list.Managed(dirhash.Entry(dirhash.Blake3)).init(allocator);
+    defer {
+        for (entries.items) |e| allocator.free(e.name);
+        entries.deinit();
+    }
+
+    const buf = try allocator.alloc(u8, stores.MAX_BLOB_SIZE);
+    defer allocator.free(buf);
+
+    var it = try wantfs.Iter.init(io, allocator, ro, seg, .{});
+    defer it.deinit();
+
+    var cur_name: ?[]u8 = null;
+    var cur = dirhash.Blake3.init();
+    while (try it.next(io)) |entry| {
+        switch (entry.value) {
+            .info => |info| {
+                if (cur_name) |name| {
+                    var digest: [dirhash.Blake3.digest_length]u8 = undefined;
+                    cur.final(&digest);
+                    try entries.append(.{ .name = name, .digest = digest });
+                    cur_name = null;
+                }
+                const path = entry.key.path;
+                if (path.len == 0) continue; // the root is implicit.
+                if (segmentIsDir(path, info.mode)) continue;
+                cur_name = try allocator.dupe(u8, path);
+                cur = dirhash.Blake3.init();
+            },
+            .extent => |ext| {
+                if (cur_name == null) continue;
+                const n = try ro.get(io, ext.ref, buf[0..ext.len]);
+                if (n != ext.len) return error.InvalidLoadSize;
+                cur.update(buf[0..n]);
+            },
+        }
+    }
+    if (cur_name) |name| {
+        var digest: [dirhash.Blake3.digest_length]u8 = undefined;
+        cur.final(&digest);
+        try entries.append(.{ .name = name, .digest = digest });
+    }
+
+    const digest = try dirhash.hashDigests(dirhash.Blake3, allocator, entries.items);
+    return @bitCast(digest);
+}
+
 /// execChecked applies the callback `task.fs` to
 /// `Product[DownloadCtx, task.input]` with an internet capability port
-/// injected into its context, then verifies that the returned filesystem
-/// fingerprints to `task.hash`.
+/// injected into its context, then verifies that the returned filesystem's
+/// dirhash/BLAKE3 fingerprint is `task.hash`.
 ///
 /// The callback is run as an mvm.apply child job. Its DownloadCtx carries
 /// only the two capabilities it is granted: the job system (so it can
 /// spawn/await download and container ops) and a freshly interned internet
 /// port. The internet port is dropped as soon as the child job has
 /// returned, so the capability cannot leak past this task. The child's
-/// result is the FS AnyValue itself; a fingerprint mismatch returns a
-/// Failure whose message carries the actual checksum (so the caller can
-/// update the pinned value) rather than a bare error.
+/// result is the FS AnyValue itself; the FS is dirhashed over its file names
+/// and contents (independent of the wantfs serialization), and a mismatch
+/// returns a Failure whose message carries the actual checksum (so the caller
+/// can update the pinned value) rather than a bare error.
 pub fn execChecked(system: *sys.System, jc: *sys.Ctx, task: CheckedTask) !sys.Result {
     const io = jc.io;
     const wo = jc.store.wo();
@@ -565,11 +638,14 @@ pub fn execChecked(system: *sys.System, jc: *sys.Ctx, task: CheckedTask) !sys.Re
     // The callback's apply ran as a child job; carry its cache mark.
     const do_not_cache = res.ok.do_not_cache;
 
-    // The apply result is already the callback's FS AnyValue; fingerprint
-    // it in place and refuse to return anything that does not match. On a
-    // mismatch, report the actual checksum in the Failure message so the
-    // user can update the pinned value.
-    const actual = got.fingerprint();
+    // The apply result is already the callback's FS AnyValue. Load the
+    // segment and dirhash its file names and contents with BLAKE3; refuse to
+    // return anything that does not match. On a mismatch, report the actual
+    // checksum in the Failure message so the user can update the pinned
+    // value.
+    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, jc.allocator, jc.store.ro(), got);
+    defer seg.deinit(jc.allocator);
+    const actual = try segmentDirhash(io, jc.allocator, jc.store.ro(), seg);
     if (actual != task.hash) {
         var expected_buf: [64]u8 = undefined;
         var actual_buf: [64]u8 = undefined;

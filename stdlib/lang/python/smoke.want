@@ -12,7 +12,7 @@ python = (#import "want:lang/python")
 // pkgHash pins the fingerprint of the venv python.pkg fetches from the
 // fixture's lock. On a mismatch the target faults with the actual checksum,
 // which should be pasted back here.
-pkgHash = (B256 @71e392acd71c941fcf30481727e2c92ad7400e91877b617d68ae4358d88303fe)
+pkgHash = (B256 @24585ab447b2a257569e86dda8fa8771d2f19440ddfe00536b7c7e5851b0aa84)
 
 // smokeScript collects evidence from every layer into one report: hello.py
 // imports six from the fetched environment, unittest re-imports it, and uv

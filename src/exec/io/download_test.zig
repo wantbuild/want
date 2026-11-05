@@ -11,6 +11,7 @@ const oci = @import("oci");
 const oci_mock = oci.oci_mock;
 const http_mock = @import("http_mock.zig");
 const git = @import("git");
+const dirhash = @import("dirhash");
 const download = @import("download.zig");
 const connect_timeout = @import("connect_timeout.zig");
 
@@ -230,6 +231,36 @@ test "checked task round-trips" {
     try std.testing.expectEqual(input.ref.cid, got.input.ref.cid);
 }
 
+test "segmentDirhash matches a host-dir dirhash of the same tree" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The same logical tree, once on the host filesystem and once in wantfs.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "abc", .data = "data for abc" });
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/xyz", .data = "data for subdir xyz" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &path_buf);
+    const host = try dirhash.hashDir(dirhash.Blake3, alloc, io, path_buf[0..len], "");
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+    const rw = store.rw();
+    var w = try wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    try w.putFile(io, "abc", 0o100644, "data for abc");
+    try w.startFile(io, "sub/", 0o040755);
+    try w.putFile(io, "sub/xyz", 0o100644, "data for subdir xyz");
+    const root = try (try w.flush(io)).clone(alloc);
+    defer root.deinit(alloc);
+
+    const from_seg = try download.segmentDirhash(io, alloc, rw.ro(), root);
+    try std.testing.expectEqual(@as(stores.CID, @bitCast(host)), from_seg);
+}
+
 test "download.checked injects internet and verifies the callback FS" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -247,9 +278,9 @@ test "download.checked injects internet and verifies the callback FS" {
     const root = try (try w.flush(io)).clone(std.testing.allocator);
     defer root.deinit(std.testing.allocator);
 
-    // The expected hash is the fingerprint of the same AnyValue the op will
-    // test: the callback returns the Segment wrapped by makeAnyValue.
-    const expected = (try zmyc.makeAnyValue(wantfs.Segment, io, rw.wo(), root)).fingerprint();
+    // The expected hash is the dirhash/BLAKE3 fingerprint of the callback FS:
+    // the same computation the op performs.
+    const expected = try download.segmentDirhash(io, alloc, rw.ro(), root);
     const fs = try checkedProcReturningSegment(alloc, io, rw.wo(), root);
     const checked = download.CheckedTask{ .fs = fs, .input = try unitInputAnyValue(io, rw.wo()), .hash = expected };
 
@@ -286,7 +317,7 @@ test "download.checked reports the actual checksum on mismatch" {
     const root = try (try w.flush(io)).clone(std.testing.allocator);
     defer root.deinit(std.testing.allocator);
 
-    const expected = (try zmyc.makeAnyValue(wantfs.Segment, io, rw.wo(), root)).fingerprint();
+    const expected = try download.segmentDirhash(io, alloc, rw.ro(), root);
     const fs = try checkedProcReturningSegment(alloc, io, rw.wo(), root);
     // Deliberately wrong: flip a bit in the expected fingerprint.
     const checked = download.CheckedTask{ .fs = fs, .input = try unitInputAnyValue(io, rw.wo()), .hash = expected ^ 1 };
@@ -1046,7 +1077,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
         };
 
         const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
-    defer root.deinit(std.testing.allocator);
+        defer root.deinit(std.testing.allocator);
 
         // The archive must have been expanded into a multi-file tree, not a
         // single flat blob.

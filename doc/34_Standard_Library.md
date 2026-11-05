@@ -450,7 +450,7 @@ The pinned Zig toolchain.
   container root.
 - `pkg ctx src hash -> FS`: fetch the `build.zig.zon` dependencies of `src`
   through `zig build --fetch`, audited against `hash` (the `zig-pkg`
-  fingerprint).
+  dirhash/BLAKE3 checksum).
 - `cmd ctx cwd args -> CSpawnResult`: run the pinned zig tool over the source
   tree `cwd` (mounted at /src); `args` is the full argv, e.g.
   `["/zig/zig", "build", "test"]`.

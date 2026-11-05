@@ -38,11 +38,11 @@ minijail_url = "https://chromium.googlesource.com/chromiumos/platform/minijail"
 /// audited. The tree is a function of the minirootfs and the pinned .apk
 /// files alone, so unlike an index-driven `apk add` it does not move when
 /// Alpine publishes a package update.
-.devenvHash = (B256 @bf7eeb6f23a2b2983d193199a157fa406ddfcda529b613a7a479470789448c22)
+.devenvHash = (B256 @e15833e027a1e3d1e151a9727d667b7850be22f02ddca22d494b944fac97da26)
 
 /// vendorHash pins the vendored crate tree `cargo vendor` produces for the
 /// pinned crosvm revision and toolchain.
-.vendorHash = (B256 @83fce73c0aaeb877a7158aa27ccdd5eed4a1f286339f92877c673aebb0e048c4)
+.vendorHash = (B256 @1ba0d6a62b788d9afacfb971ba6da74efb27c771430cee5e399015792eda0e91)
 
 /// ApkPin pins one .apk file: the package name, its Alpine
 /// version-revision, and the sha256 of the .apk as served.
@@ -177,8 +177,8 @@ minijail_url = "https://chromium.googlesource.com/chromiumos/platform/minijail"
 	}),
 	(ApkPin {
 		.name    = "libexpat"
-		.version = "2.9.0-r0"
-		.hash    = (B256 @42a1cb48e3ef0b5d1744f2b341120369d0c045038cdb6c9d5a6dd5ba7d421910)
+		.version = "2.10.0-r0"
+		.hash    = (B256 @3a9ab8d1b66d1b76c6b41d24501ab61057efa3993f7b85cf3ff043b749e06e6e)
 	}),
 	(ApkPin {
 		.name    = "libffi"
@@ -294,8 +294,8 @@ minijail_url = "https://chromium.googlesource.com/chromiumos/platform/minijail"
 	}),
 	(ApkPin {
 		.name    = "python3"
-		.version = "3.12.15-r0"
-		.hash    = (B256 @29694494393f3cd4b19297504baafdea612d9b8144bf9bb8fbac0c15dd5e7baf)
+		.version = "3.12.16-r0"
+		.hash    = (B256 @0f107d0a2179138115b2c41537f381f642c1181d1f004d9e90898adcfb475d57)
 	}),
 	(ApkPin {
 		.name    = "readline"
