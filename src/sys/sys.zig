@@ -269,7 +269,7 @@ pub const System = struct {
         // tasks: no body may run, finish, or be admitted after the job is
         // destroyed.
         self.lock.lockUncancelable(self.io);
-        self.cancelRootJobsLocked();
+        _ = self.cancelRootJobsLocked();
         self.lock.unlock(self.io);
 
         self.jobs.deinit();
@@ -291,12 +291,29 @@ pub const System = struct {
         self.alloc.destroy(self.store);
     }
 
-    /// cancelRootJobsLocked cancels every root job (and so its subtree).
-    /// Called with `lock` held.
-    fn cancelRootJobsLocked(self: *System) void {
-        var jit = self.root_job_cache.iterator() catch return;
+    /// cancelRootJobs cancels every root job (and so its subtree), returning
+    /// the number of roots it saw. The CLI's signal path calls it from a
+    /// runtime task to tear a running build down at once. It takes `lock`, so
+    /// it is safe while jobs run: Job.cancel never takes that lock, and a job
+    /// body spawning a child contends for it but cannot deadlock (see
+    /// cancelRootJobsLocked).
+    pub fn cancelRootJobs(self: *System) usize {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        return self.cancelRootJobsLocked();
+    }
+
+    /// cancelRootJobsLocked cancels every root job (and so its subtree) and
+    /// returns how many it cancelled. Called with `lock` held.
+    fn cancelRootJobsLocked(self: *System) usize {
+        var count: usize = 0;
+        var jit = self.root_job_cache.iterator() catch return count;
         defer jit.deinit();
-        while (jit.next() catch null) |entry| entry.value.cancel();
+        while (jit.next() catch null) |entry| {
+            entry.value.cancel();
+            count += 1;
+        }
+        return count;
     }
 
     /// joinRootSubtrees waits for every root job's task and every descendant
@@ -387,18 +404,26 @@ pub const System = struct {
         return _spawn(self, null, self.store.rw().ro(), task, limit);
     }
 
-    pub fn _spawn(self: *System, parent: ?*Job, ro: stores.RO, task: Task, limit: Cost) !struct { FQJobID, *Job } {
+    pub fn _spawn(self: *System, parent: ?*Job, ro: stores.RO, task: Task, limit_in: Cost) !struct { FQJobID, *Job } {
+        var limit = limit_in;
         // A child may not exceed its parent's ceiling, and it must have a
         // positive allowance on each claimable resource: a zero memory or cpu
         // ceiling could never run (it could claim nothing), so it is rejected
         // here rather than left to block forever. The WANT module budget is the
         // one place that wants a narrower ceiling; want.launch clamps it to the
-        // root before spawning the root build job.
+        // root before spawning the root build job. A timeout is not claimable,
+        // and zero means "unset", so instead of rejecting a wider child the
+        // parent's timeout is inherited: a helper that spawns a container with
+        // an explicit Cost whose timeout field is zero (see linux.runWith)
+        // still cannot outlive the module's .budget.timeout.
         if (parent) |p| {
             if (limit.memory == 0) return error.ZeroResourceLimit;
             if (limit.cpu == 0) return error.ZeroResourceLimit;
             if (limit.memory > p.limit.memory) return error.ResourceLimitExceeded;
             if (limit.cpu > p.limit.cpu) return error.ResourceLimitExceeded;
+            if (p.limit.timeout != 0) {
+                limit.timeout = if (limit.timeout == 0) p.limit.timeout else @min(limit.timeout, p.limit.timeout);
+            }
         }
 
         self.lock.lockUncancelable(self.io);

@@ -1025,3 +1025,67 @@ test "a finished job clears state its body left hooked" {
     var got: TestState = .{};
     try std.testing.expect(!try job.viewTaskState(TestState, &got, readTestState));
 }
+
+test "cancelRootJobs cancels every running root job" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const task = Task{
+        .op_name = try myccanon.SmallString.init("test.sleep"),
+        .input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "")),
+    };
+
+    const a = (try system.spawn(rw.ro(), task))[1];
+    const b = (try system.spawn(rw.ro(), task))[1];
+
+    // One call takes the whole root set down, which is what the CLI's signal
+    // watcher relies on for a single ^C to cancel a build.
+    try std.testing.expectEqual(@as(usize, 2), system.cancelRootJobs());
+    try std.testing.expectError(error.Canceled, a.await());
+    try std.testing.expectError(error.Canceled, b.await());
+}
+
+test "a child cannot outlive its parent's timeout" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const task = Task{
+        .op_name = try myccanon.SmallString.init("test.sleep"),
+        .input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "")),
+    };
+
+    var own = try hostCost();
+    own.timeout = 5;
+    const parent = (try system.spawnWithLimit(rw.ro(), task, own))[1];
+
+    // A zero timeout is "unset", not "unlimited": a helper that spawns a
+    // container with its own Cost (see linux.runWith) inherits the parent's,
+    // so a module WANT's .budget.timeout still bounds every descendant.
+    const base = Cost{ .memory = 1 << 20, .cpu = resource.cpu_per_core };
+    const inherited_id = try parent.spawn(task, base);
+    try std.testing.expectEqual(@as(u64, 5), (try parent.getChild(inherited_id)).limit.timeout);
+
+    // A shorter timeout stays; a longer one is capped to the parent's.
+    var shorter = base;
+    shorter.timeout = 2;
+    const shorter_id = try parent.spawn(task, shorter);
+    try std.testing.expectEqual(@as(u64, 2), (try parent.getChild(shorter_id)).limit.timeout);
+
+    var longer = base;
+    longer.timeout = 100;
+    const longer_id = try parent.spawn(task, longer);
+    try std.testing.expectEqual(@as(u64, 5), (try parent.getChild(longer_id)).limit.timeout);
+
+    _ = system.cancelRootJobs();
+    try std.testing.expectError(error.Canceled, parent.await());
+}

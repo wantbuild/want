@@ -19,12 +19,9 @@ const jobs_cmd = @import("jobs.zig");
 const logs_cmd = @import("logs.zig");
 const loop_cmd = @import("loop.zig");
 
-const exec_linux = exec.linux;
-const exec_vm = exec.vm;
-
 /// interrupted tracks whether the user has signalled the process while a
-/// container was active (the handler killed it; the command unwinds and the
-/// CLI exits with the interrupted status).
+/// command was running (the watcher cancelled its root jobs; the command
+/// unwinds and the CLI exits with the interrupted status).
 var interrupted = std.atomic.Value(bool).init(false);
 
 /// log_level is the runtime log filter, configured by WANT_LOG_LEVEL. It
@@ -142,26 +139,41 @@ fn timedLogFn(comptime level: std.log.Level, comptime scope: @TypeOf(.enum_liter
     stderr.writer.print(format ++ "\n", args) catch {};
 }
 
-/// cliSignalHandler implements Ctrl-C for the CLI: if a container is running,
-/// kill it (the executor's blocking wait then returns and the command
-/// unwinds); otherwise erase any live job-tree region and exit directly. Only
-/// swap/kill and an async-signal-safe erase happen here.
-fn cliSignalHandler(sig: std.posix.SIG) callconv(.c) void {
-    const reporter = build_cmd.active_reporter.load(.seq_cst);
-    if (reporter) |r| r.eraseForSignal();
-
-    // A long-running container or VM leads its own process group; killing the
-    // group takes it (and anything it spawned) down, which unblocks or fails
-    // the executor's child wait and lets the command unwind.
-    var pgid = exec_linux.active_container_pgid.swap(0, .seq_cst);
-    if (pgid == 0) pgid = exec_vm.active_vm_pgid.swap(0, .seq_cst);
-    if (pgid != 0) {
-        std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
-        interrupted.store(true, .seq_cst);
-        return;
-    }
-    _ = sig;
+/// signalWatcher waits for SIGINT/SIGTERM on a runtime task and cancels every
+/// root job, so one ^C tears the whole build down instead of killing a single
+/// registered container. It runs as a task because a signal handler cannot
+/// take the System lock or walk the job tree; zio installs an async-signal-safe
+/// OS handler that only wakes this waiter. A second signal force-exits without
+/// waiting for the build to unwind.
+fn signalWatcher(io: std.Io, system: *sys.System, sigint: *zio.Signal, sigterm: *zio.Signal) void {
+    waitForSignal(io, sigint, sigterm) catch return;
+    if (build_cmd.active_reporter.load(.seq_cst)) |r| r.eraseForSignal();
+    interrupted.store(true, .seq_cst);
+    // With no running root job (a serve loop, an import) nothing else will
+    // stop, so exit now rather than leave the command waiting.
+    if (system.cancelRootJobs() == 0) std.process.exit(130);
+    // The root jobs are cancelled and the command is unwinding; a second
+    // signal does not wait for that teardown.
+    waitForSignal(io, sigint, sigterm) catch return;
     std.process.exit(130);
+}
+
+/// waitForSignal blocks until SIGINT or SIGTERM is delivered, racing the two
+/// zio watchers so either one wakes it.
+fn waitForSignal(io: std.Io, sigint: *zio.Signal, sigterm: *zio.Signal) !void {
+    const Race = union(enum) { interrupt: void, terminate: void };
+    var storage: [2]Race = undefined;
+    var select = std.Io.Select(Race).init(io, &storage);
+    select.async(.interrupt, waitForOne, .{sigint});
+    select.async(.terminate, waitForOne, .{sigterm});
+    defer select.cancelDiscard();
+    _ = try select.await();
+}
+
+/// waitForOne is waitForSignal's Select arm: it waits on one zio.Signal. A
+/// cancellation (the watcher is being torn down) ends the wait.
+fn waitForOne(sig: *zio.Signal) void {
+    sig.wait() catch {};
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -200,7 +212,12 @@ pub fn main(init: std.process.Init) !void {
     program_start = std.Io.Timestamp.now(program_io, .awake);
 
     var handle = try rt.spawn(runCommand, .{ rt, init, alloc, log_setting });
-    try handle.join();
+    handle.join() catch |err| {
+        // A ^C cancels the running build and unwinds it; report the
+        // conventional interrupted status instead of an error trace.
+        if (interrupted.load(.seq_cst)) std.process.exit(130);
+        return err;
+    };
 }
 
 /// CmdContext is the state the dispatcher hands to a subcommand's run
@@ -584,15 +601,15 @@ fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator
     defer system.deinit();
     ctx.system = &system;
 
-    // Ctrl-C: kill the active container (if any) and unwind; without a
-    // container the signal exits directly from the handler.
-    const sig_act: std.posix.Sigaction = .{
-        .handler = .{ .handler = cliSignalHandler },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
-    std.posix.sigaction(std.posix.SIG.INT, &sig_act, null);
-    std.posix.sigaction(std.posix.SIG.TERM, &sig_act, null);
+    // Ctrl-C: a zio signal watcher cancels the running build's root jobs, so
+    // one ^C takes the whole job tree down. The watcher is an ordinary task;
+    // the OS handler zio installs only wakes it (see signalWatcher).
+    var sigint = try zio.Signal.init(.interrupt);
+    defer sigint.deinit();
+    var sigterm = try zio.Signal.init(.terminate);
+    defer sigterm.deinit();
+    var watcher = try rt.spawn(signalWatcher, .{ io, &system, &sigint, &sigterm });
+    defer watcher.cancel();
 
     try cmd.run(&ctx);
 }

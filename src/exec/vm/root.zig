@@ -122,13 +122,6 @@ pub const OP_AMD64 = "vm.amd64";
 /// PATH lookup. `want config` reports the resolved value.
 pub const ENV_CROSVM = crosvm.ENV_CROSVM;
 
-/// active_vm_pgid is the process group of the most recently started VM
-/// (0 = none). The CLI's signal handler reads it to kill crosvm when the user
-/// interrupts want: the handler must stay async-signal-safe, so it cannot walk
-/// the job tree, and crosvm leads its own process group so the signal can take
-/// the whole VM (crosvm and anything it spawned) down.
-pub var active_vm_pgid = std.atomic.Value(i32).init(0);
-
 /// Output is what a run produced: nothing, a disk image the guest wrote (a
 /// flat single-file Segment), or a directory the guest wrote (a tree
 /// Segment). The variant names the device the bytes came from, so a consumer
@@ -449,14 +442,11 @@ pub const Executor = struct {
         // thread, and it is a cancellation point, so a cancelled job
         // interrupts it after killContainer has killed crosvm's group.
         jc.kill_pgid().store(child.pid, .seq_cst);
-        active_vm_pgid.store(child.pid, .seq_cst);
         const term = child.wait(io) catch |err| {
             jc.kill_pgid().store(0, .seq_cst);
-            active_vm_pgid.store(0, .seq_cst);
             return err;
         };
         jc.kill_pgid().store(0, .seq_cst);
-        active_vm_pgid.store(0, .seq_cst);
 
         const exit_code: u8 = switch (term) {
             .exited => |code| code,

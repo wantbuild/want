@@ -17,12 +17,6 @@ const SpawnConfig = nnc.SpawnConfig;
 const net = @import("usnet");
 const cache_dir = @import("../cache_dir.zig");
 
-/// active_container_pgid is the process group of the most recently started
-/// container (0 = none). The CLI's signal handler reads it to kill the
-/// container when the user interrupts the process: the handler must stay
-/// async-signal-safe, so it cannot walk the job tree.
-pub var active_container_pgid = std.atomic.Value(i32).init(0);
-
 /// warn prints a best-effort container diagnostic the caller recovers from
 /// (limits not applied, scratch not removed). Suppressed in test builds: the
 /// container tests drive these recovery paths on purpose, and stderr written
@@ -472,7 +466,6 @@ pub const Executor = struct {
         // blocking waitpid that future cancellation cannot interrupt.
         const pgid: i32 = @intCast(child.id.?);
         jc.kill_pgid().store(pgid, .seq_cst);
-        active_container_pgid.store(pgid, .seq_cst);
         const term = child.wait(io) catch |err| {
             // The wait failed rather than observing an exit: stop advertising
             // the container for cancellation (the pgid must not outlive the
@@ -480,12 +473,10 @@ pub const Executor = struct {
             // would otherwise keep polling sockets of a container nobody is
             // reading.
             jc.kill_pgid().store(0, .seq_cst);
-            active_container_pgid.store(0, .seq_cst);
             stopProxyThreads(tuns.items);
             return err;
         };
         jc.kill_pgid().store(0, .seq_cst);
-        active_container_pgid.store(0, .seq_cst);
 
         // The container is gone; stop and join each proxy thread so no work
         // outlives the run.
