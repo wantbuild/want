@@ -5077,3 +5077,84 @@ test "imported Distinct struct bodies compile in return position" {
     }
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 }
+
+test "a struct literal field with a mismatched layout is diagnosed, not an ICE" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // `b` has type B (16 bits) but field `.a` of S declares A (8 bits). The
+    // compiler used to accept the coarse Distinct tag match, pack `b` into
+    // the field slot at its own width, and then emit the struct's CAST with
+    // the two sides at different sizes. The analyzer's checkCast rejected it
+    // with `internal compiler error: node 14 (CAST): CastSizeMismatch`. Now
+    // the size disagreement is caught during compilation and reported as an
+    // ordinary type diagnostic.
+    const src = ".A = (#Struct {.x = B8})\n" ++
+        ".B = (#Struct {.x = B32})\n" ++
+        ".S = (#Struct {.a = A})\n" ++
+        ".f = \\() S { b = ((#Struct {.x = B32}) {.x = 7}) {.a = b} }\n";
+    _ = try compileSource(&d.store, &d.diags, src);
+    try std.testing.expect(d.diags.count() > 0);
+    for (d.diags.items.items) |diag| {
+        try std.testing.expect(!std.mem.startsWith(u8, diag.msg, "internal compiler error"));
+    }
+    try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
+}
+
+test "#cast of a differently-sized same-tag value is diagnosed, not an ICE" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // An explicit #cast between two Distincts of different sizes used to emit
+    // a CAST the analyzer rejected with `node 14 (CAST): CastSizeMismatch`.
+    // It is a type error, so it must be reported as one.
+    const src = ".A = (#Struct {.x = B8})\n" ++
+        ".B = (#Struct {.x = B32})\n" ++
+        ".f = \\() A { b = ((#Struct {.x = B32}) {.x = 7}) (#cast A b) }\n";
+    _ = try compileSource(&d.store, &d.diags, src);
+    try std.testing.expect(d.diags.count() > 0);
+    for (d.diags.items.items) |diag| {
+        try std.testing.expect(!std.mem.startsWith(u8, diag.msg, "internal compiler error"));
+    }
+    try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
+}
+
+test "an imported Ref-bearing Struct literal compiles in return position" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The AMD64Task shape: a #Struct whose fields carry Refs, a #Sum over a
+    // Ref, and #Lists of a #TaggedUnion with a Ref case. A proc that returns
+    // the literal as a bare body must resolve the imported layout and build
+    // the value at the declared field widths.
+    const mod_vm = try compileSource(&d.store, &d.diags, ".FSDev = (#TaggedUnion {.snapshot = (#Ref B8) .drive = B64})\n" ++
+        ".Net = (#Struct {.name = String})\n" ++
+        ".AMD64Task = (#Struct {.kernel = (#Ref B8) .initrd = (#Sum Unit (#Ref B8)) .fs = (#List FSDev) .network = (#List Net)})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+
+    var imports = compiler_mod.ImportMap.init(std.testing.allocator);
+    defer imports.deinit();
+    try imports.put("vm", mod_vm);
+    var compiler = try compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports, testMvm());
+    defer compiler.deinit();
+    const files = [_]spore.File{.{ .name = "a.sp", .contents =
+        \\vm = (#import "vm")
+        \\.share = \(x: (#Ref B8)) vm.FSDev {.snapshot = x}
+        \\.some = \(x: (#Ref B8)) (#Sum Unit (#Ref B8)) {((#Sum Unit (#Ref B8)) 1: x)}
+        \\.f = \(x: (#Ref B8), names: (#List String)) vm.AMD64Task {
+        \\    shares = (#flatten (#map names \(s: String) (#List vm.FSDev) {[(share x)]}))
+        \\    boot = (some x)
+        \\    {.kernel = x .initrd = boot .fs = (#concat [(share x)] shares) .network = (#map names \(s: String) vm.Net {(#cast vm.Net {.name = s})})}
+        \\}
+        \\
+    }};
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &diags);
+    if (diags.count() > 0) {
+        const rendered = try diags.render(std.testing.allocator);
+        defer std.testing.allocator.free(rendered);
+        std.debug.print("REF-STRUCT DIAGS:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+}

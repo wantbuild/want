@@ -147,8 +147,7 @@ Target = (#Struct {
 }
 ```
 
-`input` should be a list of pathsets, which will be implicitly OR'd together.
-0 length needs, means no dependenies.
+`input` should be a list of pathsets, which will be implicitly OR'd together. 0 length, means no dependenies.
 
 Paths may not start with a `/`, that fails during the plan stage of the build.
 All paths are assumed to be from the root of the repository, unless they start with a `./`.  Those are relative to the wantfile itself.

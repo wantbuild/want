@@ -2035,6 +2035,19 @@ pub fn compileLazyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
     return .{ .node = try gen.refConst(io, lazy_av), .bits = null, .ty = ty };
 }
 
+/// layoutsAgree reports whether two coarse-compatible static types have the
+/// same concrete bit width, so a value of one can stand in for the other
+/// without an invalid CAST. Types whose width cannot be computed are treated
+/// as agreeing: the analyzer will decide. A Sum containing Refs has a
+/// runtime-dependent internal layout, but its static width is still defined
+/// (the widest case plus its tag), which is what the bit-identical CAST
+/// requires.
+pub fn layoutsAgree(io: std.Io, wo: stores.WO, gen: *Gen, a: myc.DynType, b: myc.DynType) bool {
+    const as = gen.atSize(io, anyTypeFor(io, wo, a) catch return true) catch return true;
+    const bs = gen.atSize(io, anyTypeFor(io, wo, b) catch return true) catch return true;
+    return as == bs;
+}
+
 /// conform checks a compiled Code against an expected type, returning the
 /// Code unchanged when no expected type is given, the Code when its static
 /// type matches, a value cast into a unit Product[T] or Array[T, 1]
@@ -2065,7 +2078,17 @@ pub fn conform(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diag
     if (classifyExpected(exp) == .any) return result;
     if (result.ty) |got| {
         if (classifyExpected(got) == .any) return result;
-        if (typesMatch(got, exp)) return result;
+        if (typesMatch(got, exp)) {
+            // A coarse tag match (two Distincts, Products, Sums, Lists) does
+            // not imply the same concrete layout: a value of a
+            // differently-shaped same-tag type would otherwise be packed at
+            // the wrong width and the enclosing CAST would fail the
+            // analyzer's size check. Only accept the result when the two
+            // types have the same bit width; anything else is a genuine type
+            // mismatch the caller reports as a diagnostic.
+            if (layoutsAgree(io, wo, gen, got, exp)) return result;
+            return error.CannotInfer;
+        }
         if (try castUnitWrap(io, wo, gen, result, got, exp)) |wrapped| return wrapped;
     }
     return error.CannotInfer;
@@ -3076,6 +3099,12 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 // Non-literals (a symbol or call) keep their natural type, so
                 // `#cast` still retypes an existing value.
                 const x = try compileArgSoft(io, wo, gen, scope, diags, kids[2], ty);
+                // A same-tag but differently-sized operand cannot be retyped
+                // bit-for-bit; report it as a diagnostic instead of emitting
+                // a CAST the analyzer will reject as an internal error.
+                if (x.ty) |xt| {
+                    if (!layoutsAgree(io, wo, gen, xt, ty)) return error.CannotInfer;
+                }
                 const result: Code = .{ .node = try gen.pb.cast(type_node, x.node), .bits = dynTypeBits(ty), .ty = ty };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
