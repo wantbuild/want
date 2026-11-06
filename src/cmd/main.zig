@@ -20,6 +20,7 @@ const logs_cmd = @import("logs.zig");
 const loop_cmd = @import("loop.zig");
 
 const exec_linux = exec.linux;
+const exec_vm = exec.vm;
 
 /// interrupted tracks whether the user has signalled the process while a
 /// container was active (the handler killed it; the command unwinds and the
@@ -149,7 +150,11 @@ fn cliSignalHandler(sig: std.posix.SIG) callconv(.c) void {
     const reporter = build_cmd.active_reporter.load(.seq_cst);
     if (reporter) |r| r.eraseForSignal();
 
-    const pgid = exec_linux.active_container_pgid.swap(0, .seq_cst);
+    // A long-running container or VM leads its own process group; killing the
+    // group takes it (and anything it spawned) down, which unblocks or fails
+    // the executor's child wait and lets the command unwind.
+    var pgid = exec_linux.active_container_pgid.swap(0, .seq_cst);
+    if (pgid == 0) pgid = exec_vm.active_vm_pgid.swap(0, .seq_cst);
     if (pgid != 0) {
         std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
         interrupted.store(true, .seq_cst);

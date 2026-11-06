@@ -120,6 +120,13 @@ pub const OP_AMD64 = "vm.amd64";
 /// PATH lookup. `want config` reports the resolved value.
 pub const ENV_CROSVM = crosvm.ENV_CROSVM;
 
+/// active_vm_pgid is the process group of the most recently started VM
+/// (0 = none). The CLI's signal handler reads it to kill crosvm when the user
+/// interrupts want: the handler must stay async-signal-safe, so it cannot walk
+/// the job tree, and crosvm leads its own process group so the signal can take
+/// the whole VM (crosvm and anything it spawned) down.
+pub var active_vm_pgid = std.atomic.Value(i32).init(0);
+
 /// Output is what a run produced: nothing, a disk image the guest wrote (a
 /// flat single-file Segment), or a directory the guest wrote (a tree
 /// Segment). The variant names the device the bytes came from, so a consumer
@@ -417,14 +424,25 @@ pub const Executor = struct {
         };
 
         // Register the VM's process group so cancellation (a cancelled job,
-        // or the CLI's signal handler) can kill it: the wait below is a
-        // blocking waitpid that future cancellation cannot interrupt.
+        // or the CLI's signal handler) can kill it. The wait is an async
+        // child wait (a zio/io_uring waitid): it does not block the runtime
+        // thread, and it is a cancellation point, so a cancelled job
+        // interrupts it after killContainer has killed crosvm's group.
         jc.kill_pgid().store(child.pid, .seq_cst);
-        const exit_code = child.wait() catch |err| {
+        active_vm_pgid.store(child.pid, .seq_cst);
+        const term = child.wait(io) catch |err| {
             jc.kill_pgid().store(0, .seq_cst);
+            active_vm_pgid.store(0, .seq_cst);
             return err;
         };
         jc.kill_pgid().store(0, .seq_cst);
+        active_vm_pgid.store(0, .seq_cst);
+
+        const exit_code: u8 = switch (term) {
+            .exited => |code| code,
+            .signal => 255,
+            else => return error.UnexpectedExit,
+        };
 
         // Only a clean stop is a result. Any other status is an application
         // failure carrying crosvm's status: the VMM or the host failed, so
@@ -632,24 +650,21 @@ fn cleanupStaged(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, stag
 const Proc = struct {
     pid: linux.pid_t,
 
-    /// wait blocks until the child exits and returns its status: the exit
-    /// code, 255 when it was killed by a signal, or error.UnexpectedExit for
-    /// anything else. The wait is a blocking waitpid, so cancellation cannot
-    /// interrupt it; a cancelled job unblocks it by killing the process group
-    /// (see Ctx.kill_pgid).
-    fn wait(self: Proc) !u8 {
-        var status: i32 = 0;
-        while (true) {
-            switch (linux.errno(linux.waitpid(self.pid, &status, 0))) {
-                .SUCCESS => break,
-                .INTR => continue,
-                else => return error.WaitFailed,
-            }
-        }
-        const word: u32 = @bitCast(status);
-        if (std.posix.W.IFEXITED(word)) return std.posix.W.EXITSTATUS(word);
-        if (std.posix.W.IFSIGNALED(word)) return 255;
-        return error.UnexpectedExit;
+    /// wait waits for the child to exit and returns its Term. It goes through
+    /// the Io runtime's async child wait (zio's io_uring waitid), so it does
+    /// not block the runtime thread and a cancelled job interrupts it; the
+    /// child is killed by the job's cancellation path (kill_pgid) or dies with
+    /// this process through the child's PR_SET_PDEATHSIG.
+    fn wait(self: Proc, io: std.Io) !std.process.Child.Term {
+        var child: std.process.Child = .{
+            .id = self.pid,
+            .thread_handle = {},
+            .stdin = null,
+            .stdout = null,
+            .stderr = null,
+            .request_resource_usage_statistics = false,
+        };
+        return child.wait(io);
     }
 };
 
@@ -711,6 +726,10 @@ fn spawnChild(
         if (err == .SUCCESS) err = dupStdio(stdout.handle, 1);
         if (err == .SUCCESS) err = dupStdio(stderr.handle, 2);
         if (err == .SUCCESS) err = linux.errno(linux.setpgid(0, 0));
+        // Die if the parent (want) dies, on every exit path, not only the
+        // job's cancellation path: ctrl-c, a crash, or any early exit must
+        // never leave crosvm running.
+        if (err == .SUCCESS) err = linux.errno(linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0));
         if (err == .SUCCESS) err = linux.errno(linux.execve(argv_z[0].?, @ptrCast(argv_z.ptr), @ptrCast(std.c.environ)));
         const code: [2]u8 = @bitCast(@backingInt(err));
         _ = linux.write(err_pipe[1], &code, code.len);
