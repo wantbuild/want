@@ -2,6 +2,15 @@ b      = (#import "build")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
 
+/// downloadLimits is the ceiling a fetch or a rootfs unpack runs under: it is
+/// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
+/// timeout still bounds the step.
+downloadLimits = (b.Cost {
+	.memory  = 1610612736
+	.cpu     = 1000000
+	.timeout = 0
+})
+
 /// Ctx defines a Python environment: the job port commands spawn through, the
 /// resource ceiling they run under, the platform and versions of the uv and
 /// CPython toolchains to use, the project environment builds read packages
@@ -82,15 +91,17 @@ debian = (#import "linux/dist/debian")
 /// pyproject.toml/uv.lock pair driving the sync, plus every local directory a
 /// workspace member or a [tool.uv.sources] entry names), the environment the
 /// fetch runs with (so UV_NO_DEV, UV_INDEX_URL, and friends participate in the
-/// task key), the platform, and the uv and CPython versions to fetch with. The
-/// callback must be a plain Proc with no captures, so these ride in the pin and
-/// fetchVenv rebuilds its Ctx from the callback's job port.
+/// task key), and the rootfs, CA roots, and uv/CPython toolchains the fetch
+/// container mounts. The container pieces are built by pkg before the checked
+/// download, so the fetch job itself only runs the sync. The callback must be
+/// a plain Proc with no captures, so these ride in the pin.
 .Pin = (#Struct {
-	.src      = b.FS
-	.env      = (#List String)
-	.platform = Platform
-	.uv       = UvVersion
-	.python   = PythonVersion
+	.src    = b.FS
+	.env    = (#List String)
+	.rootfs = b.FS
+	.roots  = b.FS
+	.uvTool = b.FS
+	.pyTool = b.FS
 })
 
 /// fetchScript runs the dependency sync. A Debian userland supplies `sh` and
@@ -123,11 +134,10 @@ fetchEnv = ((#List String) [
 ])
 
 /// fetchVenv is the download.checked callback behind pkg: it takes the
-/// callback context (jobs + internet) and the opaque pin (a Pin), rebuilds the
-/// python Ctx from the callback's job port and the pin's platform/versions,
-/// and runs `uv sync --frozen` in a network-enabled Debian container with the
-/// pinned uv distribution at /uv and the pinned CPython at /python. The pinned
-/// CA roots are mounted at /etc/ssl/certs so a TLS client that reads system
+/// callback context (jobs + internet) and the opaque pin (a Pin), and runs
+/// `uv sync --frozen` in a network-enabled container with the pinned uv
+/// distribution at /uv and the pinned CPython at /python. The pinned CA roots
+/// are mounted at /etc/ssl/certs so a TLS client that reads system
 /// certificates has a trust store. The project tree is mounted read-only: a
 /// frozen sync never writes it (editing the lock is the caller's job). The venv
 /// is written to /venv and captured back as the returned tree. The uv cache
@@ -136,14 +146,9 @@ fetchEnv = ((#List String) [
 /// tree it would otherwise reproduce. It is a capture-free Proc so the download
 /// executor can apply it directly.
 fetchVenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
-	p      = (#unwrap Pin pin)
-	jc     = dc.jobs
-	ctx    = (new jc (b.limits jc) p.platform p.uv p.python)
-	deb    = (debian.rootfsWith jc ctx.limits)
-	roots  = (debian.caRoots jc)
-	uvTool = (uvDist ctx)
-	pyTool = (pythonDist ctx)
-	res    = (linux.runWith jc ctx.limits {
+	p   = (#unwrap Pin pin)
+	jc  = dc.jobs
+	res = (linux.runWith jc (b.limits jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", fetchScript]
 		.env     = (#concat p.env fetchEnv)
@@ -151,10 +156,10 @@ fetchVenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.mounts  = [
 			// The root is writable: the snapshot is the read-only lower and a
 			// small tmpfs upper takes the container's rootfs writes.
-			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
-			(linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
-			(linux.mount "/uv" (linux.snapshot uvTool)),
-			(linux.mount "/python" (linux.snapshot pyTool)),
+			(linux.mount "/" (linux.overlay (linux.snapshot p.rootfs) (linux.tmpfs 10000000))),
+			(linux.mount "/etc/ssl/certs" (linux.snapshot p.roots)),
+			(linux.mount "/uv" (linux.snapshot p.uvTool)),
+			(linux.mount "/python" (linux.snapshot p.pyTool)),
 			(linux.mount "/src" (linux.snapshot p.src)),
 			(linux.mount "/venv" (linux.output)),
 			(linux.mount "/cache" (linux.drive 8589934592)),
@@ -170,6 +175,9 @@ fetchVenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.stderr  = (linux.outputLog)
 		.stdout  = (linux.outputLog)
 	})
+	// A failed fetch must fault here, not return a partial tree whose hash
+	// only fails later: the exit code is the fetch's primary result.
+	_ = (checkExit (res 0))
 
 	((res 1) 1)
 }
@@ -191,14 +199,15 @@ fetchVenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// dependencies are installed.
 .pkg = \(ctx: Ctx, src: b.FS, hash: B256) b.FS {
 	pin = (Pin {
-		.src      = src
-		.env      = ctx.env
-		.platform = ctx.platform
-		.uv       = ctx.uv
-		.python   = ctx.python
+		.src    = src
+		.env    = ctx.env
+		.rootfs = (debian.rootfsWith ctx.jc downloadLimits)
+		.roots  = (debian.caRoots ctx.jc)
+		.uvTool = (uvDist ctx)
+		.pyTool = (pythonDist ctx)
 	})
 
-	(b.downloadCheckedWith ctx.jc ctx.limits {
+	(b.downloadCheckedWith ctx.jc downloadLimits {
 		.fs    = fetchVenv
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -243,7 +252,7 @@ cmdEnv = ((#List String) [
 /// for a variable wins, so callers can override the fixed values. stdout/stderr
 /// stream to the job log.
 spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CSpawnResult {
-	deb    = (debian.rootfsWith ctx.jc ctx.limits)
+	deb    = (debian.rootfsWith ctx.jc downloadLimits)
 	uvTool = (uvDist ctx)
 	pyTool = (pythonDist ctx)
 

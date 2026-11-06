@@ -6,6 +6,15 @@ ns     = (#import "core:ns")
 paths  = (#import "build/paths")
 host   = (#import "host")
 
+/// downloadLimits is the ceiling a fetch or a rootfs unpack runs under: it is
+/// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
+/// timeout still bounds the step.
+downloadLimits = (b.Cost {
+	.memory  = 1610612736
+	.cpu     = 1000000
+	.timeout = 0
+})
+
 /// Ctx defines a zig environment: the job port commands spawn through, the
 /// resource ceiling they run under, the platform and version of the toolchain
 /// to use, the zig-pkg directory commands read dependencies from, and a
@@ -82,32 +91,28 @@ pkgFetchScript = (String "echo 'nameserver 1.1.1.1' > /etc/resolv.conf; mkdir -p
 
 /// Pin is the download.checked input behind pkg: the module manifests (the
 /// root build.zig.zon and the build.zig.zon of every path dependency it names)
-/// plus the platform and version of the toolchain to fetch. The callback must
-/// be a plain Proc with no captures, so platform/version ride in the pin and
-/// fetchPkgs rebuilds its Ctx from the callback's job port.
+/// plus the rootfs, CA roots, and Zig toolchain the fetch container mounts.
+/// The container pieces are built by pkg before the checked download, so the
+/// fetch job itself only runs the fetch. The callback must be a plain Proc
+/// with no captures, so these ride in the pin.
 Pin = (#Struct {
 	.manifests = b.FS
-	.platform  = Platform
-	.version   = Version
+	.rootfs    = b.FS
+	.roots     = b.FS
+	.tool      = b.FS
 })
 
 /// fetchPkgs is the download.checked callback behind pkg: it takes the
-/// callback context (jobs + internet) and the opaque pin (a Pin), rebuilds the
-/// zig Ctx from the callback's job port and the pin's platform/version, and
-/// runs `zig build --fetch` in a network-enabled Debian container with the
-/// pinned Zig distribution at /zig. The pinned ca-certificates roots are
-/// mounted at /etc/ssl/certs so the fetch can verify the git+https
-/// dependencies. The fetched package directory is captured from the /out mount
-/// and returned. It is a capture-free Proc so the download executor can apply
-/// it directly.
+/// callback context (jobs + internet) and the opaque pin (a Pin), and runs
+/// `zig build --fetch` in a network-enabled container with the pinned Zig
+/// distribution at /zig. The pinned ca-certificates roots are mounted at
+/// /etc/ssl/certs so the fetch can verify the git+https dependencies. The
+/// fetched package directory is captured from the /out mount and returned. It
+/// is a capture-free Proc so the download executor can apply it directly.
 fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
-	p     = (#unwrap Pin pin)
-	jc    = dc.jobs
-	ctx   = (new jc (b.limits jc) p.platform p.version)
-	deb   = (debian.rootfsWith jc ctx.limits)
-	roots = (debian.caRoots jc)
-	tool  = (dist ctx)
-	res   = (linux.runWith jc ctx.limits {
+	p   = (#unwrap Pin pin)
+	jc  = dc.jobs
+	res = (linux.runWith jc (b.limits jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", pkgFetchScript]
 		.env     = [
@@ -121,9 +126,9 @@ fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.mounts  = [
 			// The root is writable: the snapshot is the read-only lower and a
 			// small tmpfs upper takes the container's rootfs writes.
-			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
-			(linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
-			(linux.mount "/zig" (linux.snapshot tool)),
+			(linux.mount "/" (linux.overlay (linux.snapshot p.rootfs) (linux.tmpfs 10000000))),
+			(linux.mount "/etc/ssl/certs" (linux.snapshot p.roots)),
+			(linux.mount "/zig" (linux.snapshot p.tool)),
 			(linux.mount "/src" (linux.snapshot p.manifests)),
 			(linux.mount "/out" (linux.output)),
 			// The fetch caches stay per-run (a drive), unlike the build caches
@@ -144,6 +149,9 @@ fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.stderr  = (linux.outputLog)
 		.stdout  = (linux.outputLog)
 	})
+	// A failed fetch must fault here, not return a partial tree whose hash
+	// only fails later: the exit code is the fetch's primary result.
+	_ = (checkExit (res 0))
 
 	((res 1) 1)
 }
@@ -165,11 +173,12 @@ fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	manifests = (b.filterPaths ctx.jc src (paths.suffix "build.zig.zon"))
 	pin       = (Pin {
 		.manifests = manifests
-		.platform  = ctx.platform
-		.version   = ctx.version
+		.rootfs    = (debian.rootfsWith ctx.jc downloadLimits)
+		.roots     = (debian.caRoots ctx.jc)
+		.tool      = (dist ctx)
 	})
 
-	(b.downloadCheckedWith ctx.jc ctx.limits {
+	(b.downloadCheckedWith ctx.jc downloadLimits {
 		.fs    = fetchPkgs
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -211,7 +220,7 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 /// variable wins, so callers can override the fixed values. stdout/stderr
 /// stream to the job log.
 .cmd = \(ctx: Ctx, cwd: b.FS, args: (#List String)) linux.CSpawnResult {
-	deb  = (debian.rootfsWith ctx.jc ctx.limits)
+	deb  = (debian.rootfsWith ctx.jc downloadLimits)
 	tool = (dist ctx)
 	gitt = (git.tool ctx.jc)
 

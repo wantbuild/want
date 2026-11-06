@@ -20,6 +20,14 @@ build = (#import "want:build")
 paths = (#import "want:build/paths")
 go    = (#import "want:lang/go")
 
+// scriptLimits bounds compiling this example: two cores and 2 GiB are plenty,
+// and the target's timeout still bounds it.
+scriptLimits = (build.Cost {
+	.memory  = 2147483648
+	.cpu     = 2000000
+	.timeout = 0
+})
+
 // pkgHash pins the fingerprint of the module cache go.pkg fetches for the
 // assembled module's go.mod/go.sum (the protobuf, grpc, and twirp runtimes).
 // On a mismatch the target faults with the actual checksum, which should be
@@ -54,7 +62,7 @@ pkgHash = (B256 @c46b1099e429918e2253521e9671cccb0d074838b15b87e643ce707c6245bb7
 	])
 	// Fetch the module cache and compile the module; a failed build faults
 	// the target.
-	gtx  = (go.new jc (build.limits jc) go.linux_amd64 go.LATEST)
+	gtx  = (go.new jc scriptLimits go.linux_amd64 go.LATEST)
 	mods = (go.pkg gtx mod pkgHash)
 	gtx  = (go.withModcache gtx mods)
 	exe  = (go.build gtx mod "./.")

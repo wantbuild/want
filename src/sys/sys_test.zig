@@ -240,6 +240,10 @@ test "spawning into a done job fails" {
 /// root jobs immediately) and opens a state directory for it, so a test can
 /// spawn children before the parent's task runs.
 fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, Task } {
+    return startParentJobWithLimit(system, op_name, try hostCost());
+}
+
+fn startParentJobWithLimit(system: *System, op_name: []const u8, limit: Cost) !struct { *job_mod.Job, Task } {
     const io = system.io;
     const rw = system.store.rw();
     const op_list = try myccanon.SmallString.init(op_name);
@@ -252,7 +256,7 @@ fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, 
     try system.state_dir.createDirPath(io, path);
     const dir = try system.state_dir.openDir(io, path, .{ .iterate = true });
     const parent = try system.alloc.create(job_mod.Job);
-    parent.* = try job_mod.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try hostCost());
+    parent.* = try job_mod.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, limit);
     // A real spawn records the job before it runs; doing it here lets
     // loadJob restore the tree this test builds.
     try system.jobdb.putJob(io, fqid, .{
@@ -816,6 +820,41 @@ test "spawning a child with a zero resource limit is rejected" {
     try std.testing.expectError(error.ZeroResourceLimit, parent.spawn(started[1], .{ .memory = 1 << 20 }));
     try std.testing.expectError(error.ZeroResourceLimit, parent.spawn(started[1], .{ .cpu = resource.cpu_per_core }));
     try std.testing.expectError(error.ZeroResourceLimit, parent.spawn(started[1], .{}));
+}
+
+test "a child asking for more than its parent is rejected" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const parent_limit = Cost{ .memory = 1 << 30, .cpu = 2 * resource.cpu_per_core, .timeout = 60 };
+    const started = try startParentJobWithLimit(&system, "mvm.identity", parent_limit);
+    const parent = started[0];
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
+
+    // A child may not widen its parent's ceiling; the WANT module is the only
+    // thing that narrows a budget, and it does so in src/want before spawning.
+    try std.testing.expectError(error.ResourceLimitExceeded, parent.spawn(started[1], .{
+        .memory = 4 << 30,
+        .cpu = 2 * resource.cpu_per_core,
+        .timeout = 60,
+    }));
+    try std.testing.expectError(error.ResourceLimitExceeded, parent.spawn(started[1], .{
+        .memory = 1 << 30,
+        .cpu = 8 * resource.cpu_per_core,
+        .timeout = 60,
+    }));
+
+    // A child at or under the ceiling is accepted.
+    const child_id = try parent.spawn(started[1], parent_limit);
+    const child = try parent.getChild(child_id);
+    try std.testing.expectEqual(parent_limit.memory, child.limit.memory);
+    try std.testing.expectEqual(parent_limit.cpu, child.limit.cpu);
 }
 
 test "job is cancelled after exceeding timeout" {

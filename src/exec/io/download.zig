@@ -647,6 +647,20 @@ pub fn execChecked(system: *sys.System, jc: *sys.Ctx, task: CheckedTask) !sys.Re
     defer seg.deinit(jc.allocator);
     const actual = try segmentDirhash(io, jc.allocator, jc.store.ro(), seg);
     if (actual != task.hash) {
+        // An empty tree means the callback produced nothing. That is never a
+        // pin to update: a fetch that could not complete (a failed command, a
+        // network error, an OOM) returns the empty output mount, and only the
+        // misleading empty-tree checksum would surface. Report the empty
+        // result instead so a failed download is not mistaken for a bad pin.
+        if (seg.index.cumm_count == 0) {
+            const message = "checked download produced an empty filesystem; the fetch did not complete";
+            const f = exec_root.Failure{
+                .code = try zigcelium.marshal([]const u8, io, wo, "EmptyDownload"),
+                .message = try zigcelium.marshal([]const u8, io, wo, message),
+                .trace = try zigcelium.marshal([]const u8, io, wo, ""),
+            };
+            return .{ .err = try exec_root.task_marshaller.makeAnyValue(exec_root.Failure, io, wo, f) };
+        }
         var expected_buf: [64]u8 = undefined;
         var actual_buf: [64]u8 = undefined;
         const expected_hex = oci.cidToHex(task.hash, &expected_buf);

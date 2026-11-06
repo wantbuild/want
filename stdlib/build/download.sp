@@ -25,7 +25,9 @@ ns = (#import "core:ns")
 /// downloadChecked runs `task.fs` with a fresh internet capability in its
 /// DownloadCtx and returns the filesystem it produces, verified against
 /// `task.hash`. On a checksum mismatch the job faults with a Failure naming
-/// the actual checksum, so the caller can update the pinned value.
+/// the actual checksum, so the caller can update the pinned value. The fetch
+/// runs under the caller's ceiling; a caller that wants a narrower one passes
+/// it to downloadCheckedWith.
 .downloadChecked = \(jc: JobCtx, task: CheckedTask) FS {
 	(downloadCheckedWith jc (limits jc) task)
 }

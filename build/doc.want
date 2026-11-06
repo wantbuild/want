@@ -3,6 +3,15 @@ cloudflare = (#import "want:com/cloudflare")
 mdbook     = (#import "want:mdbook")
 paths      = (#import "want:build/paths")
 
+// renderLimits bounds mdbook: it renders a few files and does not need the
+// whole build ceiling. Two cores and 2 GiB are plenty, and the target's
+// timeout still bounds it.
+renderLimits = (build.Cost {
+	.memory  = 2147483648
+	.cpu     = 2000000
+	.timeout = 0
+})
+
 // The doc site: every markdown file under doc/ is the book source, and the
 // unit target's output lands at build/doc/ (index.html and friends), which is
 // what gets published to doc.wantbuild.io.
@@ -48,8 +57,9 @@ pages_branch  = ""
 .do = \(ctx: build.Ctx) build.FS {
 	jc  = ctx.jobs
 	src = (build.pick jc ctx.input "doc")
+	// mdbook renders a few files; it does not need the whole build ceiling.
 
-	(mdbook.build jc src book_toml summary)
+	(mdbook.buildWith jc renderLimits src book_toml summary)
 }
 
 // The sink publishes the built site through the Pages Direct Upload API, so

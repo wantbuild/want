@@ -2,6 +2,15 @@ b      = (#import "build")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
 
+/// downloadLimits is the ceiling a fetch or a rootfs unpack runs under: it is
+/// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
+/// timeout still bounds the step.
+downloadLimits = (b.Cost {
+	.memory  = 1610612736
+	.cpu     = 1000000
+	.timeout = 0
+})
+
 /// Ctx defines a Go environment: the job port commands spawn through, the
 /// resource ceiling they run under, the platform and version of the toolchain
 /// to use, the module cache builds read dependencies from, and a command-wide
@@ -92,33 +101,30 @@ modFetchScript = (String "echo 'nameserver 1.1.1.1' > /etc/resolv.conf; exec /us
 /// go.mod/go.sum pair driving the fetch, plus every local directory a replace
 /// directive or a go.work workspace names), the environment the fetch runs
 /// with (so GOPROXY, GOPRIVATE, GOFLAGS, and friends participate in the task
-/// key), and the platform/version of the toolchain to fetch with. The callback
-/// must be a plain Proc with no captures, so these ride in the pin and
-/// fetchMods rebuilds its Ctx from the callback's job port.
+/// key), and the rootfs, CA roots, and Go toolchain the fetch container mounts.
+/// The container pieces are built by pkg before the checked download, so the
+/// fetch job itself only runs the download. The callback must be a plain Proc
+/// with no captures, so these ride in the pin.
 Pin = (#Struct {
-	.mods     = b.FS
-	.env      = (#List String)
-	.platform = Platform
-	.version  = Version
+	.mods   = b.FS
+	.env    = (#List String)
+	.rootfs = b.FS
+	.roots  = b.FS
+	.tool   = b.FS
 })
 
 /// fetchMods is the download.checked callback behind pkg: it takes the
-/// callback context (jobs + internet) and the opaque pin (a Pin), rebuilds the
-/// go Ctx from the callback's job port and the pin's platform/version, and
-/// runs `go mod download` in a network-enabled Debian container with the
-/// pinned Go distribution at /usr/local/go and the pinned CA roots at
-/// /etc/ssl/certs so the fetch can verify TLS. The pin's env is prepended to
-/// the fetch environment. The module cache is written to /out (GOMODCACHE) and
-/// captured back as the returned tree. It is a capture-free Proc so the
-/// download executor can apply it directly.
+/// callback context (jobs + internet) and the opaque pin (a Pin), and runs
+/// `go mod download` in a network-enabled container with the pinned Go
+/// distribution at /usr/local/go and the pinned CA roots at /etc/ssl/certs so
+/// the fetch can verify TLS. The pin's env is prepended to the fetch
+/// environment. The module cache is written to /out (GOMODCACHE) and captured
+/// back as the returned tree. It is a capture-free Proc so the download
+/// executor can apply it directly.
 fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
-	p     = (#unwrap Pin pin)
-	jc    = dc.jobs
-	ctx   = (new jc (b.limits jc) p.platform p.version)
-	deb   = (debian.rootfsWith jc ctx.limits)
-	roots = (debian.caRoots jc)
-	tool  = (dist ctx)
-	res   = (linux.runWith jc ctx.limits {
+	p   = (#unwrap Pin pin)
+	jc  = dc.jobs
+	res = (linux.runWith jc (b.limits jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", modFetchScript]
 		.env     = (#concat p.env ((#List String) [
@@ -136,9 +142,9 @@ fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.mounts  = [
 			// The root is writable: the snapshot is the read-only lower and a
 			// small tmpfs upper takes the container's rootfs writes.
-			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
-			(linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
-			(linux.mount "/usr/local/go" (linux.snapshot tool)),
+			(linux.mount "/" (linux.overlay (linux.snapshot p.rootfs) (linux.tmpfs 10000000))),
+			(linux.mount "/etc/ssl/certs" (linux.snapshot p.roots)),
+			(linux.mount "/usr/local/go" (linux.snapshot p.tool)),
 			// The source is writable: `go mod download` may add go.sum
 			// entries. The drive upper keeps the mounted snapshot read-only
 			// and discards the additions; the returned module cache is what
@@ -161,6 +167,9 @@ fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.stderr  = (linux.outputLog)
 		.stdout  = (linux.outputLog)
 	})
+	// A failed fetch must fault here, not return a partial tree whose hash
+	// only fails later: the exit code is the fetch's primary result.
+	_ = (checkExit (res 0))
 
 	((res 1) 1)
 }
@@ -177,13 +186,14 @@ fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// returned tree on the context with withModcache before building.
 .pkg = \(ctx: Ctx, src: b.FS, hash: B256) b.FS {
 	pin = (Pin {
-		.mods     = src
-		.env      = ctx.env
-		.platform = ctx.platform
-		.version  = ctx.version
+		.mods   = src
+		.env    = ctx.env
+		.rootfs = (debian.rootfsWith ctx.jc downloadLimits)
+		.roots  = (debian.caRoots ctx.jc)
+		.tool   = (dist ctx)
 	})
 
-	(b.downloadCheckedWith ctx.jc ctx.limits {
+	(b.downloadCheckedWith ctx.jc downloadLimits {
 		.fs    = fetchMods
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -211,7 +221,7 @@ fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// environment; the first entry for a variable wins, so callers can override
 /// the fixed values.
 spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CSpawnResult {
-	deb  = (debian.rootfsWith ctx.jc ctx.limits)
+	deb  = (debian.rootfsWith ctx.jc downloadLimits)
 	tool = (dist ctx)
 
 	(linux.runWith ctx.jc ctx.limits {

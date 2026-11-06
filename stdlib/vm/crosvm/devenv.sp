@@ -2,6 +2,15 @@ b      = (#import "build")
 linux  = (#import "linux")
 alpine = (#import "linux/dist/alpine")
 
+/// installLimits bounds the offline package install: it is I/O-bound, so one
+/// core and 1.5 GiB are enough. The enclosing target's timeout still bounds
+/// the step.
+installLimits = (b.Cost {
+	.memory  = 1610612736
+	.cpu     = 1000000
+	.timeout = 0
+})
+
 /// devenv.sp builds the Alpine userland the crosvm build containers run in:
 /// the pinned minirootfs plus the packages `pins` names, installed offline.
 /// The result is a complete Alpine root (shell, loader, C toolchain, headers,
@@ -111,7 +120,7 @@ fetchDevenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.packages = (packagesTree jc)
 	})
 
-	(b.downloadChecked jc {
+	(b.downloadCheckedWith jc installLimits {
 		.fs    = fetchDevenv
 		.input = (#anyValue pin)
 		.hash  = devenvHash

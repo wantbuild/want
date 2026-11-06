@@ -83,15 +83,16 @@ debian = (#import "linux/dist/debian")
 
 /// InstallPin is the download.checked input behind installPlugin: every input
 /// that affects the installed binary — the plugin pin, the Go toolchain's
-/// platform and version, and its environment — so a different toolchain or
-/// env keys a different task. The callback must be a plain Proc with no
-/// captures, so these ride in the pin and fetchPlugin rebuilds its Ctx from
-/// the callback's job port.
+/// environment, and the rootfs, CA roots, and Go toolchain the fetch container
+/// mounts. The container pieces are built by installPlugin before the checked
+/// download, so the fetch job itself only runs the install. The callback must
+/// be a plain Proc with no captures, so these ride in the pin.
 InstallPin = (#Struct {
-	.plugin   = GoPlugin
-	.platform = go.Platform
-	.version  = go.Version
-	.env      = (#List String)
+	.plugin = GoPlugin
+	.env    = (#List String)
+	.rootfs = b.FS
+	.roots  = b.FS
+	.tool   = b.FS
 })
 
 /// pkgAt spells a plugin's `go install` argument: the main package path and
@@ -116,21 +117,15 @@ installScript = \(p: GoPlugin) String {
 
 /// fetchPlugin is the download.checked callback behind installPlugin: it
 /// takes the callback context (jobs + internet) and the opaque pin (an
-/// InstallPin), rebuilds the go Ctx from the callback's job port and the
-/// pin's platform/version, and runs `go install pkg@version` in a
-/// network-enabled Debian container with the pinned Go distribution at
-/// /usr/local/go and the pinned CA roots at /etc/ssl/certs so the module
-/// fetch can verify TLS. The installed binary is captured from the /out mount
-/// (GOBIN) and returned. It is a capture-free Proc so the download executor
-/// can apply it directly.
+/// InstallPin), and runs `go install pkg@version` in a network-enabled
+/// container with the pinned Go distribution at /usr/local/go and the pinned
+/// CA roots at /etc/ssl/certs so the module fetch can verify TLS. The
+/// installed binary is captured from the /out mount (GOBIN) and returned. It
+/// is a capture-free Proc so the download executor can apply it directly.
 fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
-	p     = (#unwrap InstallPin pin)
-	jc    = dc.jobs
-	gctx  = (go.new jc (b.limits jc) p.platform p.version)
-	deb   = (debian.rootfsWith jc gctx.limits)
-	roots = (debian.caRoots jc)
-	tool  = (go.dist gctx)
-	res   = (linux.runWith jc gctx.limits {
+	p   = (#unwrap InstallPin pin)
+	jc  = dc.jobs
+	res = (linux.runWith jc (b.limits jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", (installScript p.plugin)]
 		.env     = (#concat p.env ((#List String) [
@@ -149,9 +144,9 @@ fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.mounts  = [
 			// The root is writable: the snapshot is the read-only lower and a
 			// small tmpfs upper takes the container's rootfs writes.
-			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
-			(linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
-			(linux.mount "/usr/local/go" (linux.snapshot tool)),
+			(linux.mount "/" (linux.overlay (linux.snapshot p.rootfs) (linux.tmpfs 10000000))),
+			(linux.mount "/etc/ssl/certs" (linux.snapshot p.roots)),
+			(linux.mount "/usr/local/go" (linux.snapshot p.tool)),
 			(linux.mount "/out" (linux.output)),
 			// The install caches stay per-run (a drive): the returned binary
 			// is content-pinned by download.checked, so a warm cache can only
@@ -169,6 +164,9 @@ fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.stderr  = (linux.outputLog)
 		.stdout  = (linux.outputLog)
 	})
+	// A failed fetch must fault here, not return a partial tree whose hash
+	// only fails later: the exit code is the fetch's primary result.
+	_ = (checkExit (res 0))
 
 	((res 1) 1)
 }
@@ -180,13 +178,14 @@ fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// with the actual fingerprint, which should be pasted back into the pin.
 .installPlugin = \(ctx: GoCtx, p: GoPlugin) b.FS {
 	pin = (InstallPin {
-		.plugin   = p
-		.platform = ctx.go.platform
-		.version  = ctx.go.version
-		.env      = ctx.go.env
+		.plugin = p
+		.env    = ctx.go.env
+		.rootfs = (debian.rootfsWith ctx.pb.jc downloadLimits)
+		.roots  = (debian.caRoots ctx.pb.jc)
+		.tool   = (go.dist ctx.go)
 	})
 
-	(b.downloadCheckedWith ctx.pb.jc ctx.pb.limits {
+	(b.downloadCheckedWith ctx.pb.jc pluginLimits {
 		.fs    = fetchPlugin
 		.input = (#anyValue pin)
 		.hash  = p.hash

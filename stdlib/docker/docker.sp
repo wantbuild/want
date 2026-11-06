@@ -1,6 +1,15 @@
 build = (#import "build")
 linux = (#import "linux")
 
+/// unpackLimits is the ceiling rootfs unpacking runs under: it is I/O-bound,
+/// so one core and 1.5 GiB are enough. The enclosing target's timeout still
+/// bounds the step.
+unpackLimits = (build.Cost {
+	.memory  = 1610612736
+	.cpu     = 1000000
+	.timeout = 0
+})
+
 /// pull pulls the OCI image described by task (the registry base including
 /// its /v2/ API path, the repository path, the manifest digest algorithm and
 /// the pinned digest) through the download executor, returning the image as
@@ -25,7 +34,7 @@ umoci = \(jc: build.JobCtx) build.FS {
 /// OCI layout inside a fresh container: umoci raw-unpacks /image:latest into
 /// the writable /out mount, which is captured back as a wantfs tree.
 .rootfs = \(jc: build.JobCtx, img: build.FS) build.FS {
-	(rootfsWith jc (build.limits jc) img)
+	(rootfsWith jc unpackLimits img)
 }
 
 /// rootfsWith is rootfs under an explicit ceiling: unpacking an image is a

@@ -1,6 +1,25 @@
 b     = (#import "build")
 linux = (#import "linux")
 
+/// downloadLimits is the ceiling the Go plugin fetch's rootfs unpack runs
+/// under: it is I/O-bound, so one core and 1.5 GiB are enough. The enclosing
+/// target's timeout still bounds the step.
+downloadLimits = (b.Cost {
+	.memory  = 1610612736
+	.cpu     = 1000000
+	.timeout = 0
+})
+
+/// pluginLimits bounds a `go install` plugin build. Unlike a pure fetch, it
+/// compiles a real dependency graph (grpc is large), so it gets several cores
+/// and more memory; a single core makes the protobuf smoke crawl. The
+/// enclosing target's timeout still bounds it.
+pluginLimits = (b.Cost {
+	.memory  = 3221225472
+	.cpu     = 4000000
+	.timeout = 0
+})
+
 /// protobuf.sp wraps the pinned protoc compiler: a Ctx fixes the protoc
 /// version and platform (see dist), and cmd/run execute it hermetically over
 /// a source tree with optional plugin executables. Language support lives in

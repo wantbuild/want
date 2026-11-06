@@ -348,6 +348,48 @@ test "download.checked reports the actual checksum on mismatch" {
     try std.testing.expect(std.mem.indexOf(u8, f.message, actual_hex) != null);
 }
 
+test "download.checked reports an empty callback FS, not a checksum mismatch" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // An empty output is what a failed fetch leaves behind. The pin is not the
+    // empty hash, so the op must report that the download did not complete
+    // instead of telling the caller to pin the empty-tree checksum.
+    var w = try wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
+
+    const fs = try checkedProcReturningSegment(alloc, io, rw.wo(), root);
+    const checked = download.CheckedTask{ .fs = fs, .input = try unitInputAnyValue(io, rw.wo()), .hash = @as(stores.CID, 12345) };
+
+    const op_list = try myccanon.SmallString.init("download.checked");
+    const input = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, rw.wo(), checked);
+    const task = sys.Task{ .op_name = op_list, .input = input };
+
+    const spawned = try system.spawn(rw.ro(), task);
+    const res = try spawned[1].await();
+    const err_val = switch (res) {
+        .ok => return error.Unexpected,
+        .err => |v| v,
+    };
+
+    const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+    const f = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, rw.ro(), err_val);
+    defer alloc.free(f.code);
+    defer alloc.free(f.message);
+    defer alloc.free(f.trace);
+    try std.testing.expectEqualStrings("EmptyDownload", f.code);
+    try std.testing.expect(std.mem.indexOf(u8, f.message, "empty") != null);
+}
+
 test "system spawns download.oci_image root job" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

@@ -4,6 +4,24 @@ linux  = (#import "linux")
 rust   = (#import "lang/rust")
 debian = (#import "linux/dist/debian")
 
+/// downloadLimits bounds the toolchain-distribution fetches: they are
+/// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
+/// timeout still bounds the step.
+downloadLimits = (b.Cost {
+	.memory  = 1610612736
+	.cpu     = 1000000
+	.timeout = 0
+})
+
+/// vendorLimits bounds the crate vendoring. Its vendor tree is large enough
+/// that importing it needs more headroom than downloadLimits leaves, so this
+/// is four cores and 4 GiB. The enclosing target's timeout still bounds it.
+vendorLimits = (b.Cost {
+	.memory  = 4294967296
+	.cpu     = 4000000
+	.timeout = 0
+})
+
 /// crosvm.sp builds the pinned crosvm (https://crosvm.dev), Chrome OS's VMM,
 /// for the host: a static x86_64 Linux binary the vm executor can run.
 ///
@@ -40,14 +58,16 @@ minijailTree = \(jc: b.JobCtx) b.FS {
 }
 
 /// VendorPin is the download.checked input behind vendorPkgs: the crosvm and
-/// minijail trees, the dev environment and CA roots the fetch runs against,
-/// and the toolchain platform/version the vendoring runs with.
+/// minijail trees, the dev environment, CA roots, and Rust toolchain the fetch
+/// runs against. The container pieces are built by vendorPkgs before the
+/// checked download, so the fetch job itself only runs the vendoring.
 .VendorPin = (#Struct {
 	.src      = b.FS
 	.minijail = b.FS
 	.devenv   = b.FS
-	.platform = rust.Platform
-	.version  = rust.Version
+	.roots    = b.FS
+	.rustc    = b.FS
+	.cargo    = b.FS
 })
 
 /// vendorScript runs `cargo vendor --locked` over the assembled source tree.
@@ -83,20 +103,18 @@ vendorEnv = ((#List String) [
 /// fetchVendor is the download.checked callback behind vendorPkgs. It is a
 /// capture-free Proc so the download executor can apply it directly.
 fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
-	p     = (#unwrap VendorPin pin)
-	jc    = dc.jobs
-	rctx  = (rust.new jc (b.limits jc) p.platform p.version)
-	roots = (debian.caRoots jc)
-	res   = (linux.run jc {
+	p   = (#unwrap VendorPin pin)
+	jc  = dc.jobs
+	res = (linux.runWith jc (b.limits jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", vendorScript]
 		.env     = vendorEnv
 		.wd      = "/"
 		.mounts  = [
 			(linux.mount "/" (linux.overlay (linux.snapshot p.devenv) (linux.tmpfs 10000000))),
-			(linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
-			(linux.mount "/rust" (linux.snapshot (rust.rustcDist rctx))),
-			(linux.mount "/cargo" (linux.snapshot (rust.cargoDist rctx))),
+			(linux.mount "/etc/ssl/certs" (linux.snapshot p.roots)),
+			(linux.mount "/rust" (linux.snapshot p.rustc)),
+			(linux.mount "/cargo" (linux.snapshot p.cargo)),
 			(linux.mount "/src" (linux.overlay (linux.snapshot p.src) (linux.drive 1073741824))),
 			(linux.mount "/minijail" (linux.snapshot p.minijail)),
 			(linux.mount "/vendor" (linux.output)),
@@ -123,15 +141,17 @@ fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// `hash`: on a checksum mismatch the build faults with the actual checksum,
 /// which should be pasted into versions.sp.
 .vendorPkgs = \(jc: b.JobCtx, src: b.FS, minijail: b.FS, devenvRoot: b.FS, hash: B256) b.FS {
-	pin = (VendorPin {
+	rctx = (rust.new jc downloadLimits rust.x86_64_linux rust.LATEST)
+	pin  = (VendorPin {
 		.src      = src
 		.minijail = minijail
 		.devenv   = devenvRoot
-		.platform = rust.x86_64_linux
-		.version  = rust.LATEST
+		.roots    = (debian.caRoots jc)
+		.rustc    = (rust.rustcDist rctx)
+		.cargo    = (rust.cargoDist rctx)
 	})
 
-	(b.downloadChecked jc {
+	(b.downloadCheckedWith jc vendorLimits {
 		.fs    = fetchVendor
 		.input = (#anyValue pin)
 		.hash  = hash

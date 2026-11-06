@@ -15,12 +15,13 @@ protobuf = (#import "want:codec/protobuf")
 // here.
 pkgHash = (B256 @c46b1099e429918e2253521e9671cccb0d074838b15b87e643ce707c6245bb7d)
 
-// smokeLimits is this smoke's container ceiling: one core and enough memory
-// for the fixture. The wantfile's VM session runs under the build's full
-// budget; only the containers it spawns get less.
+// smokeLimits is this smoke's container ceiling. The fixture links the gRPC
+// runtime, which is a real compile, so the smoke gets a few cores rather than
+// one; the wantfile's VM session still runs under the build's full budget and
+// only the containers it spawns get this.
 smokeLimits = (build.Cost {
-	.memory  = 2147483648
-	.cpu     = 1000000
+	.memory  = 4294967296
+	.cpu     = 4000000
 	.timeout = 0
 })
 

@@ -4,6 +4,15 @@ linux  = (#import "linux")
 alpine = (#import "linux/dist/alpine")
 debian = (#import "linux/dist/debian")
 
+/// downloadLimits is the ceiling a fetch or an unpack runs under: it is
+/// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
+/// timeout still bounds the step.
+downloadLimits = (b.Cost {
+	.memory  = 1610612736
+	.cpu     = 1000000
+	.timeout = 0
+})
+
 /// Ctx defines a rust environment: the job port commands spawn through, the
 /// resource ceiling they run under, the platform and version of the toolchain
 /// to use, the vendored dependency directory builds read crates from, and a
@@ -98,14 +107,19 @@ debian = (#import "linux/dist/debian")
 /// Cargo.toml/Cargo.lock pair driving the vendoring, plus every local
 /// directory a path dependency or a workspace member names), the environment
 /// the fetch runs with (so CARGO_* overrides participate in the task key), and
-/// the platform and version of the toolchain to fetch with. The callback must
-/// be a plain Proc with no captures, so these ride in the pin and fetchVendor
-/// rebuilds its Ctx from the callback's job port.
+/// the rootfs, CA roots, linker stubs, git, and Rust toolchains the fetch
+/// container mounts. The container pieces are built by pkg before the checked
+/// download, so the fetch job itself only runs the vendoring. The callback
+/// must be a plain Proc with no captures, so these ride in the pin.
 .Pin = (#Struct {
-	.src      = b.FS
-	.env      = (#List String)
-	.platform = Platform
-	.version  = Version
+	.src    = b.FS
+	.env    = (#List String)
+	.rootfs = b.FS
+	.roots  = b.FS
+	.stubs  = b.FS
+	.git    = b.FS
+	.rustc  = b.FS
+	.cargo  = b.FS
 })
 
 /// fetchScript runs the dependency vendoring. An Alpine userland supplies sh
@@ -136,30 +150,22 @@ fetchEnv = ((#List String) [
 ])
 
 /// fetchVendor is the download.checked callback behind pkg: it takes the
-/// callback context (jobs + internet) and the opaque pin (a Pin), rebuilds the
-/// rust Ctx from the callback's job port and the pin's platform/version, and
-/// runs `cargo vendor --locked` in a network-enabled Alpine container with the
-/// pinned rust distribution mounted at /rust (a complete sysroot: dist merges
-/// the standard library in) and /cargo, the static git on PATH for git-sourced
-/// dependencies, and the pinned CA roots for TLS. The project tree is mounted
-/// read-only: --locked refuses to touch the lock file, and editing it is the
-/// caller's job. The vendored crates and the captured source-replacement
-/// config are written to /vendor and returned as the tree. The registry cache
-/// stays per-run (a drive), like the other toolchains' fetch caches: the
-/// returned tree is content-pinned by download.checked, so a warm cache could
-/// only reject a tree it would otherwise reproduce. It is a capture-free Proc
-/// so the download executor can apply it directly.
+/// callback context (jobs + internet) and the opaque pin (a Pin), and runs
+/// `cargo vendor --locked` in a network-enabled container with the pinned rust
+/// distribution mounted at /rust (a complete sysroot: dist merges the standard
+/// library in) and /cargo, the static git on PATH for git-sourced dependencies,
+/// and the pinned CA roots for TLS. The project tree is mounted read-only:
+/// --locked refuses to touch the lock file, and editing it is the caller's job.
+/// The vendored crates and the captured source-replacement config are written
+/// to /vendor and returned as the tree. The registry cache stays per-run (a
+/// drive), like the other toolchains' fetch caches: the returned tree is
+/// content-pinned by download.checked, so a warm cache could only reject a tree
+/// it would otherwise reproduce. It is a capture-free Proc so the download
+/// executor can apply it directly.
 fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
-	p         = (#unwrap Pin pin)
-	jc        = dc.jobs
-	ctx       = (new jc (b.limits jc) p.platform p.version)
-	rootfs    = (alpine.rootfs jc)
-	roots     = (debian.caRoots jc)
-	stubs     = (linkStubsWith jc ctx.limits)
-	gitTool   = (git.tool jc)
-	rustcTool = (rustcDist ctx)
-	cargoTool = (cargoDist ctx)
-	res       = (linux.runWith jc ctx.limits {
+	p   = (#unwrap Pin pin)
+	jc  = dc.jobs
+	res = (linux.runWith jc (b.limits jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", fetchScript]
 		.env     = (#concat p.env fetchEnv)
@@ -167,12 +173,12 @@ fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.mounts  = [
 			// The root is writable: the snapshot is the read-only lower and a
 			// small tmpfs upper takes the container's rootfs writes.
-			(linux.mount "/" (linux.overlay (linux.snapshot rootfs) (linux.tmpfs 10000000))),
-			(linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
-			(linux.mount "/rust" (linux.snapshot rustcTool)),
-			(linux.mount "/cargo" (linux.snapshot cargoTool)),
-			(linux.mount "/usr/local/lib" (linux.snapshot stubs)),
-			(linux.mount "/git" (linux.snapshot gitTool)),
+			(linux.mount "/" (linux.overlay (linux.snapshot p.rootfs) (linux.tmpfs 10000000))),
+			(linux.mount "/etc/ssl/certs" (linux.snapshot p.roots)),
+			(linux.mount "/rust" (linux.snapshot p.rustc)),
+			(linux.mount "/cargo" (linux.snapshot p.cargo)),
+			(linux.mount "/usr/local/lib" (linux.snapshot p.stubs)),
+			(linux.mount "/git" (linux.snapshot p.git)),
 			(linux.mount "/src" (linux.snapshot p.src)),
 			(linux.mount "/vendor" (linux.output)),
 			(linux.mount "/state" (linux.drive 8589934592)),
@@ -188,6 +194,9 @@ fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.stderr  = (linux.outputLog)
 		.stdout  = (linux.outputLog)
 	})
+	// A failed fetch must fault here, not return a partial tree whose hash
+	// only fails later: the exit code is the fetch's primary result.
+	_ = (checkExit (res 0))
 
 	((res 1) 1)
 }
@@ -208,13 +217,17 @@ fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// withVendor before building.
 .pkg = \(ctx: Ctx, src: b.FS, hash: B256) b.FS {
 	pin = (Pin {
-		.src      = src
-		.env      = ctx.env
-		.platform = ctx.platform
-		.version  = ctx.version
+		.src    = src
+		.env    = ctx.env
+		.rootfs = (alpine.rootfs ctx.jc)
+		.roots  = (debian.caRoots ctx.jc)
+		.stubs  = (linkStubsWith ctx.jc downloadLimits)
+		.git    = (git.tool ctx.jc)
+		.rustc  = (rustcDist ctx)
+		.cargo  = (cargoDist ctx)
 	})
 
-	(b.downloadCheckedWith ctx.jc ctx.limits {
+	(b.downloadCheckedWith ctx.jc downloadLimits {
 		.fs    = fetchVendor
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -258,7 +271,7 @@ cmdEnv = ((#List String) [
 /// stdout/stderr stream to the job log.
 spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CSpawnResult {
 	rootfs    = (alpine.rootfs ctx.jc)
-	stubs     = (linkStubsWith ctx.jc ctx.limits)
+	stubs     = (linkStubsWith ctx.jc downloadLimits)
 	rustcTool = (rustcDist ctx)
 	cargoTool = (cargoDist ctx)
 

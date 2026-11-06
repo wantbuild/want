@@ -66,15 +66,13 @@ checkExit = \(code: B8) Unit {
 	})
 }
 
-/// build renders the markdown in `src` into a static site and returns it.
-/// `book_toml` becomes the book's book.toml and `summary` becomes
-/// src/SUMMARY.md. The Alpine rootfs and the mdbook tool are mounted from
-/// constant snapshots; `src` is the only per-build snapshot. The build faults
-/// if mdbook exits non-zero or does not produce index.html.
-.build = \(jc: b.JobCtx, src: b.FS, book_toml: String, summary: String) b.FS {
+/// buildWith is build under an explicit ceiling: rendering a book is a
+/// short-lived single-process step, so a caller can hand it less than the
+/// whole build. See build.
+.buildWith = \(jc: b.JobCtx, lim: b.Cost, src: b.FS, book_toml: String, summary: String) b.FS {
 	rootfs = (alpine.rootfs jc)
 	toolfs = (tool jc)
-	res    = (linux.run jc {
+	res    = (linux.runWith jc lim {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["sh", "-c", script]
 		.env     = ["PATH=/bin:/usr/bin", "HOME=/tmp", (#concat "BOOK_TOML=" book_toml), (#concat "BOOK_SUMMARY=" summary)]
@@ -99,4 +97,13 @@ checkExit = \(code: B8) Unit {
 	_ = (b.fileAt jc site "index.html")
 
 	site
+}
+
+/// build renders the markdown in `src` into a static site and returns it.
+/// `book_toml` becomes the book's book.toml and `summary` becomes
+/// src/SUMMARY.md. The Alpine rootfs and the mdbook tool are mounted from
+/// constant snapshots; `src` is the only per-build snapshot. The build faults
+/// if mdbook exits non-zero or does not produce index.html.
+.build = \(jc: b.JobCtx, src: b.FS, book_toml: String, summary: String) b.FS {
+	(buildWith jc (b.limits jc) src book_toml summary)
 }

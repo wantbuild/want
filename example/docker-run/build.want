@@ -10,6 +10,14 @@ build  = (#import "want:build")
 docker = (#import "want:docker")
 linux  = (#import "want:linux")
 
+// scriptLimits bounds the cat container: it only reads a version file, so two
+// cores and 2 GiB are plenty, and the target's timeout still bounds it.
+scriptLimits = (build.Cost {
+	.memory  = 2147483648
+	.cpu     = 2000000
+	.timeout = 0
+})
+
 // The pinned image: the amd64 manifest digest of docker.io/library/alpine
 // 3.23. docker.pull does not filter a multi-arch index by architecture, so
 // pin the per-arch manifest digest rather than the tag's index digest. Moving
@@ -32,8 +40,9 @@ script = "set -e; cat /etc/alpine-release > /out/release.txt; echo 'hello from a
 	})
 	rootfs = (docker.rootfs jc img)
 	// The unpacked rootfs is /: a read-only lower layer, with a small tmpfs
-	// taking its writes; /out captures the files the script produces.
-	res = (linux.run jc {
+	// taking its writes; /out captures the files the script produces. The
+	// container only cats a version file, so it runs under scriptLimits.
+	res = (linux.runWith jc scriptLimits {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["sh", "-c", script]
 		.env     = ["PATH=/bin:/usr/bin"]

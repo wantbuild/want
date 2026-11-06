@@ -911,6 +911,64 @@ test "Build applies the module budget to child limits" {
     try std.testing.expectEqual(own.cpu, plan_job.limit.cpu);
 }
 
+test "Build ignores a module budget larger than the root ceiling" {
+    const alloc = std.testing.allocator;
+    const io = sys.testIo();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    // The root ceiling is the system's (config or 75% default); the module
+    // WANT asks for far more. The module budget may only narrow, so every child
+    // must still see the root ceiling.
+    const own = sys.Cost{ .memory = 4 << 30, .cpu = 8 * sys.cpu_per_core, .timeout = 3600 };
+
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{
+        .limits = own,
+    });
+    defer system.deinit();
+
+    var fixtures = stores.Mem.init(alloc);
+    defer fixtures.deinit();
+    const fw = fixtures.rw();
+    const fro = fw.ro();
+
+    // A zero timeout means "no module-level timeout", so it keeps own's.
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n" ++
+        ".budget = {.memory = 68719476736 .cpu = 64000000 .timeout = 0}\n");
+    const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "root ceiling\n");
+    const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
+    const srcfs = try segment(io, alloc, fw.wo(), &.{
+        want_file[0],  want_file[1],
+        unit_file[0],  unit_file[1],
+        input_file[0], input_file[1],
+    });
+    defer srcfs.deinit(alloc);
+
+    const rw = system.store.rw();
+    try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
+
+    const md = try myccanon.makeNS(io, rw.wo(), &.{});
+    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, false, &.{}, md);
+    const root = spawned[1];
+    const res = try root.await();
+    const val = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.BuildFailed,
+    };
+    const out = try system.unwrapAnyValue(want.Output, io, aalloc, val);
+    try std.testing.expect(out.all_ok);
+
+    const target = (try directJobByOp(io, aalloc, root, exec.mvm.OP_APPLY)) orelse return error.JobNotFound;
+    try std.testing.expectEqual(own.memory, target.limit.memory);
+    try std.testing.expectEqual(own.cpu, target.limit.cpu);
+    try std.testing.expectEqual(own.timeout, target.limit.timeout);
+}
+
 test "Build with a zero budget fails at child spawn" {
     const alloc = std.testing.allocator;
     const io = sys.testIo();
@@ -3044,9 +3102,9 @@ test "publish checks and attaches secret grants" {
 }
 
 // sinkMismatchSnippet is a unit wantfile whose sink runs download.checked
-// against a callback producing an empty dir: the checksum cannot match, so
-// the op job fails with a Failure payload (not a Zig error). A sink must
-// report that Failure rather than the VM's panic mechanism.
+// against a callback producing an empty dir: the callback produced no output,
+// so the op job fails with an EmptyDownload Failure payload (not a Zig error).
+// A sink must report that Failure rather than the VM's panic mechanism.
 const sinkMismatchSnippet =
     \\build = (#import "want:build")
     \\.input = []
@@ -3078,7 +3136,7 @@ test "a failing sink reports its child's failure, not the panic mechanism" {
     defer fixtures.deinit();
     const fw = fixtures.rw();
 
-    // The sink's child job fails with a HashMismatch Failure; the sink job's
+    // The sink's child job fails with an EmptyDownload Failure; the sink job's
     // own error must carry that Failure. Before the VM had a fault state, the
     // panic that hands the child's error up lowered to NotImplemented and
     // hid the real failure.
@@ -3107,5 +3165,5 @@ test "a failing sink reports its child's failure, not the panic mechanism" {
     };
     const sink_fail = try exec.task_marshaller.unwrapAnyValue(PlainFailure, io, aalloc, rw.ro(), sink_err);
     try std.testing.expect(!std.mem.eql(u8, sink_fail.code, "NotImplemented"));
-    try std.testing.expectEqualStrings("HashMismatch", sink_fail.code);
+    try std.testing.expectEqualStrings("EmptyDownload", sink_fail.code);
 }

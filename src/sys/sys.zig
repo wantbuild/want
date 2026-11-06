@@ -391,7 +391,9 @@ pub const System = struct {
         // A child may not exceed its parent's ceiling, and it must have a
         // positive allowance on each claimable resource: a zero memory or cpu
         // ceiling could never run (it could claim nothing), so it is rejected
-        // here rather than left to block forever.
+        // here rather than left to block forever. The WANT module budget is the
+        // one place that wants a narrower ceiling; it is clamped to the root in
+        // src/want before its children are spawned (see moduleLimits).
         if (parent) |p| {
             if (limit.memory == 0) return error.ZeroResourceLimit;
             if (limit.cpu == 0) return error.ZeroResourceLimit;

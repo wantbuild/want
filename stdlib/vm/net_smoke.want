@@ -12,6 +12,14 @@ build = (#import "want:build")
 linux = (#import "want:linux")
 vm    = (#import "want:vm")
 
+// downloadLimits bounds the checked smoke run: the repack is I/O-bound, so one
+// core and 1.5 GiB are enough. The VM itself runs under vmLimits.
+downloadLimits = (build.Cost {
+	.memory  = 1610612736
+	.cpu     = 1000000
+	.timeout = 0
+})
+
 // Pinned Alpine 3.23.2 netboot inputs, audited against the bytes they fetched.
 // The versioned netboot-3.23.2/ directory is immutable; the unversioned
 // netboot/ path moves with each point release and must not be pinned. The
@@ -176,7 +184,7 @@ netSmokeHash = (B256 @6f89def3c9650fe3e02993b09063987950481a7ed8b8fefc6711852c1f
 		.rootfs    = rootfs
 	})
 
-	(build.downloadChecked jc {
+	(build.downloadCheckedWith jc downloadLimits {
 		.fs    = fetch
 		.input = (#anyValue pin)
 		.hash  = netSmokeHash
