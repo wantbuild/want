@@ -277,6 +277,13 @@ const generate_flags = [_]Flag{
     .{ .name = "--no-tty", .help = "Print one changed job id per line instead of the live job tree (mutually exclusive with --json)" },
 };
 
+const export_flags = [_]Flag{
+    .{ .name = "-f", .help = "Overwrite an existing destination (alias: --force)" },
+    .{ .name = "--json", .help = "Write JSON Lines job events on stdout instead of the live job tree (mutually exclusive with --no-tty)" },
+    .{ .name = "--no-tty", .help = "Print one changed job id per line instead of the live job tree (mutually exclusive with --json)" },
+    .{ .name = "--sqlite", .value = "DSN", .help = "Open and initialize a SQLite database for the build's job events" },
+};
+
 /// Cmds lists every top-level subcommand, in help-display order. The dispatcher
 /// indexes it by name (see buildCommandIndex); -h/--help are aliases for help.
 const Cmds = [_]Cmd{
@@ -322,6 +329,14 @@ const Cmds = [_]Cmd{
         .usage = "cat <path>",
         .help = "Build, then write an output file to stdout",
         .run = cmdCat,
+    },
+    .{
+        .name = "export",
+        .usage = "export [-f] <dest>:<path>...",
+        .examples = &.{"export /usr/local/bin/want:build/exec/want-amd64-linux"},
+        .flags = &export_flags,
+        .help = "Build, then copy the requested output files or directories to local paths (refuses to overwrite unless -f)",
+        .run = cmdExport,
     },
     .{
         .name = "serve-http",
@@ -489,6 +504,10 @@ fn cmdLs(ctx: *const CmdContext) !void {
 
 fn cmdCat(ctx: *const CmdContext) !void {
     try build_cmd.cat(ctx.io, ctx.dir.?, ctx.system.?, ctx.alloc, ctx.args, ctx.init.environ_map);
+}
+
+fn cmdExport(ctx: *const CmdContext) !void {
+    try build_cmd.exportFiles(ctx.io, ctx.dir.?, ctx.system.?, ctx.alloc, ctx.args, ctx.init.environ_map, ctx.program_name);
 }
 
 fn cmdServeHttp(ctx: *const CmdContext) !void {

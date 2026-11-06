@@ -122,7 +122,7 @@ pub fn ls(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Alloc
     const output = outputOptions(io, environ_map, args);
     const path = std.mem.trim(u8, commandArg(args) orelse "", "/");
     const query = try listQuery(aalloc, path);
-    const out = try buildForQuery(io, dir, aalloc, system, output, query);
+    const out = try buildForQuery(io, dir, aalloc, system, output, query, null);
     try want.listOutput(system, out, path);
 }
 
@@ -136,7 +136,7 @@ pub fn cat(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allo
     const output = outputOptions(io, environ_map, args);
     const path = commandArg(args) orelse return error.MissingArgument;
     const query = try fileQuery(aalloc, path);
-    const out = try buildForQuery(io, dir, aalloc, system, output, query);
+    const out = try buildForQuery(io, dir, aalloc, system, output, query, null);
     want.catOutput(system, out, path) catch |err| {
         std.log.err("cat: no output file '{s}' ({s})", .{ path, @errorName(err) });
         std.process.exit(1);
@@ -379,6 +379,324 @@ fn printGenerated(io: std.Io, files: []const GeneratedFile) void {
     fw.interface.flush() catch {};
 }
 
+/// PathPair is one `DEST:SRC` argument to `want export`: `dest` is a local
+/// filesystem path to write, `src` a module-root-relative build path whose
+/// file or subtree is written there. Both slices borrow the command arguments.
+const PathPair = struct {
+    dest: []const u8,
+    src: []const u8,
+};
+
+/// ExportArgs is parseExportArgs's result: export's flags and its path pairs.
+/// `pairs` is owned by the allocator passed to parseExportArgs; each pair's
+/// slices borrow the arguments.
+const ExportArgs = struct {
+    force: bool = false,
+    json: bool = false,
+    no_tty: bool = false,
+    sqlite_dsn: ?[]const u8 = null,
+    pairs: []const PathPair = &.{},
+};
+
+/// parseExportArgs parses `export`'s arguments: `-f`/`--force`, the output
+/// flags `build` accepts (`--json`, `--no-tty`, `--sqlite DSN`), and one or
+/// more `DEST:SRC` path pairs. A pair splits at its first colon, so a local
+/// destination may not contain one; the source is trimmed of leading and
+/// trailing slashes. `--publish` and the secret flags are rejected: export
+/// never publishes.
+fn parseExportArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !ExportArgs {
+    var out = ExportArgs{};
+    var pairs = std.array_list.Managed(PathPair).init(alloc);
+    errdefer pairs.deinit();
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-f") or std.mem.eql(u8, arg, "--force")) {
+            out.force = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--json")) {
+            out.json = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--no-tty")) {
+            out.no_tty = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--publish")) return error.PublishNotAllowed;
+        if (std.mem.eql(u8, arg, "--sqlite")) {
+            i += 1;
+            if (i >= args.len) return error.MissingSqliteDsn;
+            if (args[i].len == 0) return error.EmptySqliteDsn;
+            if (out.sqlite_dsn != null) return error.DuplicateSqliteDsn;
+            out.sqlite_dsn = args[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--sqlite=")) {
+            const dsn = arg["--sqlite=".len..];
+            if (dsn.len == 0) return error.EmptySqliteDsn;
+            if (out.sqlite_dsn != null) return error.DuplicateSqliteDsn;
+            out.sqlite_dsn = dsn;
+            continue;
+        }
+        if (arg.len > 1 and arg[0] == '-') return error.UnknownFlag;
+        const colon = std.mem.indexOfScalar(u8, arg, ':') orelse return error.PathPairMissingColon;
+        const dest = arg[0..colon];
+        const src = std.mem.trim(u8, arg[colon + 1 ..], "/");
+        if (dest.len == 0) return error.EmptyDestPath;
+        if (src.len == 0) return error.EmptySourcePath;
+        try pairs.append(.{ .dest = dest, .src = src });
+    }
+    if (out.json and out.no_tty) return error.ConflictingOutputFlags;
+    if (pairs.items.len == 0) return error.MissingPathPair;
+    out.pairs = try pairs.toOwnedSlice();
+    return out;
+}
+
+/// printExportUsage reports an export argument error with usage.
+fn printExportUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.Writer.init(.stderr(), io, &buf);
+    const w = &fw.interface;
+    const reason = switch (err) {
+        error.PublishNotAllowed => "export never publishes; --publish is not allowed",
+        error.ConflictingOutputFlags => "--json and --no-tty are mutually exclusive",
+        error.MissingSqliteDsn => "--sqlite needs a DSN: a database path, file: URI, or :memory:",
+        error.EmptySqliteDsn => "--sqlite DSN must not be empty",
+        error.DuplicateSqliteDsn => "--sqlite may only be supplied once",
+        error.UnknownFlag => "unknown flag; export accepts -f, --json, --no-tty, and --sqlite DSN",
+        error.PathPairMissingColon => "each export argument must be DEST:SRC: a local destination and a module-relative source",
+        error.EmptyDestPath => "the destination before ':' must not be empty",
+        error.EmptySourcePath => "the source after ':' must not be empty",
+        error.MissingPathPair => "export needs at least one DEST:SRC pair",
+        else => "invalid arguments",
+    };
+    try w.print("error: {s}\n\n", .{reason});
+    try w.print("usage: {s} export [-f] <dest>:<path>... [--json|--no-tty] [--sqlite DSN]\n", .{program_name});
+    try w.print("example: {s} export /usr/local/bin/want:build/exec/want-amd64-linux\n", .{program_name});
+    try fw.interface.flush();
+}
+
+/// exportFiles implements `want export [-f] <dest>:<src>...`: it builds the
+/// workspace over a query scoped to the requested source paths (exactly as
+/// `cat`/`ls` build), then writes each requested file or subtree to its local
+/// destination, preserving modes and symlinks. Every source must exist and
+/// every destination must be free (or `-f` given) before anything is written,
+/// so a failed build, a missing output, or a colliding destination copies
+/// nothing.
+///
+/// The query asks for both the exact source path and its subtree, because a
+/// source may name either a file or a directory and the type is not known
+/// until the build has produced it.
+pub fn exportFiles(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allocator, args: []const [:0]const u8, environ_map: anytype, program_name: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    var output = outputOptions(io, environ_map, args);
+    const eargs = parseExportArgs(aalloc, args) catch |err| {
+        try printExportUsage(io, program_name, err);
+        std.process.exit(2);
+    };
+    applyJson(&output, eargs.json);
+    output.job_ids = eargs.no_tty;
+    const sqlite_out = openSqliteExport(io, aalloc, eargs.sqlite_dsn) catch {
+        std.process.exit(1);
+    };
+    defer if (sqlite_out) |exporter| exporter.deinit();
+
+    // A destination named twice is ambiguous about which source wins, and the
+    // second write would clobber the first even without -f, so refuse it.
+    for (eargs.pairs, 0..) |pair, pi| {
+        for (eargs.pairs[0..pi]) |prior| {
+            if (std.mem.eql(u8, prior.dest, pair.dest)) {
+                std.log.err("export: destination '{s}' is named twice", .{pair.dest});
+                std.process.exit(1);
+            }
+        }
+    }
+
+    const query = try exportQuery(aalloc, eargs.pairs);
+    const out = try buildForQuery(io, dir, aalloc, system, output, query, sqlite_out);
+
+    // Build every destination tree and validate every destination first:
+    // nothing is written until all sources exist and all destinations are
+    // free (or forced).
+    const plans = try aalloc.alloc(ExportPlan, eargs.pairs.len);
+    var failed = false;
+    for (eargs.pairs, 0..) |pair, pi| {
+        plans[pi] = planExport(io, aalloc, system, out, pair, eargs.force) catch |err| {
+            std.log.err("export: cannot export {s} -> {s}: {s}", .{ pair.src, pair.dest, exportErrorReason(err) });
+            failed = true;
+            continue;
+        };
+    }
+    if (failed) std.process.exit(1);
+
+    // Open every parent directory before writing any file, so a bad parent
+    // (e.g. a file where a directory is needed) still leaves the filesystem
+    // without exported files.
+    const bases = try aalloc.alloc(std.Io.Dir, plans.len);
+    var opened: usize = 0;
+    defer {
+        for (bases[0..opened]) |base| base.close(io);
+    }
+    for (plans, 0..) |plan, pi| {
+        bases[pi] = try std.Io.Dir.cwd().createDirPathOpen(io, plan.parent, .{});
+        opened += 1;
+    }
+    const ro = system.store.rw().ro();
+    for (plans, bases[0..opened]) |plan, base| {
+        try wantfs.materialize(io, aalloc, ro, plan.tree, base);
+    }
+    printExported(io, eargs.pairs);
+}
+
+/// exportQuery returns the build query for the pairs' source paths: each
+/// source contributes a unit spec (the file itself) and a prefix spec (its
+/// subtree), so the build runs the targets that can produce it whether it is
+/// a file or a directory. The list and its strings are owned by `alloc`.
+fn exportQuery(alloc: std.mem.Allocator, pairs: []const PathPair) ![]want.PathSet {
+    const query = try alloc.alloc(want.PathSet, pairs.len * 2);
+    for (pairs, 0..) |pair, pi| {
+        const src = try alloc.dupe(u8, pair.src);
+        query[pi * 2] = .{ .unit = src };
+        query[pi * 2 + 1] = .{ .prefix = try std.fmt.allocPrint(alloc, "{s}/", .{src}) };
+    }
+    return query;
+}
+
+/// ExportPlan is one validated export: the rewritten tree to write and the
+/// local parent directory it materializes into. The tree and `parent` are
+/// owned by the allocator planExport was called with; `parent` is borrowed
+/// from the pair's destination unless a dirname was absent (then it is ".").
+const ExportPlan = struct {
+    tree: wantfs.Segment,
+    parent: []const u8,
+};
+
+/// planExport validates one pair and builds the destination-rooted tree it
+/// would write. It fails (writing nothing) when the source is unsafe or
+/// absent, the destination is malformed or already occupied, or (with force)
+/// the destination's kind differs from the source's. The destination is never
+/// created here; materialization does that once every pair has validated.
+fn planExport(io: std.Io, alloc: std.mem.Allocator, system: *sys.System, out: wantfs.Segment, pair: PathPair, force: bool) !ExportPlan {
+    if (generatedPathUnsafe(pair.src)) return error.UnsafeSourcePath;
+    const dest = pair.dest;
+    if (dest.len == 0 or std.fs.path.isSep(dest[dest.len - 1])) return error.BadDestPath;
+    const top = std.fs.path.basename(dest);
+    if (top.len == 0 or std.mem.eql(u8, top, ".") or std.mem.eql(u8, top, "..")) return error.BadDestPath;
+    const parent = std.fs.path.dirname(dest) orelse ".";
+
+    const rw = system.store.rw();
+    var tree = try exportTree(io, alloc, rw, out, pair.src, top);
+    errdefer tree.seg.deinit(alloc);
+    if (!tree.found) return error.SourceNotFound;
+
+    const existing: ?std.Io.File.Kind = blk: {
+        const st = std.Io.Dir.cwd().statFile(io, dest, .{}) catch |err| switch (err) {
+            error.FileNotFound => break :blk null,
+            else => return err,
+        };
+        break :blk st.kind;
+    };
+    if (existing) |kind| {
+        if (!force) return error.DestExists;
+        if ((kind == .directory) != tree.is_dir) return error.DestTypeMismatch;
+    }
+    return .{ .tree = tree.seg, .parent = parent };
+}
+
+/// ExportTree is exportTree's result: the destination-rooted segment and what
+/// the source path turned out to be.
+const ExportTree = struct {
+    seg: wantfs.Segment,
+    found: bool,
+    is_dir: bool,
+};
+
+/// exportTree selects the entries at or under `src` from `out` and rewrites
+/// each so the source subtree's root is named `top`, ready to materialize
+/// into the destination's parent directory. `found` reports whether any entry
+/// matched; `is_dir` whether the source is a directory (any descendant, or a
+/// root entry carrying directory type bits). The returned Segment's paths are
+/// owned by `alloc`; the blobs live in the store.
+fn exportTree(io: std.Io, alloc: std.mem.Allocator, rw: stores.RW, out: wantfs.Segment, src: []const u8, top: []const u8) !ExportTree {
+    var w = try wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    var it = try wantfs.Iter.init(io, alloc, rw.ro(), out, .{});
+    defer it.deinit();
+
+    // The rewritten path is scratch: Writer.push encodes it immediately and
+    // retains nothing, so one buffer is reused for every entry.
+    var scratch = std.array_list.Managed(u8).init(alloc);
+    defer scratch.deinit();
+
+    var found = false;
+    var is_dir = false;
+    while (try it.next(io)) |entry| {
+        const path = entry.key.path;
+        const rel = subtreeSuffix(src, path) orelse continue;
+        found = true;
+        if (rel.len > 0) {
+            // A descendant (or the source directory's own `src/` entry).
+            is_dir = true;
+        } else if (entry.key.end_at == 0) {
+            // A source stored without a trailing slash still carries
+            // directory type bits when it is one.
+            is_dir = (entry.value.info.mode & 0o170000) == 0o040000 or std.mem.endsWith(u8, path, "/");
+        }
+        scratch.clearRetainingCapacity();
+        try scratch.appendSlice(top);
+        try scratch.appendSlice(rel);
+        try w.push(io, .{ .key = .{ .path = scratch.items, .end_at = entry.key.end_at }, .value = entry.value });
+    }
+    return .{
+        .seg = try (try w.flush(io)).clone(alloc),
+        .found = found,
+        .is_dir = is_dir,
+    };
+}
+
+/// subtreeSuffix returns the part of `path` at or under the source path
+/// `src`: the empty slice for `src` itself, the trailing `/...` for a
+/// descendant (including the source directory's own `src/` entry), or null
+/// when `path` is not in the subtree. `path` and `src` must have no trailing
+/// slash on `src`; the checks are boundary-aware so `src` does not match
+/// `srcfoo`.
+fn subtreeSuffix(src: []const u8, path: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, path, src)) return "";
+    if (path.len > src.len and std.mem.startsWith(u8, path, src) and path[src.len] == '/') return path[src.len..];
+    return null;
+}
+
+/// exportErrorReason renders a planExport failure for the user.
+fn exportErrorReason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.BadDestPath => "destination must name a file or directory and not end in '/' or name '.'/'..'",
+        error.UnsafeSourcePath => "source path must be relative and must not contain '..'",
+        error.SourceNotFound => "no build output at that path",
+        error.DestExists => "destination already exists (use -f to overwrite)",
+        error.DestTypeMismatch => "destination exists with a different type than the source",
+        error.FileNotFound => "no such file or directory",
+        error.NotDir => "a component of the destination path is not a directory",
+        error.AccessDenied, error.PermissionDenied => "permission denied",
+        else => @errorName(err),
+    };
+}
+
+/// printExported lists each written pair, one per line on stderr. The listing
+/// is command output (it must show at the default log level), so it is written
+/// directly rather than through std.log.
+fn printExported(io: std.Io, pairs: []const PathPair) void {
+    if (comptime builtin.is_test) return;
+    var buf: [1024]u8 = undefined;
+    var fw = std.Io.File.Writer.initStreaming(.stderr(), io, &buf);
+    for (pairs) |pair| fw.interface.print("export: wrote {s} <- {s}\n", .{ pair.dest, pair.src }) catch {};
+    fw.interface.flush() catch {};
+}
+
 /// serveHttp implements `want serve-http <listen-addr>`: build the whole
 /// workspace, then serve the built output filesystem over HTTP on the parsed
 /// address until the process is interrupted. The build runs exactly as ls/cat's
@@ -407,7 +725,7 @@ pub fn serveHttp(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.me
     };
 
     const all_query = [_]want.PathSet{.all};
-    const out = try buildForQuery(io, dir, aalloc, system, output, &all_query);
+    const out = try buildForQuery(io, dir, aalloc, system, output, &all_query, null);
     // Serving allocations use the system allocator (and are freed per
     // request), not the build arena, which only grows.
     return serve_http_cmd.serve(io, system.alloc, address, out, system.store.rw().ro());
@@ -745,15 +1063,16 @@ fn deinitReporter(rep: ?*tui.Reporter) void {
 }
 
 /// buildForQuery runs the workspace build over `query` and returns its output
-/// tree, for the read-only `ls`/`cat` commands. Build failures exit non-zero,
-/// matching `want build`. A tty build renders the live job tree on stdout and
-/// erases it before the caller writes the query's output. The read-only
-/// commands never publish, so sinks do not run.
-fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sys.System, output: OutputOpts, query: []const want.PathSet) !want.wantfs.Segment {
+/// tree, for the read-only `ls`/`cat`/`export` commands. Build failures exit
+/// non-zero, matching `want build`. A tty build renders the live job tree on
+/// stdout and erases it before the caller writes the query's output. The
+/// read-only commands never publish, so sinks do not run. When `sqlite` is
+/// set, job transitions are also recorded in its database.
+fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sys.System, output: OutputOpts, query: []const want.PathSet, sqlite: ?*sqliteout.Exporter) !want.wantfs.Segment {
     var ws = try openWorkspace(io, dir, bys);
     defer ws.deinit(io, bys.alloc);
 
-    var out = try runBuild(bys, alloc, ws.source(), query, false, &.{}, output, null, null);
+    var out = try runBuild(bys, alloc, ws.source(), query, false, &.{}, output, null, sqlite);
     defer out.modcfg.deinit(alloc);
     // A query sees the whole built module: the original files overlaid with
     // the files the build produced (the two are disjoint).
@@ -1557,4 +1876,118 @@ test "generate writes a built file into the worktree" {
 
     const data = try module_tmp.dir.readFileAlloc(io, "hello.txt", alloc, .unlimited);
     try std.testing.expectEqualStrings("hi from disk\n", data);
+}
+
+test "parseExportArgs parses pairs, flags, and splits at the first colon" {
+    const alloc = std.testing.allocator;
+
+    const args = [_][:0]const u8{ "-f", "/tmp/out.txt:build/out.txt", "rel:d/", "--no-tty" };
+    const parsed = try parseExportArgs(alloc, &args);
+    defer alloc.free(parsed.pairs);
+    try std.testing.expect(parsed.force);
+    try std.testing.expect(parsed.no_tty);
+    try std.testing.expectEqual(@as(usize, 2), parsed.pairs.len);
+    try std.testing.expectEqualStrings("/tmp/out.txt", parsed.pairs[0].dest);
+    try std.testing.expectEqualStrings("build/out.txt", parsed.pairs[0].src);
+    // The source is trimmed of slashes.
+    try std.testing.expectEqualStrings("rel", parsed.pairs[1].dest);
+    try std.testing.expectEqualStrings("d", parsed.pairs[1].src);
+
+    // The first colon separates destination from source.
+    const colons = [_][:0]const u8{"a:b:c"};
+    const split = try parseExportArgs(alloc, &colons);
+    defer alloc.free(split.pairs);
+    try std.testing.expectEqualStrings("a", split.pairs[0].dest);
+    try std.testing.expectEqualStrings("b:c", split.pairs[0].src);
+
+    // export never publishes, and it must be told what to write.
+    try std.testing.expectError(error.PublishNotAllowed, parseExportArgs(alloc, &[_][:0]const u8{ "--publish", "a:b" }));
+    try std.testing.expectError(error.MissingPathPair, parseExportArgs(alloc, &[_][:0]const u8{"-f"}));
+    try std.testing.expectError(error.PathPairMissingColon, parseExportArgs(alloc, &[_][:0]const u8{"nocolon"}));
+    try std.testing.expectError(error.EmptySourcePath, parseExportArgs(alloc, &[_][:0]const u8{"a:"}));
+    try std.testing.expectError(error.ConflictingOutputFlags, parseExportArgs(alloc, &[_][:0]const u8{ "--json", "--no-tty", "a:b" }));
+}
+
+test "exportTree selects a subtree and rewrites its root" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
+    defer system.deinit();
+    const rw = system.store.rw();
+
+    var w = try wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    try w.startFile(io, "build/", 0o040000 | 0o755);
+    try w.putFile(io, "build/tool", 0o100755, "#!/bin/sh\n");
+    try w.putFile(io, "build/tool.txt", 0o100644, "doc\n");
+    try w.putFile(io, "other", 0o100644, "x\n");
+    const outfs = try w.flush(io);
+
+    // A file source exports only that file, renamed to the destination base.
+    const file_tree = try exportTree(io, alloc, rw, outfs, "build/tool", "tool");
+    defer file_tree.seg.deinit(alloc);
+    try std.testing.expect(file_tree.found);
+    try std.testing.expect(!file_tree.is_dir);
+
+    var dest = std.testing.tmpDir(.{ .iterate = true });
+    defer dest.cleanup();
+    try wantfs.materialize(io, alloc, rw.ro(), file_tree.seg, dest.dir);
+    const tool = try dest.dir.readFileAlloc(io, "tool", alloc, .unlimited);
+    defer alloc.free(tool);
+    try std.testing.expectEqualStrings("#!/bin/sh\n", tool);
+
+    // A directory source exports its whole subtree under the destination base.
+    const dir_tree = try exportTree(io, alloc, rw, outfs, "build", "bin");
+    defer dir_tree.seg.deinit(alloc);
+    try std.testing.expect(dir_tree.found);
+    try std.testing.expect(dir_tree.is_dir);
+    try wantfs.materialize(io, alloc, rw.ro(), dir_tree.seg, dest.dir);
+    const nested = try dest.dir.readFileAlloc(io, "bin/tool.txt", alloc, .unlimited);
+    defer alloc.free(nested);
+    try std.testing.expectEqualStrings("doc\n", nested);
+    try std.testing.expectError(error.FileNotFound, dest.dir.readFileAlloc(io, "bin/other", alloc, .unlimited));
+
+    // A path that is not a prefix boundary of the source is not a match.
+    const miss = try exportTree(io, alloc, rw, outfs, "buil", "buil");
+    defer miss.seg.deinit(alloc);
+    try std.testing.expect(!miss.found);
+}
+
+test "planExport refuses an existing destination unless forced" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
+    defer system.deinit();
+    const rw = system.store.rw();
+
+    var w = try wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    try w.putFile(io, "tool", 0o100644, "new\n");
+    const outfs = try w.flush(io);
+
+    var dest = std.testing.tmpDir(.{ .iterate = true });
+    defer dest.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try dest.dir.realPath(io, &path_buf);
+    const dest_path = try std.fmt.allocPrint(alloc, "{s}/tool", .{path_buf[0..len]});
+    defer alloc.free(dest_path);
+    try dest.dir.writeFile(io, .{ .sub_path = "tool", .data = "old\n" });
+
+    const pair = PathPair{ .dest = dest_path, .src = "tool" };
+    try std.testing.expectError(error.DestExists, planExport(io, alloc, &system, outfs, pair, false));
+
+    var plan = try planExport(io, alloc, &system, outfs, pair, true);
+    defer plan.tree.deinit(alloc);
+    var base = try std.Io.Dir.cwd().createDirPathOpen(io, plan.parent, .{});
+    defer base.close(io);
+    try wantfs.materialize(io, alloc, rw.ro(), plan.tree, base);
+    const data = try dest.dir.readFileAlloc(io, "tool", alloc, .unlimited);
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("new\n", data);
 }
