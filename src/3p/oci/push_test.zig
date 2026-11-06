@@ -82,6 +82,7 @@ test "layout.load resolves the document graph and verifies blobs" {
     defer mem.deinit();
 
     const root = try layoutSegment(std.testing.io, alloc, mem.wo(), false);
+    defer root.deinit(std.testing.allocator);
     const layout = try oci.Layout.load(std.testing.io, alloc, mem.ro(), root);
 
     try std.testing.expectEqual(@as(usize, 1), layout.manifests.len);
@@ -93,6 +94,7 @@ test "layout.load resolves the document graph and verifies blobs" {
     var mem2 = stores.Mem.init(alloc);
     defer mem2.deinit();
     const corrupt = try layoutSegment(std.testing.io, alloc, mem2.wo(), true);
+    defer corrupt.deinit(std.testing.allocator);
     try std.testing.expectError(error.BlobDigestMismatch, oci.Layout.load(std.testing.io, alloc, mem2.ro(), corrupt));
 }
 
@@ -109,6 +111,7 @@ test "client pushes a layout, then skips everything the registry holds" {
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
     const root = try layoutSegment(std.testing.io, alloc, mem.wo(), false);
+    defer root.deinit(std.testing.allocator);
 
     var client = try oci.Client.init(alloc, std.testing.io, mock.base, "sha256", .{
         .username = "test-user",
@@ -161,6 +164,7 @@ test "client retags when the registry's tag points elsewhere" {
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
     const root = try layoutSegment(std.testing.io, alloc, mem.wo(), false);
+    defer root.deinit(std.testing.allocator);
 
     var client = try oci.Client.init(alloc, std.testing.io, mock.base, "sha256", null);
     defer client.deinit();
