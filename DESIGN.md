@@ -49,6 +49,24 @@ When the parent Job finishes, it tears down all of the child Jobs.
 Each Job is an opportunity for caching.
 If a Task has already been computed, then a newly spawned Job for that Task can be immediately considered done, and the previous output used.
 
+### Budgets
+All computation in want is metered.
+Want defines a Cost as the maximum cpu and memory that can be used at a given time, as well as the maximum duration (wallclock time) that a Job can take before it is considered a timeout failure.
+
+The System determines the root budget (an instance of the Cost type), by either by a majority fraction (like 80%) of the hosts resources, or by the budget set in `WANT_CONFIG_DIR`.
+The config overrides the default.
+
+The `WANT` file module config also contains a `.budget` export.
+The module budget is the maximum amount of resources that the build is known to make use of.
+The module budget is min-clamped with the root budget.
+The module budget cannot override the root budget, it can only constrain it further.
+Additionally, every time a Job is spawned, a further constrained budget can be applied.
+If a Job attempts to give a child a larger budget than it has itself, that is an immediate error.
+
+A Job tree, starting from any Job and including its transitive children, shares a common pool of resources.
+The job budget must be respected at every level.
+So the Job tree cannot use more than the root limit.
+
 ## Executors
 The executors are defined in `src/exec`.
 
@@ -61,10 +79,12 @@ Execute Linux ELF binaries in containers
 ### WASM Executor
 Compute web assembly programs.
 
-### Download Executor
+### IO Executor
 Downloads additional data from external sources.
 The Task format is carefully designed to be reproducible; a download may fail, but all successful downloads for the same Task are guaranteed to produce the same output.
 This is the only executor which has access to the network.
+
+Publish tasks also run through the IO Executor
 
 ## Modules
 A Want Module is a tree of files with a file named `WANT` as a child in the root.
