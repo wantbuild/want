@@ -503,10 +503,7 @@ fn buildDone(self: *Self, io: std.Io, store: stores.RO, info: sys.JobInfo, job: 
 fn jobLogsDone(self: *Self, io: std.Io, job: *sys.Job) !void {
     const alloc = self.alloc;
     const names = job.logNames(alloc) catch return;
-    defer {
-        for (names) |name| alloc.free(name);
-        alloc.free(names);
-    }
+    defer alloc.free(names);
     if (names.len == 0) return;
 
     const id = jobIDBlob(job.fqid);
@@ -528,7 +525,7 @@ fn jobLogsDone(self: *Self, io: std.Io, job: *sys.Job) !void {
         const insert = try self.prepared(&self.stmts.insert_job_log, "INSERT OR REPLACE INTO job_logs_done(job, name, compress, data) VALUES (?, ?, ?, ?)");
         try insert.exec(.{}, .{
             sqlite.Blob{ .data = &id },
-            name,
+            name.str(),
             "",
             sqlite.Blob{ .data = buf.items },
         });
@@ -1003,7 +1000,7 @@ test "insertBuild records a build row and jobDone records logs" {
     const spawned = try system.spawn(rw.ro(), .{ .op_name = op, .input = input });
     const job = spawned[1];
     _ = job.await() catch {};
-    try job.openLog("stdout").file_writer.interface.writeAll("hello log\n");
+    try job.openLog(sys.logName("stdout")).file_writer.interface.writeAll("hello log\n");
 
     try out.begin();
     try out.jobCreated(job.info(), job);

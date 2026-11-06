@@ -350,7 +350,7 @@ test "JobCompilation compiles a module and a script through jobs" {
     }
     try std.testing.expect(eval_jobs > 0);
     try std.testing.expect(eval_task != null);
-    const cached = try exec_root.Executor.concrete(system.execs).cache.get(std.testing.allocator, io, eval_task.?);
+    const cached = try system.execs.cache.get(std.testing.allocator, io, eval_task.?);
     try std.testing.expect(cached != null);
 
     // evalScript compiles the single-file package through spore.compile with

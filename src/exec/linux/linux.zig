@@ -377,12 +377,12 @@ pub const Executor = struct {
 
         const stdout_fd: nnc.FDConfig = switch (task.stdout) {
             .closed => .closed,
-            .log => .{ .file = jc.openLog("stdout").file_writer.file },
+            .log => .{ .file = jc.openLog(sys.logName("stdout")).file_writer.file },
             .port => |p| blk: {
                 const port = jc.lookupPort(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
                     .stdout => |w| .{ .file = fileOfWriter(w) },
-                    else => .{ .file = jc.openLog("stdout").file_writer.file },
+                    else => .{ .file = jc.openLog(sys.logName("stdout")).file_writer.file },
                 };
             },
         };
@@ -390,12 +390,12 @@ pub const Executor = struct {
 
         const stderr_fd: nnc.FDConfig = switch (task.stderr) {
             .closed => .closed,
-            .log => .{ .file = jc.openLog("stderr").file_writer.file },
+            .log => .{ .file = jc.openLog(sys.logName("stderr")).file_writer.file },
             .port => |p| blk: {
                 const port = jc.lookupPort(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
                     .stderr => |w| .{ .file = fileOfWriter(w) },
-                    else => .{ .file = jc.openLog("stderr").file_writer.file },
+                    else => .{ .file = jc.openLog(sys.logName("stderr")).file_writer.file },
                 };
             },
         };

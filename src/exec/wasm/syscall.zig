@@ -122,7 +122,10 @@ fn hostLog(caller: *zwasm.Caller, name_ptr: u32, name_len: u32, data_ptr: u32, d
     const name_bytes = mem.sliceAt(name_ptr, name_len) catch return 1;
     const data_bytes = mem.sliceAt(data_ptr, data_len) catch return 1;
 
-    const w = jc.openLog(name_bytes).writer();
+    // A guest-supplied name is bounded to a LogName (31 bytes); an over-long
+    // name is rejected rather than creating a stray log stream.
+    const name = sys.LogName.init(name_bytes) catch return 1;
+    const w = jc.openLog(name).writer();
     w.writeAll(data_bytes) catch return 1;
     w.flush() catch return 1;
     return 0;

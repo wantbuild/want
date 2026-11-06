@@ -6,6 +6,11 @@ An Executor knows how to do particular types of Tasks, and can provide any addit
 Executors are the small set of built-in operations that can touch the outside world or run programs.
 They are the only place where a computation can do something non-deterministic (like use the network), and each is designed so that its successful outputs are fully determined by its inputs.
 
+The persistent task cache and single-flight coordination live in
+`src/sys/exec.zig`: its `Executor` wraps the concrete executor behind a
+`Backend` interface and owns the cache. The executors under `src/exec` are
+backend implementations and never touch LMDB or the task cache.
+
 ## Want Executor
 Tasks directly related to planning, building, or manipulating files are executed by the Want Executor.
 

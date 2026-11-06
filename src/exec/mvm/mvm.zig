@@ -70,15 +70,24 @@ pub const SpawnReq = struct {
     task: sys.Task,
 };
 
+/// LogReq is the log motor case's payload: which child job's log to read and
+/// the stream name (a SmallString, so it needs no store reference).
+pub const LogReq = struct {
+    job: sys.Ctx.JobHandle,
+    name: myccanon.SmallString,
+};
+
 /// JobReq is the job port's motor: what a VM program asks the host to do.
 /// `spawn` carries a SpawnReq; `inspect` and `awaitAny` operate on the 32-bit
 /// child job index (`sys.Ctx.JobHandle`). `limits` takes no payload and asks for the
-/// requesting job's own spawn-time ceiling.
+/// requesting job's own spawn-time ceiling. `log` reads a child's named log
+/// stream (see LogReq).
 pub const JobReq = union(enum) {
     spawn: SpawnReq,
     inspect: sys.Ctx.JobHandle,
     awaitAny: []const sys.Ctx.JobHandle,
     limits: void,
+    log: LogReq,
 };
 
 /// JobResp is the job port's sensor: the host's response. The active case
@@ -88,6 +97,7 @@ pub const JobResp = union(enum) {
     inspected: JobState,
     awaited: sys.Ctx.JobHandle,
     limits: sys.Cost,
+    log: myc.AnyValue,
 };
 
 /// EvalTask is the input to the mvm.eval op: a type-erased Lazy to evaluate.
@@ -610,8 +620,46 @@ fn askSys(ctx: *anyopaque, motor: MarshaledJobReq) anyerror!MarshaledJobResp {
         // The caller's own spawn-time ceiling, so a child spawned with it
         // inherits the parent's limit unchanged.
         .limits => .{ .limits = jc.limits },
+        .log => |l| blk: {
+            // Resolve only this job's own children, so the port's access
+            // control holds (future reports error.InvalidJobID otherwise).
+            const child = (try jc.future(l.job)).job;
+            const name = l.name;
+            // A job served from the task cache (or deduplicated by
+            // single-flight) never ran, so its own log is empty; read the
+            // producer the cache recorded instead. computed_by is the fast
+            // path; producerFor covers a single-flight follower that has none.
+            const producer = computedBy(child) orelse
+                jc.system().producerFor(alloc, io, child.task);
+            const bytes = if (producer) |p|
+                try jc.system().collectJobLogs(alloc, io, p, name)
+            else blk2: {
+                _ = child.flushLog(name);
+                break :blk2 try jc.system().collectJobLogs(alloc, io, child.fqid, name);
+            };
+            // The response carries the bytes boxed as an AnyValue: the VM
+            // pools a union's fixed-size cell, and a bare List payload is not
+            // a pool representation. The spore API unwraps it back to String.
+            break :blk .{ .log = try jc.system().makeAnyValue(myc.String, io, bytes) };
+        },
     };
     return try exec_root.task_marshaller.marshal(JobResp, io, jc.store.wo(), resp);
+}
+
+/// computedBy returns the producer of this job's cached result, or null when
+/// the job computed its own. The producer is the FQJobID the cache stored with
+/// the task (Cache.Entry.fqid, surfaced as Result.Ok.computed_by).
+fn computedBy(job: *sys.Job) ?sys.FQJobID {
+    if (job.done) |d| {
+        if (d.result) |res| switch (res) {
+            .ok => |ok| return ok.computed_by,
+            .err => {},
+        } else |_| {}
+    } else if (job.done_record) |rec| switch (rec.outcome) {
+        .ok => |ok| return ok.computed_by,
+        else => {},
+    };
+    return null;
 }
 
 /// spawn marshals an mvm.apply task into `wo` and schedules it as a root job.
@@ -805,6 +853,96 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     try std.testing.expectEqual(parent_limit.memory, got_limits.memory);
     try std.testing.expectEqual(parent_limit.cpu, got_limits.cpu);
     try std.testing.expectEqual(parent_limit.timeout, got_limits.timeout);
+}
+
+/// expectJobLog sends a `.log` request for one stream through the sys port and
+/// asserts the decoded bytes equal `want`.
+fn expectJobLog(
+    alloc: std.mem.Allocator,
+    sys_ctx: *SysIOCtx,
+    io: std.Io,
+    rw: stores.RW,
+    id: sys.Ctx.JobHandle,
+    name: []const u8,
+    want: []const u8,
+) !void {
+    const lname = try myccanon.SmallString.init(name);
+    const req = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .log = .{ .job = id, .name = lname } });
+    const resp = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(sys_ctx), req));
+    const av = switch (resp) {
+        .log => |x| x,
+        else => return error.Unexpected,
+    };
+    const s = try zigcelium.unwrapAnyValue(myc.String, io, alloc, rw.ro(), av);
+    var buf: [256]u8 = undefined;
+    const n = try myc.readString(io, rw.ro(), s, &buf);
+    try std.testing.expectEqualStrings(want, buf[0..n]);
+}
+
+test "JobCtx port: log reads a child stream, the empty string, and a cached producer" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const parent = try testParent(&system);
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
+
+    var jc = parent.ctx();
+    var do_not_cache = false;
+    var sys_ctx = SysIOCtx{ .jc = &jc, .do_not_cache = &do_not_cache };
+
+    const child_task = sys.Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 7)),
+    };
+    const req_spawn = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .spawn = .{ .limits = try sys.hostCost(), .task = child_task } });
+    const resp_spawn = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_spawn));
+    const id = switch (resp_spawn) {
+        .spawned => |x| x,
+        else => return error.Unexpected,
+    };
+    const child = try parent.getChild(id);
+    _ = try child.await();
+
+    // Write the two streams directly, as a container's fds would.
+    const out = child.openLog(sys.logName("stdout"));
+    try out.file_writer.interface.writeAll("OUT-LINE\n");
+    try out.file_writer.flush();
+    const err = child.openLog(sys.logName("stderr"));
+    try err.file_writer.interface.writeAll("ERR-LINE\n");
+    try err.file_writer.flush();
+
+    try expectJobLog(alloc, &sys_ctx, io, rw, id, "stdout", "OUT-LINE\n");
+    try expectJobLog(alloc, &sys_ctx, io, rw, id, "stderr", "ERR-LINE\n");
+    // A stream that was never written reads as the empty string.
+    try expectJobLog(alloc, &sys_ctx, io, rw, id, "console", "");
+
+    // Spawning the identical task again is a cache hit: the second child's
+    // result names the first as its producer, and the log read follows it.
+    const req_spawn2 = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .spawn = .{ .limits = try sys.hostCost(), .task = child_task } });
+    const resp_spawn2 = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_spawn2));
+    const id2 = switch (resp_spawn2) {
+        .spawned => |x| x,
+        else => return error.Unexpected,
+    };
+    const child2 = try parent.getChild(id2);
+    _ = try child2.await();
+    const done = switch (child2.info().state) {
+        .done => |d| d,
+        else => return error.Unexpected,
+    };
+    const ok = try done.result;
+    try std.testing.expectEqual(child.fqid, ok.ok.computed_by.?);
+    try expectJobLog(alloc, &sys_ctx, io, rw, id2, "stdout", "OUT-LINE\n");
 }
 
 test "serveIO writes stdout strings and is inert on Unit ports" {

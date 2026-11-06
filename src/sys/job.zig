@@ -76,6 +76,19 @@ pub const JobState = enum(u2) {
 
 pub const JobID = Ctx.JobHandle;
 
+/// LogName is a bounded job-log stream name: at most 31 bytes, carried inline
+/// as a myccanon.SmallString. The bound is a property of the type, so no
+/// caller -- including a wasm guest going through the log syscall -- can
+/// create an unbounded stream name.
+pub const LogName = myccanon.SmallString;
+
+/// logName builds a LogName from a compile-time literal; a too-long literal
+/// is a compile error.
+pub fn logName(comptime s: []const u8) LogName {
+    if (s.len > 31) @compileError("log name too long: " ++ s);
+    return myccanon.SmallString.init(s) catch unreachable;
+}
+
 /// Children is the child list and the queue that gates those children,
 /// created lazily on the first spawn (and on initDone for a restored tree).
 pub const Children = struct {
@@ -360,7 +373,6 @@ pub const Job = struct {
                 const lw = entry.value_ptr.*;
                 lw.file_writer.flush() catch {};
                 lw.file_writer.file.close(self.system.io);
-                self.system.alloc.free(lw.name);
                 self.system.alloc.free(lw.file_writer.interface.buffer);
                 self.system.alloc.destroy(lw);
             }
@@ -371,7 +383,6 @@ pub const Job = struct {
             while (it.next()) |entry| {
                 const lr = entry.value_ptr.*;
                 lr.file.close(self.system.io);
-                self.system.alloc.free(lr.name);
                 self.system.alloc.destroy(lr);
             }
             log_readers.deinit(self.system.alloc);
@@ -551,7 +562,7 @@ pub const Job = struct {
     fn run(self: *Job) !Result {
         self.logStart();
         var jc = self.ctx();
-        const result = self.system.execs.exec(self.system.execs.userdata, self.system, &jc, self.task);
+        const result = self.system.execs.exec(self.system, &jc, self.task);
         self.logEnd(result);
         return result;
     }
@@ -1054,7 +1065,7 @@ pub const Job = struct {
     }
 
     // openLog opens a log stream.
-    pub fn openLog(self: *Job, name: []const u8) *LogWriter {
+    pub fn openLog(self: *Job, name: LogName) *LogWriter {
         const alloc = self.system.alloc;
         const io = self.system.io;
 
@@ -1062,7 +1073,7 @@ pub const Job = struct {
             self.log_writers = .{};
         }
 
-        if (self.log_writers.?.get(name)) |lw| {
+        if (self.log_writers.?.get(name.str())) |lw| {
             return lw;
         }
 
@@ -1082,10 +1093,7 @@ pub const Job = struct {
             self.log_dir_created = true;
         }
 
-        const name_dupe = alloc.dupe(u8, name) catch @panic("OOM");
-        errdefer alloc.free(name_dupe);
-
-        const log_path = std.fmt.allocPrint(alloc, "log/{s}", .{name_dupe}) catch @panic("OOM");
+        const log_path = std.fmt.allocPrint(alloc, "log/{s}", .{name.str()}) catch @panic("OOM");
         defer alloc.free(log_path);
 
         const file = dir.createFile(io, log_path, .{}) catch @panic("failed to create log file");
@@ -1096,21 +1104,19 @@ pub const Job = struct {
 
         const lw = alloc.create(LogWriter) catch @panic("OOM");
         lw.* = .{
-            .name = name_dupe,
+            .name = name,
             .file_writer = std.Io.File.Writer.init(file, io, buf),
         };
 
-        self.log_writers.?.put(alloc, name_dupe, lw) catch @panic("OOM");
+        // The map key aliases lw.name, which lives as long as the writer.
+        self.log_writers.?.put(alloc, lw.name.str(), lw) catch @panic("OOM");
         return lw;
     }
 
     // logNames returns the names of all log streams for this job.
-    pub fn logNames(self: *Job, alloc: std.mem.Allocator) ![]const []const u8 {
-        var names = std.ArrayList([]const u8).empty;
-        errdefer {
-            for (names.items) |name| alloc.free(name);
-            names.deinit(alloc);
-        }
+    pub fn logNames(self: *Job, alloc: std.mem.Allocator) ![]const LogName {
+        var names = std.ArrayList(LogName).empty;
+        errdefer names.deinit(alloc);
 
         const io = self.system.io;
         // Open the dir for this call only: a finished job's handle is closed,
@@ -1129,8 +1135,10 @@ pub const Job = struct {
         var it = log_dir.iterate();
         while (try it.next(io)) |entry| {
             if (entry.kind == .directory or entry.kind == .sym_link) continue;
-            const name = try alloc.dupe(u8, entry.name);
-            errdefer alloc.free(name);
+            // openLog only ever writes names that fit; a foreign or legacy
+            // name too long to be a LogName is skipped rather than failing
+            // the whole listing.
+            const name = myccanon.SmallString.init(entry.name) catch continue;
             try names.append(alloc, name);
         }
         return names.toOwnedSlice(alloc);
@@ -1138,12 +1146,12 @@ pub const Job = struct {
 
     // flushLog flushes any buffered writer for the named stream, ensuring its
     // data is readable on disk. Returns true if a writer exists for the name.
-    pub fn flushLog(self: *Job, name: []const u8) bool {
+    pub fn flushLog(self: *Job, name: LogName) bool {
         self.system.lock.lockSharedUncancelable(self.system.io);
         defer self.system.lock.unlockShared(self.system.io);
 
         if (self.log_writers) |*writers| {
-            if (writers.get(name)) |lw| {
+            if (writers.get(name.str())) |lw| {
                 lw.file_writer.flush() catch {};
                 return true;
             }
@@ -1154,7 +1162,7 @@ pub const Job = struct {
     // openLogReader returns a positioned reader over the given log stream,
     // caching the open file descriptor. The returned LogReader is stateless:
     // the caller tracks its own offset and calls readPositional.
-    pub fn openLogReader(self: *Job, name: []const u8) ?*LogReader {
+    pub fn openLogReader(self: *Job, name: LogName) ?*LogReader {
         const alloc = self.system.alloc;
         const io = self.system.io;
 
@@ -1165,39 +1173,35 @@ pub const Job = struct {
             self.log_readers = .{};
         }
 
-        if (self.log_readers.?.get(name)) |lr| {
+        if (self.log_readers.?.get(name.str())) |lr| {
             return lr;
         }
 
-        const name_dupe = alloc.dupe(u8, name) catch @panic("OOM");
-
-        const log_path = std.fmt.allocPrint(alloc, "log/{s}", .{name_dupe}) catch @panic("OOM");
+        const log_path = std.fmt.allocPrint(alloc, "log/{s}", .{name.str()}) catch @panic("OOM");
         defer alloc.free(log_path);
 
         // A finished job released its dir handle: open the dir from the state
         // dir for this read only, so a reader never holds a descriptor on a
         // done job.
         const dir = self.openDir() catch {
-            // No scratch dir (or no log under this name): give back the dupe
-            // before reporting the miss (return null is not an error path).
-            alloc.free(name_dupe);
+            // No scratch dir (or no log under this name): report the miss
+            // (return null is not an error path).
             return null;
         };
         defer dir.close(io);
         const file = dir.openFile(io, log_path, .{ .mode = .read_only }) catch {
-            // No log stream under this name: give back the dupe before
-            // reporting the miss (return null is not an error path).
-            alloc.free(name_dupe);
+            // No log stream under this name: report the miss.
             return null;
         };
 
         const lr = alloc.create(LogReader) catch @panic("OOM");
         lr.* = .{
-            .name = name_dupe,
+            .name = name,
             .file = file,
         };
 
-        self.log_readers.?.put(alloc, name_dupe, lr) catch @panic("OOM");
+        // The map key aliases lr.name, which lives as long as the reader.
+        self.log_readers.?.put(alloc, lr.name.str(), lr) catch @panic("OOM");
         return lr;
     }
 };
@@ -1312,6 +1316,7 @@ const job_Ctx_vtable = Ctx.VTable(Job){
     .dir = CtxDir,
     .kill_pgid = CtxKillPgid,
     .lookup_port = CtxLookupPort,
+    .system = CtxSystem,
     .hook = Job.hookTaskState,
 };
 
@@ -1424,7 +1429,7 @@ fn watchedJobs(self: *Job, watching: []const JobID, scratch: []*Job) !Watched {
 }
 
 pub const LogWriter = struct {
-    name: []const u8,
+    name: LogName,
     file_writer: std.Io.File.Writer,
 
     pub fn writer(self: *LogWriter) *std.Io.Writer {
@@ -1434,13 +1439,17 @@ pub const LogWriter = struct {
 
 // LogReader is a stateless positioned reader over a job log stream. It owns
 // the open file descriptor and re-exposes positional read methods; the caller
-// is responsible for tracking its own offset.
+// is responsible for tracking its own offset and closes it with close().
 pub const LogReader = struct {
-    name: []const u8,
+    name: LogName,
     file: std.Io.File,
 
     pub fn readPositional(self: *LogReader, io: std.Io, buf: []u8, offset: u64) !usize {
         return self.file.readPositional(io, &.{buf}, offset);
+    }
+
+    pub fn close(self: *LogReader, io: std.Io) void {
+        self.file.close(io);
     }
 };
 

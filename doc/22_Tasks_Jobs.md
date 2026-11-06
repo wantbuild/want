@@ -65,6 +65,9 @@ Through the port a computation can:
   that failed faults the parent.
 - `inspect jc id`: check a child's state without blocking.
 - `awaitAny jc ids`: block until any one of a set of children finishes.
+- `collectJobLogs jc id name`: read a child's named log stream (`stdout`,
+  `stderr`, ...). On a cached task the bytes come from the job that computed
+  it, so the log of a cached child is still readable.
 
 A Job cannot spawn root or sibling Jobs; it can only spawn its immediate children.
 This keeps runaway computations from escaping their parent, and

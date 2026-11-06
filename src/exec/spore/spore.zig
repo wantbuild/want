@@ -1175,7 +1175,7 @@ test "spore.build compiles a module through a cached spore.compile job" {
         .imports = &.{},
     });
     const sentinel_av = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, rw.wo(), sentinel_mod);
-    try exec_root.Executor.concrete(system.execs).cache.put(io, dep_task, sys.FQJobID{ .created_at = 1, .random = 2 }, sentinel_av);
+    try system.execs.cache.put(io, dep_task, sys.FQJobID{ .created_at = 1, .random = 2 }, sentinel_av);
 
     const task = BuildTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app" };
     const spawned = try spawnBuild(io, &system, rw.ro(), rw.wo(), task);

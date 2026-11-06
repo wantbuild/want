@@ -6,7 +6,6 @@ const myccanon = @import("myccanon");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
-const lmdb = @import("lmdb");
 
 pub const linux = @import("linux/linux.zig");
 pub const wasm = @import("wasm/wasm.zig");
@@ -16,9 +15,6 @@ pub const spore = @import("spore/spore.zig");
 pub const vm = @import("vm/root.zig");
 pub const SporeCompilation = @import("spore/compilation.zig").JobCompilation;
 pub const want_exec = @import("want/want.zig");
-pub const Cache = @import("cache.zig").Cache;
-pub const Outcome = @import("singleflight.zig").Outcome;
-const SingleFlight = @import("singleflight.zig").SingleFlight;
 
 /// task_marshaller is the single Marshaller used to marshal and unmarshal
 /// every executor's task input and result. Structs/unions/enums are always
@@ -219,10 +215,11 @@ fn catchSystemError(jc: *sys.Ctx, r: anyerror!sys.Result) anyerror!sys.Result {
     };
 }
 
-/// Executor is the standard sys.Executor implementation: it owns the task
-/// cache, the single-flight map, and one sub-executor per op family. `create`
-/// heap-allocates one and returns the erased handle System.init takes; the
-/// System opens its state (init callback) and closes it on deinit.
+/// Executor is the concrete executor behind sys.exec.Backend: it owns one
+/// sub-executor per op family. `create` heap-allocates one and returns the
+/// sys.exec.Executor wrapper (which owns the task cache and single-flight
+/// map); the System opens the wrapper's state (init callback) and closes it on
+/// deinit.
 pub const Executor = struct {
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -238,64 +235,43 @@ pub const Executor = struct {
     want: want_exec.Executor = undefined,
     vm: Vm.Executor = undefined,
 
-    // cache is a handle to the persistent task cache opened by the System.
-    // It is optional (null when no cache is configured). Ops matched by
-    // shouldCache consult it before executing and store their successful
-    // results in it afterwards. A hit is returned as an ok Result whose
-    // computed_by names the job that produced the cached value.
-    cache: Cache = undefined,
-
-    // flight collapses concurrent computations of the same Task into one. The
-    // cache is consulted before and again inside the per-Task flight, so a hit
-    // avoids synchronization entirely and a leader that just published is
-    // observed without recomputation. Distinct Tasks are independent.
-    flight: SingleFlight = undefined,
-
     /// initialized reports whether create's allocation has had its state
     /// opened, so a failed open can be cleaned up without closing untouched
     /// handles.
     initialized: bool = false,
 
-    /// create allocates an Executor bound to `io`/`alloc` and returns the
-    /// erased handle System.init takes. The System opens the executor's state
-    /// through the handle's init callback, and its deinit callback releases
-    /// the state and frees the allocation.
+    /// create allocates the concrete Executor and returns the sys.exec.Executor
+    /// wrapper System.init takes. The wrapper owns the cache/single-flight
+    /// state; the backend callbacks below open and release the concrete state.
     pub fn create(io: std.Io, alloc: std.mem.Allocator) !sys.Executor {
         const self = try alloc.create(Executor);
         errdefer alloc.destroy(self);
         self.* = .{ .io = io, .alloc = alloc };
-        return self.executor();
-    }
-
-    /// concrete returns the Executor behind an erased handle from create.
-    /// Tests use it to reach the cache and sub-executor state directly; the
-    /// pointer stays owned by the executor.
-    pub fn concrete(execs: sys.Executor) *Executor {
-        return @ptrCast(@alignCast(execs.userdata));
-    }
-
-    /// executor returns the erased handle bound to this instance.
-    fn executor(self: *Executor) sys.Executor {
-        return .{
+        return sys.Executor.wrap(alloc, io, .{
             .userdata = self,
+            .io = io,
             .init = initImpl,
             .deinit = deinitImpl,
             .exec = execImpl,
-            .io = self.io,
-        };
+            .usesCache = usesCacheImpl,
+        });
     }
 
-    fn initImpl(userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void {
+    /// concrete returns the Executor behind a wrapper from create. Tests use
+    /// it to reach the sub-executor state directly; the pointer stays owned by
+    /// the executor.
+    pub fn concrete(execs: sys.Executor) *Executor {
+        return @ptrCast(@alignCast(execs.backend.userdata));
+    }
+
+    fn initImpl(userdata: *anyopaque, dir: std.Io.Dir, git: wantfs.GitImporter.Cache) anyerror!void {
         const self: *Executor = @ptrCast(@alignCast(userdata));
-        return self.initState(dir, lmdb_env);
+        return self.initState(dir, git);
     }
 
-    fn initState(self: *Executor, state_dir: std.Io.Dir, lmdb_env: lmdb.Environment) !void {
+    fn initState(self: *Executor, state_dir: std.Io.Dir, git: wantfs.GitImporter.Cache) !void {
         const io = self.io;
-        const alloc = self.alloc;
 
-        self.cache = try Cache.init(lmdb_env);
-        errdefer self.cache.deinit();
         self.state_dir = state_dir;
         errdefer self.state_dir.close(io);
         self.linux = Linux.Executor.init(try subStateDir(io, state_dir, "linux"));
@@ -305,7 +281,7 @@ pub const Executor = struct {
         self.mvm = Mvm.Executor.init(try subStateDir(io, state_dir, "mvm"), self.alloc);
         errdefer self.mvm.state_dir.close(io);
         const io_dir = try subStateDir(io, state_dir, "io");
-        self.io_exec = Io.Executor.init(io_dir, lmdb_env, &self.linux) catch |err| {
+        self.io_exec = Io.Executor.init(io_dir, git, &self.linux) catch |err| {
             io_dir.close(io);
             return err;
         };
@@ -316,7 +292,6 @@ pub const Executor = struct {
         errdefer self.want.state_dir.close(io);
         self.vm = Vm.Executor.init(try subStateDir(io, state_dir, "vm"));
         errdefer self.vm.state_dir.close(io);
-        self.flight = SingleFlight.init(alloc);
         self.initialized = true;
     }
 
@@ -327,8 +302,6 @@ pub const Executor = struct {
     }
 
     fn deinitState(self: *Executor) void {
-        self.flight.deinit();
-        self.cache.deinit();
         self.linux.state_dir.close(self.io);
         self.wasm.state_dir.close(self.io);
         self.mvm.deinit();
@@ -353,48 +326,6 @@ pub const Executor = struct {
         const cid = stores.hash(0, task_op_name.str());
         for (op_routes) |r| {
             if (r.cid != cid) continue;
-
-            const op = task_op_name.str();
-            const uses_cache = taskUsesCache(jc, op, task);
-            const cacheable = shouldCache(op) and !uses_cache;
-
-            // First cache probe, deliberately outside the single-flight: a hit
-            // is the common case and takes no synchronization.
-            if (cacheable) {
-                if (self.cacheLookup(op, jc.io, task)) |hit| {
-                    return .{ .ok = .{ .value = hit.result, .computed_by = hit.fqid } };
-                }
-            }
-
-            // Collapse concurrent computations of this Task. Tasks under
-            // different keys proceed independently; only the brief map lock is
-            // shared.
-            // The flight's io must be the System's io, never the executor's
-            // create-time io: jobs wait on Call.Event with jc.io, so waking
-            // with any other io would lose the wake (zio waits park in its
-            // own futex buckets; a kernel futex wake never finds them).
-            const entry = try self.flight.begin(jc.io, task);
-            defer entry.release(jc.io);
-
-            if (!entry.leader) {
-                // A follower blocks until the leader publishes, then returns
-                // the leader's outcome verbatim. Its own cancellation unwinds
-                // without disturbing the leader or other followers.
-                const out = entry.wait(jc.io) catch |err| return err;
-                return out.toResult();
-            }
-
-            // Leader: re-check the cache inside the synchronized context. A
-            // prior leader may have completed and populated the cache between
-            // our first probe and begin, so we must not recompute it.
-            if (cacheable) {
-                if (self.cacheLookup(op, jc.io, task)) |hit| {
-                    const cached: sys.Result = .{ .ok = .{ .value = hit.result, .computed_by = hit.fqid } };
-                    entry.publish(jc.io, .{ .result = cached });
-                    return cached;
-                }
-            }
-
             const result = switch (r.kind) {
                 .linux => self.linux.exec(jc, task),
                 .wasm => self.wasm.exec(jc, task),
@@ -404,62 +335,18 @@ pub const Executor = struct {
                 .want => self.want.exec(system, jc, task),
                 .vm => self.vm.exec(jc, task),
             };
-            var handled = catchSystemError(jc, result);
-
-            // A task that reads a cache mount depends on state outside the
-            // store, so its result must never be cached. Mark the result
-            // (Result.Ok.do_not_cache) so executors that derive a result from
-            // it can carry the mark forward.
-            if (uses_cache) {
-                if (handled) |*h| {
-                    if (h.* == .ok) h.ok.do_not_cache = true;
-                } else |_| {}
-            }
-
-            // Cache store: only successful results are cached (the Cache
-            // contract), only for ops matched by shouldCache, and never when
-            // the result is marked do_not_cache: the op had side effects, or
-            // it read a cache mount (a later run could observe different
-            // state), so reusing this result would be unsound.
-            // Best-effort: a failed write does not fail the job.
-            if (handled) |h| {
-                if (h == .ok and cacheable and !h.ok.do_not_cache) {
-                    self.cache.put(jc.io, task, jc.fqid(), h.ok.value) catch |err| {
-                        logCacheError("put", err);
-                    };
-                }
-            } else |_| {}
-
-            // Publish unconditionally, including the system-error branch, so
-            // followers never wait forever.
-            entry.publish(jc.io, Outcome.from(handled));
-            return handled;
+            // Application errors are marshalled into Result.err here, so the
+            // cache wrapper only ever sees a Result or a genuine system error.
+            return catchSystemError(jc, result);
         }
         return error.UnknownOp;
     }
 
-    // cacheLookup probes the persistent cache for `task`, logging a hit. A
-    // failed read is treated as a miss (best-effort, matching Cache's
-    // contract): the op still executes.
-    fn cacheLookup(self: *Executor, op: []const u8, io: std.Io, task: sys.Task) ?Cache.Entry {
-        const hit = self.cache.get(self.alloc, io, task) catch |err| {
-            logCacheError("get", err);
-            return null;
-        };
-        if (hit) |e| logCacheHit(op, e.fqid);
-        return hit;
+    fn usesCacheImpl(userdata: *anyopaque, jc: *sys.Ctx, op: []const u8, task: sys.Task) bool {
+        _ = userdata;
+        return taskUsesCache(jc, op, task);
     }
 };
-
-// shouldCache reports whether results for op `op` should be cached. Every op
-// is cacheable, but a result is only stored when the root job's subtree
-// stayed hermetic (see Executor.exec): an op derived from a cache mount's
-// state must not be reused. Leaving want.build cacheable makes a warm build
-// that changed nothing a single cache hit for the whole tree.
-pub fn shouldCache(op: []const u8) bool {
-    _ = op;
-    return true;
-}
 
 /// ALLOW_NON_HERMETIC opts out of the hermeticity requirement at the
 /// composite-op boundary: when true, a want.build or want.plan result, and an
@@ -489,21 +376,6 @@ fn taskUsesCache(jc: *sys.Ctx, op: []const u8, task: sys.Task) bool {
     return false;
 }
 
-// logCacheHit logs the use of a cached value at info level. Routine
-// diagnostics; skipped in test builds like the per-job logs (see Job.logStart).
-fn logCacheHit(op: []const u8, fqid: sys.FQJobID) void {
-    if (comptime builtin.is_test) return;
-    const hex = fqid.toString();
-    std.log.info("cache hit: op={s} produced_by={s}", .{ op, hex[0..] });
-}
-
-// logCacheError logs a cache failure at warn level. A recoverable diagnostic
-// like logCacheHit, so it is skipped in test builds for the same reason.
-fn logCacheError(kind: []const u8, err: anyerror) void {
-    if (comptime builtin.is_test) return;
-    std.log.warn("cache {s} failed: {s}", .{ kind, @errorName(err) });
-}
-
 test {
     _ = @import("wasm/wasm.zig");
     _ = @import("linux/linux.zig");
@@ -513,8 +385,6 @@ test {
     _ = @import("spore/compilation.zig");
     _ = @import("want/want.zig");
     _ = @import("vm/root.zig");
-    _ = @import("cache.zig");
-    _ = @import("singleflight.zig");
 }
 
 test "executor returns a pre-seeded cached download result" {
@@ -538,7 +408,7 @@ test "executor returns a pre-seeded cached download result" {
     // previous run had produced it.
     const cached = try zigcelium.makeAnyValue([]const u8, std.testing.io, wo, @as([]const u8, "cached root"));
     const seeded_fqid = sys.FQJobID{ .created_at = 1, .random = 2 };
-    try Executor.concrete(system.execs).cache.put(std.testing.io, task, seeded_fqid, cached);
+    try system.execs.cache.put(std.testing.io, task, seeded_fqid, cached);
 
     const spawned = try system.spawn(rw.ro(), task);
     const job = spawned[1];

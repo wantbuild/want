@@ -427,6 +427,7 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 | `build.await` | `(await jc id)` blocks, returns the result (faults on error). |
 | `build.awaitAny` | `(awaitAny jc ids)` → the first `JobID` done. |
 | `build.inspect` | `(inspect jc id)` → `JobState` (non-blocking). |
+| `build.collectJobLogs` | `(collectJobLogs jc id name)` → the child's named log stream (`stdout`/`stderr`) as a `String`; a cached task reads the producer's log. |
 
 ### Filesystem — `build` (`fs.sp`)
 

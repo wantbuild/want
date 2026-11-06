@@ -16,6 +16,7 @@ pub const Cost = resource.Cost;
 pub const Result = jobs.Result;
 pub const ClaimError = jobs.ClaimError;
 pub const LogWriter = jobs.LogWriter;
+pub const LogName = jobs.LogName;
 
 userdata: *anyopaque,
 vtable: *const VTable(anyopaque),
@@ -109,10 +110,11 @@ pub fn VTable(T: type) type {
         pub const SetOutputFn = *const fn (self: *T, result: jobs.Result) void;
         pub const ClaimFn = *const fn (self: *T, resources: Cost) jobs.ClaimError!void;
         pub const ReleaseFn = *const fn (self: *T, resources: Cost) void;
-        pub const OpenLogFn = *const fn (self: *T, name: []const u8) *jobs.LogWriter;
+        pub const OpenLogFn = *const fn (self: *T, name: jobs.LogName) *jobs.LogWriter;
         pub const DirFn = *const fn (self: *T) anyerror!std.Io.Dir;
         pub const KillPgidFn = *const fn (self: *T) *std.atomic.Value(i32);
         pub const LookupPortFn = *const fn (self: *T, port: sys.System.MycPort) ?sys.Capability;
+        pub const SystemFn = *const fn (self: *T) *sys.System;
 
         pub const SpawnFn = *const fn (self: *T, task: Task, child_limit: Cost) anyerror!JobHandle;
         pub const StartFn = *const fn (self: *T, jid: JobHandle) anyerror!void;
@@ -134,6 +136,7 @@ pub fn VTable(T: type) type {
         open_log: OpenLogFn,
         kill_pgid: KillPgidFn,
         lookup_port: LookupPortFn,
+        system: SystemFn,
         hook: HookFn,
 
         // For child Jobs.
@@ -166,6 +169,7 @@ pub fn VTable(T: type) type {
                 .dir = @ptrCast(self.dir),
                 .kill_pgid = @ptrCast(self.kill_pgid),
                 .lookup_port = @ptrCast(self.lookup_port),
+                .system = @ptrCast(self.system),
                 .hook = @ptrCast(self.hook),
             };
         }
@@ -259,11 +263,18 @@ pub fn lookupPort(self: Ctx, port: sys.System.MycPort) ?sys.Capability {
     return self.vtable.lookup_port(self.userdata, port);
 }
 
+/// system returns the System this job runs in. Host-side readers (the job-log
+/// op) use it to reach the state dir and the task cache without exposing Job
+/// internals.
+pub fn system(self: Ctx) *sys.System {
+    return self.vtable.system(self.userdata);
+}
+
 /// openLog opens a log stream and returns its LogWriter. Programs that only
 /// want buffered writes call `openLog(name).writer()`; host-side code (e.g. a
 /// container's stdio plumbing) can reach the open file through the returned
 /// LogWriter.
-pub fn openLog(self: Ctx, name: []const u8) *LogWriter {
+pub fn openLog(self: Ctx, name: jobs.LogName) *LogWriter {
     return self.vtable.open_log(self.userdata, name);
 }
 

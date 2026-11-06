@@ -48,13 +48,22 @@ ns = (#import "core:ns")
 	.task   = (#Product SmallString AnyValue)
 })
 
+/// LogReq is the payload of the log motor case: which child job's log to read
+/// and the stream name (a bounded SmallString).
+.LogReq = (#Struct {
+	.job  = JobID
+	.name = SmallString
+})
+
 /// JobReq is the JobCtx (sys) port motor: spawn a Task, inspect a JobID,
-/// await any of a list of JobIDs, or read the current Job's own limits.
+/// await any of a list of JobIDs, read the current Job's own limits, or read a
+/// child's named log stream.
 .JobReq = (#TaggedUnion {
 	.spawn    = SpawnReq
 	.inspect  = JobID
 	.awaitAny = (#List JobID)
 	.limits   = Unit
+	.log      = LogReq
 })
 
 /// JobResp is the JobCtx (sys) port sensor: the response's active case
@@ -64,6 +73,7 @@ ns = (#import "core:ns")
 	.inspected = JobState
 	.awaited   = JobID
 	.limits    = Cost
+	.log       = AnyValue
 })
 
 /// JobCtx is the build's job port: the capability a task needs to spawn child
@@ -138,6 +148,23 @@ jobReqLimits = \() JobReq {
 	resp = (#interact jc (jobReqLimits))
 
 	(resp 3)
+}
+
+/// jobReqCollectLogs builds the log motor case.
+jobReqCollectLogs = \(id: JobID, name: SmallString) JobReq {
+	{.log = {.job = id .name = name}}
+}
+
+/// collectJobLogs reads a child job's named log stream and returns its bytes
+/// as a String. If the child's result came from the task cache (or it
+/// followed a single-flight leader), the bytes come from the producer Job the
+/// cache recorded, so a cached task still exposes the logs that produced it.
+/// A stream that was never written reads as the empty string. The host answers
+/// with the `.log` case (resp 4).
+.collectJobLogs = \(jc: JobCtx, id: JobID, name: SmallString) String {
+	resp = (#interact jc (jobReqCollectLogs id name))
+
+	(#unwrap String (resp 4))
 }
 
 /// failJob faults the machine with `av`. It is always invoked through an

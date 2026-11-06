@@ -1,5 +1,6 @@
 const std = @import("std");
-const sys = @import("sys");
+const sys = @import("sys.zig");
+const jobs = @import("job.zig");
 const myc = @import("mycelium");
 const myccanon = @import("myccanon");
 const stores = @import("stores");
@@ -30,9 +31,9 @@ pub const Cache = struct {
     }
 
     // get returns the cached entry for `task`, or null if absent.
-    pub fn get(self: *Cache, alloc: std.mem.Allocator, io: std.Io, task: sys.Task) !?Entry {
+    pub fn get(self: *Cache, alloc: std.mem.Allocator, io: std.Io, task: jobs.Task) !?Entry {
         var t = task;
-        const key = myc.asBytes(sys.Task, &t);
+        const key = myc.asBytes(jobs.Task, &t);
         const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
         defer txn.abort();
         const value = (try txn.get(key)) orelse return null;
@@ -41,12 +42,12 @@ pub const Cache = struct {
 
     // put stores the entry for `task`. Writes are serialized because LMDB
     // permits only one write transaction at a time.
-    pub fn put(self: *Cache, io: std.Io, task: sys.Task, fqid: sys.FQJobID, result: myc.AnyValue) !void {
+    pub fn put(self: *Cache, io: std.Io, task: jobs.Task, fqid: sys.FQJobID, result: myc.AnyValue) !void {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
 
         var t = task;
-        const key = myc.asBytes(sys.Task, &t);
+        const key = myc.asBytes(jobs.Task, &t);
         var value_buf: [@sizeOf(zigcelium.typeOfMarshal(Entry))]u8 = undefined;
         const value = try serialize(io, .{ .fqid = fqid, .result = result }, &value_buf);
 
@@ -111,7 +112,7 @@ test "put/get round-trips an entry" {
     var cache = try Cache.init(env);
     defer cache.deinit();
 
-    const task = sys.Task{
+    const task = jobs.Task{
         .op_name = try myccanon.SmallString.init("get"),
         .input = .{ .ref = .{ .cid = 0x5678 }, ._type = .{ .ref = .{ .cid = 0x9abc }, .type2 = .AnyValue } },
     };
@@ -139,7 +140,7 @@ test "get returns null for an absent task" {
     var cache = try Cache.init(env);
     defer cache.deinit();
 
-    const task = sys.Task{
+    const task = jobs.Task{
         .op_name = try myccanon.SmallString.init(""),
         .input = .{ .ref = .{ .cid = 0x2 }, ._type = .{ .ref = .{ .cid = 0x3 }, .type2 = .AnyValue } },
     };
@@ -154,7 +155,7 @@ test "entries persist across reopen" {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try testCachePath(io, tmp.dir, &path_buf);
 
-    const task = sys.Task{
+    const task = jobs.Task{
         .op_name = try myccanon.SmallString.init("a"),
         .input = .{ .ref = .{ .cid = 0xbbbb }, ._type = .{ .ref = .{ .cid = 0xcccc }, .type2 = .AnyValue } },
     };

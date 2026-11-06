@@ -44,21 +44,13 @@ pub const runtime_options: zio.RuntimeOptions = .{
     },
 };
 
-/// Executor is the vtable System drives: how a System opens its executor
-/// state, closes it, and runs tasks. `userdata` names the implementation's
-/// state; the built-in implementation is exec.Executor (see its create).
-pub const Executor = struct {
-    userdata: *anyopaque,
-    /// io is the io the executor was created with. It must equal the System's
-    /// io: jobs run as tasks on the runtime behind that io, and executors hold
-    /// Io primitives (mutexes, events) that waiting jobs park on. Waiting with
-    /// one io while another wakes silently loses the wake, because zio waits
-    /// park in zio's own futex buckets, not in the kernel futex.
-    io: std.Io,
-    init: *const fn (userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void,
-    deinit: *const fn (userdata: *anyopaque) void,
-    exec: *const fn (userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerror!jobm.Result,
-};
+const sys_exec = @import("exec.zig");
+
+/// Executor is the task executor System drives: the cache/single-flight
+/// wrapper from exec.zig. It owns the persistent task cache and wraps the
+/// concrete executor (the `exec` package) behind exec.Backend, so the concrete
+/// executor never touches LMDB.
+pub const Executor = sys_exec.Executor;
 
 /// Config tunes a System's behavior.
 pub const Config = struct {
@@ -198,6 +190,9 @@ pub const System = struct {
         // park on. A mismatch would lose wakes (zio parks in its own futex
         // buckets), so an executor built with another io is a bug.
         std.debug.assert(execs.io.vtable == io.vtable and execs.io.userdata == io.userdata);
+        // The wrapper's init mutates it in place; work on a mutable copy so
+        // the caller can pass a temporary (e.g. Executor.create(...)).
+        var execs_var = execs;
         // Open the persistent task cache at {state_dir}/want.db.
         try state_dir.createDirPath(io, "want.db");
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -227,8 +222,8 @@ pub const System = struct {
             .map_size = 1 << 30,
             .no_sync = true,
         });
-        try execs.init(execs.userdata, exec_dir, lmdb_env);
-        errdefer execs.deinit(execs.userdata);
+        try execs_var.init(exec_dir, lmdb_env);
+        errdefer execs_var.deinit();
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
         const jobdb = try JobDB.init(lmdb_env);
 
@@ -248,7 +243,7 @@ pub const System = struct {
             .io = io,
             .runtime = rt,
             .alloc = allocator,
-            .execs = execs,
+            .execs = execs_var,
             .limits = cfg.limits,
             .state_dir = state_dir,
 
@@ -286,7 +281,7 @@ pub const System = struct {
         self.deinitLocked();
         self.lock.unlock(self.io);
 
-        self.execs.deinit(self.execs.userdata);
+        self.execs.deinit();
         self.store.deinit(self.io);
         self.alloc.destroy(self.store);
     }
@@ -508,6 +503,62 @@ pub const System = struct {
 
         job.* = try Job.initDone(self, alloc, job, id, rec);
         return job;
+    }
+
+    /// openJobLog opens `name` from the log directory of the job with `fqid`
+    /// without constructing a Job or loading its children: it opens only
+    /// job/<fqid>/log/<name>. This is the cheap, lazy read path for the log of
+    /// a producer job resolved from the task cache. A missing dir or stream
+    /// reports null; the caller closes a returned reader.
+    pub fn openJobLog(
+        self: *System,
+        io: std.Io,
+        fqid: FQJobID,
+        name: jobm.LogName,
+    ) !?jobm.LogReader {
+        const hex = fqid.toString();
+        var job_path_buf: [4 + 32 + 1]u8 = undefined;
+        const job_path = try std.fmt.bufPrint(&job_path_buf, "job/{s}", .{hex[0..]});
+        var dir = self.state_dir.openDir(io, job_path, .{}) catch return null;
+        defer dir.close(io);
+        var log_path_buf: [4 + 31]u8 = undefined;
+        const log_path = try std.fmt.bufPrint(&log_path_buf, "log/{s}", .{name.str()});
+        const file = dir.openFile(io, log_path, .{ .mode = .read_only }) catch return null;
+        return .{ .name = name, .file = file };
+    }
+
+    /// collectJobLogs opens `fqid`'s `name` stream with openJobLog, reads it to
+    /// EOF, and posts the bytes as a myc.String (the spore String). A missing
+    /// stream yields the empty string.
+    pub fn collectJobLogs(
+        self: *System,
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        fqid: FQJobID,
+        name: jobm.LogName,
+    ) !myc.String {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(alloc);
+        if (try self.openJobLog(io, fqid, name)) |reader_const| {
+            var reader = reader_const;
+            defer reader.close(io);
+            var chunk: [4096]u8 = undefined;
+            var offset: u64 = 0;
+            while (true) {
+                const n = try reader.readPositional(io, &chunk, offset);
+                if (n == 0) break;
+                try bytes.appendSlice(alloc, chunk[0..n]);
+                offset += n;
+            }
+        }
+        return try myc.String.init(io, self.store.rw().wo(), bytes.items);
+    }
+
+    /// producerFor returns the FQJobID the task cache recorded for `task`, or
+    /// null. It is the task -> JobID lookup the job-log reader uses to find a
+    /// cached or single-flight-deduplicated task's producer.
+    pub fn producerFor(self: *System, alloc: std.mem.Allocator, io: std.Io, task: Task) ?FQJobID {
+        return self.execs.producerFor(alloc, io, task);
     }
 
     // loadRootJob loads a single root job from JobDB into the cache on demand.

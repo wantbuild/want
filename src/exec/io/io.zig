@@ -19,7 +19,6 @@ const sys = @import("sys");
 const myccanon = @import("myccanon");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
-const lmdb = @import("lmdb");
 
 const exec_root = @import("../root.zig");
 const linux_exec = @import("../linux/linux.zig");
@@ -53,10 +52,10 @@ pub const Executor = struct {
     /// mock (the release response's upload_url then points at the mock too).
     github_api_base: []const u8 = github.default_api_base,
 
-    pub fn init(state_dir: std.Io.Dir, lmdb_env: lmdb.Environment, linux: *linux_exec.Executor) !Executor {
+    pub fn init(state_dir: std.Io.Dir, git: wantfs.GitImporter.Cache, linux: *linux_exec.Executor) !Executor {
         return .{
             .state_dir = state_dir,
-            .git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env),
+            .git_import_cache = git,
             .linux = linux,
         };
     }

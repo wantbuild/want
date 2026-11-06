@@ -353,8 +353,8 @@ pub const Executor = struct {
             try sock_stops.append(alloc, stop_fd);
             const console_cfg = vhost_console.Config{
                 .writers = .{
-                    &jc.openLog("stdout").file_writer.interface,
-                    &jc.openLog("stderr").file_writer.interface,
+                    &jc.openLog(sys.logName("stdout")).file_writer.interface,
+                    &jc.openLog(sys.logName("stderr")).file_writer.interface,
                 },
             };
             const th = try std.Thread.spawn(.{}, vhost_console.serve, .{ alloc, listen_fd, console_cfg, stop_fd });
@@ -429,7 +429,7 @@ pub const Executor = struct {
         // for console input, and there is no console to feed a build. The
         // child leads a fresh process group, so the job's cancellation path
         // (kill_pgid below) kills the VM and everything crosvm spawned.
-        const child = spawnChild(io, alloc, command.argv, jc.openLog("console").file_writer.file, jc.openLog("vmm").file_writer.file) catch |err| switch (err) {
+        const child = spawnChild(io, alloc, command.argv, jc.openLog(sys.logName("console")).file_writer.file, jc.openLog(sys.logName("vmm")).file_writer.file) catch |err| switch (err) {
             // The binary resolved above, but it can disappear (or stop being
             // executable) before the fork.
             error.FileNotFound => return error.CrosvmNotFound,

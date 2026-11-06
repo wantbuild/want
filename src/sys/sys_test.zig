@@ -1,6 +1,7 @@
 const std = @import("std");
 const System = @import("sys.zig").System;
-const Executor = @import("sys.zig").Executor;
+const Executor = @import("exec.zig").Executor;
+const Backend = @import("exec.zig").Backend;
 const Ctx = @import("ctx.zig");
 const FQJobID = @import("sys.zig").FQJobID;
 const job_mod = @import("job.zig");
@@ -8,7 +9,7 @@ const JobID = job_mod.JobID;
 const Task = @import("job.zig").Task;
 const Result = @import("job.zig").Result;
 const stores = @import("stores");
-const lmdb = @import("lmdb");
+const wantfs = @import("wantfs");
 const myc = @import("mycelium");
 const myccanon = @import("myccanon");
 const zmyc = @import("zigcelium");
@@ -19,11 +20,11 @@ const Cost = resource.Cost;
 /// test_exec_state is the dummy userdata of the test executor (never read).
 var test_exec_state: u8 = 0;
 
-/// test_executor is a minimal Executor for the sys module's tests, so the job
+/// test_backend is a minimal Backend for the sys module's tests, so the job
 /// system can be exercised without depending on an executor module. It runs
 /// "mvm.identity" (returning the task input) and "test.sleep" (sleeping until
 /// the job is cancelled); every other op is unknown.
-const test_executor = Executor{
+const test_backend = Backend{
     .userdata = &test_exec_state,
     // io is filled in by initSystem: it must be the System's io (the shared
     // test runtime's), so patch a copy rather than bake one into the const.
@@ -31,12 +32,21 @@ const test_executor = Executor{
     .init = testExecInit,
     .deinit = testExecDeinit,
     .exec = testExec,
+    .usesCache = testExecUsesCache,
 };
 
-fn testExecInit(userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void {
+fn testExecInit(userdata: *anyopaque, dir: std.Io.Dir, git: wantfs.GitImporter.Cache) anyerror!void {
     _ = userdata;
     _ = dir;
-    _ = lmdb_env;
+    _ = git;
+}
+
+fn testExecUsesCache(userdata: *anyopaque, ctx: *Ctx, op: []const u8, task: Task) bool {
+    _ = userdata;
+    _ = ctx;
+    _ = op;
+    _ = task;
+    return false;
 }
 
 fn testExecDeinit(userdata: *anyopaque) void {
@@ -82,7 +92,7 @@ fn testExec(userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerr
     if (std.mem.eql(u8, op, "test.log")) {
         // Write a log while the body runs, so a test can read it back after
         // the job finishes and its scratch-dir handle is released.
-        const lw = ctx.openLog("stderr");
+        const lw = ctx.openLog(job_mod.logName("stderr"));
         lw.file_writer.interface.writeAll("job log\n") catch {};
         lw.file_writer.flush() catch {};
         return .{ .ok = .{ .value = task.input } };
@@ -103,12 +113,12 @@ fn readTestState(out: *TestState, state: *const TestState) anyerror!void {
 }
 
 /// initSystem builds a System for the sys module's tests, backed by
-/// test_executor. The executor is a copy with io patched to the shared test
+/// test_backend. The backend is a copy with io patched to the shared test
 /// runtime's io, matching the System's.
 fn initSystem(state_dir: std.Io.Dir) !System {
-    var execs = test_executor;
-    execs.io = System.testIo();
-    return System.initTest(state_dir, execs);
+    var backend = test_backend;
+    backend.io = System.testIo();
+    return System.initTest(state_dir, Executor.wrap(std.testing.allocator, System.testIo(), backend));
 }
 
 /// waitQueued spins until `job` parks in a claim (observable as a running job
@@ -532,7 +542,7 @@ test "a finished job releases its scratch-dir handle" {
 
     // The log is still readable after the release: the reader opens the dir
     // for the read and does not take a lasting handle.
-    const lr = job.openLogReader("stderr") orelse return error.NoLogReader;
+    const lr = job.openLogReader(job_mod.logName("stderr")) orelse return error.NoLogReader;
     var buf: [64]u8 = undefined;
     const n = try lr.readPositional(io, &buf, 0);
     try std.testing.expectEqualStrings("job log\n", buf[0..n]);
@@ -569,7 +579,10 @@ test "cancelling a queuing job releases its scratch-dir handle" {
     const holder_id = try parent.spawn(hold, limit);
     const holder = try parent.getChild(holder_id);
     try holder.start();
-    const victim_id = try parent.spawn(hold, limit);
+    // A distinct input keeps the victim from collapsing into the holder under
+    // single-flight: the test is about queuing, not deduplication.
+    const hold_victim = Task{ .op_name = try myccanon.SmallString.init("test.hold"), .input = try zmyc.makeAnyValue([]const u8, system.io, system.store.rw().wo(), @as([]const u8, "victim")) };
+    const victim_id = try parent.spawn(hold_victim, limit);
     const victim = try parent.getChild(victim_id);
     try victim.start();
 
@@ -665,7 +678,10 @@ test "admission queues a job whose request does not fit" {
     const first_id = try parent.spawn(heavy, limit);
     const first = try parent.getChild(first_id);
     try first.start();
-    const second_id = try parent.spawn(heavy, limit);
+    // A distinct input keeps the second from collapsing into the first under
+    // single-flight: the test is about queue admission, not deduplication.
+    const heavy_second = Task{ .op_name = try myccanon.SmallString.init("test.heavy"), .input = try zmyc.makeAnyValue([]const u8, system.io, system.store.rw().wo(), @as([]const u8, "second")) };
+    const second_id = try parent.spawn(heavy_second, limit);
     const second = try parent.getChild(second_id);
     try second.start();
 

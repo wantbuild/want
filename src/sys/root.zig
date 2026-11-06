@@ -10,6 +10,8 @@ pub const compareFQJobIDs = sys.compareFQJobIDs;
 
 const jobs = @import("job.zig");
 pub const LogReader = jobs.LogReader;
+pub const LogName = jobs.LogName;
+pub const logName = jobs.logName;
 pub const Job = jobs.Job;
 pub const Task = jobs.Task;
 pub const JobInfo = Ctx.JobInfo;

@@ -10,7 +10,7 @@ const zigcelium = @import("zigcelium");
 /// printSubtree prints the log streams of `job` and every descendant that has
 /// any, depth-first. `logname` restricts the output to that one stream when
 /// set.
-pub fn printSubtree(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, logname: ?[]const u8, w: *std.Io.Writer) !void {
+pub fn printSubtree(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, logname: ?sys.LogName, w: *std.Io.Writer) !void {
     try printJob(io, alloc, job, logname, w);
 
     // Snapshot the children list under the lock; the list grows while
@@ -31,11 +31,11 @@ pub fn printSubtree(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, logname
 /// only empty logs prints nothing. Streams are read positionally in chunks, so
 /// an arbitrarily large log costs no memory beyond the chunk. When `logname`
 /// is set, only that stream is considered.
-pub fn printJob(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, logname: ?[]const u8, w: *std.Io.Writer) !void {
+pub fn printJob(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, logname: ?sys.LogName, w: *std.Io.Writer) !void {
     // With a name, the list is a borrowed one-element slice; without one,
-    // logNames returns an owned list that must be freed per element.
-    var one: [1][]const u8 = undefined;
-    var names: []const []const u8 = undefined;
+    // logNames returns an owned slice of names.
+    var one: [1]sys.LogName = undefined;
+    var names: []const sys.LogName = undefined;
     var owned = false;
     if (logname) |name| {
         one[0] = name;
@@ -44,10 +44,7 @@ pub fn printJob(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, logname: ?[
         names = job.logNames(alloc) catch return;
         owned = true;
     }
-    defer if (owned) {
-        for (names) |name| alloc.free(name);
-        alloc.free(names);
-    };
+    defer if (owned) alloc.free(names);
     if (names.len == 0) return;
 
     const info = job.info();
@@ -77,7 +74,7 @@ pub fn printJob(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, logname: ?[
                     header_written = true;
                     try w.print("--- logs for {s} (job {x:0>8}, in=@{s}) ---\n", .{ info.opName(), short_id, cid_hex[0..8] });
                 }
-                try w.print("{s}:\n", .{name});
+                try w.print("{s}:\n", .{name.str()});
             }
             try w.writeAll(chunk[0..got]);
             last = chunk[got - 1];
@@ -116,9 +113,9 @@ test "printSubtree prints parent and child logs and honors the filter" {
     const child_id = try parent.spawn(.{ .op_name = op_name, .input = input }, try sys.hostCost());
     const child = try parent.getChild(child_id);
 
-    try parent.openLog("stdout").file_writer.interface.writeAll("parent-out\n");
-    try parent.openLog("stderr").file_writer.interface.writeAll("parent-err\n");
-    try child.openLog("stderr").file_writer.interface.writeAll("child-err\n");
+    try parent.openLog(sys.logName("stdout")).file_writer.interface.writeAll("parent-out\n");
+    try parent.openLog(sys.logName("stderr")).file_writer.interface.writeAll("parent-err\n");
+    try child.openLog(sys.logName("stderr")).file_writer.interface.writeAll("child-err\n");
 
     // The subtree walk allocates a child snapshot per job and never frees it,
     // so drive it through an arena, as the command does.
@@ -136,7 +133,7 @@ test "printSubtree prints parent and child logs and honors the filter" {
     // --logname keeps only the named stream from every job in the subtree.
     var filtered = std.Io.Writer.Allocating.init(alloc);
     defer filtered.deinit();
-    try printSubtree(io, arena.allocator(), parent, "stderr", &filtered.writer);
+    try printSubtree(io, arena.allocator(), parent, sys.logName("stderr"), &filtered.writer);
     const ftext = filtered.written();
     try std.testing.expect(std.mem.indexOf(u8, ftext, "parent-err") != null);
     try std.testing.expect(std.mem.indexOf(u8, ftext, "child-err") != null);

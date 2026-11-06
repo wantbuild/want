@@ -2107,28 +2107,28 @@ test "Build caches the root task and keys it by build environment" {
 
     const env = exec.want_exec.buildEnvID(io);
     const task = try buildTask(io, &system, srcfs, env, 0);
-    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(std.testing.allocator, io, task)) == null);
+    try std.testing.expect((try system.execs.cache.get(std.testing.allocator, io, task)) == null);
 
     const out = try runBuildOutput(&system, srcfs, &.{}, false);
     try std.testing.expect(out.all_ok);
 
     // The successful build stored its Output under the task, so a second
     // invocation is served from the cache.
-    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(std.testing.allocator, io, task)) != null);
+    try std.testing.expect((try system.execs.cache.get(std.testing.allocator, io, task)) != null);
 
     // A different build environment (i.e. a different want binary or stdlib)
     // must not reuse that entry.
     const other = try buildTask(io, &system, srcfs, env ^ 1, 0);
-    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(std.testing.allocator, io, other)) == null);
+    try std.testing.expect((try system.execs.cache.get(std.testing.allocator, io, other)) == null);
 
     // A publish build must never store its result: a repeated publish has to
     // run its sinks again. A unit file with a sink publishes; even a sink-less
     // publish build is keyed separately and marked do_not_cache.
     const publish_task = try buildTask(io, &system, srcfs, env, 1);
-    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(std.testing.allocator, io, publish_task)) == null);
+    try std.testing.expect((try system.execs.cache.get(std.testing.allocator, io, publish_task)) == null);
     const pub_out = try runBuildOutput(&system, srcfs, &.{}, true);
     try std.testing.expect(pub_out.all_ok);
-    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(std.testing.allocator, io, publish_task)) == null);
+    try std.testing.expect((try system.execs.cache.get(std.testing.allocator, io, publish_task)) == null);
 }
 
 const missingInputSnippet =

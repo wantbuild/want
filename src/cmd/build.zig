@@ -1208,7 +1208,7 @@ test "dumpFailedLogs prints a failed job's log streams" {
     _ = job.await() catch {};
 
     // Write a log stream, as a failing op (a container's stderr) would.
-    const lw = job.openLog("stderr");
+    const lw = job.openLog(sys.logName("stderr"));
     try lw.file_writer.interface.writeAll("boom\n");
 
     var out = std.Io.Writer.Allocating.init(alloc);
@@ -1257,7 +1257,7 @@ test "dumpFailedLogs prints a failed job's successful child's logs" {
     // same way an op that never ran would.
     parent.cancel();
 
-    const lw = child.openLog("stderr");
+    const lw = child.openLog(sys.logName("stderr"));
     try lw.file_writer.interface.writeAll("compiler error\n");
 
     var out = std.Io.Writer.Allocating.init(alloc);
@@ -1289,7 +1289,7 @@ test "dumpFailedLogs skips successful jobs and empty streams" {
     _ = try job.await();
 
     // A successful job's logs are not failure output.
-    const lw = job.openLog("stderr");
+    const lw = job.openLog(sys.logName("stderr"));
     try lw.file_writer.interface.writeAll("not a failure\n");
 
     var out = std.Io.Writer.Allocating.init(alloc);

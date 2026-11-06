@@ -10,7 +10,7 @@ const joblogs = @import("joblogs.zig");
 /// stream name filter.
 const Options = struct {
     id: ?sys.FQJobID = null,
-    logname: ?[]const u8 = null,
+    logname: ?sys.LogName = null,
 };
 
 /// run implements `want logs [--logname NAME] [job-id]`.
@@ -53,11 +53,11 @@ fn parseArgs(args: []const [:0]const u8) !Options {
         if (std.mem.eql(u8, arg, "--logname")) {
             i += 1;
             if (i >= args.len) return error.MissingLogname;
-            opts.logname = args[i];
+            opts.logname = sys.LogName.init(args[i]) catch return error.InvalidLogname;
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--logname=")) {
-            opts.logname = arg["--logname=".len..];
+            opts.logname = sys.LogName.init(arg["--logname=".len..]) catch return error.InvalidLogname;
             continue;
         }
         if (arg.len > 1 and arg[0] == '-') return error.UnknownFlag;
@@ -110,12 +110,12 @@ test "parseArgs parses the id and logname flags" {
         "000001a146cc5da2-6bc73a7422fc07eb",
     };
     const opts = try parseArgs(&args);
-    try std.testing.expectEqualStrings("stderr", opts.logname.?);
+    try std.testing.expectEqualStrings("stderr", opts.logname.?.str());
     try std.testing.expect(opts.id != null);
     try std.testing.expectEqual(@as(u64, 0x000001a146cc5da2), opts.id.?.created_at);
 
     const eq = [_][:0]const u8{"--logname=stdout"};
-    try std.testing.expectEqualStrings("stdout", (try parseArgs(&eq)).logname.?);
+    try std.testing.expectEqualStrings("stdout", (try parseArgs(&eq)).logname.?.str());
 
     // The on-disk 32-digit form (no dash) is accepted too.
     const bare = [_][:0]const u8{"000001a146cc5da26bc73a7422fc07eb"};

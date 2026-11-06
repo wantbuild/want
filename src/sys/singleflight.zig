@@ -1,5 +1,6 @@
 const std = @import("std");
-const sys = @import("sys");
+const sys = @import("sys.zig");
+const jobs = @import("job.zig");
 const myc = @import("mycelium");
 
 /// Outcome is the shared, race-free result of computing one Task: either the
@@ -8,18 +9,18 @@ const myc = @import("mycelium");
 /// so that `Entry.wait` can itself return `Cancelable!Outcome`; Zig forbids
 /// nesting an error union inside an error union.
 pub const Outcome = union(enum) {
-    result: sys.Result,
+    result: jobs.Result,
     failure: anyerror,
 
-    /// from lifts a `anyerror!sys.Result` returned by an executor into the
+    /// from lifts a `anyerror!jobs.Result` returned by an executor into the
     /// shared Outcome form.
-    pub fn from(r: anyerror!sys.Result) Outcome {
+    pub fn from(r: anyerror!jobs.Result) Outcome {
         return if (r) |v| .{ .result = v } else |e| .{ .failure = e };
     }
 
-    /// toResult lowers an Outcome back into the `anyerror!sys.Result` shape an
+    /// toResult lowers an Outcome back into the `anyerror!jobs.Result` shape an
     /// executor returns.
-    pub fn toResult(self: Outcome) anyerror!sys.Result {
+    pub fn toResult(self: Outcome) anyerror!jobs.Result {
         return switch (self) {
             .result => |v| v,
             .failure => |e| e,
@@ -38,7 +39,7 @@ pub const SingleFlight = struct {
     // mutex guards `inflight` and every Call.refs. It is held only across O(1)
     // map/refcount operations, never while a leader computes.
     mutex: std.Io.Mutex = .init,
-    inflight: std.HashMapUnmanaged(sys.Task, *Call, KeyContext, 80) = .{},
+    inflight: std.HashMapUnmanaged(jobs.Task, *Call, KeyContext, 80) = .{},
 
     /// KeyContext hashes and compares Tasks by `myc.asBytes`, the same
     /// canonical image the persistent Cache uses as its LMDB key, so
@@ -46,15 +47,15 @@ pub const SingleFlight = struct {
     /// image excludes the trailing padding `@sizeOf(Task)` carries, so two
     /// independently built identical Tasks key the same.
     const KeyContext = struct {
-        pub fn hash(_: KeyContext, key: sys.Task) u64 {
+        pub fn hash(_: KeyContext, key: jobs.Task) u64 {
             var k = key;
-            return std.hash.Wyhash.hash(0, myc.asBytes(sys.Task, &k));
+            return std.hash.Wyhash.hash(0, myc.asBytes(jobs.Task, &k));
         }
 
-        pub fn eql(_: KeyContext, a: sys.Task, b: sys.Task) bool {
+        pub fn eql(_: KeyContext, a: jobs.Task, b: jobs.Task) bool {
             var aa = a;
             var bb = b;
-            return std.mem.eql(u8, myc.asBytes(sys.Task, &aa), myc.asBytes(sys.Task, &bb));
+            return std.mem.eql(u8, myc.asBytes(jobs.Task, &aa), myc.asBytes(jobs.Task, &bb));
         }
     };
 
@@ -65,7 +66,7 @@ pub const SingleFlight = struct {
     /// freed Call.
     const Call = struct {
         flight: *SingleFlight,
-        key: sys.Task,
+        key: jobs.Task,
         // refs is guarded by flight.mutex.
         refs: usize = 1,
         // event is one-shot: once the leader publishes, it stays set and every
@@ -130,7 +131,7 @@ pub const SingleFlight = struct {
     /// begin joins the in-flight computation for `key`, or starts one. The
     /// returned Entry is a leader when it created the computation and a
     /// follower when it joined an existing one.
-    pub fn begin(self: *SingleFlight, io: std.Io, key: sys.Task) !Entry {
+    pub fn begin(self: *SingleFlight, io: std.Io, key: jobs.Task) !Entry {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -149,8 +150,8 @@ pub const SingleFlight = struct {
 
 /// testTask builds a distinct Task for a given tag. Only the op name's low
 /// byte varies, which is enough for the byte-keyed map to distinguish tasks.
-fn testTask(tag: u256) sys.Task {
-    var t = std.mem.zeroes(sys.Task);
+fn testTask(tag: u256) jobs.Task {
+    var t = std.mem.zeroes(jobs.Task);
     t.op_name.buf.slots = @truncate(tag);
     t.op_name.len = 1;
     return t;
@@ -243,7 +244,7 @@ test "leader failure is shared with followers" {
 // count themselves and the last one opens the gate.
 const WorkerCtx = struct {
     sf: *SingleFlight,
-    key: sys.Task,
+    key: jobs.Task,
     io: std.Io,
     runs: *std.atomic.Value(u32),
     joined: *std.atomic.Value(u32),

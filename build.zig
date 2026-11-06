@@ -321,7 +321,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "zwasm", .module = zwasm_module },
-            .{ .name = "lmdb", .module = lmdb_module },
             .{ .name = "want", .module = want_mod },
             .{ .name = "embedded", .module = embedded_mod },
             .{ .name = "nnc", .module = nnc_mod },

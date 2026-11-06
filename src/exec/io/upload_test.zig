@@ -180,12 +180,12 @@ fn dumpLogs(system: *sys.System, job: *sys.Job, res: sys.Result) void {
         std.debug.print("failure: {s}: {s}\n", .{ code_buf[0..code_len], msg_buf[0..msg_len] });
     }
     var buf: [16 * 1024]u8 = undefined;
-    for ([_][]const u8{ "stderr", "stdout" }) |name| {
+    for ([_]sys.LogName{ sys.logName("stderr"), sys.logName("stdout") }) |name| {
         if (job.openLogReader(name)) |lr| {
             const n = lr.readPositional(io, &buf, 0) catch 0;
-            std.debug.print("--- {s} ({d} bytes) ---\n{s}\n", .{ name, n, buf[0..n] });
+            std.debug.print("--- {s} ({d} bytes) ---\n{s}\n", .{ name.str(), n, buf[0..n] });
         } else {
-            std.debug.print("--- no {s} log ---\n", .{name});
+            std.debug.print("--- no {s} log ---\n", .{name.str()});
         }
     }
 }

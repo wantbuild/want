@@ -53,6 +53,11 @@ The core of the build library (`stdlib/build`).
 - `await jc id -> AnyValue`: wait for a child; a failed child faults the parent.
 - `inspect jc id -> JobState`: check a child without blocking.
 - `awaitAny jc ids -> JobID`: wait for any of several children.
+- `collectJobLogs jc id name -> String`: read a child's named log stream
+  (`"stdout"`, `"stderr"`, ...) as its bytes. If the child's result came
+  from the task cache, the bytes come from the job the cache recorded as the
+  producer, so a cached task still exposes the logs that produced it; a
+  stream that was never written reads as the empty string.
 
 ### Filesystem
 - `pick jc root path -> FS`: re-root the tree at `path`; picking a file yields
