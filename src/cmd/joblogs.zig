@@ -52,8 +52,11 @@ pub fn printJob(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, logname: ?[
 
     const info = job.info();
     // The random half is unique per job within a subtree, so its low 32 bits
-    // name the row compactly.
+    // name the row compactly; the input hash ties the failure to the work it
+    // was computing.
     const short_id: u32 = @truncate(job.fqid.random);
+    var cid_buf: [64]u8 = undefined;
+    const cid_hex = std.fmt.bufPrint(&cid_buf, "{x:0>64}", .{info.task.input.ref.cid}) catch "?";
     var header_written = false;
 
     for (names) |name| {
@@ -72,7 +75,7 @@ pub fn printJob(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, logname: ?[
                 wrote = true;
                 if (!header_written) {
                     header_written = true;
-                    try w.print("--- logs for {s} (job {x:0>8}) ---\n", .{ info.opName(), short_id });
+                    try w.print("--- logs for {s} (job {x:0>8}, in=@{s}) ---\n", .{ info.opName(), short_id, cid_hex[0..8] });
                 }
                 try w.print("{s}:\n", .{name});
             }
@@ -81,6 +84,9 @@ pub fn printJob(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, logname: ?[
             offset += got;
         }
         if (wrote and last != '\n') try w.writeByte('\n');
+    }
+    if (header_written) {
+        try w.print("--- end logs for {s} (job {x:0>8}) ---\n", .{ info.opName(), short_id });
     }
 }
 

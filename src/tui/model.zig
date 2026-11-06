@@ -64,6 +64,9 @@ pub const Node = struct {
     target_root: []const u8 = "",
     /// target_unit marks a unit-wantfile target (vs a multi target).
     target_unit: bool = false,
+    /// target_n is the target's 0-based position in its `.wants` `.targets`
+    /// list (0 for a unit target); used to label the row `#N`.
+    target_n: u32 = 0,
     /// target_in/target_out render the target's declared input/output specs.
     target_in: []const u8 = "",
     target_out: []const u8 = "",
@@ -168,6 +171,7 @@ const ChildMeta = struct {
     is_target: bool = false,
     target_root: []const u8 = "",
     target_unit: bool = false,
+    target_n: u32 = 0,
     target_in: []const u8 = "",
     target_out: []const u8 = "",
 };
@@ -206,6 +210,7 @@ fn nodeFromJob(
         .is_target = meta.is_target,
         .target_root = meta.target_root,
         .target_unit = meta.target_unit,
+        .target_n = meta.target_n,
         .target_in = meta.target_in,
         .target_out = meta.target_out,
     };
@@ -254,6 +259,7 @@ const BuildView = struct {
                 const frame = fileDir(t.defined_at.path);
                 if (frame.len > 0) meta.target_root = try self.alloc.dupe(u8, frame);
                 meta.target_unit = t.unit == 1;
+                meta.target_n = t.defined_at.n;
                 meta.target_in = try specsText(self.alloc, t.input);
                 meta.target_out = try specsText(self.alloc, t.output);
             }
@@ -382,6 +388,291 @@ fn specsText(alloc: std.mem.Allocator, specs: []const want.PathSet) ![]const u8 
         }
     }
     return buf.toOwnedSlice();
+}
+
+// -- sections ------------------------------------------------------------
+
+/// TargetView is one target row of a wantfile section.
+pub const TargetView = struct {
+    node: *const Node,
+    /// output is the row label: the derived output name for a unit target, or
+    /// `#N <outputs>` for a multi target.
+    output: []const u8,
+    n: u32,
+};
+
+/// WantfileView is one planning file's section: its path and its target rows,
+/// with the section's own built/cached/failed aggregate.
+pub const WantfileView = struct {
+    path: []const u8,
+    targets: []const TargetView,
+    built: usize = 0,
+    cached: usize = 0,
+    failed: usize = 0,
+
+    /// active reports whether any job in this file's target subtrees is still
+    /// in flight.
+    pub fn active(self: WantfileView) bool {
+        for (self.targets) |t| if (nodeActive(t.node)) return true;
+        return false;
+    }
+};
+
+/// SectionView is one entry of a module: a wantfile or a nested submodule.
+pub const SectionView = union(enum) {
+    wantfile: WantfileView,
+    submodule: ModuleView,
+
+    pub fn path(self: SectionView) []const u8 {
+        return switch (self) {
+            .wantfile => |w| w.path,
+            .submodule => |m| m.path,
+        };
+    }
+
+    pub fn active(self: SectionView) bool {
+        return switch (self) {
+            .wantfile => |w| w.active(),
+            .submodule => |m| m.active(),
+        };
+    }
+};
+
+/// ModuleView is a module build: its wantfile and submodule sections (sorted
+/// by path) and the module's own non-target jobs (the planning pass), which
+/// show only while the module is active.
+pub const ModuleView = struct {
+    /// path is the module's WANT path ("" for the root module).
+    path: []const u8,
+    /// node is the want.build job this module view describes.
+    node: *const Node,
+    sections: []const SectionView = &.{},
+    jobs: []const *const Node = &.{},
+
+    /// active reports whether the module or anything under it is in flight.
+    pub fn active(self: ModuleView) bool {
+        if (isActiveState(self.node.state)) return true;
+        for (self.jobs) |j| if (nodeActive(j)) return true;
+        for (self.sections) |s| if (s.active()) return true;
+        return false;
+    }
+};
+
+/// Totals is the build-wide aggregate the status bar shows: target-level
+/// built/cached counts plus job-level failed/running counts.
+pub const Totals = struct {
+    built: usize = 0,
+    cached: usize = 0,
+    failed: usize = 0,
+    running: usize = 0,
+
+    pub fn add(self: *Totals, other: Totals) void {
+        self.built += other.built;
+        self.cached += other.cached;
+        self.failed += other.failed;
+        self.running += other.running;
+    }
+};
+
+/// buildView derives the section tree the renderer paints from a snapshot's
+/// job tree: the root module's wantfiles and submodules, recursively, with
+/// targets grouped by their planning file and sorted alphabetically.
+pub fn buildView(alloc: std.mem.Allocator, snap: *const Snapshot) !ModuleView {
+    if (snap.roots.len == 0) {
+        return .{ .path = "", .node = &empty_node };
+    }
+    return moduleFromNode(alloc, &snap.roots[0], "", "");
+}
+
+/// empty_node backs an empty snapshot's root module; no job is ever trapped
+/// from it.
+const empty_node = Node{
+    .created_at = 0,
+    .random = 0,
+    .op = "",
+    .state = .ok,
+    .created_ms = 0,
+    .done_ms = null,
+    .input_cid = 0,
+    .result_cid = null,
+};
+
+/// totals sums the whole view: target-level built/cached from each wantfile,
+/// and job-level failed/running everywhere.
+pub fn totals(view: *const ModuleView) Totals {
+    var t = Totals{};
+    walkModule(view, &t);
+    return t;
+}
+
+fn walkModule(m: *const ModuleView, t: *Totals) void {
+    if (isActiveState(m.node.state)) t.running += 1;
+    for (m.jobs) |j| walkJobs(j, t);
+    for (m.sections) |*s| switch (s.*) {
+        .wantfile => |w| {
+            t.built += w.built;
+            t.cached += w.cached;
+            for (w.targets) |tv| walkJobs(tv.node, t);
+        },
+        .submodule => |*sub| walkModule(sub, t),
+    };
+}
+
+fn walkJobs(node: *const Node, t: *Totals) void {
+    switch (node.state) {
+        .spawned, .queued, .running => t.running += 1,
+        .failed => t.failed += 1,
+        .ok => {},
+    }
+    for (node.children) |*c| walkJobs(c, t);
+}
+
+pub fn isActiveState(state: State) bool {
+    return state == .spawned or state == .queued or state == .running;
+}
+
+/// Agg is a section's built/cached/failed aggregate, as shown next to a
+/// wantfile or submodule header.
+pub const Agg = struct {
+    built: usize = 0,
+    cached: usize = 0,
+    failed: usize = 0,
+
+    pub fn add(self: *Agg, other: Agg) void {
+        self.built += other.built;
+        self.cached += other.cached;
+        self.failed += other.failed;
+    }
+};
+
+/// aggregateSection sums a section's own aggregates: target-level
+/// built/cached/failed for a wantfile, recursively for a submodule.
+pub fn aggregateSection(s: SectionView) Agg {
+    return switch (s) {
+        .wantfile => |w| .{ .built = w.built, .cached = w.cached, .failed = w.failed },
+        .submodule => |m| blk: {
+            var a = Agg{};
+            for (m.sections) |sub| a.add(aggregateSection(sub));
+            break :blk a;
+        },
+    };
+}
+
+/// nodeActive reports whether the job or any descendant is still in flight.
+pub fn nodeActive(node: *const Node) bool {
+    if (isActiveState(node.state)) return true;
+    for (node.children) |*c| if (nodeActive(c)) return true;
+    return false;
+}
+
+const NodeGroup = struct {
+    path: []const u8,
+    nodes: std.ArrayListUnmanaged(*const Node) = .empty,
+};
+
+fn moduleFromNode(
+    alloc: std.mem.Allocator,
+    node: *const Node,
+    prefix: []const u8,
+    own_path: []const u8,
+) !ModuleView {
+    var groups = std.ArrayListUnmanaged(NodeGroup).empty;
+    defer groups.deinit(alloc);
+    var index = std.StringHashMapUnmanaged(usize).empty;
+    defer index.deinit(alloc);
+    var submodules = std.ArrayListUnmanaged(SectionView).empty;
+    defer submodules.deinit(alloc);
+    var jobs = std.ArrayListUnmanaged(*const Node).empty;
+    defer jobs.deinit(alloc);
+
+    for (node.children) |*child| {
+        if (std.mem.eql(u8, child.op, exec.want_exec.OP_BUILD)) {
+            const full = try joinPath(alloc, prefix, child.label);
+            const sub = try moduleFromNode(alloc, child, fileDir(full), full);
+            try submodules.append(alloc, .{ .submodule = sub });
+        } else if (child.label.len > 0) {
+            const full = try joinPath(alloc, prefix, child.label);
+            const gop = try index.getOrPut(alloc, full);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = groups.items.len;
+                try groups.append(alloc, .{ .path = full });
+            }
+            try groups.items[gop.value_ptr.*].nodes.append(alloc, child);
+        } else {
+            try jobs.append(alloc, child);
+        }
+    }
+
+    var sections = std.ArrayListUnmanaged(SectionView).empty;
+    defer sections.deinit(alloc);
+    for (groups.items) |*g| {
+        try sections.append(alloc, .{ .wantfile = try wantfileView(alloc, g.path, g.nodes.items) });
+    }
+    try sections.appendSlice(alloc, submodules.items);
+    std.mem.sort(SectionView, sections.items, {}, sectionLess);
+
+    return .{
+        .path = own_path,
+        .node = node,
+        .sections = try sections.toOwnedSlice(alloc),
+        .jobs = try jobs.toOwnedSlice(alloc),
+    };
+}
+
+fn sectionLess(_: void, a: SectionView, b: SectionView) bool {
+    return std.mem.lessThan(u8, a.path(), b.path());
+}
+
+fn targetLess(_: void, a: *const Node, b: *const Node) bool {
+    if (a.target_n != b.target_n) return a.target_n < b.target_n;
+    return std.mem.lessThan(u8, a.op, b.op);
+}
+
+fn wantfileView(alloc: std.mem.Allocator, path: []const u8, nodes: []const *const Node) !WantfileView {
+    const sorted = try alloc.dupe(*const Node, nodes);
+    std.mem.sort(*const Node, sorted, {}, targetLess);
+    const targets = try alloc.alloc(TargetView, sorted.len);
+    var built: usize = 0;
+    var cached: usize = 0;
+    var failed: usize = 0;
+    for (sorted, 0..) |n, i| {
+        targets[i] = .{ .node = n, .output = try targetLabel(alloc, path, n), .n = n.target_n };
+        switch (n.state) {
+            .ok => if (n.computed_by != null) {
+                cached += 1;
+            } else {
+                built += 1;
+            },
+            .failed => failed += 1,
+            else => {},
+        }
+    }
+    return .{ .path = path, .targets = targets, .built = built, .cached = cached, .failed = failed };
+}
+
+/// targetLabel is the row label for a labelled job: a unit target's derived
+/// output name, a multi target's `#N <outputs>`, a sink's `sink`, or the op.
+fn targetLabel(alloc: std.mem.Allocator, wantfile: []const u8, node: *const Node) ![]const u8 {
+    if (std.mem.eql(u8, node.op, exec.want_exec.OP_SINK)) {
+        return alloc.dupe(u8, "sink");
+    }
+    if (node.is_target) {
+        if (node.target_unit) {
+            const base = std.fs.path.basename(wantfile);
+            const name = if (std.mem.endsWith(u8, base, ".want")) base[0 .. base.len - ".want".len] else base;
+            return alloc.dupe(u8, name);
+        }
+        if (node.target_out.len > 0) {
+            return std.fmt.allocPrint(alloc, "#{d} {s}", .{ node.target_n, node.target_out });
+        }
+        return std.fmt.allocPrint(alloc, "#{d}", .{node.target_n});
+    }
+    return alloc.dupe(u8, node.op);
+}
+
+fn joinPath(alloc: std.mem.Allocator, prefix: []const u8, path: []const u8) ![]const u8 {
+    if (prefix.len == 0) return alloc.dupe(u8, path);
+    return std.fmt.allocPrint(alloc, "{s}/{s}", .{ prefix, path });
 }
 
 // -- tests ---------------------------------------------------------------
@@ -526,4 +817,33 @@ test "computedBy reports the cached producer and nothing otherwise" {
         .result = .{ .err = std.mem.zeroes(AnyValue) },
         .done_at = done_at,
     } }));
+}
+
+test "buildView groups by wantfile and joins submodule paths" {
+    var sub_target = testNode(.running, "mvm.apply", &.{});
+    sub_target.label = "x.want";
+    sub_target.is_target = true;
+    sub_target.target_unit = true;
+    var sub_kids = [_]Node{sub_target};
+    var sub_build = testNode(.running, "want.build", &sub_kids);
+    sub_build.label = "vendor/bar/WANT";
+
+    var root_target = testNode(.ok, "mvm.apply", &.{});
+    root_target.label = "build/a.want";
+    root_target.is_target = true;
+    root_target.target_unit = true;
+    var kids = [_]Node{ root_target, sub_build };
+    var roots = [_]Node{testNode(.running, "want.build", &kids)};
+    const snap = Snapshot{ .started_ms = 0, .now_ms = 1000, .roots = &roots };
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const view = try buildView(arena.allocator(), &snap);
+
+    try testing.expectEqual(@as(usize, 2), view.sections.len);
+    try testing.expectEqualStrings("build/a.want", view.sections[0].path());
+    try testing.expectEqualStrings("vendor/bar/WANT", view.sections[1].path());
+    const sub = view.sections[1].submodule;
+    try testing.expectEqual(@as(usize, 1), sub.sections.len);
+    try testing.expectEqualStrings("vendor/bar/x.want", sub.sections[0].path());
 }

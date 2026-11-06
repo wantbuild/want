@@ -849,24 +849,26 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
             // command returns, and before stdout is used for anything else.
             finishJsonReporter(jrep);
             finishSqliteReporter(srep);
-            // The job tree is erased on success; its import lines sit directly
-            // above the erased region, so take them with it.
+            // The live region is erased on success; its import lines sit
+            // directly above the erased region, so take them with it.
             if (rep != null) eraseImportLines(io);
             return try system.unwrapAnyValue(want.Output, io, alloc, ok.value);
         },
         .err => |val| {
+            // Erase the live region first, then emit the failure summary and
+            // each failed job's logs above it, so they stay in scrollback.
             finishReporter(rep, .failed);
             finishJsonReporter(jrep);
             finishSqliteReporter(srep);
-            printFailedLogs(system, job, logFile(output));
             logJobFailure(system, val);
+            printFailedLogs(system, job, logFile(output));
             std.process.exit(1);
         },
     }
 }
 
-/// logFile is where a failed build's log dump goes: stdout below the frozen
-/// tty tree, or stderr when stdout carries JSONL (which must stay parseable).
+/// logFile is where a failed build's log dump goes: stdout below the erased
+/// tty region, or stderr when stdout carries JSONL (which must stay parseable).
 fn logFile(output: OutputOpts) std.Io.File {
     return if (output.json) .stderr() else .stdout();
 }
@@ -904,9 +906,9 @@ fn logJobFailure(system: *sys.System, val: myc.AnyValue) void {
 }
 
 /// printFailedLogs prints the logs of every failing branch of the build tree
-/// rooted at `root`, below the frozen tree (or to `file`: stderr under
-/// `--json`, so the JSONL on stdout stays parseable). A branch is dumped from
-/// its deepest failed job down: the job whose error surfaced (a target's
+/// rooted at `root`, after the live region has been erased (or to `file`:
+/// stderr under `--json`, so the JSONL on stdout stays parseable). A branch is
+/// dumped from its deepest failed job down: the job whose error surfaced (a target's
 /// mvm.apply job) usually holds no logs, while the child that ran the failing
 /// container does -- and a non-zero container exit is an ok Result, so the logs
 /// belong to a job that did not fail itself. Successful branches are not
@@ -930,6 +932,9 @@ fn dumpFailedLogs(io: std.Io, alloc: std.mem.Allocator, root: *sys.Job, w: *std.
     _ = try collectFailureOrigins(io, a, root, &origins);
 
     for (origins.items) |job| try joblogs.printSubtree(io, a, job, null, w);
+    if (origins.items.len > 0) {
+        try w.print("--- end of failure logs ({d} job(s)) ---\n", .{origins.items.len});
+    }
 }
 
 /// collectFailureOrigins appends every failed job with no failed descendant

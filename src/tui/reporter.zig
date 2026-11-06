@@ -1,6 +1,7 @@
-//! Reporter owns the terminal for one build: it paints the live job tree on
+//! Reporter owns the terminal for one build: it paints the live region on
 //! stdout while the build runs, coordinates with the std.log lines written to
-//! stderr, and erases or freezes its region when the build ends.
+//! stderr, and erases its region when the build ends (success or failure) so
+//! the emitted logs stay in scrollback.
 //!
 //! The tree lives in a bottom-anchored region drawn in place: each frame moves
 //! the cursor up over the previous frame, clears each line, and rewrites it
@@ -13,11 +14,13 @@ const sys = @import("sys");
 const model = @import("model.zig");
 const render = @import("render.zig");
 
-/// Finish selects what happens to the live region when a build ends.
+/// Finish is kept for call-site clarity: the live region is erased when a
+/// build ends whether it succeeded or failed, leaving the emitted failure
+/// summaries and logs in the terminal's scrollback.
 pub const Finish = enum {
     /// erase (success): the normal log summary and command output stay clean.
     ok,
-    /// freeze (failure): the final tree, with red x's, stays on screen.
+    /// erase (failure): failure logs were already emitted above the region.
     failed,
 };
 
@@ -68,8 +71,8 @@ pub const Reporter = struct {
         return self;
     }
 
-    /// finish stops the repaint fiber and either erases the region (ok) or
-    /// paints one final frame and leaves it on screen (failed). Idempotent.
+    /// finish stops the repaint fiber and erases the live region, leaving
+    /// whatever was emitted above it in scrollback. Idempotent.
     pub fn finish(self: *Reporter, status: Finish) void {
         if (self.finished.swap(true, .acq_rel)) return;
 
@@ -80,15 +83,13 @@ pub const Reporter = struct {
             self.worker = null;
         }
 
-        switch (status) {
-            .failed => self.frame() catch {},
-            .ok => self.erase(),
-        }
+        _ = status;
+        self.erase();
     }
 
-    /// deinit finishes (freezing if the caller never finished) and frees the
-    /// reporter. The root job it borrows is owned by the system's root-job
-    /// cache.
+    /// deinit finishes (erasing the live region if the caller never finished)
+    /// and frees the reporter. The root job it borrows is owned by the
+    /// system's root-job cache.
     pub fn deinit(self: *Reporter) void {
         if (!self.finished.load(.acquire)) self.finish(.failed);
         self.alloc.destroy(self);

@@ -1,11 +1,10 @@
-//! tui is the CLI's terminal renderer: while a build runs on stdout is a tty,
-//! it paints a live tree of the jobs this invocation spawned (the build's
-//! root want.build job, the plan/sub-build/target jobs beneath it, and every
-//! descendant), with a fixed top bar showing the build's start time, an OK
-//! counter, running/failed counts, and elapsed time. A job that finishes keeps
-//! its own line (with a check followed by a triangle when it ran, a flag when
-//! its result came from the task cache) but collapses its descendants; failed
-//! jobs stay rendered with a red x, along with the branch that led to them.
+//! tui is the CLI's terminal renderer for a build running on a tty. The live
+//! region is a status bar, then completed wantfile/submodule sections,
+//! then running sections with one row per target and the active job tree
+//! beneath each active target; running work is kept at the bottom. `▶` and
+//! `⏭` are aggregate built/cached markers. The region is always erased when
+//! the build ends, leaving emitted logs and failure summaries in scrollback.
+//! See DESIGN.md for the full layout.
 //!
 //! The module is deliberately free of presentation/UI code so the static CLI
 //! can link it; it depends only on `sys`, `want`, and `exec`.
