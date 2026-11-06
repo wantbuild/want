@@ -297,7 +297,6 @@ pub fn myceliumUnmarshal(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, re
     // range past the heap, so validate before slicing it.
     const paths_len = @as(usize, wire.root.first.path_len) + wire.root.last.append_len;
     if (paths_len > wire.heap.len) return error.ShortBuffer;
-    const last_end_at_delta = std.math.cast(u32, wire.root.last.end_at_delta) orelse return error.InvalidWire;
     // The first/last paths are owned by `alloc`: addPrefix/removePrefix free
     // and replace them through the same allocator.
     const first_path = try alloc.alloc(u8, wire.root.first.path_len);
@@ -318,7 +317,7 @@ pub fn myceliumUnmarshal(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, re
             // reads it), so leave it empty; deinit then frees only the paths
             // that were actually allocated.
             .first = .{ .append = "", .backup = 0, .end_at_delta = 0 },
-            .last = .{ .append = last_append, .backup = wire.root.last.backup, .end_at_delta = last_end_at_delta },
+            .last = .{ .append = last_append, .backup = wire.root.last.backup, .end_at_delta = wire.root.last.end_at_delta },
         },
         .depth = wire.root.depth,
     };

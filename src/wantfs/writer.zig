@@ -221,7 +221,7 @@ pub fn flush(self: *This, io: std.Io) !Segment {
         .first = .{
             .append = first_key.path,
             .backup = 0,
-            .end_at_delta = @intCast(first_key.end_at),
+            .end_at_delta = first_key.end_at,
         },
         .last = .{
             .append = last_delta.append,
@@ -309,7 +309,7 @@ const EntryWriter = struct {
             .first = .{
                 .append = first_key.path,
                 .backup = 0,
-                .end_at_delta = @intCast(first_key.end_at),
+                .end_at_delta = first_key.end_at,
             },
             .last = last_key.delta(first_key),
         };
@@ -400,7 +400,7 @@ const IndexWriter = struct {
             .first = .{
                 .append = first_key.path,
                 .backup = 0,
-                .end_at_delta = @intCast(first_key.end_at),
+                .end_at_delta = first_key.end_at,
             },
             .last = last_key.delta(first_key),
         };

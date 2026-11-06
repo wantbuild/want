@@ -4,6 +4,7 @@ const wantfs = @import("wantfs.zig");
 
 const Value = wantfs.Value;
 const DeltaKey = wantfs.DeltaKey;
+const END_AT_RESET = wantfs.END_AT_RESET;
 
 /// Node0s are layed out as follows:
 /// 0-32b : Pointer to the root block (absolute offset from the start)
@@ -51,7 +52,7 @@ pub const Node0Builder = struct {
         try self.keys.append(a, .{
             .path_len = @intCast(key.append.len),
             .path_backspace = key.backup,
-            .end_at_delta = key.end_at_delta,
+            .end_at_delta = try entryEndAt(key.end_at_delta),
         });
         switch (val) {
             .info => |info| {
@@ -114,18 +115,50 @@ pub const Node0Builder = struct {
     }
 };
 
-/// WireKey is the format of a key stored in a node.
-/// It corresponds to one DeltaKey
+/// WireKey is the format of an entry's key stored in a Node0.
+/// It corresponds to one DeltaKey.
 const WireKey = extern struct {
     path_len: u16 align(1),
     path_backspace: u16 align(1),
+    /// An entry delta is between adjacent entries, so an extent's length
+    /// bounds it; u32 is plenty and the sentinel is the u32 max.
     end_at_delta: u32 align(1),
+};
+
+/// WireSpanKey is the format of a key stored in an IndexNode span. Unlike an
+/// entry's WireKey, a span covers a whole subtree whose end_at range can
+/// exceed u32, so it carries a u64 delta.
+const WireSpanKey = extern struct {
+    path_len: u16 align(1),
+    path_backspace: u16 align(1),
+    end_at_delta: u64 align(1),
 };
 
 comptime {
     std.debug.assert(@alignOf(WireKey) == 1);
+    std.debug.assert(@alignOf(WireSpanKey) == 1);
+    std.debug.assert(@alignOf(WireSpan) == 1);
     std.debug.assert(@alignOf(WireInfo) == 1);
     std.debug.assert(@alignOf(WireExtent) == 1);
+}
+
+/// ENTRY_END_AT_RESET is the u32 sentinel for an entry's end_at_delta. The
+/// in-memory sentinel (wantfs.END_AT_RESET) is u64, so it is narrowed here.
+const ENTRY_END_AT_RESET: u32 = std.math.maxInt(u32);
+
+/// entryEndAt narrows an in-memory end_at delta to the u32 stored in an
+/// entry's WireKey. END_AT_RESET is preserved as the u32 sentinel; any other
+/// delta that does not fit u32 (or collides with the sentinel) is an error.
+fn entryEndAt(delta: u64) !u32 {
+    if (delta == END_AT_RESET) return ENTRY_END_AT_RESET;
+    if (delta >= ENTRY_END_AT_RESET) return error.EndAtDeltaTooLarge;
+    return @intCast(delta);
+}
+
+/// entryEndAtFromWire widens an entry's u32 end_at_delta back to the
+/// in-memory u64 representation, restoring the reset sentinel.
+fn entryEndAtFromWire(delta: u32) u64 {
+    return if (delta == ENTRY_END_AT_RESET) END_AT_RESET else delta;
 }
 
 const WireInfo = extern struct {
@@ -150,6 +183,14 @@ fn slice(x: []const u8, beg: usize, end: usize) ![]const u8 {
     if (end > x.len) return error.OutOfBounds;
     if (beg > end) return error.InvalidRange;
     return x[beg..end];
+}
+
+/// addU32 returns a + b as a u32, or error.OutOfBounds if the sum would
+/// overflow. Every node offset is a u32, so a wrapping sum would name the
+/// wrong byte (or panic in safety-checked builds); callers use this before
+/// slicing a node buffer.
+fn addU32(a: u32, b: u32) !u32 {
+    return std.math.add(u32, a, b) catch error.OutOfBounds;
 }
 
 /// bytesAsSlice reinterprets little-endian-packed bytes as `[]align(1) T`.
@@ -222,10 +263,11 @@ pub const Node0 = struct {
 
     /// accumulates key_bytes up until, but not including idx.
     /// This allows random access to be supported with get.
-    pub fn acc_keybytes(self: Node0, idx: u32) u32 {
+    pub fn acc_keybytes(self: Node0, idx: u32) !u32 {
+        if (idx > self.len()) return error.OutOfBounds;
         var acc: u32 = 0;
         for (self.keys[0..@as(usize, idx)]) |key| {
-            acc += key.path_len;
+            acc = try addU32(acc, key.path_len);
         }
         return acc;
     }
@@ -248,18 +290,20 @@ pub const Node0 = struct {
         const acc = off_acc orelse OffsetAcc{ .infos_seen = 0, .exts_seen = 0 };
         const key = self.keys[@as(usize, idx)];
         const key_beg = acc.key_bytes;
-        const key_end: u32 = @as(u32, key.path_len) + key_beg;
+        const key_end = try addU32(key_beg, key.path_len);
 
         const is_ext = self.isExt(idx);
         const dk = DeltaKey{
             .append = try slice(self.heap, key_beg, key_end),
             .backup = key.path_backspace,
-            .end_at_delta = key.end_at_delta,
+            .end_at_delta = entryEndAtFromWire(key.end_at_delta),
         };
         const value: Value = if (is_ext) blk: {
+            if (@as(usize, acc.exts_seen) >= self.extents.len) return error.OutOfBounds;
             const ext = self.extents[@as(usize, acc.exts_seen)];
             break :blk .{ .extent = .{ .ref = @bitCast(ext.ref), .len = ext.len } };
         } else blk: {
+            if (@as(usize, acc.infos_seen) >= self.infos.len) return error.OutOfBounds;
             const info = self.infos[@as(usize, acc.infos_seen)];
             break :blk .{ .info = .{ .mode = info.mode } };
         };
@@ -285,8 +329,8 @@ pub const Node0 = struct {
 /// the child subtree. Each key carries its own heap string, so the accumulator
 /// counts both.
 pub const WireSpan = extern struct {
-    first: WireKey align(1),
-    last: WireKey align(1),
+    first: WireSpanKey align(1),
+    last: WireSpanKey align(1),
 };
 
 /// WireIndex is the value stored in an index entry: a reference to the child
@@ -423,11 +467,12 @@ pub const IndexNode = struct {
 
     /// acc_keybytes accumulates the heap bytes of every span up to, but not
     /// including, idx. Each span contributes two strings (first then last).
-    pub fn acc_keybytes(self: IndexNode, idx: u32) u32 {
+    pub fn acc_keybytes(self: IndexNode, idx: u32) !u32 {
+        if (idx > self.len()) return error.OutOfBounds;
         var acc: u32 = 0;
         for (self.spans[0..@as(usize, idx)]) |span| {
-            acc += span.first.path_len;
-            acc += span.last.path_len;
+            acc = try addU32(acc, span.first.path_len);
+            acc = try addU32(acc, span.last.path_len);
         }
         return acc;
     }
@@ -442,8 +487,8 @@ pub const IndexNode = struct {
         const first_len: u32 = span.first.path_len;
         const last_len: u32 = span.last.path_len;
         const begin: u32 = if (acc_key_bytes) |acc| acc else 0;
-        const mid = begin + first_len;
-        const end = mid + last_len;
+        const mid = try addU32(begin, first_len);
+        const end = try addU32(mid, last_len);
 
         const first = DeltaKey{
             .append = try slice(self.heap, begin, mid),

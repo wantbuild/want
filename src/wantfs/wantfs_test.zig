@@ -14,6 +14,33 @@ fn run(a: std.mem.Allocator, mem: *stores.Mem, seg: wantfs.Segment, out: *std.Ar
     }
 }
 
+test "KeyBuf.applyOne reports end_at overflow instead of panicking" {
+    var buf: wantfs.KeyBuf = .{};
+    buf.end_at = std.math.maxInt(u64);
+    // A non-reset delta adds to end_at; wrapping u64 must be an error.
+    try std.testing.expectError(error.EndAtOverflow, buf.applyOne(.{
+        .backup = 0,
+        .append = "",
+        .end_at_delta = 1,
+    }));
+    // END_AT_RESET clears end_at rather than adding to it.
+    try buf.applyOne(.{ .backup = 0, .append = "", .end_at_delta = wantfs.END_AT_RESET });
+    try std.testing.expectEqual(@as(u64, 0), buf.end_at);
+}
+
+test "Key.delta encodes end_at deltas wider than u32" {
+    const gib = 1024 * 1024 * 1024;
+    const first = wantfs.Key{ .path = "f", .end_at = 0 };
+    const last = wantfs.Key{ .path = "f", .end_at = 6 * gib };
+    const d = last.delta(first);
+    try std.testing.expectEqual(@as(u64, 6 * gib), d.end_at_delta);
+    // Applying the delta reproduces the original key.
+    var buf: wantfs.KeyBuf = .{};
+    buf.set(first);
+    try buf.applyOne(d);
+    try std.testing.expectEqual(last.end_at, buf.end_at);
+}
+
 test "writer -> iterator round-trip" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -42,6 +69,53 @@ test "writer -> iterator round-trip" {
     try std.testing.expectEqual(@as(u32, 5), out.items[1].value.extent.len);
     try std.testing.expectEqualStrings("b", out.items[2].key.path);
     try std.testing.expectEqual(@as(u64, 7), out.items[3].key.end_at);
+}
+
+test "writer round-trips an end_at span wider than u32" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var mem = stores.Mem.init(std.testing.allocator);
+    defer mem.deinit();
+
+    // One blob, referenced by every extent. The file's end_at advances by
+    // MAX_BLOB_SIZE per entry, so enough entries push a single node's span
+    // past u32 (and force a second leaf, exercising the IndexNode spans).
+    const blob = try a.alloc(u8, stores.MAX_BLOB_SIZE);
+    @memset(blob, 0x5a);
+    const cid = try mem.wo().post(std.testing.io, 0, blob);
+
+    var w = try wantfs.Writer.init(a, mem.wo());
+    defer w.deinit();
+    try w.startFile(std.testing.io, "f", 0o644);
+    const n: u64 = 6000;
+    var i: u64 = 0;
+    while (i < n) : (i += 1) {
+        try w.push(std.testing.io, .{
+            .key = .{ .path = "f", .end_at = (i + 1) * stores.MAX_BLOB_SIZE },
+            .value = .{ .extent = .{ .ref = cid, .len = stores.MAX_BLOB_SIZE } },
+        });
+    }
+    const seg = try (try w.flush(std.testing.io)).clone(std.testing.allocator);
+    defer seg.deinit(std.testing.allocator);
+
+    // The whole-span delta exceeds u32 and must survive the Segment wire.
+    try std.testing.expect(seg.index.last.end_at_delta > std.math.maxInt(u32));
+
+    var it = try wantfs.Iter.init(std.testing.io, std.testing.allocator, mem.ro(), seg, .{});
+    defer it.deinit();
+    var count: u64 = 0;
+    var last_end: u64 = 0;
+    while (try it.next(std.testing.io)) |ent| {
+        count += 1;
+        switch (ent.value) {
+            .extent => last_end = ent.key.end_at,
+            .info => {},
+        }
+    }
+    try std.testing.expectEqual(n + 1, count); // n extents + the info entry
+    try std.testing.expectEqual(n * stores.MAX_BLOB_SIZE, last_end);
 }
 
 test "merge keeps later segments" {

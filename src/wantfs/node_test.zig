@@ -135,11 +135,11 @@ test "Node0.acc_keybytes accumulates each entry's path_len" {
     const n = try node.Node0.init(buf);
 
     // appends are "a/"(2), "f"(1), ""(0), "b"(1).
-    try std.testing.expectEqual(@as(u32, 0), n.acc_keybytes(0));
-    try std.testing.expectEqual(@as(u32, 2), n.acc_keybytes(1));
-    try std.testing.expectEqual(@as(u32, 3), n.acc_keybytes(2));
-    try std.testing.expectEqual(@as(u32, 3), n.acc_keybytes(3));
-    try std.testing.expectEqual(@as(u32, 4), n.acc_keybytes(4));
+    try std.testing.expectEqual(@as(u32, 0), try n.acc_keybytes(0));
+    try std.testing.expectEqual(@as(u32, 2), try n.acc_keybytes(1));
+    try std.testing.expectEqual(@as(u32, 3), try n.acc_keybytes(2));
+    try std.testing.expectEqual(@as(u32, 3), try n.acc_keybytes(3));
+    try std.testing.expectEqual(@as(u32, 4), try n.acc_keybytes(4));
 }
 
 test "Node0: root pointer and root block line up with the layout" {
@@ -191,6 +191,32 @@ test "Node0.get argument and bounds errors" {
     try std.testing.expectError(error.MustProvideAccKeyBytes, n.get(1, null));
     try std.testing.expectError(error.OutOfBounds, n.get(ents.len, null));
     try std.testing.expectError(error.OutOfBounds, n.get(99, null));
+}
+
+test "Node0.get rejects overflowing and out-of-range accumulators" {
+    const a = std.testing.allocator;
+    var b = try build(a);
+    defer b.deinit(a);
+    const buf = try serialize(a, b.vec());
+    defer a.free(buf);
+    const n = try node.Node0.init(buf);
+
+    // key_bytes + path_len wrapping u32 must be an error, not an integer
+    // overflow panic.
+    try std.testing.expectError(error.OutOfBounds, n.get(1, .{
+        .key_bytes = std.math.maxInt(u32),
+        .infos_seen = 0,
+        .exts_seen = 0,
+    }));
+    // Entry 0 is an info entry; a bogus infos_seen must not index past the
+    // packed infos section.
+    try std.testing.expectError(error.OutOfBounds, n.get(0, .{
+        .key_bytes = 0,
+        .infos_seen = std.math.maxInt(u32),
+        .exts_seen = 0,
+    }));
+
+    try std.testing.expectError(error.OutOfBounds, n.acc_keybytes(n.len() + 1));
 }
 
 test "Node0.init rejects short and out-of-range buffers" {
@@ -319,10 +345,10 @@ test "IndexNode.acc_keybytes sums both strings of every span" {
     const n = try node.IndexNode.init(buf);
 
     // spans: ("a","c")=2, ("d","f")=2, ("","z")=1.
-    try std.testing.expectEqual(@as(u32, 0), n.acc_keybytes(0));
-    try std.testing.expectEqual(@as(u32, 2), n.acc_keybytes(1));
-    try std.testing.expectEqual(@as(u32, 4), n.acc_keybytes(2));
-    try std.testing.expectEqual(@as(u32, 5), n.acc_keybytes(3));
+    try std.testing.expectEqual(@as(u32, 0), try n.acc_keybytes(0));
+    try std.testing.expectEqual(@as(u32, 2), try n.acc_keybytes(1));
+    try std.testing.expectEqual(@as(u32, 4), try n.acc_keybytes(2));
+    try std.testing.expectEqual(@as(u32, 5), try n.acc_keybytes(3));
 }
 
 test "IndexNode: root pointer and root block line up with the layout" {
@@ -373,6 +399,19 @@ test "IndexNode.get argument and bounds errors" {
     try std.testing.expectError(error.OutOfBounds, n.get(99, 0));
 }
 
+test "IndexNode.get rejects overflowing accumulators" {
+    const a = std.testing.allocator;
+    var b = try buildIndex(a);
+    defer b.deinit(a);
+    const buf = try serialize(a, b.vec());
+    defer a.free(buf);
+    const n = try node.IndexNode.init(buf);
+
+    // acc_key_bytes + first_len wrapping u32 must be an error, not a panic.
+    try std.testing.expectError(error.OutOfBounds, n.get(1, std.math.maxInt(u32)));
+    try std.testing.expectError(error.OutOfBounds, n.acc_keybytes(n.len() + 1));
+}
+
 test "IndexNode.init rejects short and out-of-range buffers" {
     const short = std.mem.zeroes([8]u8);
     try std.testing.expectError(error.ShortBuffer, node.IndexNode.init(&short));
@@ -380,4 +419,57 @@ test "IndexNode.init rejects short and out-of-range buffers" {
     var bad = std.mem.zeroes([@sizeOf(u32) + @sizeOf(u64)]u8);
     std.mem.writeInt(u32, bad[0..4], 0xFFFF, .little);
     try std.testing.expectError(error.OutOfBounds, node.IndexNode.init(&bad));
+}
+
+test "IndexNode round-trips end_at deltas wider than u32" {
+    const a = std.testing.allocator;
+    var b = node.IndexNodeBuilder.init(a, 2);
+    defer b.deinit(a);
+
+    const gib = 1024 * 1024 * 1024;
+    const first0 = DeltaKey{ .append = "f", .backup = 0, .end_at_delta = 0 };
+    const last0 = DeltaKey{ .append = "", .backup = 0, .end_at_delta = 6 * gib };
+    const first1 = DeltaKey{ .append = "g", .backup = 1, .end_at_delta = wantfs.END_AT_RESET };
+    const last1 = DeltaKey{ .append = "", .backup = 0, .end_at_delta = 5 * gib };
+    const idx = node.WireIndex{ .ref = @bitCast(@as(u256, 0x1234)), .imm_count = 1, .cumm_count = 1 };
+    try b.add(a, first0, last0, idx);
+    try b.add(a, first1, last1, idx);
+
+    const buf = try serialize(a, b.vec());
+    defer a.free(buf);
+    const n = try node.IndexNode.init(buf);
+    try std.testing.expectEqual(@as(u32, 2), n.len());
+
+    const got0 = try n.get(0, null);
+    try std.testing.expectEqual(first0.end_at_delta, got0[0].end_at_delta);
+    try std.testing.expectEqual(last0.end_at_delta, got0[1].end_at_delta);
+
+    const got1 = try n.get(1, got0[3]);
+    try std.testing.expectEqual(wantfs.END_AT_RESET, got1[0].end_at_delta);
+    try std.testing.expectEqual(last1.end_at_delta, got1[1].end_at_delta);
+}
+
+test "Node0Builder narrows entry deltas to u32 and rejects larger ones" {
+    const a = std.testing.allocator;
+    var b = try node.Node0Builder.init(a, 2);
+    defer b.deinit(a);
+
+    const gib = 1024 * 1024 * 1024;
+    // A reset survives the u32 wire as its sentinel.
+    try b.add(a, .{ .append = "f", .backup = 0, .end_at_delta = wantfs.END_AT_RESET }, .{ .info = .{ .mode = 0 } });
+    const buf = try serialize(a, b.vec());
+    defer a.free(buf);
+    const n = try node.Node0.init(buf);
+    const got = try n.get(0, null);
+    try std.testing.expectEqual(wantfs.END_AT_RESET, got[0].end_at_delta);
+
+    // Entry deltas are between adjacent entries, so anything that does not
+    // fit u32 is a caller error, not a wrapped wire value.
+    var c = try node.Node0Builder.init(a, 1);
+    defer c.deinit(a);
+    try std.testing.expectError(error.EndAtDeltaTooLarge, c.add(a, .{
+        .append = "f",
+        .backup = 0,
+        .end_at_delta = 6 * gib,
+    }, .{ .info = .{ .mode = 0 } }));
 }

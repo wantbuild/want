@@ -72,7 +72,10 @@ pub const KeyBuf = struct {
 
     pub fn applyOne(self: *KeyBuf, dk: DeltaKey) !void {
         try self.path.applyOne(dk.backup, dk.append);
-        self.end_at = if (dk.end_at_delta == END_AT_RESET) 0 else self.end_at + @as(u64, dk.end_at_delta);
+        self.end_at = if (dk.end_at_delta == END_AT_RESET)
+            0
+        else
+            std.math.add(u64, self.end_at, dk.end_at_delta) catch return error.EndAtOverflow;
     }
 
     pub fn key(self: *KeyBuf) Key {
@@ -90,10 +93,10 @@ pub const KeyBuf = struct {
     }
 };
 
-// END_AT_RESET is the sentinel end_at_delta value. A real end_at delta can
-// never exceed an extent's max size, so this value marks "end_at resets to
-// zero" (a new path begins).
-pub const END_AT_RESET: u32 = std.math.maxInt(u32);
+// END_AT_RESET is the sentinel end_at_delta value. A real end_at delta is a
+// byte range within the filesystem, so it can never reach the top of the u64
+// range; this value marks "end_at resets to zero" (a new path begins).
+pub const END_AT_RESET: u64 = std.math.maxInt(u64);
 
 pub const Key = struct {
     path: []const u8,
@@ -114,10 +117,10 @@ pub const Key = struct {
         std.debug.assert(self.path.len <= MAX_PATH_LEN);
         std.debug.assert(prev.path.len <= MAX_PATH_LEN);
         const common_len = commonPrefixLen(prev.path, self.path);
-        const end_at_delta: u32 = if (self.end_at < prev.end_at)
+        const end_at_delta: u64 = if (self.end_at < prev.end_at)
             END_AT_RESET
         else
-            @intCast(self.end_at - prev.end_at);
+            self.end_at - prev.end_at;
         return .{
             .append = self.path[common_len..],
             .backup = @intCast(prev.path.len - common_len),
@@ -187,8 +190,10 @@ pub const DeltaKey = struct {
     backup: u16,
     // append is the new bytes to append to the path.
     append: []const u8,
-    // end_at_delta is added to the previous end_at.
-    end_at_delta: u32,
+    // end_at_delta is added to the previous end_at. It is u64 because an
+    // index's first/last key spans a whole subtree, which can cover more
+    // than u32 bytes of file data; entry wire keys still narrow it to u32.
+    end_at_delta: u64,
 };
 
 /// Index points to data in the store, and has aggregated information.
