@@ -979,8 +979,8 @@ test "Analyzer records calls_into and evicts callers" {
     try std.testing.expectEqual(@as(usize, 1), b_info.calls_into.len);
     try std.testing.expectEqual(aprog.ref.cid, b_info.calls_into[0]);
 
-    const a_key = analyze.ProgKey{ .prog = aprog.ref.cid, .in = bit_at.ref.cid };
-    const b_key = analyze.ProgKey{ .prog = bprog.ref.cid, .in = bit_at.ref.cid };
+    const a_key = analyze.ProgKey{ .prog = aprog.ref.cid, .in = bit_at.ref.cid, .out = bit_at.ref.cid };
+    const b_key = analyze.ProgKey{ .prog = bprog.ref.cid, .in = bit_at.ref.cid, .out = proc_at.ref.cid };
     try std.testing.expect(analyzer.cache.contains(a_key));
     try std.testing.expect(analyzer.cache.contains(b_key));
     try std.testing.expect(analyzer.rcs.contains(aprog.ref.cid));

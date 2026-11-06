@@ -5,11 +5,14 @@ const myc = @import("mycelium.zig");
 
 /// ProgKey identifies one program's analysis: the program blob plus the
 /// context it is analyzed under. The context matters because INPUT nodes are
-/// typed by the proc's declared input descriptor (see ProgCtx); a lazy has no
-/// input, so its key uses cid 0.
+/// typed by the proc's declared input descriptor and SELF nodes are typed by
+/// the whole Proc/Lazy (both its in and out), so a program whose bytes are
+/// otherwise identical analyzes differently under a different out. A lazy has
+/// no input, so its key uses cid 0 for in.
 pub const ProgKey = struct {
     prog: stores.CID,
     in: stores.CID,
+    out: stores.CID,
 };
 
 pub const ProgInfo = struct {
@@ -51,6 +54,16 @@ fn progIn(ctx: ProgCtx) stores.CID {
     return switch (ctx) {
         .proc => |p| p.in.ref.cid,
         .lazy => 0,
+    };
+}
+
+/// progOut returns the cid of a context's declared output. SELF's type carries
+/// the whole Proc/Lazy, so two programs that share bytes and input but declare
+/// different outputs are distinct analyses and must not share a cache entry.
+fn progOut(ctx: ProgCtx) stores.CID {
+    return switch (ctx) {
+        .proc => |p| p.out.ref.cid,
+        .lazy => |l| l.out.ref.cid,
     };
 }
 
@@ -186,7 +199,7 @@ pub const Lyzer = struct {
 
     /// analyzeLocked is analyze with the analyzer's mutex already held.
     fn analyzeLocked(self: *Lyzer, io: std.Io, s: stores.RW, pctx: ProgCtx, aprog: myc.AnyProg) !*const ProgInfo {
-        const key = ProgKey{ .prog = aprog.ref.cid, .in = progIn(pctx) };
+        const key = ProgKey{ .prog = aprog.ref.cid, .in = progIn(pctx), .out = progOut(pctx) };
         if (self.cache.get(key)) |info| return info;
 
         const info = try self.a.create(ProgInfo);
@@ -394,7 +407,7 @@ pub const Lyzer = struct {
 /// removeCaller removes `k` from a reverse-edge list, if present.
 fn removeCaller(list: *std.ArrayListUnmanaged(ProgKey), k: ProgKey) void {
     for (list.items, 0..) |item, i| {
-        if (item.prog == k.prog and item.in == k.in) {
+        if (item.prog == k.prog and item.in == k.in and item.out == k.out) {
             _ = list.swapRemove(i);
             return;
         }

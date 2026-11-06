@@ -159,7 +159,7 @@ pub fn install(io: std.Io, tr: *Translator) !void {
     const set = try Set.build(io, stores.Null.wo());
     for (&set.entries) |*acc| {
         try tr.installAccel(
-            .{ .prog = acc.prog.ref.cid, .in = acc.in.ref.cid },
+            .{ .prog = acc.prog.ref.cid, .in = acc.in.ref.cid, .out = acc.out.ref.cid },
             .{
                 .stf = acc.stf,
                 .userdata = @ptrCast(&native_userdata),

@@ -20,7 +20,7 @@ pub const Compiled = struct {
     userdata: *const anyopaque,
     cost: vmmod.Cost,
     /// key locates the cache entry this Compiled came from, for release().
-    key: myc.ProgKey = .{ .prog = 0, .in = 0 },
+    key: myc.ProgKey = .{ .prog = 0, .in = 0, .out = 0 },
     /// translator owns the reference this Compiled holds. When a
     /// COMPILED_PROC pool entry is disposed its deinit releases the
     /// reference back to the translator.
@@ -261,12 +261,9 @@ pub fn bodyOutCached(self: *Self, prog: myc.AnyProg, in_at: myc.AnyType, fallbac
 }
 
 fn keyOf(prog: myc.AnyProg, ctx: myc.ProgCtx) myc.ProgKey {
-    return .{
-        .prog = prog.ref.cid,
-        .in = switch (ctx) {
-            .proc => |p| p.in.ref.cid,
-            .lazy => 0,
-        },
+    return switch (ctx) {
+        .proc => |p| .{ .prog = prog.ref.cid, .in = p.in.ref.cid, .out = p.out.ref.cid },
+        .lazy => |l| .{ .prog = prog.ref.cid, .in = 0, .out = l.out.ref.cid },
     };
 }
 

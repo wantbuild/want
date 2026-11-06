@@ -88,7 +88,7 @@ test "domain installs each canonical proc as an accelerator" {
     defer domain.deinit();
 
     for (&set.entries) |*acc| {
-        const got = domain.translator.accels.get(.{ .prog = acc.prog.ref.cid, .in = acc.in.ref.cid }) orelse
+        const got = domain.translator.accels.get(.{ .prog = acc.prog.ref.cid, .in = acc.in.ref.cid, .out = acc.out.ref.cid }) orelse
             return error.MissingAccelerator;
         try std.testing.expectEqual(acc.stf, got.stf);
     }

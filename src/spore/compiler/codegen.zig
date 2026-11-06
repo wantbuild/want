@@ -241,6 +241,11 @@ pub const Code = struct {
     /// null when the type is dynamic (an untyped parameter, a call) or not
     /// tracked by the (width-based) type model.
     ty: ?myc.DynType = null,
+    /// erased marks a binding whose declared type annotation did not resolve.
+    /// The declared input descriptor treats it as an AnyValue cell (see
+    /// declaredParamsAt), so coercing it to a concrete type must UNWRAP the
+    /// cell rather than CAST it.
+    erased: bool = false,
     /// ast is the compile-time AST a code value carries, when it has one: a
     /// quote's quoted node, or an AST-valued constant decoded from the store.
     /// `#compileAST` and `#TypeOfEval` consume it; every other lowering
@@ -609,7 +614,7 @@ pub fn boundParam(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: store
     // structs and tagged unions.
     // The resolved type closure outlives the binding; allocate from the
     // page allocator so per-test leak checking does not flag it.
-    const ty = resolveType(alloc, io, wo, ro, file_scope, asts, tree, annot) catch return .{ .node = node, .bits = null, .ty = null };
+    const ty = resolveType(alloc, io, wo, ro, file_scope, asts, tree, annot) catch return .{ .node = node, .bits = null, .ty = null, .erased = true };
     return switch (ty) {
         // A Bit annotation carries the leaf Bit (its width is 1), so
         // `#check`, `#eq` and call sites can see the parameter's type.
@@ -1178,10 +1183,20 @@ fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
         var fail: myc.CheckFail = undefined;
         _ = gen.analyzer.checkReport(io, rw, ctx, anyprog, &fail) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
-            const msg = try std.fmt.allocPrint(gen.alloc, "internal compiler error: node {d} ({s}): {s}", .{ fail.node, fail.op, @errorName(fail.err) });
-            defer gen.alloc.free(msg);
-            try diags.append(msg, diag_beg, diag_end);
-            return e;
+            // The shared analyzer must key an analysis by every context it
+            // depends on. If a key is incomplete, valid code can be rejected
+            // against a stale entry. Re-analyze with a private analyzer before
+            // treating the rejection as an internal error, so a cache miss
+            // cannot stop correct code from compiling.
+            var fresh = myc.Analyzer.init(gen.alloc);
+            defer fresh.deinit();
+            _ = fresh.checkReport(io, rw, ctx, anyprog, &fail) catch |e2| {
+                if (e2 == error.OutOfMemory) return error.OutOfMemory;
+                const msg = try std.fmt.allocPrint(gen.alloc, "internal compiler error: node {d} ({s}): {s}", .{ fail.node, fail.op, @errorName(fail.err) });
+                defer gen.alloc.free(msg);
+                try diags.append(msg, diag_beg, diag_end);
+                return e2;
+            };
         };
     }
 
@@ -2365,6 +2380,37 @@ pub fn wrapCellAsUnit(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.Builder.No
     const unit_at = try anyTypeFor(io, wo, .{ .product = &.{try anyTypeFor(io, wo, declared)} });
     const exemplar = try gen.typeNode(io, wo, unit_at);
     return gen.pb.cast(exemplar, node);
+}
+
+/// isAnyFamily reports whether `ty` is one of the erased cells that carry
+/// their real type at runtime (AnyValue/AnyType/opaque).
+fn isAnyFamily(ty: myc.DynType) bool {
+    return switch (ty) {
+        .any_value, .any_type, .opaque_ => true,
+        else => false,
+    };
+}
+
+/// wrapCellAsUnitTyped packs `code` into a unit Product[declared], like
+/// wrapCellAsUnit, but first coerces a dynamically-typed operand into
+/// `declared` with UNWRAP. That covers an erased AnyValue/AnyType cell used
+/// where a concrete type is expected, and a binding whose declared type did
+/// not resolve (the caller treats it as an AnyValue cell, see `Code.erased`).
+/// CASTing the erased cell directly would pack its {ref, type, ...} layout at
+/// the declared width and fail the analyzer's size check.
+fn coerceCellTyped(io: std.Io, wo: stores.WO, gen: *Gen, code: Code, declared: myc.DynType) anyerror!myc.Builder.Node {
+    var n = code.node;
+    const erased_got = if (code.ty) |g| isAnyFamily(g) else code.erased;
+    if (erased_got and !isAnyFamily(declared)) {
+        const at = try anyTypeFor(io, wo, declared);
+        const exemplar = try gen.typeNode(io, wo, at);
+        n = try gen.pb.unwrap(exemplar, n);
+    }
+    return n;
+}
+
+fn wrapCellAsUnitTyped(io: std.Io, wo: stores.WO, gen: *Gen, code: Code, declared: myc.DynType) anyerror!myc.Builder.Node {
+    return wrapCellAsUnit(io, wo, gen, try coerceCellTyped(io, wo, gen, code, declared), declared);
 }
 
 /// sequenceStatements makes `result` depend on every statement in `stmts`,
@@ -5162,6 +5208,7 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     }
 
     var nodes: [MaxParams]myc.Builder.Node = undefined;
+    var arg_codes: [MaxParams]Code = undefined;
     for (args, 0..) |arg, i| {
         const field_ty = try gen.loadDynType(io, wo, arg_types[i]);
         // An AnyValue/opaque slot is not a hint: compiling the argument against
@@ -5182,20 +5229,21 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
                 a.node = try wrapCellAsUnit(io, wo, gen, a.node, .{ .any_value = .{} });
             }
         } else if (a.ty) |at| {
-            if (!typesMatch(at, field_ty)) return error.ApplyArgTypeMismatch;
+            if (!isAnyFamily(at) and !typesMatch(at, field_ty)) return error.ApplyArgTypeMismatch;
         }
         nodes[i] = a.node;
+        arg_codes[i] = a;
     }
 
     const in_node = if (nargs == 1)
-        nodes[0]
+        try coerceCellTyped(io, wo, gen, arg_codes[0], try gen.loadDynType(io, wo, arg_types[0]))
     else if (nargs == 0) blk: {
         // An empty input is the declared (empty) product value.
         const exemplar = try gen.typeNode(io, wo, in_descriptor);
         break :blk try gen.pb.cast(exemplar, try gen.imm(io, wo, 0, 0));
     } else blk: {
-        var acc = try gen.pb.concat(try wrapCellAsUnit(io, wo, gen, nodes[0], try gen.loadDynType(io, wo, arg_types[0])), try wrapCellAsUnit(io, wo, gen, nodes[1], try gen.loadDynType(io, wo, arg_types[1])));
-        for (2..nargs) |i| acc = try gen.pb.concat(acc, try wrapCellAsUnit(io, wo, gen, nodes[i], try gen.loadDynType(io, wo, arg_types[i])));
+        var acc = try gen.pb.concat(try wrapCellAsUnitTyped(io, wo, gen, arg_codes[0], try gen.loadDynType(io, wo, arg_types[0])), try wrapCellAsUnitTyped(io, wo, gen, arg_codes[1], try gen.loadDynType(io, wo, arg_types[1])));
+        for (2..nargs) |i| acc = try gen.pb.concat(acc, try wrapCellAsUnitTyped(io, wo, gen, arg_codes[i], try gen.loadDynType(io, wo, arg_types[i])));
         break :blk acc;
     };
     if (nargs >= 3) {

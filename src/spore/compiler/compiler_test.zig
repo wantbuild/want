@@ -5158,3 +5158,83 @@ test "an imported Ref-bearing Struct literal compiles in return position" {
     }
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 }
+
+test "a nested proc returning an imported Struct maps through a List" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const mod_host = try compileSource(&d.store, &d.diags, ".NetBackend = (#TaggedUnion {.loopback = Unit .private = Unit .internet = (#Port Unit Unit) .log = (#Port Unit Unit)})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+
+    var imports1 = compiler_mod.ImportMap.init(std.testing.allocator);
+    defer imports1.deinit();
+    try imports1.put("host", mod_host);
+    var c1 = try compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports1, testMvm());
+    defer c1.deinit();
+    const vm_files = [_]spore.File{.{ .name = "vm.sp", .contents =
+        \\host = (#import "host")
+        \\.NetworkConfig = (#Struct {.name = String .backend = host.NetBackend})
+        \\.AMD64Task = (#Struct {.kernel = (#Ref B8) .kargs = (#List String) .network = (#List NetworkConfig)})
+        \\
+    }};
+    var vm_diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer vm_diags.deinit();
+    const mod_vm = try c1.compile(std.testing.io, d.store.wo(), d.store.ro(), vm_files[0..], .{}, &vm_diags);
+    try std.testing.expectEqual(@as(usize, 0), vm_diags.count());
+
+    var imports2 = compiler_mod.ImportMap.init(std.testing.allocator);
+    defer imports2.deinit();
+    try imports2.put("host", mod_host);
+    try imports2.put("vm", mod_vm);
+    var c2 = try compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports2, testMvm());
+    defer c2.deinit();
+    const files = [_]spore.File{.{ .name = "a.sp", .contents =
+        \\host = (#import "host")
+        \\vm = (#import "vm")
+        \\.NetworkConfig = (#Struct {.name = String .backend = host.NetBackend})
+        \\.CSpec = (#Struct {.kernel = (#Ref B8) .network = (#List NetworkConfig)})
+        \\vmNet = \(n: NetworkConfig) vm.NetworkConfig { {.name = n.name .backend = n.backend} }
+        \\vmNetworks = \(net: (#List NetworkConfig)) (#List vm.NetworkConfig) { (#map net \(n: NetworkConfig) vm.NetworkConfig {(vmNet n)}) }
+        \\vmTask = \(cspec: CSpec) vm.AMD64Task { {.kernel = cspec.kernel .kargs = [] .network = (vmNetworks cspec.network)} }
+        \\.vmRunTask = \(cspec: CSpec) vm.AMD64Task { (vmTask cspec) }
+        \\
+    }};
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+    _ = try c2.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &diags);
+    // The motivating shape: a proc whose bare literal body returns an
+    // imported Struct (with a host TaggedUnion crossing through it), mapped
+    // through a List into another imported Struct's field. It must compile at
+    // the declared field widths.
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+}
+
+test "recursive procs sharing a body but not an output type analyze independently" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // f1 and f2 have identical bytes (a SELF apply) and the same input type,
+    // but different list outputs. SELF's type carries the declared output, so
+    // the two programs must not share one analyzer cache entry. Before the
+    // cache key included the output, the second proc reused the first's SELF
+    // type and the program failed the checker as an internal compiler error.
+    const src = ".f1 = \\(x: (#List B8)) (#List B8) { (#apply self x) }\n" ++
+        ".f2 = \\(x: (#List B8)) (#List B16) { (#apply self x) }\n";
+    _ = try compileSource(&d.store, &d.diags, src);
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "an unresolved parameter type unwraps into a concrete parameter" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // `id`'s annotation `Bogus` does not resolve, so the parameter is an
+    // AnyValue cell (see declaredParamsAt). Passing that cell to `g`, whose
+    // parameter is B32, must UNWRAP it to B32. Casting the 544-bit cell to a
+    // 32-bit Product instead tripped mycelium's CastSizeMismatch as an
+    // internal compiler error.
+    const src = ".g = \\(id: B32) B32 { id }\n" ++
+        ".f = \\(id: Bogus) B32 { (g id) }\n";
+    _ = try compileSource(&d.store, &d.diags, src);
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
