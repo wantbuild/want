@@ -63,8 +63,12 @@ the guest did its job: a kernel that panics without pvpanic can still end as 0.
 A guest that means to signal failure should rely on a status crosvm classifies
 (a clean guest shuts the VM down; a panicking one enables pvpanic).
 
-The guest's serial console is the VM's stdout: it streams to the job's
-`stdout` log, and crosvm's own logs to `stderr`. Use `want logs` to read them.
+The guest's serial console streams to the job's `console` log and crosvm's own
+logs to the `vmm` log. The guest process's stdout and stderr are kept apart:
+the executor attaches a vhost-user-console device whose two ports are named
+`stdout` and `stderr`, and a guest that opens them (see the `vmzig` init) gets
+the two streams in the job's `stdout` and `stderr` logs. Use `want logs` to
+read them.
 
 ## Output
 
@@ -118,6 +122,17 @@ usual setup), and KVM only virtualizes a host's own architecture, which is why
 the op name carries the guest architecture: `vm.amd64` requires an amd64 host.
 A missing crosvm or an unusable `/dev/kvm` fails the task with an application
 error, so the failure is never cached.
+
+The console is a `vhost_console` backend the executor runs in process (`--vhost-user
+type=console,socket=...`), modelled on `vhost_net`: crosvm connects, the backend
+negotiates a multiport virtio-console, and the guest driver's `/dev/vportXpY`
+devices carry the port names `stdout` and `stderr` from the backend's control
+messages. Bytes the guest writes to a port land in the matching job log. The
+queue size is capped at 256: crosvm's frontend otherwise offers 32768-entry
+queues, and a guest that fills its receive queues with pages runs itself out of
+memory. Attaching a vhost-user console suppresses crosvm's default serial
+console, so the executor also passes an explicit 8250 console on stdout; the
+kernel's output is the `console` log, not the process's stdout.
 
 The guest's RAM and vCPU count come from the job's resource ceiling:
 `limits.memory` becomes `--mem size=<MiB>` and `limits.cpu` becomes

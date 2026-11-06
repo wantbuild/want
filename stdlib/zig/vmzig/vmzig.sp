@@ -8,7 +8,9 @@
 //! toolchain (fs0) at /zig, the source (fs1) at /src, and the output (fs2) at
 //! /out, then runs `zig build --prefix /out`. The toolchain is static and
 //! self-contained, so the Alpine initramfs's busybox is all the userland the
-//! build needs.
+//! build needs. The init also opens the executor's vhost-user-console ports
+//! named `stdout` and `stderr` and dup2s them onto its fds, so the build's two
+//! streams land in the job's `stdout` and `stderr` logs separately.
 b  = (#import "build")
 vm = (#import "vm")
 
@@ -29,9 +31,29 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
-for m in virtio virtio_ring virtio_pci virtiofs fuse; do
+for m in virtio virtio_ring virtio_pci virtio_console virtiofs fuse; do
 	modprobe $m 2>/dev/null || true
 done
+# Connect this process's stdout/stderr to the vhost-user-console ports the
+# executor attaches. The ports are named by the host backend; wait briefly for
+# the driver to publish the names, then redirect. If the device is missing
+# (e.g. an older crosvm), leave the streams on the serial console.
+stdout_dev=
+stderr_dev=
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+	for p in /sys/class/virtio-ports/*; do
+		[ -e "$p/name" ] || continue
+		name=$(cat "$p/name" 2>/dev/null) || continue
+		case "$name" in
+			stdout) stdout_dev="/dev/${p##*/}" ;;
+			stderr) stderr_dev="/dev/${p##*/}" ;;
+		esac
+	done
+	if [ -n "$stdout_dev" ] && [ -n "$stderr_dev" ]; then break; fi
+	sleep 0.1
+done
+if [ -n "$stdout_dev" ]; then exec 1>"$stdout_dev"; fi
+if [ -n "$stderr_dev" ]; then exec 2>"$stderr_dev"; fi
 mkdir -p /zig /src /out /tmp /work
 mount -t virtiofs fs0 /zig
 chmod +x /zig/zig

@@ -370,10 +370,10 @@ test "vm.amd64 runs the resolved crosvm and surfaces its diagnostics" {
     const code = try expectExitFailure(io, alloc, rw.ro(), spawned[1]);
     try std.testing.expect(code != 0);
 
-    // crosvm's own diagnostics reached the job's stderr log...
+    // crosvm's own diagnostics reached the job's vmm log...
     const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
     var buf: [4096]u8 = undefined;
-    const stderr_path = try std.fs.path.join(alloc, &.{ job_abs, "log/stderr" });
+    const stderr_path = try std.fs.path.join(alloc, &.{ job_abs, "log/vmm" });
     const stderr = std.Io.Dir.cwd().readFile(io, stderr_path, &buf) catch "";
     try std.testing.expect(stderr.len > 0);
 
@@ -441,12 +441,14 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     });
     const job = spawned[1];
 
-    // Poll the job's stdout log for the guest's console output. Reaching it
+    // Poll the job's console log for the guest's kernel output. Reaching it
     // proves crosvm accepted the whole device list (kernel, initrd, the block
-    // device, and both shares) and booted the guest. stdout is only the
-    // guest's serial console: crosvm's own logs go to stderr.
+    // device, and both shares) and booted the guest. The serial console is the
+    // kernel's only console: the guest process's stdout/stderr go to the
+    // vhost-user-console ports (log/stdout and log/stderr), and crosvm's own
+    // logs go to log/vmm.
     const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
-    const stdout_path = try std.fs.path.join(alloc, &.{ job_abs, "log/stdout" });
+    const stdout_path = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
     var booted = false;
     for (0..600) |_| {
         var buf: [1 << 18]u8 = undefined;
@@ -492,16 +494,71 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     }
     try std.testing.expect(gone);
 
-    // crosvm's logs went to the job's stderr log, and every staged entry is
+    // crosvm's logs went to the job's vmm log, and every staged entry is
     // removed when the task ends.
     var log_buf: [4096]u8 = undefined;
-    const stderr_path = try std.fs.path.join(alloc, &.{ job_abs, "log/stderr" });
+    const stderr_path = try std.fs.path.join(alloc, &.{ job_abs, "log/vmm" });
     const stderr = std.Io.Dir.cwd().readFile(io, stderr_path, &log_buf) catch "";
     try std.testing.expect(stderr.len > 0);
     for ([_][]const u8{ "kernel", "initrd", "blk-0", "fs-0", "fs-1" }) |name| {
         const path = try std.fs.path.join(alloc, &.{ job_abs, name });
         try std.testing.expect(waitForGone(io, path));
     }
+}
+
+test "vm.amd64 routes guest stdout and stderr to separate log streams" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    // Opt-in: a KVM host with a bootable kernel and an initramfs whose /init
+    // writes "stdout-line" to the virtio-console port named "stdout" and
+    // "stderr-line" to the port named "stderr", then powers off.
+    const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
+    const initrd_env = std.c.getenv("WANT_VM_TEST_CONSOLE_INITRD") orelse return error.SkipZigTest;
+    if (!hasCrosvm(io) or !hasKvm(io)) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const wo = rw.wo();
+
+    const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));
+    const initrd = try wantfs.importPath(io, alloc, wo, std.mem.span(initrd_env));
+    const vtask = vm.AMD64Task{
+        .kernel = kernel,
+        .kargs = &.{},
+        .initrd = initrd,
+        .block = &.{},
+        .fs = &.{},
+    };
+    const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{
+        .memory = 512 << 20,
+        .cpu = sys.cpu_per_core,
+        .timeout = 120,
+    });
+    const job = spawned[1];
+    const res = try job.await();
+    switch (res) {
+        .ok => {},
+        .err => return error.UnexpectedFailure,
+    }
+
+    const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
+    var out_buf: [4096]u8 = undefined;
+    const stdout_path = try std.fs.path.join(alloc, &.{ job_abs, "log/stdout" });
+    const stdout = std.Io.Dir.cwd().readFile(io, stdout_path, &out_buf) catch "";
+    var err_buf: [4096]u8 = undefined;
+    const stderr_path = try std.fs.path.join(alloc, &.{ job_abs, "log/stderr" });
+    const stderr = std.Io.Dir.cwd().readFile(io, stderr_path, &err_buf) catch "";
+    try std.testing.expect(std.mem.indexOf(u8, stdout, "stdout-line") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stderr, "stderr-line") != null);
 }
 
 test "vm.amd64 captures its output on a clean stop" {
@@ -771,7 +828,7 @@ test "vm.amd64 attaches a vhost-user-net interface and boots" {
     // negotiation. A guest that reaches its kernel log therefore proves the
     // backend accepted the connection and answered the early protocol.
     const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
-    const stdout_path = try std.fs.path.join(alloc, &.{ job_abs, "log/stdout" });
+    const stdout_path = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
     var booted = false;
     for (0..600) |_| {
         var buf: [1 << 18]u8 = undefined;
@@ -785,10 +842,10 @@ test "vm.amd64 attaches a vhost-user-net interface and boots" {
     }
     if (!booted) {
         var lb: [1 << 16]u8 = undefined;
-        const ep = try std.fs.path.join(alloc, &.{ job_abs, "log/stderr" });
+        const ep = try std.fs.path.join(alloc, &.{ job_abs, "log/vmm" });
         const e = std.Io.Dir.cwd().readFile(io, ep, &lb) catch "";
         std.debug.print("crosvm stderr:\n{s}\n", .{e});
-        const op = try std.fs.path.join(alloc, &.{ job_abs, "log/stdout" });
+        const op = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
         var ob: [1 << 16]u8 = undefined;
         const o = std.Io.Dir.cwd().readFile(io, op, &ob) catch "";
         std.debug.print("crosvm stdout:\n{s}\n", .{o});

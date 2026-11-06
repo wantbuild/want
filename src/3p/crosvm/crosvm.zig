@@ -49,6 +49,13 @@ pub const RunSpec = struct {
     /// connects each as a virtio-net device frontend (`--vhost-user
     /// type=net,socket=PATH`). The backend, not crosvm, drives the queues.
     nets: []const []const u8 = &.{},
+    /// console_socket is the absolute path of a vhost-user-console backend
+    /// socket, if the executor runs one. crosvm connects it as a virtio-console
+    /// device (`--vhost-user type=console,socket=PATH`); the backend drives the
+    /// queues and names the ports. It also adds an explicit 8250 serial
+    /// console, because attaching a vhost-user console otherwise suppresses
+    /// crosvm's default serial console entirely.
+    console_socket: ?[]const u8 = null,
     kargs: []const []const u8 = &.{},
     /// memory_bytes is the guest RAM ceiling; zero leaves crosvm's default.
     memory_bytes: u64 = 0,
@@ -134,6 +141,16 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
     for (spec.nets) |sock| {
         try argv.append(alloc, "--vhost-user");
         try argv.append(alloc, try std.fmt.allocPrint(alloc, "type=net,socket={s}", .{sock}));
+    }
+    if (spec.console_socket) |sock| {
+        // A serial console for kernel and panic output: attaching a
+        // vhost-user console makes crosvm skip its default serial console, so
+        // keep an explicit 8250 on stdout. It writes to crosvm's stdout, which
+        // the executor routes to log/console.
+        try argv.append(alloc, "--serial");
+        try argv.append(alloc, "type=stdout,hardware=serial,num=1,console=true");
+        try argv.append(alloc, "--vhost-user");
+        try argv.append(alloc, try std.fmt.allocPrint(alloc, "type=console,socket={s},max-queue-size=256", .{sock}));
     }
     try argv.append(alloc, try jobPath(alloc, spec.job_dir, spec.kernel));
 

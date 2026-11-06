@@ -376,6 +376,11 @@ Boots hardware virtual machines through the `vm.amd64` executor
   directory.  When the guest stops, `run` captures it as
   `Output{ block = FS | virtiofs = FS | none }`: a disk image or a tree,
   content-addressed like any other FS.
+- Every run attaches a vhost-user-console device whose ports are named
+  `stdout` and `stderr`.  A guest init that opens the named ports (the `vmzig`
+  init does) gets the process's two streams in the job's `stdout` and `stderr`
+  logs; the kernel serial console and crosvm's diagnostics go to `console` and
+  `vmm`.
 - `snapshotShare fs` shares a stored tree read-only.
 - `stdlib/vm/smoke.want` boots a downloaded kernel end to end (see DEV.md).
 

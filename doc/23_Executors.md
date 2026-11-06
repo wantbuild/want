@@ -38,6 +38,11 @@ backend moves the frames to the userspace IPv4 stack (`usnet`), so a guest
 reaches the host network with no TAP and no host networking privileges. The
 `internet` and `log` capability ports resolve exactly as for `linux.cspawn`,
 and a task with a network interface is never cached.
+Every run also attaches a vhost-user-console device with two ports named
+`stdout` and `stderr`. A guest's init can open them (the `vmzig` init does) so
+the process's two streams land in the job's `stdout` and `stderr` logs rather
+than being merged into the serial console; the kernel's serial console and
+crosvm's own diagnostics go to `console` and `vmm`.
 Think of this as "Linux as a Service", with the guest kernel coming from the
 task instead of the host.
 

@@ -155,9 +155,28 @@ mount -t devtmpfs dev /dev
 mkdir -p /dev/pts /sys/fs/cgroup
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true
-for m in virtio virtio_ring virtio_pci virtiofs fuse overlay; do
+for m in virtio virtio_ring virtio_pci virtio_console virtiofs fuse overlay; do
 	modprobe $m 2>/dev/null || true
 done
+# Connect the guest's stdout/stderr to the executor's named vhost-user-console
+# ports, so the command's two streams reach the job's stdout/stderr logs rather
+# than the serial console. The fds survive the chroot below.
+stdout_dev=
+stderr_dev=
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+	for p in /sys/class/virtio-ports/*; do
+		[ -e "$p/name" ] || continue
+		name=$(cat "$p/name" 2>/dev/null) || continue
+		case "$name" in
+			stdout) stdout_dev="/dev/${p##*/}" ;;
+			stderr) stderr_dev="/dev/${p##*/}" ;;
+		esac
+	done
+	if [ -n "$stdout_dev" ] && [ -n "$stderr_dev" ]; then break; fi
+	sleep 0.1
+done
+if [ -n "$stdout_dev" ]; then exec 1>"$stdout_dev"; fi
+if [ -n "$stderr_dev" ]; then exec 2>"$stderr_dev"; fi
 mkdir -p /newroot
 if mount -t virtiofs root /newroot; then echo "prelude: root mounted"; else echo "prelude: root mount FAILED"; fi
 mkdir -p /newroot/images/base /newroot/context /newroot/out /newroot/tmp /newroot/var/tmp /newroot/var/lib/containers

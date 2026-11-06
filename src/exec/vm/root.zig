@@ -9,6 +9,8 @@ const wantfs = @import("wantfs");
 const crosvm = @import("crosvm");
 const cache_dir = @import("../cache_dir.zig");
 const vhost_net = @import("vhost_net.zig");
+const vhost_console = @import("vhost_console.zig");
+const vhost_user = @import("vhost_user.zig");
 
 /// AMD64Task is the input to the vm.amd64 operator: the kernel and optional
 /// initrd to boot, extra kernel command line arguments, the block devices to
@@ -327,35 +329,52 @@ pub const Executor = struct {
             try block_specs.append(alloc, .{ .name = name, .read_only = dev.read_only });
         }
 
+        // The vhost-user backends (net and console) listen on AF_UNIX
+        // sockets before crosvm starts. Prefer the job's scratch dir, removed
+        // with the rest of the job when the run ends; see openSockDir for the
+        // path-length fallback.
+        var sock_threads: std.ArrayList(std.Thread) = .empty;
+        var sock_listeners: std.ArrayList(i32) = .empty;
+        var sock_stops: std.ArrayList(i32) = .empty;
+        var sock_dir: ?[]const u8 = null;
+        defer {
+            for (sock_stops.items) |fd| vhost_user.wake(fd);
+            for (sock_threads.items) |th| th.join();
+            for (sock_stops.items) |fd| _ = linux.close(fd);
+            for (sock_listeners.items) |fd| _ = linux.close(fd);
+            if (sock_dir) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+        }
+        sock_dir = try openSockDir(io, alloc, job_abs);
+
+        // Console: a vhost-user-console backend whose two ports are the guest
+        // process's stdout and stderr, written straight to this job's log
+        // streams. The kernel serial console stays on crosvm's stdout
+        // (log/console), so boot and panic output does not interleave with the
+        // process logs.
+        var console_sock: ?[]const u8 = null;
+        {
+            const sock_path = try std.fmt.allocPrint(alloc, "{s}/console.sock", .{sock_dir.?});
+            const listen_fd = try vhost_user.listenUnix(sock_path);
+            try sock_listeners.append(alloc, listen_fd);
+            const stop_fd = try vhost_user.makeWakeFd();
+            try sock_stops.append(alloc, stop_fd);
+            const console_cfg = vhost_console.Config{
+                .writers = .{
+                    &jc.openLog("stdout").file_writer.interface,
+                    &jc.openLog("stderr").file_writer.interface,
+                },
+            };
+            const th = try std.Thread.spawn(.{}, vhost_console.serve, .{ alloc, listen_fd, console_cfg, stop_fd });
+            try sock_threads.append(alloc, th);
+            console_sock = sock_path;
+        }
+
         // Network interfaces: one vhost-user-net backend per task entry. The
-        // backend listens on a socket under the job dir before crosvm starts,
+        // backend listens on a socket under the run dir before crosvm starts,
         // and crosvm connects to it as a virtio-net frontend. The guest sees
         // the fixed addressing the userspace stack (usnet) expects: guest
         // 10.0.2.15, gateway 10.0.2.2.
-        var net_threads: std.ArrayList(std.Thread) = .empty;
-        var net_listeners: std.ArrayList(i32) = .empty;
-        var net_stops: std.ArrayList(i32) = .empty;
         var net_socks: std.ArrayList([]const u8) = .empty;
-        var net_dir: ?[]const u8 = null;
-        defer {
-            for (net_stops.items) |fd| vhost_net.wake(fd);
-            for (net_threads.items) |th| th.join();
-            for (net_stops.items) |fd| _ = linux.close(fd);
-            for (net_listeners.items) |fd| _ = linux.close(fd);
-            if (net_dir) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
-        }
-        if (task.network.len > 0) {
-            // An AF_UNIX path is capped near 108 bytes, and the job dir path is
-            // longer than that on real state dirs, so the backend sockets live
-            // in a short per-run directory under /tmp.
-            var nonce_bytes: [8]u8 = undefined;
-            std.Io.random(io, &nonce_bytes);
-            const nonce = std.mem.readInt(u64, &nonce_bytes, .little);
-            const dir = try std.fmt.allocPrint(alloc, "/tmp/want-vm-{x}", .{nonce});
-            try std.Io.Dir.cwd().createDirPath(io, dir);
-            std.Io.Dir.cwd().setFilePermissions(io, dir, .fromMode(0o700), .{}) catch {};
-            net_dir = dir;
-        }
         for (task.network, 0..) |n, i| {
             if (n.name.len == 0) return error.InvalidInterfaceName;
             const forward = switch (n.backend) {
@@ -377,11 +396,11 @@ pub const Executor = struct {
                     break :blk false;
                 },
             };
-            const sock_path = try std.fmt.allocPrint(alloc, "{s}/net-{d}.sock", .{ net_dir.?, i });
-            const listen_fd = try vhost_net.listenUnix(sock_path);
-            try net_listeners.append(alloc, listen_fd);
-            const stop_fd = try vhost_net.makeWakeFd();
-            try net_stops.append(alloc, stop_fd);
+            const sock_path = try std.fmt.allocPrint(alloc, "{s}/net-{d}.sock", .{ sock_dir.?, i });
+            const listen_fd = try vhost_user.listenUnix(sock_path);
+            try sock_listeners.append(alloc, listen_fd);
+            const stop_fd = try vhost_user.makeWakeFd();
+            try sock_stops.append(alloc, stop_fd);
             const net_cfg = vhost_net.Config{
                 .ip = .{ 10, 0, 2, 15 },
                 .peer = .{ 10, 0, 2, 2 },
@@ -389,7 +408,7 @@ pub const Executor = struct {
                 .forward = forward,
             };
             const th = try std.Thread.spawn(.{}, vhost_net.serve, .{ alloc, listen_fd, net_cfg, stop_fd });
-            try net_threads.append(alloc, th);
+            try sock_threads.append(alloc, th);
             try net_socks.append(alloc, sock_path);
         }
 
@@ -407,6 +426,7 @@ pub const Executor = struct {
             .blocks = block_specs.items,
             .shares = shares.items,
             .nets = net_socks.items,
+            .console_socket = console_sock,
             .kargs = task.kargs,
             .memory_bytes = limits.memory,
             .cpus = cpus,
@@ -416,7 +436,7 @@ pub const Executor = struct {
         // for console input, and there is no console to feed a build. The
         // child leads a fresh process group, so the job's cancellation path
         // (kill_pgid below) kills the VM and everything crosvm spawned.
-        const child = spawnChild(io, alloc, command.argv, jc.openLog("stdout").file_writer.file, jc.openLog("stderr").file_writer.file) catch |err| switch (err) {
+        const child = spawnChild(io, alloc, command.argv, jc.openLog("console").file_writer.file, jc.openLog("vmm").file_writer.file) catch |err| switch (err) {
             // The binary resolved above, but it can disappear (or stop being
             // executable) before the fork.
             error.FileNotFound => return error.CrosvmNotFound,
@@ -476,6 +496,30 @@ pub const Executor = struct {
         return .{ .ok = .{ .value = value } };
     }
 };
+
+/// openSockDir chooses the directory for the vhost-user sockets. The job's
+/// scratch dir is preferred, so the sockets are removed with the rest of the
+/// job. An AF_UNIX pathname is capped near 108 bytes, though, and a deep state
+/// dir can exceed that, so fall back to a short per-run directory under /tmp
+/// when the preferred path leaves too little room for the longest socket name.
+/// The caller removes the returned directory (best effort) when the run ends.
+fn openSockDir(io: std.Io, alloc: std.mem.Allocator, job_abs: []const u8) ![]const u8 {
+    const preferred = try std.fs.path.join(alloc, &.{ job_abs, "sock" });
+    // "net-<n>.sock" is the longest name the executor creates; leave room for
+    // the slash, the name, and the NUL terminator the kernel counts.
+    if (preferred.len + "/net-9999.sock".len < 108) {
+        try std.Io.Dir.cwd().createDirPath(io, preferred);
+        std.Io.Dir.cwd().setFilePermissions(io, preferred, .fromMode(0o700), .{}) catch {};
+        return preferred;
+    }
+    var nonce_bytes: [8]u8 = undefined;
+    std.Io.random(io, &nonce_bytes);
+    const nonce = std.mem.readInt(u64, &nonce_bytes, .little);
+    const dir = try std.fmt.allocPrint(alloc, "/tmp/want-vm-{x}", .{nonce});
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    std.Io.Dir.cwd().setFilePermissions(io, dir, .fromMode(0o700), .{}) catch {};
+    return dir;
+}
 
 /// stageFile streams the flat single-file Segment `seg` into `dir` as `name`.
 /// The segment must hold exactly one regular file at its root (the shape
