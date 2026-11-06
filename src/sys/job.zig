@@ -135,7 +135,18 @@ pub const Job = struct {
 
     /// claimed is the resources this Job currently holds, reserved from its
     /// parent queue. Claims are additive; each child tracks its own claim.
+    /// Guarded by alloc_lock: the Job allocator (Ctx.allocator) is handed to
+    /// executors and used by a job's concurrent host tasks (the spore Session
+    /// is the main one), so every mutation of the budget is serialized.
     claimed: Cost = .{},
+    /// alloc_lock serializes this Job's allocator operations against each
+    /// other and against claim/release. It is held across the underlying
+    /// System.alloc call too, because a Job allocator may be backed by a
+    /// caller-supplied non-thread-safe allocator (e.g. an ArenaAllocator, as
+    /// in the test harness). Self-deadlock is avoided by the locked/unlocked
+    /// split: the public entry points take the lock, and the vtable helpers
+    /// call the unlocked internals while already holding it.
+    alloc_lock: std.Io.Mutex = .init,
     /// handle is the runtime task running this job's body. The queue joins it
     /// at shutdown; Job.deinit joins it before freeing the job (joining a
     /// finished task is a no-op).
@@ -835,6 +846,12 @@ pub const Job = struct {
     /// it blocks until every queue on the parent chain has room, reported as
     /// running with queuing_since set while it waits.
     pub fn claim(self: *Job, resources: Cost) ClaimError!void {
+        self.alloc_lock.lockUncancelable(self.system.io);
+        defer self.alloc_lock.unlock(self.system.io);
+        return self.claimLocked(resources);
+    }
+
+    fn claimLocked(self: *Job, resources: Cost) ClaimError!void {
         if (self.limit.memory != 0 and self.claimed.memory + resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
         if (self.limit.cpu != 0 and self.claimed.cpu + resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
         try self.checkDeadlock(resources);
@@ -853,6 +870,12 @@ pub const Job = struct {
     /// room. The Job allocator uses it so a host allocation can never deadlock
     /// against the Job's own container claim.
     pub fn tryClaim(self: *Job, resources: Cost) ClaimError!bool {
+        self.alloc_lock.lockUncancelable(self.system.io);
+        defer self.alloc_lock.unlock(self.system.io);
+        return self.tryClaimLocked(resources);
+    }
+
+    fn tryClaimLocked(self: *Job, resources: Cost) ClaimError!bool {
         if (self.limit.memory != 0 and self.claimed.memory + resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
         if (self.limit.cpu != 0 and self.claimed.cpu + resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
         try self.checkDeadlock(resources);
@@ -891,6 +914,12 @@ pub const Job = struct {
 
     /// release returns up to `resources` from this Job's own claim.
     pub fn release(self: *Job, resources: Cost) void {
+        self.alloc_lock.lockUncancelable(self.system.io);
+        defer self.alloc_lock.unlock(self.system.io);
+        self.releaseLocked(resources);
+    }
+
+    fn releaseLocked(self: *Job, resources: Cost) void {
         const drop: Cost = .{
             .memory = @min(resources.memory, self.claimed.memory),
             .cpu = @min(resources.cpu, self.claimed.cpu),
@@ -906,7 +935,9 @@ pub const Job = struct {
     /// running-cancel path (cancel records, then finish runs) does not double
     /// release.
     pub fn releaseAll(self: *Job) void {
-        self.release(self.claimed);
+        self.alloc_lock.lockUncancelable(self.system.io);
+        defer self.alloc_lock.unlock(self.system.io);
+        self.releaseLocked(self.claimed);
     }
 
     /// checkDeadlock fails a claim an ancestor could never satisfy: the most
@@ -1236,23 +1267,27 @@ fn lenAmount(len: usize) ?Cost {
 fn jobAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
     const self = jobFromAllocator(ctx);
     const amount = lenAmount(len) orelse return null;
-    if (!(self.tryClaim(amount) catch return null)) return null;
+    self.alloc_lock.lockUncancelable(self.system.io);
+    defer self.alloc_lock.unlock(self.system.io);
+    if (!(self.tryClaimLocked(amount) catch return null)) return null;
     const p = self.system.alloc.rawAlloc(len, alignment, ret_addr);
-    if (p == null) self.release(amount);
+    if (p == null) self.releaseLocked(amount);
     return p;
 }
 
 fn jobResize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
     const self = jobFromAllocator(ctx);
+    self.alloc_lock.lockUncancelable(self.system.io);
+    defer self.alloc_lock.unlock(self.system.io);
     if (new_len > memory.len) {
         const delta = lenAmount(new_len - memory.len) orelse return false;
-        if (!(self.tryClaim(delta) catch return false)) return false;
+        if (!(self.tryClaimLocked(delta) catch return false)) return false;
         if (self.system.alloc.rawResize(memory, alignment, new_len, ret_addr)) return true;
-        self.release(delta);
+        self.releaseLocked(delta);
         return false;
     }
     if (self.system.alloc.rawResize(memory, alignment, new_len, ret_addr)) {
-        self.release(lenAmount(memory.len - new_len) orelse return true);
+        self.releaseLocked(lenAmount(memory.len - new_len) orelse return true);
         return true;
     }
     return false;
@@ -1260,23 +1295,27 @@ fn jobResize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_le
 
 fn jobRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
     const self = jobFromAllocator(ctx);
+    self.alloc_lock.lockUncancelable(self.system.io);
+    defer self.alloc_lock.unlock(self.system.io);
     if (new_len > memory.len) {
         const delta = lenAmount(new_len - memory.len) orelse return null;
-        if (!(self.tryClaim(delta) catch return null)) return null;
+        if (!(self.tryClaimLocked(delta) catch return null)) return null;
         const p = self.system.alloc.rawRemap(memory, alignment, new_len, ret_addr);
-        if (p == null) self.release(delta);
+        if (p == null) self.releaseLocked(delta);
         return p;
     }
     const p = self.system.alloc.rawRemap(memory, alignment, new_len, ret_addr);
     if (p != null) {
-        if (lenAmount(memory.len - new_len)) |delta| self.release(delta);
+        if (lenAmount(memory.len - new_len)) |delta| self.releaseLocked(delta);
     }
     return p;
 }
 
 fn jobFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
     const self = jobFromAllocator(ctx);
-    if (lenAmount(memory.len)) |amount| self.release(amount);
+    self.alloc_lock.lockUncancelable(self.system.io);
+    defer self.alloc_lock.unlock(self.system.io);
+    if (lenAmount(memory.len)) |amount| self.releaseLocked(amount);
     self.system.alloc.rawFree(memory, alignment, ret_addr);
 }
 
