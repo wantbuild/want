@@ -798,58 +798,87 @@ test "plan leaves an absent WANT budget unconstrained" {
     try std.testing.expect(plan.budget == null);
 }
 
-test "plan module budget caps child limits and claims the difference" {
+/// launchRootLimit launches `files` as a module in a fresh System whose root
+/// budget is `root`, and returns the root job's spawn ceiling. The build is
+/// awaited (its outcome ignored) so the job does not outlive the fixture.
+fn launchRootLimit(alloc: std.mem.Allocator, root: sys.Cost, files: []const FixtureFile) !sys.Cost {
+    const io = sys.testIo();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{ .limits = root });
+    defer system.deinit();
+
+    var fixtures = stores.Mem.init(alloc);
+    defer fixtures.deinit();
+    const fw = fixtures.rw();
+    const fro = fw.ro();
+
+    var w = try wantfs.Writer.init(alloc, fw.wo());
+    defer w.deinit();
+    for (files) |f| try w.putFile(io, f.path, 0o100644, f.data);
+    const srcfs = try (try w.flush(io)).clone(alloc);
+    defer srcfs.deinit(alloc);
+    try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, system.store.rw().wo(), srcfs);
+
+    const md = try myccanon.makeNS(io, system.store.rw().wo(), &.{});
+    const spawned = try want.launch(&system, srcfs, &.{}, false, &.{}, md);
+    const limit = spawned[1].limit;
+    _ = spawned[1].await() catch {};
+    return limit;
+}
+
+test "launch clamps the module budget to the root budget" {
+    const alloc = std.testing.allocator;
+
     const own = sys.Cost{
-        .memory = 1 << 30,
-        .cpu = 4 * sys.cpu_per_core,
+        .memory = 4 << 30,
+        .cpu = 8 * sys.cpu_per_core,
         .timeout = 3600,
     };
     const budget = sys.Cost{
-        .memory = 1 << 28,
-        .cpu = sys.cpu_per_core,
-        .timeout = 60,
+        .memory = 1 << 30,
+        .cpu = 2 * sys.cpu_per_core,
+        .timeout = 120,
     };
+    const want_with_budget = ".deps = []\n" ++
+        ".budget = {.memory = 1073741824 .cpu = 2000000 .timeout = 120}\n";
+    const want_without_budget = ".deps = []\n";
 
-    // Under the budget: children get the budget and the job claims the
-    // difference, so their aggregate cannot exceed it.
-    const got = want.moduleLimits(own, budget);
-    try std.testing.expectEqual(budget.memory, got.child.memory);
-    try std.testing.expectEqual(budget.cpu, got.child.cpu);
-    try std.testing.expectEqual(budget.timeout, got.child.timeout);
-    try std.testing.expectEqual(own.memory - budget.memory, got.claim.memory);
-    try std.testing.expectEqual(own.cpu - budget.cpu, got.claim.cpu);
+    // A budget under the root budget wins, dimension-wise.
+    const got = try launchRootLimit(alloc, own, &.{.{ .path = "WANT", .data = want_with_budget }});
+    try std.testing.expectEqual(budget.memory, got.memory);
+    try std.testing.expectEqual(budget.cpu, got.cpu);
+    try std.testing.expectEqual(budget.timeout, got.timeout);
 
-    // Already under the budget: do nothing (children keep the job's own
-    // ceiling, nothing is claimed).
-    const small = sys.Cost{ .memory = 1 << 20, .cpu = 100_000, .timeout = 10 };
-    const under = want.moduleLimits(small, own);
-    try std.testing.expectEqual(small.memory, under.child.memory);
-    try std.testing.expectEqual(small.cpu, under.child.cpu);
-    try std.testing.expectEqual(small.timeout, under.child.timeout);
-    try std.testing.expectEqual(@as(u64, 0), under.claim.memory);
-    try std.testing.expectEqual(@as(u64, 0), under.claim.cpu);
+    // A budget above the root budget is clamped to it.
+    const large = try launchRootLimit(alloc, budget, &.{.{ .path = "WANT", .data = ".deps = []\n" ++
+        ".budget = {.memory = 4294967296 .cpu = 8000000 .timeout = 3600}\n" }});
+    try std.testing.expectEqual(budget.memory, large.memory);
+    try std.testing.expectEqual(budget.cpu, large.cpu);
+    try std.testing.expectEqual(budget.timeout, large.timeout);
 
-    // A zero memory or cpu is literal: the child ceiling is zero and the job
-    // claims its whole own ceiling for that resource, leaving nothing. A zero
-    // timeout means no module-level timeout, so own is kept.
-    const zeroed = want.moduleLimits(own, .{ .memory = 0, .cpu = 0, .timeout = 0 });
-    try std.testing.expectEqual(@as(u64, 0), zeroed.child.memory);
-    try std.testing.expectEqual(@as(u64, 0), zeroed.child.cpu);
-    try std.testing.expectEqual(own.timeout, zeroed.child.timeout);
-    try std.testing.expectEqual(own.memory, zeroed.claim.memory);
-    try std.testing.expectEqual(own.cpu, zeroed.claim.cpu);
+    // No budget at all leaves the root budget in place.
+    const none = try launchRootLimit(alloc, own, &.{.{ .path = "WANT", .data = want_without_budget }});
+    try std.testing.expectEqual(own.memory, none.memory);
+    try std.testing.expectEqual(own.cpu, none.cpu);
+    try std.testing.expectEqual(own.timeout, none.timeout);
 
-    // A zero field on an otherwise present budget is still literal: only the
-    // unset timeout keeps own.
-    const partial = want.moduleLimits(own, .{ .cpu = sys.cpu_per_core });
-    try std.testing.expectEqual(@as(u64, 0), partial.child.memory);
-    try std.testing.expectEqual(sys.cpu_per_core, partial.child.cpu);
-    try std.testing.expectEqual(own.timeout, partial.child.timeout);
-    try std.testing.expectEqual(own.memory, partial.claim.memory);
-    try std.testing.expectEqual(own.cpu - sys.cpu_per_core, partial.claim.cpu);
+    // A zero budget is literal for the claimable resources; the unset timeout
+    // keeps the root's, since a zero timeout means no timeout at all.
+    const zeroed = try launchRootLimit(alloc, own, &.{.{ .path = "WANT", .data = ".deps = []\n" ++
+        ".budget = {.memory = 0 .cpu = 0 .timeout = 0}\n" }});
+    try std.testing.expectEqual(@as(u64, 0), zeroed.memory);
+    try std.testing.expectEqual(@as(u64, 0), zeroed.cpu);
+    try std.testing.expectEqual(own.timeout, zeroed.timeout);
 }
 
-test "Build applies the module budget to child limits" {
+test "launch with a zero budget fails the build" {
     const alloc = std.testing.allocator;
     const io = sys.testIo();
 
@@ -860,71 +889,9 @@ test "Build applies the module budget to child limits" {
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    // The build job's own ceiling and the module budget that narrows it.
-    const own = sys.Cost{ .memory = 4 << 30, .cpu = 8 * sys.cpu_per_core, .timeout = 3600 };
-    const budget = sys.Cost{ .memory = 1 << 30, .cpu = 2 * sys.cpu_per_core, .timeout = 120 };
-
-    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{
-        .limits = own,
-    });
-    defer system.deinit();
-
-    var fixtures = stores.Mem.init(alloc);
-    defer fixtures.deinit();
-    const fw = fixtures.rw();
-    const fro = fw.ro();
-
-    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n" ++
-        ".budget = {.memory = 1073741824 .cpu = 2000000 .timeout = 120}\n");
-    const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "budget me\n");
-    const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
-    const srcfs = try segment(io, alloc, fw.wo(), &.{
-        want_file[0],  want_file[1],
-        unit_file[0],  unit_file[1],
-        input_file[0], input_file[1],
-    });
-    defer srcfs.deinit(alloc);
-
-    const rw = system.store.rw();
-    try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
-
-    const md = try myccanon.makeNS(io, rw.wo(), &.{});
-    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, false, &.{}, md);
-    const root = spawned[1];
-    const res = try root.await();
-    const val = switch (res) {
-        .ok => |v| v.value,
-        .err => return error.BuildFailed,
-    };
-    const out = try system.unwrapAnyValue(want.Output, io, aalloc, val);
-    try std.testing.expect(out.all_ok);
-
-    // The target's mvm.apply job is a direct child spawned with the budget
-    // ceiling, not the build job's own limit. The plan job (also a direct
-    // child) keeps the own limit: it runs before the budget is known.
-    const target = (try directJobByOp(io, aalloc, root, exec.mvm.OP_APPLY)) orelse return error.JobNotFound;
-    try std.testing.expectEqual(budget.memory, target.limit.memory);
-    try std.testing.expectEqual(budget.cpu, target.limit.cpu);
-    try std.testing.expectEqual(budget.timeout, target.limit.timeout);
-    const plan_job = (try directJobByOp(io, aalloc, root, exec.want_exec.OP_PLAN)) orelse return error.JobNotFound;
-    try std.testing.expectEqual(own.memory, plan_job.limit.memory);
-    try std.testing.expectEqual(own.cpu, plan_job.limit.cpu);
-}
-
-test "Build ignores a module budget larger than the root ceiling" {
-    const alloc = std.testing.allocator;
-    const io = sys.testIo();
-
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const aalloc = arena.allocator();
-
-    // The root ceiling is the system's (config or 75% default); the module
-    // WANT asks for far more. The module budget may only narrow, so every child
-    // must still see the root ceiling.
+    // The root budget is real, but the module budget is a literal zero: the
+    // root job is spawned with a zero ceiling, so the build itself cannot
+    // claim anything and fails instead of starting work.
     const own = sys.Cost{ .memory = 4 << 30, .cpu = 8 * sys.cpu_per_core, .timeout = 3600 };
 
     var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{
@@ -937,83 +904,19 @@ test "Build ignores a module budget larger than the root ceiling" {
     const fw = fixtures.rw();
     const fro = fw.ro();
 
-    // A zero timeout means "no module-level timeout", so it keeps own's.
-    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n" ++
-        ".budget = {.memory = 68719476736 .cpu = 64000000 .timeout = 0}\n");
-    const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "root ceiling\n");
-    const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
-    const srcfs = try segment(io, alloc, fw.wo(), &.{
-        want_file[0],  want_file[1],
-        unit_file[0],  unit_file[1],
-        input_file[0], input_file[1],
-    });
-    defer srcfs.deinit(alloc);
-
-    const rw = system.store.rw();
-    try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
-
-    const md = try myccanon.makeNS(io, rw.wo(), &.{});
-    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, false, &.{}, md);
-    const root = spawned[1];
-    const res = try root.await();
-    const val = switch (res) {
-        .ok => |v| v.value,
-        .err => return error.BuildFailed,
-    };
-    const out = try system.unwrapAnyValue(want.Output, io, aalloc, val);
-    try std.testing.expect(out.all_ok);
-
-    const target = (try directJobByOp(io, aalloc, root, exec.mvm.OP_APPLY)) orelse return error.JobNotFound;
-    try std.testing.expectEqual(own.memory, target.limit.memory);
-    try std.testing.expectEqual(own.cpu, target.limit.cpu);
-    try std.testing.expectEqual(own.timeout, target.limit.timeout);
-}
-
-test "Build with a zero budget fails at child spawn" {
-    const alloc = std.testing.allocator;
-    const io = sys.testIo();
-
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const aalloc = arena.allocator();
-
-    // The build job has a real ceiling, but the module budget is a literal
-    // zero: the build must claim its whole ceiling, which its own allocations
-    // already make impossible, so the build breaks.
-    const own = sys.Cost{ .memory = 4 << 30, .cpu = 8 * sys.cpu_per_core, .timeout = 3600 };
-
-    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{
-        .limits = own,
-    });
-    defer system.deinit();
-
-    var fixtures = stores.Mem.init(alloc);
-    defer fixtures.deinit();
-    const fw = fixtures.rw();
-    const fro = fw.ro();
-
-    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n" ++
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = []\n" ++
         ".budget = {.memory = 0 .cpu = 0 .timeout = 0}\n");
-    const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "no budget\n");
-    const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
-    const srcfs = try segment(io, alloc, fw.wo(), &.{
-        want_file[0],  want_file[1],
-        unit_file[0],  unit_file[1],
-        input_file[0], input_file[1],
-    });
+    const srcfs = try segment(io, alloc, fw.wo(), &.{ want_file[0], want_file[1] });
     defer srcfs.deinit(alloc);
 
     const rw = system.store.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
 
     const md = try myccanon.makeNS(io, rw.wo(), &.{});
-    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, false, &.{}, md);
+    const spawned = try want.launch(&system, srcfs, &.{}, false, &.{}, md);
+    try std.testing.expectEqual(@as(u64, 0), spawned[1].limit.memory);
+    try std.testing.expectEqual(@as(u64, 0), spawned[1].limit.cpu);
     const res = try spawned[1].await();
-    // The build breaks: the zero budget leaves nothing for the build after
-    // its own allocations, so its claim (or the first child spawn) fails.
     switch (res) {
         .ok => return error.BudgetDidNotBreak,
         .err => {},

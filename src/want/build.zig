@@ -829,14 +829,11 @@ pub const Build = struct {
     /// modcfg is this module's parsed config, from the plan job's result. Set
     /// by plan.
     modcfg: ?ModuleConfig = null,
-    /// budget is this module's optional `.budget` ceiling, from the plan job's
-    /// result (null when the WANT exports none). Set by plan; applied by
-    /// applyBudget.
-    budget: ?sys.Cost = null,
-    /// child_limits is the ceiling every child job this build spawns receives.
-    /// It starts as the build job's own limit (jc.limits) and applyBudget
-    /// lowers it to the module budget once the plan has supplied one, so the
-    /// children collectively see only the budget. Set by init and applyBudget.
+    /// child_limits is the ceiling every child job this build spawns receives:
+    /// the build job's own limit (jc.limits), which want.launch already set to
+    /// the module budget clamped to the root budget. The job's resource set is
+    /// therefore the whole budget its subtree may draw, and the build does not
+    /// claim anything itself. Set by init.
     child_limits: sys.Cost = .{},
     /// targets is this module's planned targets, from the plan job's result,
     /// in path order. Set by plan.
@@ -895,10 +892,6 @@ pub const Build = struct {
 
         try self.scanModules();
         try self.plan();
-        // The plan supplied this module's `.budget`, so the build job can now
-        // reserve the difference between its own ceiling and the budget,
-        // leaving only the budget for its children (see applyBudget).
-        try self.applyBudget();
 
         // Publish this build's child-job metadata for the job-tree renderer:
         // the plan is known, and sub-build/target/sink entries register under
@@ -1455,29 +1448,6 @@ pub const Build = struct {
         return try seg.clone(alloc);
     }
 
-    /// applyBudget applies this module's `.budget` to the running build job.
-    /// It inspects the job's own ceiling (jc.limits) and claims the
-    /// difference between it and the budget, so the job's children can only
-    /// draw the budget in total; it also lowers child_limits to the budget so
-    /// each child is capped and carries the budget timeout. An absent `.budget`
-    /// (null) leaves the job's own ceiling in place and claims nothing, so a
-    /// module without a budget builds unconstrained. A present budget's fields
-    /// are literal: a zero memory or cpu is a zero child ceiling and the job
-    /// claims its whole own ceiling for that resource.
-    ///
-    /// The claim is held for the rest of the job and released automatically by
-    /// the job system when the body finishes (Job.runAsync's releaseAll).
-    fn applyBudget(self: *Build) !void {
-        const budget = self.budget orelse return;
-        const applied = moduleLimits(self.jc.limits, budget);
-        self.child_limits = applied.child;
-        if (applied.claim.memory == 0 and applied.claim.cpu == 0) return;
-        self.jc.claim(applied.claim) catch |err| {
-            logErr("build: module: budget claim failed: {s}", .{@errorName(err)});
-            return err;
-        };
-    }
-
     /// plan spawns this module's planning phase: one want.plan job over its
     /// cfgfs. The Planner inside the job evaluates every planning file
     /// (resolving "want:" imports from its own embedded stdlib sources) and
@@ -1527,7 +1497,6 @@ pub const Build = struct {
                 const pl = try self.system.unwrapAnyValue(Plan, io, self.state, ok.value);
                 self.modcfg = pl.modcfg;
                 self.secret_grants = pl.secret_grants;
-                self.budget = pl.budget;
                 self.targets = pl.targets;
                 self.sinks = pl.sinks;
                 // Validate before any target runs: a plan that writes into a
@@ -2023,36 +1992,3 @@ pub const Output = struct {
     /// do_not_cache and must not be cached.
     do_not_cache: bool,
 };
-
-/// ModuleLimits is the result of applying a module's `.budget` to a build
-/// job's own ceiling: `child` is the ceiling every child job should be spawned
-/// with, and `claim` is what the build job must reserve from its own budget so
-/// the children can only draw the budget in total.
-pub const ModuleLimits = struct {
-    child: sys.Cost,
-    claim: sys.Cost,
-};
-
-/// moduleLimits computes how a module's `.budget` maps onto a running build
-/// job whose spawn-time ceiling is `own`. The budget is present (the caller
-/// only applies it when it is), so its `memory` and `cpu` are literal
-/// ceilings: the child ceiling is `own.min(budget)` — the dimension-wise
-/// minimum, with a zero budget timeout meaning no module-level timeout — and
-/// the job claims the difference. A zero budget memory or cpu therefore yields
-/// a zero child ceiling and a claim of the whole own ceiling, leaving nothing
-/// for children. When the job's own ceiling is already below the budget, the
-/// difference is zero and nothing is claimed (the "already under budget, do
-/// nothing" case).
-///
-/// `timeout` is a per-job wall-clock ceiling, not a claimable resource, so it
-/// only narrows `child`; the build job itself is not time-bounded by it.
-pub fn moduleLimits(own: sys.Cost, budget: sys.Cost) ModuleLimits {
-    const child = own.min(budget);
-    return .{
-        .child = child,
-        .claim = .{
-            .memory = own.memory -| child.memory,
-            .cpu = own.cpu -| child.cpu,
-        },
-    };
-}

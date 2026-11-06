@@ -9,8 +9,6 @@ pub const PathSet = pathset.PathSet;
 
 const buildm = @import("build.zig");
 pub const Build = buildm.Build;
-pub const ModuleLimits = buildm.ModuleLimits;
-pub const moduleLimits = buildm.moduleLimits;
 pub const JobMetadata = buildm.JobMetadata;
 pub const Output = buildm.Output;
 pub const validatePlan = buildm.validatePlan;
@@ -34,6 +32,10 @@ pub const Planner = @import("planner.zig");
 pub const STDLIB = Planner.StdLib;
 pub const STDLIB_SOURCE = Planner.stdLibSource;
 pub const STDLIB_WANTFS = Planner.wantStdLibRoot;
+
+/// launch resolves a module's `.budget` and starts its root want.build job
+/// under the selected ceiling (see launch.zig).
+pub const launch = @import("launch.zig").launch;
 
 /// buildTask is the want.build task builder: it runs a build for a worktree
 /// snapshot.

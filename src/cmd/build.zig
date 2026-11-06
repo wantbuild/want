@@ -26,8 +26,6 @@ const jsonout = @import("jsonout.zig");
 const sqliteout = @import("sqliteout.zig");
 const joblogs = @import("joblogs.zig");
 
-const want_exec = exec.want_exec;
-
 /// active_reporter is the live tty job-tree renderer, when one is running. The
 /// logger (main.zig's timedLogFn) and the signal handler consult it; it is
 /// null whenever no build is being rendered on a tty.
@@ -796,9 +794,11 @@ fn isBuildFailure(err: anyerror) bool {
         err == error.MissingSecrets;
 }
 
-/// runBuild spawns the workspace build for `source` as a root want.build job,
-/// reports it while it runs (the live tty job tree, or the JSON Lines event
-/// stream when `output.json` is set), and returns the build's Output.
+/// runBuild spawns the workspace build for `source` as a root want.build job
+/// via want.launch (so the WANT's `.budget`, clamped to the root budget, sets
+/// the job's ceiling), reports it while it runs (the live tty job tree, or the
+/// JSON Lines event stream when `output.json` is set), and returns the build's
+/// Output.
 /// `query` selects the targets to build (empty selects the whole plan);
 /// `publish` makes the build run the plan's sinks once it is green; `secrets`
 /// are the named secret ports a publish build may grant to the files a WANT
@@ -815,7 +815,7 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
     const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
 
     const md = metadata orelse try myccanon.makeNS(io, rw.wo(), &.{});
-    const spawned = try want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), source.segment, query, publish, secrets, md);
+    const spawned = try want.launch(system, source.segment, query, publish, secrets, md);
     const job = spawned[1];
 
     const rep = if (output.json) null else startReporter(system, job, started_ms, output);
@@ -1090,7 +1090,7 @@ test "build-git imports a revision's tree and builds it" {
     }
     try std.testing.expect(found_tag);
     const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
-    const spawned = try want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), git_src.source.segment, &.{}, false, &.{}, metadata);
+    const spawned = try want.launch(&system, git_src.source.segment, &.{}, false, &.{}, metadata);
     const res = try spawned[1].await();
     const val = switch (res) {
         .ok => |v| v.value,
