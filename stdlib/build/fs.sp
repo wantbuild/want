@@ -79,8 +79,8 @@ mkFileTask = \(data: String, mode: B32) FileTask {
 
 /// file returns a flat single-file FS holding `data` with `mode`, through the
 /// host want.file op. The result is the shape build.pick yields for a file, so
-/// it can be a unit wantfile's whole do result. Spore numbers are decimal:
-/// pass 33188 for a 0o100644 regular file.
+/// it can be a unit wantfile's whole do result. Pass the mode as an octal
+/// literal, e.g. 0o100644 for a regular file.
 .file = \(jc: JobCtx, data: String, mode: B32) FS {
 	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "want.file")
 		(#anyValue (mkFileTask data mode)))))

@@ -93,7 +93,7 @@ fetch = \(dc: build.DownloadCtx, pin: AnyValue) build.FS {
 	jc      = dc.jobs
 	inputs  = (build.fsAssemble jc [
 		(build.ent "initramfs" p.initramfs),
-		(build.ent "init" (build.file jc guestInit 33261)),
+		(build.ent "init" (build.file jc guestInit 0o100755)),
 	])
 	res     = (linux.run jc {
 		.init    = (linux.initPath "/bin/sh")
@@ -117,7 +117,7 @@ fetch = \(dc: build.DownloadCtx, pin: AnyValue) build.FS {
 	_ = (checkExit (res 0))
 	initrd  = (build.fileAt jc ((res 1) 1) "initramfs.gz")
 	urlTree = (build.fsAssemble jc [
-		(build.ent "url.txt" (build.file jc netSmokeURL 33188)),
+		(build.ent "url.txt" (build.file jc netSmokeURL 0o100644)),
 	])
 	vres    = (vm.amd64 jc vmLimits {
 		.kernel  = p.kernel

@@ -47,6 +47,11 @@ Hexadecimal can be specified with `0x`
 sixteen = 0x10
 ```
 
+Octal can be specified with `0o`
+```spore
+mode644 = 0o100644
+```
+
 Binary can be specified with `0b`
 ```spore
 eight = 0b1000

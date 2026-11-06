@@ -40,7 +40,7 @@ smokeLimits = (build.Cost {
 		.file   = "smoke.AppImage"
 		.arch   = appimage.x86_64
 		.appdir = {
-			.binary   = (build.file jc apprunScript 33261)
+			.binary   = (build.file jc apprunScript 0o100755)
 			.name     = "smoke"
 			.desktop  = (appimage.desktopEntry {
 				.name       = "Smoke"
@@ -49,7 +49,7 @@ smokeLimits = (build.Cost {
 				.categories = "Utility;"
 				.comment    = "smoke test"
 			})
-			.icon     = (build.file jc (String "not-a-real-png") 33188)
+			.icon     = (build.file jc (String "not-a-real-png") 0o100644)
 			.iconName = "smoke.png"
 		}
 	})

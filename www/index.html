@@ -78,7 +78,7 @@ build = (#import "want:build")
 
 .input = []
 .do = \(ctx: build.Ctx) build.FS {
-	(build.file ctx.jobs "hello, world\n" 33188)
+	(build.file ctx.jobs "hello, world\n" 0o100644)
 }
 <span class="prompt">~/demo $</span> want cat hello.txt
 hello, world</code></pre>

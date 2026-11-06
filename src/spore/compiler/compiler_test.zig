@@ -782,6 +782,24 @@ test "number literals with underscores compile" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
+test "radix-prefixed number literals compile" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The parser lexes the radix prefix and the compiler parses the value in
+    // the named radix, so 0b101010, 0x2A, and 0o52 all mean 42.
+    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 0));
+
+    const bin = try r.compileSymbol(".f = \\() B8 {0b101010}\n", "f");
+    try expectValue(&r, try r.runProc(bin, args), u8, @as(u8, 42));
+
+    const hex = try r.compileSymbol(".f = \\() B8 {0x2A}\n", "f");
+    try expectValue(&r, try r.runProc(hex, args), u8, @as(u8, 42));
+
+    const octal = try r.compileSymbol(".f = \\() B8 {0o52}\n", "f");
+    try expectValue(&r, try r.runProc(octal, args), u8, @as(u8, 42));
+}
+
 test "preamble macro is available globally" {
     var d = fresh();
     defer d.store.deinit();

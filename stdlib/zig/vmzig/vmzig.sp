@@ -59,7 +59,7 @@ poweroff -f
 /// host container is involved.
 .build = \(jc: b.JobCtx, budget: b.Cost, src: b.FS, args: (#List String)) b.FS {
 	toolchain = (dist jc x86_64_linux LATEST)
-	initfs    = (b.file jc (vmzigInit args) 33261)
+	initfs    = (b.file jc (vmzigInit args) 0o100755)
 	vres      = (vm.amd64 jc budget {
 		.kernel  = (vm.kernel jc)
 		.kargs   = []

@@ -197,12 +197,12 @@ Comment=`,
 }
 
 /// fileMode is 0o100644: a regular file, readable and writable by its owner.
-fileMode = (B32 33188)
+fileMode = (B32 0o100644)
 
 /// symlinkMode is 0o120000: a symlink. wantfs stores a link as a file whose
 /// contents are its target, so build.file with this mode materializes a
 /// symlink.
-symlinkMode = (B32 40960)
+symlinkMode = (B32 0o120000)
 
 /// AppDirSpec describes the conventional single-executable AppDir: the binary
 /// is the AppRun the runtime execs and is also installed as usr/bin/<name>

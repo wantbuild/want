@@ -9,7 +9,7 @@ ns    = (#import "core:ns")
 .input = []
 
 // mode is 0o100644: a regular file, readable and writable by the owner.
-mode = (B32 33188)
+mode = (B32 0o100644)
 
 // fileGit resolves the unit output to the initial ref of the git revision
 // the build was sourced from.

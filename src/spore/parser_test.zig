@@ -131,6 +131,16 @@ test "parser values" {
         // Underscores are digit separators in numbers.
         .{ .source = "1_000_000", .expected = .{ .tag = .Number } },
         .{ .source = "1_000.25e1_0", .expected = .{ .tag = .Number } },
+        // Binary, hexadecimal, and octal integers use the `0b`, `0x`, and
+        // `0o` prefixes.
+        .{ .source = "0b1010", .expected = .{ .tag = .Number } },
+        .{ .source = "0B1010", .expected = .{ .tag = .Number } },
+        .{ .source = "0x2A", .expected = .{ .tag = .Number } },
+        .{ .source = "0X2a", .expected = .{ .tag = .Number } },
+        .{ .source = "0o52", .expected = .{ .tag = .Number } },
+        .{ .source = "0O52", .expected = .{ .tag = .Number } },
+        .{ .source = "0xFF_FF", .expected = .{ .tag = .Number } },
+        .{ .source = "-0x10", .expected = .{ .tag = .Number } },
         .{ .source = "alpha.beta", .expected = .{ .tag = .DotPair } },
         .{ .source = "alpha.beta.gamma", .expected = .{ .tag = .DotPair } },
         .{ .source = "alpha..beta", .expected = .{ .err = error.InvalidQSymbol } },

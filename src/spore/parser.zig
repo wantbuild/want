@@ -1081,10 +1081,25 @@ fn expectBacktickString(source: []const u8, index: *usize) ParseError!void {
 /// whether the run contained at least one digit; a run of only underscores is
 /// not a number.
 fn consumeDigitRun(source: []const u8, index: *usize) bool {
+    return consumeRadixDigitRun(source, index, 10);
+}
+
+/// consumeRadixDigitRun is consumeDigitRun for a specific radix: binary for 2,
+/// octal for 8, decimal for 10, and hexadecimal for 16. Digits outside the
+/// radix are not consumed, so a malformed prefixed literal stops the token
+/// there.
+fn consumeRadixDigitRun(source: []const u8, index: *usize, comptime radix: u8) bool {
     var saw_digit = false;
     while (index.* < source.len) {
         const ch = source[index.*];
-        if (std.ascii.isDigit(ch)) {
+        const is_digit = switch (radix) {
+            2 => ch == '0' or ch == '1',
+            8 => ch >= '0' and ch <= '7',
+            10 => std.ascii.isDigit(ch),
+            16 => isHex(ch),
+            else => unreachable,
+        };
+        if (is_digit) {
             saw_digit = true;
             index.* += 1;
         } else if (ch == '_') {
@@ -1101,6 +1116,31 @@ fn consumeNumber(source: []const u8, index: *usize) ParseError!void {
 
     if (source[index.*] == '-' or source[index.*] == '+') {
         index.* += 1;
+    }
+
+    // Radix-prefixed integers: `0b`/`0B` is binary, `0o`/`0O` is octal, and
+    // `0x`/`0X` is hexadecimal. The prefix sits in the second position, right
+    // after the `0`; the parser only lexes the token, while the compiler
+    // parses its value in the radix named by the prefix.
+    if (index.* + 1 < source.len and source[index.*] == '0') {
+        switch (source[index.* + 1]) {
+            'b', 'B' => {
+                index.* += 2;
+                if (!consumeRadixDigitRun(source, index, 2)) return error.ExpectedNumber;
+                return;
+            },
+            'x', 'X' => {
+                index.* += 2;
+                if (!consumeRadixDigitRun(source, index, 16)) return error.ExpectedNumber;
+                return;
+            },
+            'o', 'O' => {
+                index.* += 2;
+                if (!consumeRadixDigitRun(source, index, 8)) return error.ExpectedNumber;
+                return;
+            },
+            else => {},
+        }
     }
 
     var saw_digit = consumeDigitRun(source, index);

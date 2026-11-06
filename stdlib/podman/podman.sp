@@ -186,7 +186,7 @@ vmRoot = \(jc: bld.JobCtx, tool: bld.FS, env: (#List String), cmd: String) bld.F
 	lines  = (#flatten (#map env \(e: String) String {(#flatten (#list ["export '", e, "'\n"]))}))
 	body   = (#flatten (#list [lines, cmd, "\n"]))
 	script = (bld.fsAssemble jc [
-		(bld.ent "want-cmd.sh" (bld.file jc body 33188)),
+		(bld.ent "want-cmd.sh" (bld.file jc body 0o100644)),
 	])
 
 	(bld.merge jc [tool, script])
@@ -196,7 +196,7 @@ vmRoot = \(jc: bld.JobCtx, tool: bld.FS, env: (#List String), cmd: String) bld.F
 /// (fs0), the build context (fs1), the output (fs2), and one drive each for
 /// /tmp, /var/tmp, and podman's storage (fs3-5).
 vmBuildTask = \(jc: bld.JobCtx, root: bld.FS, spec: BuildSpec) vm.AMD64Task {
-	initrd = (vm.initrd jc (bld.fsAssemble jc [(bld.ent "init" (bld.file jc vmInitScript 33261))]))
+	initrd = (vm.initrd jc (bld.fsAssemble jc [(bld.ent "init" (bld.file jc vmInitScript 0o100755))]))
 
 	{.kernel = (vm.kernel jc) .kargs = [] .initrd = (vm.some initrd) .block = [] .fs = [
 		(vm.snapshotShare spec.base.image),
@@ -213,7 +213,7 @@ vmBuildTask = \(jc: bld.JobCtx, root: bld.FS, spec: BuildSpec) vm.AMD64Task {
 /// and one drive each for /tmp, /var/tmp, and podman's storage. fs1/fs2 (the
 /// build's context and output) are dummies so the tags stay in step.
 vmRunTask = \(jc: bld.JobCtx, root: bld.FS, spec: RunSpec) vm.AMD64Task {
-	initrd = (vm.initrd jc (bld.fsAssemble jc [(bld.ent "init" (bld.file jc vmInitScript 33261))]))
+	initrd = (vm.initrd jc (bld.fsAssemble jc [(bld.ent "init" (bld.file jc vmInitScript 0o100755))]))
 
 	{.kernel = (vm.kernel jc) .kargs = [] .initrd = (vm.some initrd) .block = [] .fs = [
 		(vm.snapshotShare spec.image.image),

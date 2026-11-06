@@ -32,8 +32,8 @@ pub fn main() void {
 .do = \(ctx: build.Ctx) build.FS {
 	jc     = ctx.jobs
 	src    = (build.fsAssemble jc [
-		(build.ent "build.zig" (build.file jc buildZig 33188)),
-		(build.ent "main.zig" (build.file jc mainZig 33188)),
+		(build.ent "build.zig" (build.file jc buildZig 0o100644)),
+		(build.ent "main.zig" (build.file jc mainZig 0o100644)),
 	])
 	result = (vmzig.build jc (build.limits jc) src ["-Dtarget=x86_64-linux-musl"])
 

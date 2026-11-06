@@ -57,13 +57,13 @@ smokeLimits = (build.Cost {
 .do = \(ctx: build.Ctx) build.FS {
 	jc = ctx.jobs
 	// The payload is the native build system format: a wantfs tree rooted at
-	// /, assembled from generated files.  33261 is 0o100755, 33188 is
-	// 0o100644, and 40960 is 0o120000 (a symlink whose contents are its
-	// target).
+	// /, assembled from generated files: an executable (0o100755), a symlink
+	// whose contents are its target (0o120000), and a regular file
+	// (0o100644).
 	files = (build.fsAssemble jc [
-		(build.ent "usr/bin/hello" (build.file jc helloScript 33261)),
-		(build.ent "usr/bin/hi" (build.file jc "hello" 40960)),
-		(build.ent "usr/share/doc/arch-smoke/README" (build.file jc "arch smoke fixture" 33188)),
+		(build.ent "usr/bin/hello" (build.file jc helloScript 0o100755)),
+		(build.ent "usr/bin/hi" (build.file jc "hello" 0o120000)),
+		(build.ent "usr/share/doc/arch-smoke/README" (build.file jc "arch smoke fixture" 0o100644)),
 	])
 	m     = (arch.meta {
 		.name      = "arch-smoke"
