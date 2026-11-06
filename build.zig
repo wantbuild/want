@@ -1197,11 +1197,20 @@ fn embedDir(b: *std.Build, dirpath: []const u8) ![]const FileEntry {
     const alloc = b.allocator;
     const dir = try b.root.openDir(io, dirpath, .{ .iterate = true });
 
+    // Register every walked directory's contents so that adding or removing a
+    // .sp file re-runs the configure phase (and regenerates the embedded JSON),
+    // not just changing an existing file's contents.
+    b.dependOnDirectoryContents(b.path(dirpath));
+
     var list: std.ArrayList(FileEntry) = .empty;
     errdefer list.deinit(alloc);
     var walker = try dir.walk(alloc);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
+        if (entry.kind == .directory) {
+            b.dependOnDirectoryContents(b.path(b.pathJoin(&.{ dirpath, entry.path })));
+            continue;
+        }
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.path, ".sp")) continue;
         // The embedded JSON depends on these files' contents; register them so
