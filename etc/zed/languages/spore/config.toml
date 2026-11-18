@@ -1,6 +1,6 @@
 name = "Spore"
 grammar = "spore"
-path_suffixes = ["sp" "want" "wants"]
+path_suffixes = ["sp", "want",  "wants"]
 line_comments = ["//"]
 auto_indent_on_paste = false
 

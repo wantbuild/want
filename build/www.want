@@ -19,8 +19,8 @@ zig        = (#import "want:lang/zig")
 // budget would reserve the whole build's memory for a step that touches a few
 // files. Two cores and 2 GiB are plenty. The target's timeout still bounds it.
 scriptLimits = (build.Cost {
-	.memory  = 2147483648
-	.cpu     = 2000000
+	.memory  = 2_147_483_648
+	.cpu     = 2_000_000
 	.timeout = 0
 })
 

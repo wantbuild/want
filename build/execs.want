@@ -45,7 +45,7 @@ Target = (#Struct {
 	// want_<os>_<arch>.
 	ents = (#map targets \(t: Target) build.AssembleEnt {
 		out  = (zig.build zigctx input t.triple)
-		name = (#flatten (#list ["want_", t.os, "_", t.arch]))
+		name = (#flatten ["want_", t.os, "_", t.arch])
 
 		(build.ent name (build.fileAt jc out "want"))
 	})
