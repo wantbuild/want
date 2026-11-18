@@ -20,7 +20,7 @@ vm = (#import "vm")
 /// embedded file), gives zig a writable home and caches, and runs the build.
 /// `args` are extra arguments to `zig build` (after `--prefix /out`), e.g.
 /// ["-Dtarget=x86_64-linux-musl"]. `set -e` makes any failed step exit
-/// non-zero from PID 1, so the kernel panics and crosvm reports a failure
+/// non-zero from PID 1, so the kernel panics and QEMU reports a failure
 /// instead of a cached partial result.
 vmzigInit = \(args: (#List String)) String {
 	(#flatten (#list [
@@ -34,10 +34,10 @@ mount -t devtmpfs dev /dev
 for m in virtio virtio_ring virtio_pci virtio_console virtiofs fuse; do
 	modprobe $m 2>/dev/null || true
 done
-# Connect this process's stdout/stderr to the vhost-user-console ports the
-# executor attaches. The ports are named by the host backend; wait briefly for
-# the driver to publish the names, then redirect. If the device is missing
-# (e.g. an older crosvm), leave the streams on the serial console.
+# Connect this process's stdout/stderr to the virtio-serial ports the
+# executor attaches. The ports are named by the host; wait briefly for
+# the driver to publish the names, then redirect. If the device is missing,
+# leave the streams on the serial console.
 stdout_dev=
 stderr_dev=
 for attempt in 1 2 3 4 5 6 7 8 9 10; do

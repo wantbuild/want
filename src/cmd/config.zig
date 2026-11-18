@@ -85,10 +85,10 @@ pub fn printConfig(io: std.Io, alloc: std.mem.Allocator, environ_map: anytype, s
     const stdout_writer = &stdout_file_writer.interface;
     try stdout_writer.print(ENV_STATE_DIR ++ " = {s}\n", .{state_path});
     try stdout_writer.print(ENV_CONFIG_DIR ++ " = {s}\n", .{config_path});
-    // The vm executor runs crosvm from this override when it is set, and
-    // from PATH otherwise.
-    try stdout_writer.print(exec.vm.ENV_CROSVM ++ " = {s}\n", .{
-        environ_map.get(exec.vm.ENV_CROSVM) orelse "(unset; vm.amd64 runs \"crosvm\" from PATH)",
+    // The vm executor runs QEMU from this override when it is set, and from
+    // PATH otherwise.
+    try stdout_writer.print(exec.vm.ENV_QEMU ++ " = {s}\n", .{
+        environ_map.get(exec.vm.ENV_QEMU) orelse "(unset; vm.<arch> runs the guest arch's qemu-system-* from PATH)",
     });
 
     var config_dir = std.Io.Dir.cwd().openDir(io, config_path, .{ .iterate = true }) catch |err| switch (err) {

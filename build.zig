@@ -375,15 +375,16 @@ pub fn build(b: *std.Build) void {
     // after the fact since git is declared below the exec module.
     exec_mod.addImport("git", git_mod);
 
-    // `crosvm` builds the command line for a `crosvm run` invocation: binary
-    // resolution, the KVM check, the device-sandbox pivot root, and the block
-    // and virtio-fs argument shapes. The vm executor owns the task/result
-    // contract, staging, and process management.
-    const crosvm_mod = b.addModule("crosvm", .{
-        .root_source_file = b.path("src/3p/crosvm/crosvm.zig"),
+    // `qemu` builds the command line for a QEMU `qemu-system-x86_64`
+    // invocation: binary resolution, the KVM check, the shared-memory backend
+    // vhost-user devices need, the block and virtio-fs argument shapes, and
+    // the virtiofsd daemons behind the shares. The vm executor owns the
+    // task/result contract, staging, and process management.
+    const qemu_mod = b.addModule("qemu", .{
+        .root_source_file = b.path("src/3p/qemu/qemu.zig"),
         .target = target,
     });
-    exec_mod.addImport("crosvm", crosvm_mod);
+    exec_mod.addImport("qemu", qemu_mod);
 
     // `mime` maps file paths to the content types the third-party upload
     // clients send. It is shared by the github and cloudflare modules.

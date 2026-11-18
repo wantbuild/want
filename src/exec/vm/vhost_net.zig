@@ -236,7 +236,7 @@ fn recvMessage(sock: i32, buf: []u8, fds: []i32) !struct { n: usize, nfds: usize
             .flags = 0,
         };
         const n = linux.recvmsg(sock, &msg, 0);
-        switch (std.posix.errno(n)) {
+        switch (linux.errno(n)) {
             .SUCCESS => {},
             .INTR => continue,
             .CONNREFUSED, .CONNRESET => return error.PeerClosed,
@@ -277,7 +277,7 @@ fn readExact(sock: i32, buf: []u8) !void {
     var off: usize = 0;
     while (off < buf.len) {
         const n = linux.read(sock, buf[off..].ptr, buf.len - off);
-        switch (std.posix.errno(n)) {
+        switch (linux.errno(n)) {
             .SUCCESS => {},
             .INTR => continue,
             .CONNREFUSED, .CONNRESET => return error.PeerClosed,
@@ -302,7 +302,7 @@ fn sendMessage(sock: i32, buf: []const u8) !void {
     };
     while (true) {
         const n = linux.sendmsg(sock, &msg, 0);
-        switch (std.posix.errno(n)) {
+        switch (linux.errno(n)) {
             .SUCCESS => return,
             .INTR => continue,
             else => return error.SendFailed,
@@ -588,9 +588,15 @@ pub fn serve(alloc: std.mem.Allocator, listener_fd: i32, cfg: Config, stop_fd: i
             else => {},
         }
 
-        // Once both vrings are set up, break into the service loop. crosvm
-        // sends VRING_KICK/CALL before the guest runs.
-        if (backend.vrings[0].kick_fd >= 0 and backend.vrings[1].kick_fd >= 0 and backend.vrings[1].enabled) {
+        // Wait for all four vring eventfds before leaving negotiation. crosvm
+        // sends them eagerly, but QEMU sends the second call/kick pair only
+        // when the guest driver starts the device, and sends the calls before
+        // the kicks. Leaving too early would route later SET_* messages into
+        // the service loop, which does not expect them.
+        if (backend.vrings[0].kick_fd >= 0 and backend.vrings[1].kick_fd >= 0 and
+            backend.vrings[0].call_fd >= 0 and backend.vrings[1].call_fd >= 0 and
+            backend.vrings[1].enabled)
+        {
             // Run the proxy on a separate thread and service control/kick here.
             var proxy_thread = try spawnProxy(&backend, stop_fd, cfg);
 
@@ -656,12 +662,25 @@ fn serviceLoop(conn: i32, backend: *Backend, stop_fd: i32) !void {
                     if (r.n >= 12 + size) {
                         const body = buf[12 .. 12 + size];
                         const req: Req = @fromBackingInt(@intCast(request));
-                        if (req == .get_config) {
-                            handleGetConfig(conn, request, body) catch {};
-                        } else if (req == .set_vring_enable) {
-                            // handled inline if needed
-                        } else {
-                            _ = sendU64Reply(conn, request, 0) catch {};
+                        switch (req) {
+                            .get_config => handleGetConfig(conn, request, body) catch {},
+                            .get_vring_base => _ = sendU64Reply(conn, request, 0) catch {},
+                            .get_features => {
+                                const features = VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_F_VERSION_1 | VHOST_USER_F_PROTOCOL_FEATURES;
+                                _ = sendU64Reply(conn, request, features) catch {};
+                            },
+                            .get_protocol_features => _ = sendU64Reply(conn, request, VHOST_USER_PROTOCOL_F_CONFIG) catch {},
+                            .get_queue_num => _ = sendU64Reply(conn, request, MAX_QUEUE_NUM) catch {},
+                            .set_vring_enable => {
+                                if (body.len >= 8) {
+                                    const index = std.mem.readInt(u32, body[0..4], .little);
+                                    const enable = std.mem.readInt(u32, body[4..8], .little);
+                                    if (index < MAX_QUEUE_NUM) backend.vrings[index].enabled = enable == 1;
+                                }
+                            },
+                            // SET_* requests are not acknowledged (REPLY_ACK is
+                            // not negotiated), so they are ignored here too.
+                            else => {},
                         }
                     }
                 }
@@ -717,7 +736,7 @@ fn handleMemTable(backend: *Backend, body: []const u8, fds: []i32) !void {
 
 fn makeEventfd() !i32 {
     const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-    if (std.posix.errno(rc) != .SUCCESS) return error.EventfdFailed;
+    if (linux.errno(rc) != .SUCCESS) return error.EventfdFailed;
     return @intCast(rc);
 }
 
@@ -737,7 +756,7 @@ pub fn wake(fd: i32) void {
 /// caller passes the returned fd to `serve` and closes it when done.
 pub fn listenUnix(path: []const u8) !i32 {
     const raw = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-    if (std.posix.errno(raw) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(raw) != .SUCCESS) return error.SocketFailed;
     const fd: i32 = @intCast(raw);
     errdefer _ = linux.close(fd);
 
@@ -745,15 +764,15 @@ pub fn listenUnix(path: []const u8) !i32 {
     if (path.len >= addr.path.len) return error.PathTooLong;
     @memcpy(addr.path[0..path.len], path);
     const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len);
-    if (std.posix.errno(linux.bind(fd, @ptrCast(&addr), len)) != .SUCCESS) return error.BindFailed;
-    if (std.posix.errno(linux.listen(fd, 4)) != .SUCCESS) return error.ListenFailed;
+    if (linux.errno(linux.bind(fd, @ptrCast(&addr), len)) != .SUCCESS) return error.BindFailed;
+    if (linux.errno(linux.listen(fd, 4)) != .SUCCESS) return error.ListenFailed;
     return fd;
 }
 
 fn acceptFd(listener: i32) !i32 {
     while (true) {
         const rc = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC);
-        switch (std.posix.errno(rc)) {
+        switch (linux.errno(rc)) {
             .SUCCESS => return @intCast(rc),
             .INTR => continue,
             else => return error.AcceptFailed,
@@ -771,7 +790,7 @@ fn waitAccept(listener: i32, stop_fd: i32) !?i32 {
     };
     while (true) {
         const n = linux.poll(&fds, fds.len, -1);
-        switch (std.posix.errno(n)) {
+        switch (linux.errno(n)) {
             .SUCCESS => {},
             .INTR => continue,
             else => return error.PollFailed,
@@ -782,7 +801,7 @@ fn waitAccept(listener: i32, stop_fd: i32) !?i32 {
 }
 
 fn checkRc(rc: usize) !i32 {
-    if (std.posix.errno(rc) != .SUCCESS) return error.SystemCallFailed;
+    if (linux.errno(rc) != .SUCCESS) return error.SystemCallFailed;
     return @intCast(rc);
 }
 

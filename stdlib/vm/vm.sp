@@ -42,10 +42,11 @@ host  = (#import "host")
 	.backend = host.NetBackend
 })
 
-/// AMD64Task is the input to the vm.amd64 operator: the kernel to boot, its
+/// AMD64Task is the input to every vm.<arch> operator: the kernel to boot, its
 /// command line, an optional initrd, the block devices, the virtio-fs
-/// shares, and the network interfaces. The field order mirrors the host's
-/// AMD64Task exactly.
+/// shares, and the network interfaces. The guest architecture is the op name;
+/// the task shape is the same for amd64, arm64, and riscv64. The field order
+/// mirrors the host's AMD64Task exactly.
 .AMD64Task = (#Struct {
 	.kernel  = build.FS
 	.kargs   = (#List String)
@@ -70,7 +71,7 @@ host  = (#import "host")
 	.virtiofs = build.FS
 })
 
-/// VmResult is a successful run: crosvm's status and the output the task
+/// VmResult is a successful run: the VMM's status and the output the task
 /// declared. The status is always zero: any other status is a failure, so the
 /// run faults instead of arriving here, and the build system never caches a
 /// failure.
@@ -163,6 +164,26 @@ initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc2872
 	(#unwrap VmResult (build.await
 		jc
 		(build.spawn jc limits (build.SmallString "vm.amd64") (#anyValue task))
+		))
+}
+
+/// arm64 boots the VM described by task through the vm.arm64 executor. The
+/// kernel is an arm64 Image, and the guest runs under KVM on an arm64 host or
+/// QEMU's TCG emulation everywhere else.
+.arm64 = \(jc: build.JobCtx, limits: build.Cost, task: AMD64Task) VmResult {
+	(#unwrap VmResult (build.await
+		jc
+		(build.spawn jc limits (build.SmallString "vm.arm64") (#anyValue task))
+		))
+}
+
+/// riscv64 boots the VM described by task through the vm.riscv64 executor. The
+/// kernel is a riscv64 Image, and the guest runs under KVM on a riscv64 host
+/// or QEMU's TCG emulation everywhere else.
+.riscv64 = \(jc: build.JobCtx, limits: build.Cost, task: AMD64Task) VmResult {
+	(#unwrap VmResult (build.await
+		jc
+		(build.spawn jc limits (build.SmallString "vm.riscv64") (#anyValue task))
 		))
 }
 

@@ -1,7 +1,7 @@
 // smoke builds a trivial Zig binary inside a VM and returns it, proving the
 // pinned toolchain runs under the VM executor with no host container.
 // `want cat stdlib/zig/vmzig/smoke/bin/hi` materializes the executable. It
-// needs KVM and a crosvm (WANT_CROSVM).
+// needs KVM, QEMU (WANT_QEMU), and virtiofsd (WANT_VIRTIOFSD).
 build = (#import "want:build")
 vmzig = (#import "want:zig/vmzig")
 

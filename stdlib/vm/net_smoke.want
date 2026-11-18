@@ -6,8 +6,8 @@
 // the fetch result itself is discarded.
 //
 // `want cat stdlib/vm/net_smoke/result.txt` prints the marker ("ok"). It needs
-// KVM, a net-enabled crosvm (WANT_CROSVM), and about 24 MB of downloads the
-// first time.
+// KVM, QEMU (WANT_QEMU), virtiofsd (WANT_VIRTIOFSD), and about 24 MB of
+// downloads the first time.
 build = (#import "want:build")
 linux = (#import "want:linux")
 vm    = (#import "want:vm")

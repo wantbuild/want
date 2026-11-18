@@ -6,18 +6,18 @@ const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myccanon = @import("myccanon");
 const wantfs = @import("wantfs");
-const crosvm = @import("crosvm");
+const qemu = @import("qemu");
 const cache_dir = @import("../cache_dir.zig");
 const vhost_net = @import("vhost_net.zig");
-const vhost_console = @import("vhost_console.zig");
 const vhost_user = @import("vhost_user.zig");
 
-/// AMD64Task is the input to the vm.amd64 operator: the kernel and optional
+/// AMD64Task is the input to every vm.<arch> operator: the kernel and optional
 /// initrd to boot, extra kernel command line arguments, the block devices to
-/// attach, and the virtio-fs shares to expose. Every input is a
-/// wantfs.Segment, so a task is exactly the bytes the VM boots with, and the
-/// result depends on nothing else. A read-write input is staged as a fresh
-/// copy per run, so guest writes never persist.
+/// attach, and the virtio-fs shares to expose. The guest architecture is the
+/// op name, not the task: the same shape boots amd64, arm64, and riscv64
+/// guests. Every input is a wantfs.Segment, so a task is exactly the bytes the
+/// VM boots with, and the result depends on nothing else. A read-write input
+/// is staged as a fresh copy per run, so guest writes never persist.
 /// NetBackend is what a guest network interface is connected to, mirroring
 /// linux.cspawn's NetBackend. `loopback` and `private` need no capability;
 /// `internet` requires an internet port and forwards to the host network;
@@ -38,8 +38,9 @@ pub const NetworkConfig = struct {
 };
 
 pub const AMD64Task = struct {
-    /// kernel is the kernel image to boot (a bzImage on x86_64), a flat
-    /// single-file Segment.
+    /// kernel is the kernel image to boot for the op's guest architecture (a
+    /// bzImage on amd64, an Image on arm64 and riscv64), a flat single-file
+    /// Segment.
     kernel: wantfs.Segment,
     /// kargs are extra kernel command line arguments, passed to the VMM in
     /// order.
@@ -57,7 +58,7 @@ pub const AMD64Task = struct {
     /// run's output directory.
     fs: []const FSDev,
     /// network lists the guest's virtio-net interfaces, in order. Each gets a
-    /// vhost-user-net backend the executor listens on and crosvm connects to;
+    /// vhost-user-net backend the executor listens on and QEMU connects to;
     /// the backend moves the frames to the userspace stack (usnet).
     network: []const NetworkConfig = &.{},
 };
@@ -115,12 +116,20 @@ pub const FSDev = union(enum) {
 };
 
 /// OP_AMD64 is the vm.amd64 op name. The name carries the guest architecture:
-/// crosvm virtualizes with KVM, so an amd64 guest requires an amd64 host.
+/// an amd64 guest uses KVM on an amd64 host and TCG emulation elsewhere.
 pub const OP_AMD64 = "vm.amd64";
 
-/// ENV_CROSVM names the crosvm binary the vm executor runs, overriding the
-/// PATH lookup. `want config` reports the resolved value.
-pub const ENV_CROSVM = crosvm.ENV_CROSVM;
+/// OP_ARM64 is the vm.arm64 op name: an arm64 guest, accelerated on an arm64
+/// host and TCG-emulated elsewhere.
+pub const OP_ARM64 = "vm.arm64";
+
+/// OP_RISCV64 is the vm.riscv64 op name: a riscv64 guest, accelerated on a
+/// riscv64 host and TCG-emulated elsewhere.
+pub const OP_RISCV64 = "vm.riscv64";
+
+/// ENV_QEMU names the QEMU binary the vm executor runs, overriding the PATH
+/// lookup. `want config` reports the resolved value.
+pub const ENV_QEMU = qemu.ENV_QEMU;
 
 /// Output is what a run produced: nothing, a disk image the guest wrote (a
 /// flat single-file Segment), or a directory the guest wrote (a tree
@@ -132,41 +141,44 @@ pub const Output = union(enum) {
     virtiofs: wantfs.Segment,
 };
 
-/// VmResult is the result of a successful vm run: crosvm's exit status and
-/// the task's output. The status is always 0 here: any other status is an
-/// application failure whose value is the status itself (32 a reset request,
-/// 33 a crash, 34 a guest kernel panic, 35 a crosvm argument error, 36 a
-/// watchdog reset, 1 any crosvm error such as a jail that cannot start, 255
-/// killed by a signal), and the build system never caches a failure. The
-/// field is kept because the status is free and keeps the result
-/// self-describing.
+/// VmResult is the result of a successful vm run: the VMM's exit status and
+/// the task's output. The status is always 0 here; any other status is an
+/// application failure whose value is the status itself, and the build system
+/// never caches a failure. The field is kept because the status is free and
+/// keeps the result self-describing.
 pub const VmResult = struct {
     exit_code: u8,
     output: Output,
 };
 
-/// Executor runs amd64 VMs with crosvm (https://crosvm.dev). One VM per Task:
-/// the executor stages the task's Segments into the job's scratch dir, starts
-/// `crosvm run`, streams the serial console and crosvm's own logs to the job
-/// logs, and captures the task's output device, if any, once the guest stops.
+/// Executor runs guest VMs with QEMU (https://www.qemu.org): one VM per Task,
+/// for the guest architecture the op name selects. The executor stages the
+/// task's Segments into the job's scratch dir, starts a virtiofsd daemon per
+/// share, starts the arch's QEMU system emulator, streams the serial console,
+/// the guest's stdout/stderr, and QEMU's own logs to the job logs, and
+/// captures the task's output device, if any, once the guest stops.
 pub const Executor = struct {
     state_dir: std.Io.Dir,
-    /// crosvm_path overrides the crosvm binary to run; null resolves the
-    /// WANT_CROSVM environment variable, then "crosvm" on PATH. An explicit
-    /// binary also skips the /dev/kvm pre-check: the caller chose it, so it
-    /// owns the host's suitability (tests use this hook for the path that
-    /// cannot be run at all).
-    crosvm_path: ?[]const u8 = null,
+    /// qemu_path overrides the QEMU binary to run; null resolves the
+    /// WANT_QEMU environment variable, then "qemu-system-x86_64" on PATH. An
+    /// explicit binary also skips the /dev/kvm pre-check: the caller chose it,
+    /// so it owns the host's suitability (tests use this hook for the path
+    /// that cannot be run at all).
+    qemu_path: ?[]const u8 = null,
+    /// virtiofsd_path overrides the virtiofsd binary behind the virtio-fs
+    /// shares; null resolves WANT_VIRTIOFSD, then "virtiofsd" on PATH, then
+    /// the usual libexec locations.
+    virtiofsd_path: ?[]const u8 = null,
 
     pub fn init(state_dir: std.Io.Dir) Executor {
         return .{ .state_dir = state_dir };
     }
 
-    /// op_names is host-gated: crosvm runs VMs through KVM, so vm.amd64 is
-    /// only offered where an amd64 host can run it. Other architectures get
-    /// their own op (e.g. vm.arm64) and their own Task.
-    pub const op_names: []const []const u8 = if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)
-        &.{OP_AMD64}
+    /// op_names is offered on Linux for every guest architecture. A guest that
+    /// matches the host runs under KVM; the others run under QEMU's TCG
+    /// emulation, so there is no host-arch gate.
+    pub const op_names: []const []const u8 = if (builtin.os.tag == .linux)
+        &.{ OP_AMD64, OP_ARM64, OP_RISCV64 }
     else
         &.{};
 
@@ -185,7 +197,11 @@ pub const Executor = struct {
         const alloc = arena.allocator();
 
         const taskUnion = try sys.unmarshalTask(
-            .{.{ "amd64", OP_AMD64, AMD64Task }},
+            .{
+                .{ "amd64", OP_AMD64, AMD64Task },
+                .{ "arm64", OP_ARM64, AMD64Task },
+                .{ "riscv64", OP_RISCV64, AMD64Task },
+            },
             exec_root.task_marshaller,
             alloc,
             jc.io,
@@ -193,11 +209,13 @@ pub const Executor = struct {
             task,
         );
         return switch (taskUnion) {
-            .amd64 => |t| self.run(jc, alloc, t),
+            .amd64 => |t| self.run(jc, alloc, .amd64, t),
+            .arm64 => |t| self.run(jc, alloc, .arm64, t),
+            .riscv64 => |t| self.run(jc, alloc, .riscv64, t),
         };
     }
 
-    fn run(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, task: AMD64Task) !sys.Result {
+    fn run(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: AMD64Task) !sys.Result {
         const io = jc.io;
         const ro = jc.store.ro();
         // The job's scratch dir is set up lazily; blocks until ready.
@@ -216,7 +234,7 @@ pub const Executor = struct {
         // keeps a task that declares two outputs from booting a VM at all.
         const out = try selectOutput(task);
 
-        // Inputs are staged into the job dir as plain files and dirs: crosvm
+        // Inputs are staged into the job dir as plain files and dirs: QEMU
         // opens paths, and the Segments are content addressed, so the staged
         // bytes are exactly the task's inputs. They are removed when the task
         // ends: a block image can far exceed the rest of the job dir in size.
@@ -239,6 +257,37 @@ pub const Executor = struct {
         // so they are absolute from here on.
         const job_abs = try realDirPath(io, alloc, job_dir);
 
+        // The vhost-user backends (virtiofsd and net) listen on AF_UNIX
+        // sockets under this directory before QEMU starts. Prefer the job's
+        // scratch dir, removed with the rest of the job when the run ends; see
+        // openSockDir for the path-length fallback.
+        var sock_threads: std.ArrayList(std.Thread) = .empty;
+        var sock_listeners: std.ArrayList(i32) = .empty;
+        var sock_stops: std.ArrayList(i32) = .empty;
+        var sock_dir: ?[]const u8 = null;
+        defer {
+            for (sock_stops.items) |fd| vhost_user.wake(fd);
+            for (sock_threads.items) |th| th.join();
+            for (sock_stops.items) |fd| _ = linux.close(fd);
+            for (sock_listeners.items) |fd| _ = linux.close(fd);
+            if (sock_dir) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+        }
+        sock_dir = try openSockDir(io, alloc, job_abs);
+
+        // The guest's stdout and stderr are virtio-serial ports whose chardevs
+        // write straight to these job logs; the kernel serial console writes
+        // to log/console, so boot and panic output does not interleave with
+        // the process logs. Opening the vmm log creates the log directory
+        // before QEMU does.
+        const vmm_log = jc.openLog(sys.logName("vmm")).file_writer.file;
+        const stdout_path = try std.fs.path.join(alloc, &.{ job_abs, "log/stdout" });
+        const stderr_path = try std.fs.path.join(alloc, &.{ job_abs, "log/stderr" });
+        const console_path = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
+        // QEMU's QMP monitor classifies a stop: a guest shutdown is the success
+        // signal, a reset or panic a failure. It is shorter than the longest
+        // vhost-user socket name, so openSockDir's length check covers it too.
+        const qmp_path = try std.fmt.allocPrint(alloc, "{s}/qmp.sock", .{sock_dir.?});
+
         var block_names: std.ArrayList([]const u8) = .empty;
         for (task.block, 0..) |dev, i| {
             const name = try std.fmt.allocPrint(alloc, "blk-{d}", .{i});
@@ -256,7 +305,15 @@ pub const Executor = struct {
         // materialized into the job dir and stripped of write bits; an output
         // or drive is a fresh, writable job-dir directory; a cache is a
         // persistent volume outside the job dir that cleanup must not touch.
-        var shares: std.ArrayList(crosvm.Share) = .empty;
+        // QEMU has no built-in virtio-fs, so every share gets its own virtiofsd
+        // daemon listening on a socket that QEMU connects to.
+        const virtiofsd_bin: ?[]const u8 = if (task.fs.len > 0)
+            try qemu.virtiofsd.resolve(alloc, io, self.virtiofsd_path)
+        else
+            null;
+        var fs_daemons: std.ArrayList(qemu.virtiofsd.Daemon) = .empty;
+        defer for (fs_daemons.items) |*daemon| daemon.deinit(io);
+        var shares: std.ArrayList(qemu.Share) = .empty;
         var fs_names: std.ArrayList([]const u8) = .empty;
         for (task.fs, 0..) |dev, i| {
             const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{i});
@@ -308,63 +365,29 @@ pub const Executor = struct {
                     break :blk abs;
                 },
             };
-            try shares.append(alloc, .{ .path = path, .tag = tag });
+            const sock_path = try std.fmt.allocPrint(alloc, "{s}/fs-{d}.sock", .{ sock_dir.?, i });
+            try fs_daemons.append(alloc, try qemu.virtiofsd.start(alloc, io, virtiofsd_bin.?, sock_path, path, vmm_log));
+            try shares.append(alloc, .{ .path = path, .socket = sock_path, .tag = tag });
             try fs_names.append(alloc, name);
         }
 
         // The guest's ceilings come from the claimed slice: guest RAM maps to
         // the memory claim and the CPU bandwidth to the vCPU count. Zero means
-        // no ceiling was set, so crosvm's defaults stand.
+        // no ceiling was set, so QEMU's defaults stand.
         const cpus: u64 = if (limits.cpu == 0) 0 else @max(@as(u64, 1), limits.cpu / sys.cpu_per_core);
 
-        var block_specs: std.ArrayList(crosvm.Block) = .empty;
+        var block_specs: std.ArrayList(qemu.Block) = .empty;
         for (block_names.items, task.block) |name, dev| {
-            try block_specs.append(alloc, .{ .name = name, .read_only = dev.read_only });
-        }
-
-        // The vhost-user backends (net and console) listen on AF_UNIX
-        // sockets before crosvm starts. Prefer the job's scratch dir, removed
-        // with the rest of the job when the run ends; see openSockDir for the
-        // path-length fallback.
-        var sock_threads: std.ArrayList(std.Thread) = .empty;
-        var sock_listeners: std.ArrayList(i32) = .empty;
-        var sock_stops: std.ArrayList(i32) = .empty;
-        var sock_dir: ?[]const u8 = null;
-        defer {
-            for (sock_stops.items) |fd| vhost_user.wake(fd);
-            for (sock_threads.items) |th| th.join();
-            for (sock_stops.items) |fd| _ = linux.close(fd);
-            for (sock_listeners.items) |fd| _ = linux.close(fd);
-            if (sock_dir) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
-        }
-        sock_dir = try openSockDir(io, alloc, job_abs);
-
-        // Console: a vhost-user-console backend whose two ports are the guest
-        // process's stdout and stderr, written straight to this job's log
-        // streams. The kernel serial console stays on crosvm's stdout
-        // (log/console), so boot and panic output does not interleave with the
-        // process logs.
-        var console_sock: ?[]const u8 = null;
-        {
-            const sock_path = try std.fmt.allocPrint(alloc, "{s}/console.sock", .{sock_dir.?});
-            const listen_fd = try vhost_user.listenUnix(sock_path);
-            try sock_listeners.append(alloc, listen_fd);
-            const stop_fd = try vhost_user.makeWakeFd();
-            try sock_stops.append(alloc, stop_fd);
-            const console_cfg = vhost_console.Config{
-                .writers = .{
-                    &jc.openLog(sys.logName("stdout")).file_writer.interface,
-                    &jc.openLog(sys.logName("stderr")).file_writer.interface,
-                },
+            const format: qemu.Format = switch (dev.source) {
+                .qcow2 => .qcow2,
+                else => .raw,
             };
-            const th = try std.Thread.spawn(.{}, vhost_console.serve, .{ alloc, listen_fd, console_cfg, stop_fd });
-            try sock_threads.append(alloc, th);
-            console_sock = sock_path;
+            try block_specs.append(alloc, .{ .name = name, .read_only = dev.read_only, .format = format });
         }
 
         // Network interfaces: one vhost-user-net backend per task entry. The
-        // backend listens on a socket under the run dir before crosvm starts,
-        // and crosvm connects to it as a virtio-net frontend. The guest sees
+        // backend listens on a socket under the run dir before QEMU starts,
+        // and QEMU connects to it as a virtio-net frontend. The guest sees
         // the fixed addressing the userspace stack (usnet) expects: guest
         // 10.0.2.15, gateway 10.0.2.2.
         var net_socks: std.ArrayList([]const u8) = .empty;
@@ -400,39 +423,45 @@ pub const Executor = struct {
                 .log_fd = -1,
                 .forward = forward,
             };
-            const th = try std.Thread.spawn(.{}, vhost_net.serve, .{ alloc, listen_fd, net_cfg, stop_fd });
+            const th = try std.Thread.spawn(.{}, serveNet, .{ alloc, listen_fd, net_cfg, stop_fd });
             try sock_threads.append(alloc, th);
             try net_socks.append(alloc, sock_path);
         }
 
-        // Resolve crosvm now that the task is known to be well-formed. A
+        // Resolve QEMU now that the task is known to be well-formed. A
         // malformed task (a tree handed in as a file, two outputs, ...) must
-        // fail as such on every host, whether or not a crosvm exists: the
+        // fail as such on every host, whether or not a QEMU exists: the
         // host's missing VMM cannot mask a task bug. The binary is resolved
-        // before the fork so a missing one fails as CrosvmNotFound without
+        // before the fork so a missing one fails as QemuNotFound without
         // leaving a child unreaped.
-        const command = try crosvm.command(alloc, io, .{
-            .explicit_path = self.crosvm_path,
+        const command = try qemu.command(alloc, io, .{
+            .arch = arch,
+            .explicit_path = self.qemu_path,
             .job_dir = job_abs,
             .kernel = "kernel",
             .initrd = initrd,
             .blocks = block_specs.items,
             .shares = shares.items,
             .nets = net_socks.items,
-            .console_socket = console_sock,
+            .stdout_path = stdout_path,
+            .stderr_path = stderr_path,
+            .console_path = console_path,
+            .qmp_socket = qmp_path,
             .kargs = task.kargs,
             .memory_bytes = limits.memory,
             .cpus = cpus,
         });
 
-        // stdin is /dev/null: crosvm's default serial device also reads stdin
-        // for console input, and there is no console to feed a build. The
-        // child leads a fresh process group, so the job's cancellation path
-        // (kill_pgid below) kills the VM and everything crosvm spawned.
-        const child = spawnChild(io, alloc, command.argv, jc.openLog(sys.logName("console")).file_writer.file, jc.openLog(sys.logName("vmm")).file_writer.file) catch |err| switch (err) {
+        // stdin is /dev/null: there is no console to feed a build. The child
+        // leads a fresh process group, so the job's cancellation path
+        // (kill_pgid below) kills the VM and everything QEMU spawned. QEMU's
+        // own stdout and stderr both go to the vmm log; the guest's serial
+        // console and process streams go to their own logs through the
+        // chardevs built above.
+        const child = spawnChild(io, alloc, command.argv, vmm_log, vmm_log) catch |err| switch (err) {
             // The binary resolved above, but it can disappear (or stop being
             // executable) before the fork.
-            error.FileNotFound => return error.CrosvmNotFound,
+            error.FileNotFound => return error.QemuNotFound,
             else => return err,
         };
 
@@ -440,29 +469,39 @@ pub const Executor = struct {
         // or the CLI's signal handler) can kill it. The wait is an async
         // child wait (a zio/io_uring waitid): it does not block the runtime
         // thread, and it is a cancellation point, so a cancelled job
-        // interrupts it after killContainer has killed crosvm's group.
+        // interrupts it after killContainer has killed QEMU's group.
         jc.kill_pgid().store(child.pid, .seq_cst);
+        // Watch QEMU's QMP monitor so a guest shutdown (success) can be told
+        // from a reset or panic (failure). The watcher stops QEMU once it has
+        // an answer, which releases the wait below.
+        var qmp_outcome = std.atomic.Value(u8).init(@intFromEnum(qemu.qmp.Outcome.unknown));
+        const qmp_thread = try std.Thread.spawn(.{}, qmpWatch, .{ io, qmp_path, &qmp_outcome, child.pid });
+        defer qmp_thread.join();
+
         const term = child.wait(io) catch |err| {
             jc.kill_pgid().store(0, .seq_cst);
             return err;
         };
         jc.kill_pgid().store(0, .seq_cst);
 
-        const exit_code: u8 = switch (term) {
-            .exited => |code| code,
+        // A guest shutdown is the only success. A status of 0 without that
+        // event means QEMU stopped for some other reason, so it fails too.
+        const outcome: qemu.qmp.Outcome = @enumFromInt(qmp_outcome.load(.acquire));
+        const exit_code: u8 = if (outcome == .success) 0 else switch (term) {
+            .exited => |code| if (code == 0) 1 else code,
             .signal => 255,
             else => return error.UnexpectedExit,
         };
 
         // Only a clean stop is a result. Any other status is an application
-        // failure carrying crosvm's status: the VMM or the host failed, so
+        // failure carrying the VMM's status: the VMM or the host failed, so
         // the failure is never cached. A failed run produces no output, the
         // staged devices go away with the job.
         if (exit_code != 0) {
             // warn, not err: a non-zero status is a legitimate failure value
             // this path returns on purpose (e.g. the bogus-kernel test), so it
             // must not trip the test harness's error-log accounting.
-            std.log.warn("vm.amd64: crosvm exited with status {d} (see this job's stderr for its output)", .{exit_code});
+            std.log.warn("vm.{s}: QEMU exited with status {d} (see this job's vmm log for its output)", .{ @tagName(arch), exit_code });
             return .{ .err = try exec_root.task_marshaller.makeAnyValue(u8, io, jc.store.wo(), exit_code) };
         }
 
@@ -486,6 +525,23 @@ pub const Executor = struct {
         return .{ .ok = .{ .value = value } };
     }
 };
+
+/// serveNet runs one vhost-user-net backend, reporting a failure to the vmm
+/// log so a protocol or mapping error is not silently swallowed by the thread.
+fn serveNet(alloc: std.mem.Allocator, listen_fd: i32, cfg: vhost_net.Config, stop_fd: i32) void {
+    vhost_net.serve(alloc, listen_fd, cfg, stop_fd) catch |err| {
+        std.log.err("vm: vhost-user-net backend failed: {s}", .{@errorName(err)});
+    };
+}
+
+/// qmpWatch reads QEMU's QMP monitor and records why the VM stopped, then stops
+/// QEMU so the executor's child wait returns. It always stops QEMU, so a
+/// monitor that cannot be reached does not leave a guest-shutdown VM running.
+fn qmpWatch(io: std.Io, socket_path: []const u8, outcome: *std.atomic.Value(u8), pid: linux.pid_t) void {
+    const result = qemu.qmp.watch(io, socket_path);
+    outcome.store(@intFromEnum(result), .release);
+    _ = linux.kill(-pid, linux.SIG.TERM);
+}
 
 /// openSockDir chooses the directory for the vhost-user sockets. The job's
 /// scratch dir is preferred, so the sockets are removed with the rest of the
@@ -710,7 +766,7 @@ const Proc = struct {
 /// WORKAROUND(std-spawn-reap): this exists only because std.process.spawn
 /// (std.Io.Threaded.processSpawnPosix) forks the child and reports its
 /// pre-exec error without a waitpid, so a spawn that fails before exec — a
-/// missing crosvm, or an exec that fails under memory pressure — leaves a
+/// missing QEMU, or an exec that fails under memory pressure — leaves a
 /// zombie until want exits. Delete this helper and go back to
 /// std.process.spawn once the runtime we spawn through reaps the child on a
 /// failed spawn: zio carries the fix (processSpawnImpl in
@@ -762,7 +818,7 @@ fn spawnChild(
         if (err == .SUCCESS) err = linux.errno(linux.setpgid(0, 0));
         // Die if the parent (want) dies, on every exit path, not only the
         // job's cancellation path: ctrl-c, a crash, or any early exit must
-        // never leave crosvm running.
+        // never leave QEMU running.
         if (err == .SUCCESS) err = linux.errno(linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0));
         if (err == .SUCCESS) err = linux.errno(linux.execve(argv_z[0].?, @ptrCast(argv_z.ptr), @ptrCast(std.c.environ)));
         const code: [2]u8 = @bitCast(@backingInt(err));
@@ -833,7 +889,7 @@ fn realDirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
     return alloc.dupe(u8, buf[0..n]);
 }
 
-/// taskUsesCache reports whether a vm.amd64 task is non-hermetic: it declares
+/// taskUsesCache reports whether a vm.<arch> task is non-hermetic: it declares
 /// a `cache` share (state that persists across runs) or any network interface
 /// (traffic that is not a function of the task). Such a result must not be
 /// served from (or stored in) the executor's result cache. The input is
@@ -844,7 +900,11 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const t = sys.unmarshalTask(
-        .{.{ "amd64", OP_AMD64, AMD64Task }},
+        .{
+            .{ "amd64", OP_AMD64, AMD64Task },
+            .{ "arm64", OP_ARM64, AMD64Task },
+            .{ "riscv64", OP_RISCV64, AMD64Task },
+        },
         exec_root.task_marshaller,
         arena.allocator(),
         io,
@@ -852,7 +912,7 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
         task,
     ) catch return true;
     switch (t) {
-        .amd64 => |vm_task| {
+        .amd64, .arm64, .riscv64 => |vm_task| {
             for (vm_task.fs) |dev| {
                 switch (dev) {
                     .cache => return true,

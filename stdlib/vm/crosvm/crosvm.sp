@@ -23,7 +23,9 @@ vendorLimits = (b.Cost {
 })
 
 /// crosvm.sp builds the pinned crosvm (https://crosvm.dev), Chrome OS's VMM,
-/// for the host: a static x86_64 Linux binary the vm executor can run.
+/// for the host: a static x86_64 Linux binary. The vm executor no longer runs
+/// it (it runs QEMU), but the package is kept in the standard library so a
+/// host can still build the pinned binary reproducibly.
 ///
 /// The build runs in two phases, like the other toolchain packages. A
 /// network-enabled fetch vendors the crate graph with `cargo vendor` and the
@@ -37,9 +39,10 @@ vendorLimits = (b.Cost {
 /// the devenv root (stdlib/vm/crosvm/devenv) instead of the bare minirootfs,
 /// and the musl toolchain links through gcc rather than its bundled rust-lld.
 ///
-/// The executor itself does not depend on this package: it runs whatever
-/// `crosvm` resolves to (WANT_CROSVM or PATH). This package exists so a host
-/// can get that binary reproducibly, and so the pin can move with the repo.
+/// The executor does not depend on this package: it runs whatever
+/// `qemu-system-x86_64` resolves to (WANT_QEMU or PATH). This package exists
+/// so a host can still get the pinned crosvm reproducibly, and so the pin can
+/// move with the repo.
 
 /// source fetches the pinned crosvm tree.
 .source = \(jc: b.JobCtx) b.FS {

@@ -1,4 +1,4 @@
-// Tests for the vm executor. Everything here runs against the real crosvm and
+// Tests for the vm executor. Everything here runs against the real QEMU and
 // a real guest: a VM is only as good as the VMM on the host, so there is
 // nothing a mock could tell us that the VMM cannot. Tests that need a guest
 // take the kernel (and, when the guest must boot to a login, the initrd) from
@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const vm = @import("root.zig");
+const qemu = @import("qemu");
 const stores = @import("stores");
 const myccanon = @import("myccanon");
 const wantfs = @import("wantfs");
@@ -33,25 +34,31 @@ fn dirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
 
 /// makeTask marshals `vtask` as the sys.Task for vm.amd64.
 fn makeTask(io: std.Io, wo: stores.WO, vtask: vm.AMD64Task) !Task {
+    return makeTaskOp(io, wo, vm.OP_AMD64, vtask);
+}
+
+/// makeTaskOp marshals `vtask` as the sys.Task for the given vm op. Every vm
+/// op takes the same AMD64Task shape; only the op name picks the guest arch.
+fn makeTaskOp(io: std.Io, wo: stores.WO, op: []const u8, vtask: vm.AMD64Task) !Task {
     return .{
-        .op_name = try myccanon.SmallString.init(vm.OP_AMD64),
+        .op_name = try myccanon.SmallString.init(op),
         .input = try exec_root.task_marshaller.makeAnyValue(vm.AMD64Task, io, wo, vtask),
     };
 }
 
-/// crosvmExe is the crosvm the executor resolves: WANT_CROSVM when set,
-/// "crosvm" otherwise (looked up on PATH by the spawner).
-fn crosvmExe() []const u8 {
-    if (std.c.getenv(vm.ENV_CROSVM)) |p| return std.mem.span(p);
-    return "crosvm";
+/// qemuExe is the QEMU the executor resolves for `arch`: WANT_QEMU when set,
+/// the arch's default binary otherwise (looked up on PATH by the spawner).
+fn qemuExe(arch: qemu.Arch) []const u8 {
+    if (std.c.getenv(vm.ENV_QEMU)) |p| return std.mem.span(p);
+    return arch.binary();
 }
 
-/// hasCrosvm reports whether a usable crosvm exists at the resolved path,
-/// probing with `crosvm version` and discarded stdio so a path that cannot
+/// hasQemuArch reports whether a usable QEMU exists at the path resolved for
+/// `arch`, probing with `--version` and discarded stdio so a path that cannot
 /// run counts as absent. Tests that need a real VMM skip without one.
-fn hasCrosvm(io: std.Io) bool {
+fn hasQemuArch(io: std.Io, arch: qemu.Arch) bool {
     var child = std.process.spawn(io, .{
-        .argv = &.{ crosvmExe(), "version" },
+        .argv = &.{ qemuExe(arch), "--version" },
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
@@ -63,9 +70,41 @@ fn hasCrosvm(io: std.Io) bool {
     };
 }
 
-/// hasKvm reports whether /dev/kvm can be opened. crosvm cannot start a VM
-/// without it, and the executor fails with KvmUnavailable before crosvm runs,
-/// so tests that actually run the VMM skip without it (a crosvm-only test
+/// hasQemu reports whether a usable amd64 QEMU exists.
+fn hasQemu(io: std.Io) bool {
+    return hasQemuArch(io, .amd64);
+}
+
+/// hasVirtiofsd reports whether a usable virtiofsd exists. QEMU has no
+/// built-in virtio-fs, so tests that mount shares skip without one.
+fn hasVirtiofsd(io: std.Io) bool {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const path = qemu.virtiofsd.resolve(arena.allocator(), io, null) catch return false;
+    var child = std.process.spawn(io, .{
+        .argv = &.{ path, "--version" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return false;
+    const term = child.wait(io) catch return false;
+    return switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+}
+
+/// flagValue returns the argv element after `flag`, or null when absent.
+fn flagValue(argv: []const []const u8, flag: []const u8) ?[]const u8 {
+    for (argv, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, flag) and i + 1 < argv.len) return argv[i + 1];
+    }
+    return null;
+}
+
+/// hasKvm reports whether /dev/kvm can be opened. QEMU cannot start a VM
+/// without it, and the executor fails with KvmUnavailable before QEMU runs,
+/// so tests that actually run the VMM skip without it (a QEMU-only test
 /// would otherwise report the host's missing hypervisor as a failure).
 fn hasKvm(io: std.Io) bool {
     const f = std.Io.Dir.openFileAbsolute(io, "/dev/kvm", .{ .mode = .read_write }) catch return false;
@@ -89,7 +128,7 @@ fn expectFailureCode(io: std.Io, ro: stores.RO, job: *sys.Job, want: []const u8)
     try std.testing.expectEqualStrings(want, fail.code);
 }
 
-/// expectExitFailure awaits `job`, which must have failed with a crosvm exit
+/// expectExitFailure awaits `job`, which must have failed with a VMM exit
 /// status, and returns that status. A non-zero status is the failure value,
 /// never a VmResult.
 fn expectExitFailure(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, job: *sys.Job) !u8 {
@@ -161,7 +200,7 @@ fn liveGroupMembers(io: std.Io, pgid: i32) !usize {
 
 /// looksLikeKernelLog reports whether the console log holds a kernel-style
 /// line (`[<timestamp>] ...`), the form every Linux guest prints within the
-/// first moments of boot. The version banner itself is not reliable: crosvm's
+/// first moments of boot. The version banner itself is not reliable: the
 /// serial device comes up just after the kernel's earliest messages, so they
 /// never reach the host.
 fn looksLikeKernelLog(data: []const u8) bool {
@@ -189,7 +228,7 @@ fn waitForGone(io: std.Io, path: []const u8) bool {
 }
 
 /// runCapturing runs `vtask` and returns its VmResult, or null when the guest
-/// did not stop cleanly on this host (the failure value is then crosvm's
+/// did not stop cleanly on this host (the failure value is then the VMM's
 /// status, and no capture happened). Any other failure is a bug in the
 /// executor, and is returned as an error.
 fn runCapturing(system: *System, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, vtask: vm.AMD64Task) !?vm.VmResult {
@@ -199,7 +238,13 @@ fn runCapturing(system: *System, io: std.Io, alloc: std.mem.Allocator, ro: store
         .cpu = sys.cpu_per_core,
         .timeout = 120,
     });
-    const res = try spawned[1].await();
+    // A job cancelled by its own timeout did not stop cleanly: the guest (or
+    // QEMU) is still running, so there is no capture to observe and the test
+    // skips rather than fails.
+    const res = spawned[1].await() catch |err| switch (err) {
+        error.Canceled => return null,
+        else => return err,
+    };
     const ok = switch (res) {
         .ok => |ok| ok,
         .err => |val| {
@@ -225,7 +270,7 @@ test "vm.amd64 rejects a tree segment as the kernel" {
     const wo = rw.wo();
 
     // A directory imports as a tree Segment; the executor only accepts files.
-    // It rejects the task before any VMM runs, so this needs no crosvm.
+    // It rejects the task before any VMM runs, so this needs no QEMU.
     try tmp.dir.createDirPath(io, "tree");
     try tmp.dir.writeFile(io, .{ .sub_path = "tree/file", .data = "not a kernel" });
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "tree");
@@ -262,7 +307,7 @@ test "vm.amd64 rejects task output violations" {
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "vmlinuz");
 
     // The violations are caught before anything is staged or spawned, so
-    // these need no crosvm either.
+    // these need no QEMU either.
     const out_dev = [_]vm.BlockDev{.{ .read_only = false, .source = .{ .output = 4096 } }};
     const out_share = [_]vm.FSDev{.{ .output = .{ .size = 4096 } }};
     const ro_dev = [_]vm.BlockDev{.{ .read_only = true, .source = .{ .output = 4096 } }};
@@ -287,7 +332,7 @@ test "vm.amd64 rejects task output violations" {
     }
 }
 
-test "vm.amd64 reports a missing crosvm as an application error" {
+test "vm.amd64 reports a missing qemu as an application error" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -305,10 +350,10 @@ test "vm.amd64 reports a missing crosvm as an application error" {
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "vmlinuz");
 
     // An explicit path that does not exist: the failure is the host's, so it
-    // is an application error (CrosvmNotFound) and is never cached. The
+    // is an application error (QemuNotFound) and is never cached. The
     // executor reports it before forking; the spawner forks first and does
     // not reap a child that failed its exec.
-    exec_root.Executor.concrete(system.execs).vm.crosvm_path = "/nonexistent/crosvm";
+    exec_root.Executor.concrete(system.execs).vm.qemu_path = "/nonexistent/qemu-system-x86_64";
 
     const vtask = vm.AMD64Task{
         .kernel = kernel,
@@ -319,19 +364,83 @@ test "vm.amd64 reports a missing crosvm as an application error" {
     };
     const task = try makeTask(io, wo, vtask);
     const spawned = try system.spawnWithLimit(rw.ro(), task, .{});
-    try expectFailureCode(io, rw.ro(), spawned[1], "CrosvmNotFound");
+    try expectFailureCode(io, rw.ro(), spawned[1], "QemuNotFound");
 
     // The same for a bare name that resolves nowhere on PATH.
-    exec_root.Executor.concrete(system.execs).vm.crosvm_path = "want-test-no-such-crosvm";
+    exec_root.Executor.concrete(system.execs).vm.qemu_path = "want-test-no-such-qemu";
     const unresolved = try system.spawnWithLimit(rw.ro(), task, .{});
-    try expectFailureCode(io, rw.ro(), unresolved[1], "CrosvmNotFound");
+    try expectFailureCode(io, rw.ro(), unresolved[1], "QemuNotFound");
 }
 
-test "vm.amd64 runs the resolved crosvm and surfaces its diagnostics" {
+test "qemu.command selects the arch's emulator, machine, and console" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const Case = struct { arch: qemu.Arch, binary: []const u8, machine: []const u8, console: []const u8 };
+    const cases = [_]Case{
+        .{ .arch = .amd64, .binary = "qemu-system-x86_64", .machine = "q35", .console = "ttyS0" },
+        .{ .arch = .arm64, .binary = "qemu-system-aarch64", .machine = "virt", .console = "ttyAMA0" },
+        .{ .arch = .riscv64, .binary = "qemu-system-riscv64", .machine = "virt", .console = "ttyS0" },
+    };
+    for (cases) |c| {
+        // An explicit path skips the KVM check but must exist and be
+        // executable; /bin/sh is enough, the builder never runs it.
+        const cmd = try qemu.command(alloc, io, .{
+            .arch = c.arch,
+            .explicit_path = "/bin/sh",
+            .job_dir = "/tmp",
+            .kernel = "kernel",
+        });
+        // With an explicit path argv[0] is that path; the arch's default
+        // binary name is checked directly.
+        try std.testing.expectEqualStrings(c.binary, c.arch.binary());
+        try std.testing.expectEqualStrings(c.machine, flagValue(cmd.argv, "-machine").?);
+        try std.testing.expect(flagValue(cmd.argv, "-accel") != null);
+        const append = flagValue(cmd.argv, "-append").?;
+        try std.testing.expect(std.mem.indexOf(u8, append, c.console) != null);
+    }
+}
+
+test "vm.arm64 and vm.riscv64 accept the shared task" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
+    const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "vmlinuz");
+    const vtask = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{} };
+
+    // A nonexistent explicit binary fails as QemuNotFound, proving the op
+    // decoded and dispatched. Neither op needs KVM, so the failure is the
+    // missing binary, not the host.
+    const cases = [_]struct { op: []const u8, path: []const u8 }{
+        .{ .op = vm.OP_ARM64, .path = "/nonexistent/qemu-system-aarch64" },
+        .{ .op = vm.OP_RISCV64, .path = "/nonexistent/qemu-system-riscv64" },
+    };
+    for (cases) |case| {
+        exec_root.Executor.concrete(system.execs).vm.qemu_path = case.path;
+        const spawned = try system.spawnWithLimit(rw.ro(), try makeTaskOp(io, wo, case.op, vtask), .{});
+        try expectFailureCode(io, rw.ro(), spawned[1], "QemuNotFound");
+    }
+}
+
+test "vm.amd64 runs the resolved qemu and surfaces its diagnostics" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
-    // Needs a real crosvm and a KVM host: WANT_CROSVM, or "crosvm" on PATH.
-    if (!hasCrosvm(io) or !hasKvm(io)) return error.SkipZigTest;
+    // Needs a real QEMU and a KVM host: WANT_QEMU, or "qemu-system-x86_64" on
+    // PATH.
+    if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -346,9 +455,9 @@ test "vm.amd64 runs the resolved crosvm and surfaces its diagnostics" {
     const rw = system.store.rw();
     const wo = rw.wo();
 
-    // A file that is not a kernel: crosvm must refuse to boot it. The
-    // executor's resolution (crosvm_path stays null, so WANT_CROSVM, then
-    // PATH) is what this test exercises; the status is crosvm's.
+    // A file that is not a kernel: QEMU must refuse to boot it. The
+    // executor's resolution (qemu_path stays null, so WANT_QEMU, then PATH)
+    // is what this test exercises; the status is QEMU's.
     try tmp.dir.writeFile(io, .{ .sub_path = "not-a-kernel", .data = "not a kernel\n" });
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "not-a-kernel");
 
@@ -365,12 +474,12 @@ test "vm.amd64 runs the resolved crosvm and surfaces its diagnostics" {
         .memory = 256 << 20,
         .cpu = sys.cpu_per_core,
     });
-    // crosvm cannot build the VM over this kernel: the VMM failed, so the job
-    // fails with crosvm's status as the failure value instead of a result.
+    // QEMU cannot build the VM over this kernel: the VMM failed, so the job
+    // fails with QEMU's status as the failure value instead of a result.
     const code = try expectExitFailure(io, alloc, rw.ro(), spawned[1]);
     try std.testing.expect(code != 0);
 
-    // crosvm's own diagnostics reached the job's vmm log...
+    // QEMU's own diagnostics reached the job's vmm log...
     const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
     var buf: [4096]u8 = undefined;
     const stderr_path = try std.fs.path.join(alloc, &.{ job_abs, "log/vmm" });
@@ -386,11 +495,11 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     // Opt-in: a KVM host with a bootable kernel and initrd set in the
-    // environment, and a real crosvm to run (WANT_CROSVM, or "crosvm" on
-    // PATH --- e.g. the artifact `want build build/crosvm` produces).
+    // environment, plus a real QEMU and virtiofsd to run (WANT_QEMU and
+    // WANT_VIRTIOFSD, or both on PATH).
     const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
     const initrd_env = std.c.getenv("WANT_VM_TEST_INITRD") orelse return error.SkipZigTest;
-    if (!hasCrosvm(io) or !hasKvm(io)) return error.SkipZigTest;
+    if (!hasQemu(io) or !hasKvm(io) or !hasVirtiofsd(io)) return error.SkipZigTest;
     const kernel_path = std.mem.span(kernel_env);
     const initrd_path = std.mem.span(initrd_env);
 
@@ -407,7 +516,8 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     const rw = system.store.rw();
     const wo = rw.wo();
 
-    // crosvm_path stays null: the executor resolves WANT_CROSVM, then PATH.
+    // qemu_path and virtiofsd_path stay null: the executor resolves
+    // WANT_QEMU/WANT_VIRTIOFSD, then PATH.
     const kernel = try wantfs.importPath(io, alloc, wo, kernel_path);
     const initrd = try wantfs.importPath(io, alloc, wo, initrd_path);
     try tmp.dir.writeFile(io, .{ .sub_path = "root.img", .data = "disk-bytes" });
@@ -442,11 +552,11 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     const job = spawned[1];
 
     // Poll the job's console log for the guest's kernel output. Reaching it
-    // proves crosvm accepted the whole device list (kernel, initrd, the block
+    // proves QEMU accepted the whole device list (kernel, initrd, the block
     // device, and both shares) and booted the guest. The serial console is the
     // kernel's only console: the guest process's stdout/stderr go to the
-    // vhost-user-console ports (log/stdout and log/stderr), and crosvm's own
-    // logs go to log/vmm.
+    // virtio-serial ports (log/stdout and log/stderr), and QEMU's own logs go
+    // to log/vmm.
     const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
     const stdout_path = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
     var booted = false;
@@ -478,8 +588,8 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     try std.testing.expect((try out_it.next(io)) == null);
     try std.testing.expect(booted);
 
-    // Cancel the job: the executor's process-group kill must take the VMM (and
-    // its jailed device processes) with it.
+    // Cancel the job: the executor's process-group kill must take QEMU (and
+    // the device processes it spawned) with it.
     const pgid = job.kill_pgid.load(.seq_cst);
     try std.testing.expect(pgid != 0);
     job.cancel();
@@ -494,7 +604,7 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     }
     try std.testing.expect(gone);
 
-    // crosvm's logs went to the job's vmm log, and every staged entry is
+    // QEMU's logs went to the job's vmm log, and every staged entry is
     // removed when the task ends.
     var log_buf: [4096]u8 = undefined;
     const stderr_path = try std.fs.path.join(alloc, &.{ job_abs, "log/vmm" });
@@ -514,7 +624,7 @@ test "vm.amd64 routes guest stdout and stderr to separate log streams" {
     // "stderr-line" to the port named "stderr", then powers off.
     const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
     const initrd_env = std.c.getenv("WANT_VM_TEST_CONSOLE_INITRD") orelse return error.SkipZigTest;
-    if (!hasCrosvm(io) or !hasKvm(io)) return error.SkipZigTest;
+    if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -565,12 +675,12 @@ test "vm.amd64 captures its output on a clean stop" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     // A real kernel from the environment, with an initrd that is not an
-    // initramfs: the guest panics and crosvm stops the VM on its own. A clean
-    // stop is what makes the executor capture the output. A host whose kernel
-    // or crosvm reports that panic as a failure instead has no capture to
+    // initramfs: the guest panics and QEMU stops the VM on its own (pvpanic).
+    // A clean stop is what makes the executor capture the output. A host whose
+    // kernel or QEMU reports that panic as a failure instead has no capture to
     // observe, and the test skips.
     const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
-    if (!hasCrosvm(io) or !hasKvm(io)) return error.SkipZigTest;
+    if (!hasQemu(io) or !hasKvm(io) or !hasVirtiofsd(io)) return error.SkipZigTest;
     const kernel_path = std.mem.span(kernel_env);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -689,11 +799,13 @@ test "vm.amd64 drive and cache shares are not outputs" {
     try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "vmlinuz");
 
-    // The binary resolves nowhere, so a task that gets past selectOutput
-    // fails with CrosvmNotFound rather than TooManyOutputs. A drive and a
-    // cache alongside one output are allowed; a drive and a cache with no
-    // output are an output-less run.
-    exec_root.Executor.concrete(system.execs).vm.crosvm_path = "/nonexistent/crosvm";
+    // QEMU resolves nowhere, so a task that gets past selectOutput fails with
+    // QemuNotFound rather than TooManyOutputs. A drive and a cache alongside
+    // one output are allowed; a drive and a cache with no output are an
+    // output-less run. The virtiofsd daemons start before QEMU resolves, so
+    // the host needs one for the shares to be staged at all.
+    if (!hasVirtiofsd(io)) return error.SkipZigTest;
+    exec_root.Executor.concrete(system.execs).vm.qemu_path = "/nonexistent/qemu-system-x86_64";
 
     const with_output = [_]vm.FSDev{
         .{ .drive = 1 << 20 },
@@ -710,7 +822,7 @@ test "vm.amd64 drive and cache shares are not outputs" {
     for (cases) |case| {
         const vtask = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = case.fs };
         const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{});
-        try expectFailureCode(io, rw.ro(), spawned[1], "CrosvmNotFound");
+        try expectFailureCode(io, rw.ro(), spawned[1], "QemuNotFound");
     }
 }
 
@@ -718,7 +830,7 @@ test "vm.amd64 shares a persistent cache and removes drive scratch" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
-    if (!hasCrosvm(io) or !hasKvm(io)) return error.SkipZigTest;
+    if (!hasQemu(io) or !hasKvm(io) or !hasVirtiofsd(io)) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -763,7 +875,7 @@ test "vm.amd64 shares a persistent cache and removes drive scratch" {
         .timeout = 120,
     });
     // The guest cannot boot to a root, so the run is expected to fail with a
-    // crosvm status; the cleanup defer runs either way.
+    // QEMU's status; the cleanup defer runs either way.
     _ = spawned[1].await() catch {};
 
     const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
@@ -780,10 +892,14 @@ test "vm.amd64 shares a persistent cache and removes drive scratch" {
 test "vm.amd64 attaches a vhost-user-net interface and boots" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
-    // A KVM host with a bootable kernel and a net-enabled crosvm
-    // (WANT_CROSVM=/path/to/crosvm built with the `net` feature).
+    // A KVM host with a bootable kernel, a real QEMU, and an initramfs whose
+    // /init probes the virtio-net device (loads the driver and brings the
+    // link up). QEMU sets up the vhost-user vrings when the guest driver
+    // starts the device, so unlike crosvm the backend sees no negotiation
+    // without a NIC-probing guest.
     const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
-    if (!hasCrosvm(io) or !hasKvm(io)) return error.SkipZigTest;
+    const initrd_env = std.c.getenv("WANT_VM_TEST_NET_INITRD") orelse return error.SkipZigTest;
+    if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -799,11 +915,7 @@ test "vm.amd64 attaches a vhost-user-net interface and boots" {
     const wo = rw.wo();
 
     const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));
-    // A non-initramfs initrd makes the guest stop promptly after the kernel
-    // probes the virtio-net device; the backend's negotiation happens during
-    // device setup, before the guest runs, which is what this exercises.
-    try tmp.dir.writeFile(io, .{ .sub_path = "not-an-initramfs", .data = "not an initramfs\n" });
-    const initrd = try importTmpFile(io, alloc, wo, tmp.dir, "not-an-initramfs");
+    const initrd = try wantfs.importPath(io, alloc, wo, std.mem.span(initrd_env));
 
     // A private interface needs no capability: it exercises the backend's
     // listener, negotiation, and vring setup without granting the network.
@@ -823,10 +935,10 @@ test "vm.amd64 attaches a vhost-user-net interface and boots" {
     });
     const job = spawned[1];
 
-    // crosvm connects to the backend while creating the device, before the
-    // guest boots, and its frontend is synchronous through feature
-    // negotiation. A guest that reaches its kernel log therefore proves the
-    // backend accepted the connection and answered the early protocol.
+    // QEMU connects to the backend when it creates the device and completes
+    // negotiation when the guest's virtio-net driver starts the device. A
+    // guest that reaches its kernel log after probing the NIC therefore proves
+    // the backend accepted the connection and answered the whole protocol.
     const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
     const stdout_path = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
     var booted = false;
@@ -844,14 +956,75 @@ test "vm.amd64 attaches a vhost-user-net interface and boots" {
         var lb: [1 << 16]u8 = undefined;
         const ep = try std.fs.path.join(alloc, &.{ job_abs, "log/vmm" });
         const e = std.Io.Dir.cwd().readFile(io, ep, &lb) catch "";
-        std.debug.print("crosvm stderr:\n{s}\n", .{e});
+        std.debug.print("qemu stderr:\n{s}\n", .{e});
         const op = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
         var ob: [1 << 16]u8 = undefined;
         const o = std.Io.Dir.cwd().readFile(io, op, &ob) catch "";
-        std.debug.print("crosvm stdout:\n{s}\n", .{o});
+        std.debug.print("qemu stdout:\n{s}\n", .{o});
+    }
+    try std.testing.expect(booted);
+
+    // The guest may have powered off already (in which case the job is done),
+    // so cancel is best effort and the wait is not asserted to be canceled.
+    job.cancel();
+    _ = job.await() catch {};
+}
+
+test "vm.arm64 boots a real guest under emulation" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    // A real arm64 kernel and initrd, and an arm64 QEMU. No KVM: an arm64
+    // guest on an amd64 host runs under TCG emulation.
+    const kernel_env = std.c.getenv("WANT_VM_TEST_ARM64_KERNEL") orelse return error.SkipZigTest;
+    const initrd_env = std.c.getenv("WANT_VM_TEST_ARM64_INITRD") orelse return error.SkipZigTest;
+    if (!hasQemuArch(io, .arm64)) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const wo = rw.wo();
+
+    const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));
+    const initrd = try wantfs.importPath(io, alloc, wo, std.mem.span(initrd_env));
+    const vtask = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = initrd, .block = &.{}, .fs = &.{} };
+    const spawned = try system.spawnWithLimit(rw.ro(), try makeTaskOp(io, wo, vm.OP_ARM64, vtask), .{
+        .memory = 512 << 20,
+        .cpu = sys.cpu_per_core,
+        .timeout = 300,
+    });
+    const job = spawned[1];
+
+    // TCG boot is slow, so poll generously for the guest's kernel log. Reaching
+    // it proves the arm64 emulator, machine, and console all came up.
+    const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
+    const console_path = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
+    var booted = false;
+    for (0..1200) |_| {
+        var buf: [1 << 18]u8 = undefined;
+        if (std.Io.Dir.cwd().readFile(io, console_path, &buf)) |data| {
+            if (looksLikeKernelLog(data)) {
+                booted = true;
+                break;
+            }
+        } else |_| {}
+        _ = std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .awake) catch {};
+    }
+    if (!booted) {
+        var lb: [1 << 16]u8 = undefined;
+        const ep = try std.fs.path.join(alloc, &.{ job_abs, "log/vmm" });
+        const e = std.Io.Dir.cwd().readFile(io, ep, &lb) catch "";
+        std.debug.print("arm64 qemu stderr:\n{s}\n", .{e});
     }
     try std.testing.expect(booted);
 
     job.cancel();
-    try std.testing.expectError(error.Canceled, job.await());
+    _ = job.await() catch {};
 }

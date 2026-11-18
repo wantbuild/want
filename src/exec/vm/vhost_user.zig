@@ -3,8 +3,8 @@
 //! header `{u32 request; u32 flags; u32 size}`, `size` bytes of payload, and
 //! any file descriptors in SCM_RIGHTS ancillary data), the guest-memory table
 //! from SET_MEM_TABLE, and split-virtqueue access. The device-specific
-//! backends (vhost_net, vhost_console) own their vrings and data paths and use
-//! these primitives.
+//! backends (vhost_net) own their vrings and data paths and use these
+//! primitives.
 //!
 //! vhost_net predates this module and still carries its own copies of these
 //! primitives; it should migrate here so the two backends share one transport.
