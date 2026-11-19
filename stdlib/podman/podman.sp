@@ -57,17 +57,20 @@ amd64Digest = \() B256 {@21ad5b3528312fb387a656e4446a2f7ecc5f2d39a973a6180ec8490
 /// buildScript is the static build script; it reads $IMAGE, $BASE and
 /// $DOCKERFILE from the environment.
 buildScript = \() String {
-	`P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
+	`set -e; \
+     P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
      r=$(tar -C $IMAGE -cf - . | $P load 2>&1 | sed -n 's/^Loaded image: //p' | tail -1); \
      $P tag $r localhost/$BASE:latest; \
-     $P build --isolation=oci --network=host -t localhost/out:latest -f /context/$DOCKERFILE /context && $P save --format oci-dir -o /out localhost/out:latest; \
+     $P build --isolation=oci --network=host -t localhost/out:latest -f /context/$DOCKERFILE /context; \
+     $P save --format oci-dir -o /out localhost/out:latest; \
      echo PODMAN-BUILD-DONE`
 }
 
 /// runScript is the static run script; it reads $IMAGE, $BASE and $CMD from
 /// the environment.
 runScript = \() String {
-	`P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
+	`set -e; \
+     P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
      r=$(tar -C $IMAGE -cf - . | $P load 2>&1 | sed -n 's/^Loaded image: //p' | tail -1); \
      $P tag $r localhost/$BASE:latest; \
      $P run --rm --network=none --cgroups=disabled --tmpfs /dev/pts localhost/$BASE:latest $CMD`
@@ -194,9 +197,19 @@ mkdir -p /newroot/dev/shm /newroot/run /newroot/libpod_lock
 mount -t tmpfs tmpfs /newroot/dev/shm 2>/dev/null || true
 mount -t tmpfs tmpfs /newroot/run 2>/dev/null || true
 mount -t tmpfs tmpfs /newroot/libpod_lock 2>/dev/null || true
+# The podman rootfs's poweroff is a systemd symlink and systemd is not running
+# here, so keep the initramfs's busybox in the new root to power the guest off.
+# It is dynamically linked against musl, so carry its loader and libc symlink
+# across the root move too.
+cp -a /lib/ld-musl-x86_64.so.1 /lib/libc.musl-x86_64.so.1 /newroot/lib/ 2>/dev/null || true
+cp /bin/busybox /newroot/busybox
 cd /newroot
 mount -o move . /
-exec chroot . /bin/sh /want-cmd.sh
+# A successful command powers the guest off, which the executor observes as a
+# QMP SHUTDOWN event and the only success signal. The poweroff runs inside the
+# chroot so it finds the busybox and musl loader copied into the podman rootfs.
+# A failed command leaves PID 1 to exit, which the kernel panics on.
+chroot . /bin/sh -c '/bin/sh /want-cmd.sh && /busybox poweroff -f'
 `)
 
 /// vmRoot assembles the guest's root filesystem: the podman rootfs `tool`

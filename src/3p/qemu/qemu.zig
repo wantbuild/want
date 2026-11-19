@@ -267,12 +267,15 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
     // The kernel command line: the serial console goes to ttyS0 (the `-serial
     // chardev:console` device), quiet by default (every printk is a synchronous
     // write to the emulated serial console), with the task's own args after so
-    // it can raise the level or pick a different console.
+    // it can raise the level or pick a different console. `panic=1` makes a
+    // guest kernel panic reboot after a second, which QEMU reports as a RESET
+    // and the executor classifies as a failure: a panic that would otherwise
+    // spin forever (the kernel's default) becomes a stop the host can observe.
     {
         var append: std.ArrayList(u8) = .empty;
         try append.appendSlice(alloc, "console=");
         try append.appendSlice(alloc, arch.console());
-        try append.appendSlice(alloc, " quiet loglevel=3");
+        try append.appendSlice(alloc, " quiet loglevel=3 panic=1");
         for (spec.kargs) |karg| {
             try append.append(alloc, ' ');
             try append.appendSlice(alloc, karg);

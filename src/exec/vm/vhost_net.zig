@@ -346,40 +346,49 @@ fn popTx(self: *Backend, buf: []u8) ?usize {
     const v = &self.vrings[1];
     if (!v.enabled or v.num == 0 or v.avail_addr == 0 or v.desc_addr == 0) return null;
     const avail = self.regionForUser(v.avail_addr) orelse return null;
-    const avail_idx = readU16(avail, 2);
-    if (v.last_avail == avail_idx) return null;
 
-    const ring_off = 4 + @as(usize, v.last_avail % @as(u16, @intCast(v.num))) * 2;
-    const head = readU16(avail, ring_off);
-    v.last_avail +%= 1;
-
-    // Gather the descriptor chain into a stack frame buffer.
+    // Drain the avail ring in one call. A frame that is not IPv4 (an ARP
+    // request, IPv6) is handled and dropped without stopping: the guest
+    // coalesces kicks, so returning after the first entry would strand the
+    // packets queued behind it until the next kick (and the guest may never
+    // send one). Return the first IPv4 frame, or null when the ring is empty.
     var frame_buf: [65536]u8 = undefined;
-    var total: usize = 0;
-    var idx = head;
-    var hops: usize = 0;
-    while (hops < v.num and hops < 64) : (hops += 1) {
-        const d = self.ptrAtUser(v.desc_addr + @as(u64, idx) * @sizeOf(VringDesc), VringDesc) orelse break;
-        if (d.flags & VRING_DESC_F_WRITE != 0) break;
-        const src = self.regionForGpa(d.addr) orelse break;
-        const len: usize = d.len;
-        if (total + len > frame_buf.len) break;
-        @memcpy(frame_buf[total .. total + len], src[0..len]);
-        total += len;
-        if (d.flags & VRING_DESC_F_NEXT == 0) break;
-        idx = d.next;
+    while (true) {
+        const avail_idx = readU16(avail, 2);
+        if (v.last_avail == avail_idx) return null;
+
+        const ring_off = 4 + @as(usize, v.last_avail % @as(u16, @intCast(v.num))) * 2;
+        const head = readU16(avail, ring_off);
+        v.last_avail +%= 1;
+
+        // Gather the descriptor chain into a stack frame buffer.
+        var total: usize = 0;
+        var idx = head;
+        var hops: usize = 0;
+        while (hops < v.num and hops < 64) : (hops += 1) {
+            const d = self.ptrAtUser(v.desc_addr + @as(u64, idx) * @sizeOf(VringDesc), VringDesc) orelse break;
+            if (d.flags & VRING_DESC_F_WRITE != 0) break;
+            const src = self.regionForGpa(d.addr) orelse break;
+            const len: usize = d.len;
+            if (total + len > frame_buf.len) break;
+            @memcpy(frame_buf[total .. total + len], src[0..len]);
+            total += len;
+            if (d.flags & VRING_DESC_F_NEXT == 0) break;
+            idx = d.next;
+        }
+
+        addUsed(self, v, head, @intCast(total));
+
+        // The descriptor chain holds the virtio-net header (12 bytes, zeroed
+        // for us) followed by the Ethernet frame; skip the header before
+        // parsing.
+        const VIRTIO_NET_HDR_LEN = 12;
+        if (total <= VIRTIO_NET_HDR_LEN) continue;
+        const ip = parseFrame(self, frame_buf[VIRTIO_NET_HDR_LEN..total]) orelse continue;
+        if (ip.len > buf.len) continue;
+        @memcpy(buf[0..ip.len], ip);
+        return ip.len;
     }
-
-    addUsed(self, v, head, @intCast(total));
-
-    // The descriptor chain holds the virtio-net header (12 bytes, zeroed for
-    // us) followed by the Ethernet frame; skip the header before parsing.
-    const VIRTIO_NET_HDR_LEN = 12;
-    if (total <= VIRTIO_NET_HDR_LEN) return null;
-    const ip = parseFrame(self, frame_buf[VIRTIO_NET_HDR_LEN..total]) orelse return null;
-    if (ip.len > buf.len) return null;
-    @memcpy(buf[0..ip.len], ip);
-    return ip.len;
 }
 
 /// addUsed returns a descriptor head to the used ring and kicks the queue.
@@ -401,14 +410,17 @@ fn addUsed(self: *Backend, v: *Vring, head: u16, len: u32) void {
 /// reply, which is sent directly to the guest.
 fn parseFrame(self: *Backend, frame: []u8) ?[]const u8 {
     if (frame.len < 14) return null;
+    // Learn the guest's MAC from its source before anything is sent back: the
+    // guest's first frame is an ARP request, and the ARP reply is addressed to
+    // this MAC. Learning it only for IPv4 left every ARP reply addressed to
+    // the gateway's own MAC, which the guest drops.
+    self.guest_mac = frame[6..12].*;
     const ethertype = std.mem.readInt(u16, frame[12..14], .big);
     if (ethertype == 0x0806) {
         sendArpReply(self, frame);
         return null;
     }
     if (ethertype != 0x0800) return null;
-    // Learn the guest's MAC from its source so replies are addressed right.
-    self.guest_mac = frame[6..12].*;
     return frame[14..];
 }
 

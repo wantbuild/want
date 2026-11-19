@@ -101,6 +101,10 @@ pub fn start(
     try argv.append(alloc, try std.fmt.allocPrint(alloc, "--socket-path={s}", .{socket_path}));
     try argv.append(alloc, try std.fmt.allocPrint(alloc, "--shared-dir={s}", .{shared_dir}));
     try argv.append(alloc, "--sandbox=namespace");
+    const uid = std.os.linux.getuid();
+    const gid = std.os.linux.getgid();
+    try argv.append(alloc, try std.fmt.allocPrint(alloc, "--uid-map=:0:{d}:1:", .{uid}));
+    try argv.append(alloc, try std.fmt.allocPrint(alloc, "--gid-map=:0:{d}:1:", .{gid}));
     try argv.append(alloc, "--cache=auto");
 
     var child = try std.process.spawn(io, .{

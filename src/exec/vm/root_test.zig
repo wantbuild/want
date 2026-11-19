@@ -400,6 +400,9 @@ test "qemu.command selects the arch's emulator, machine, and console" {
         try std.testing.expect(flagValue(cmd.argv, "-accel") != null);
         const append = flagValue(cmd.argv, "-append").?;
         try std.testing.expect(std.mem.indexOf(u8, append, c.console) != null);
+        // A guest kernel panic must reboot after a second so QEMU reports a
+        // RESET the executor can classify; the default is to spin forever.
+        try std.testing.expect(std.mem.indexOf(u8, append, "panic=1") != null);
     }
 }
 
@@ -497,8 +500,8 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     // Opt-in: a KVM host with a bootable kernel and initrd set in the
     // environment, plus a real QEMU and virtiofsd to run (WANT_QEMU and
     // WANT_VIRTIOFSD, or both on PATH).
-    const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
-    const initrd_env = std.c.getenv("WANT_VM_TEST_INITRD") orelse return error.SkipZigTest;
+    const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
+    const initrd_env = std.c.getenv("WANT_TEST_VM_INITRD") orelse return error.SkipZigTest;
     if (!hasQemu(io) or !hasKvm(io) or !hasVirtiofsd(io)) return error.SkipZigTest;
     const kernel_path = std.mem.span(kernel_env);
     const initrd_path = std.mem.span(initrd_env);
@@ -622,8 +625,8 @@ test "vm.amd64 routes guest stdout and stderr to separate log streams" {
     // Opt-in: a KVM host with a bootable kernel and an initramfs whose /init
     // writes "stdout-line" to the virtio-console port named "stdout" and
     // "stderr-line" to the port named "stderr", then powers off.
-    const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
-    const initrd_env = std.c.getenv("WANT_VM_TEST_CONSOLE_INITRD") orelse return error.SkipZigTest;
+    const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
+    const initrd_env = std.c.getenv("WANT_TEST_VM_CONSOLE_INITRD") orelse return error.SkipZigTest;
     if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -671,6 +674,107 @@ test "vm.amd64 routes guest stdout and stderr to separate log streams" {
     try std.testing.expect(std.mem.indexOf(u8, stderr, "stderr-line") != null);
 }
 
+test "vm.amd64 reports a clean poweroff as success" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    // Opt-in: a KVM host with a bootable kernel and an initramfs whose /init
+    // writes its streams and powers the guest off. A poweroff is the only
+    // stop the executor calls a success.
+    const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
+    const initrd_env = std.c.getenv("WANT_TEST_VM_CONSOLE_INITRD") orelse return error.SkipZigTest;
+    if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const wo = rw.wo();
+
+    const vtask = vm.AMD64Task{
+        .kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env)),
+        .kargs = &.{},
+        .initrd = try wantfs.importPath(io, alloc, wo, std.mem.span(initrd_env)),
+        .block = &.{},
+        .fs = &.{},
+    };
+    const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{
+        .memory = 512 << 20,
+        .cpu = sys.cpu_per_core,
+        .timeout = 120,
+    });
+    const res = try spawned[1].await();
+    const ok = switch (res) {
+        .ok => |ok| ok,
+        .err => return error.UnexpectedFailure,
+    };
+    const vres = try exec_root.task_marshaller.unwrapAnyValue(vm.VmResult, io, alloc, rw.ro(), ok.value);
+    try std.testing.expectEqual(@as(u8, 0), vres.exit_code);
+    try std.testing.expectEqual(vm.Output.none, vres.output);
+}
+
+test "vm.amd64 reports a panicking guest as a failure without waiting for the ceiling" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    // Opt-in: a KVM host with a real kernel. A bogus initrd makes the guest
+    // kernel panic before init; the executor must observe the stop as a
+    // failure, not let QEMU spin until the job's timeout. A panicking guest
+    // that never stops would surface here as error.Canceled from the await.
+    const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
+    if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const wo = rw.wo();
+
+    const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));
+    try tmp.dir.writeFile(io, .{ .sub_path = "not-an-initramfs", .data = "not an initramfs\n" });
+    const initrd = try importTmpFile(io, alloc, wo, tmp.dir, "not-an-initramfs");
+
+    const vtask = vm.AMD64Task{
+        .kernel = kernel,
+        .kargs = &.{},
+        .initrd = initrd,
+        .block = &.{},
+        .fs = &.{},
+    };
+    const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{
+        .memory = 256 << 20,
+        .cpu = sys.cpu_per_core,
+        .timeout = 30,
+    });
+
+    // A panic is a failure, and it is observed well before the 30s ceiling:
+    // with panic=1 the kernel reboots (QEMU reports a RESET), and on a kernel
+    // that drives the pvpanic device QEMU stops even sooner. A hang would time
+    // the job out and surface as error.Canceled here, failing the test.
+    const code = try expectExitFailure(io, alloc, rw.ro(), spawned[1]);
+    try std.testing.expect(code != 0);
+
+    const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
+    var buf: [1 << 16]u8 = undefined;
+    const console_path = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
+    const console = std.Io.Dir.cwd().readFile(io, console_path, &buf) catch "";
+    // The kernel's panic reached the serial console. A host whose kernel does
+    // not panic on a bogus initrd has nothing to classify, so skip.
+    if (std.mem.indexOf(u8, console, "Kernel panic") == null) return error.SkipZigTest;
+}
+
 test "vm.amd64 captures its output on a clean stop" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
@@ -679,7 +783,7 @@ test "vm.amd64 captures its output on a clean stop" {
     // A clean stop is what makes the executor capture the output. A host whose
     // kernel or QEMU reports that panic as a failure instead has no capture to
     // observe, and the test skips.
-    const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
+    const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
     if (!hasQemu(io) or !hasKvm(io) or !hasVirtiofsd(io)) return error.SkipZigTest;
     const kernel_path = std.mem.span(kernel_env);
 
@@ -829,7 +933,7 @@ test "vm.amd64 drive and cache shares are not outputs" {
 test "vm.amd64 shares a persistent cache and removes drive scratch" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
-    const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
+    const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
     if (!hasQemu(io) or !hasKvm(io) or !hasVirtiofsd(io)) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -897,8 +1001,8 @@ test "vm.amd64 attaches a vhost-user-net interface and boots" {
     // link up). QEMU sets up the vhost-user vrings when the guest driver
     // starts the device, so unlike crosvm the backend sees no negotiation
     // without a NIC-probing guest.
-    const kernel_env = std.c.getenv("WANT_VM_TEST_KERNEL") orelse return error.SkipZigTest;
-    const initrd_env = std.c.getenv("WANT_VM_TEST_NET_INITRD") orelse return error.SkipZigTest;
+    const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
+    const initrd_env = std.c.getenv("WANT_TEST_VM_NET_INITRD") orelse return error.SkipZigTest;
     if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -975,8 +1079,8 @@ test "vm.arm64 boots a real guest under emulation" {
     const io = std.testing.io;
     // A real arm64 kernel and initrd, and an arm64 QEMU. No KVM: an arm64
     // guest on an amd64 host runs under TCG emulation.
-    const kernel_env = std.c.getenv("WANT_VM_TEST_ARM64_KERNEL") orelse return error.SkipZigTest;
-    const initrd_env = std.c.getenv("WANT_VM_TEST_ARM64_INITRD") orelse return error.SkipZigTest;
+    const kernel_env = std.c.getenv("WANT_TEST_VM_ARM64_KERNEL") orelse return error.SkipZigTest;
+    const initrd_env = std.c.getenv("WANT_TEST_VM_ARM64_INITRD") orelse return error.SkipZigTest;
     if (!hasQemuArch(io, .arm64)) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

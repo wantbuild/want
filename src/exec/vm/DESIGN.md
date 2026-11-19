@@ -60,6 +60,11 @@ never caches a failure, so a run that failed is not remembered as this task's
 result. The status values are the VMM's (or the host's) and are not part of
 this contract.
 
+Either stop is observable, so a VM run either produces a result or fails; it
+does not hang. A panicking guest fails the task instead of stalling it, and a
+guest that stops responding is bounded by the task's ceiling and fails when the
+ceiling expires.
+
 The guest's serial console streams to the job's `console` log and QEMU's own
 logs to the `vmm` log. The guest process's stdout and stderr are kept apart:
 the executor attaches a virtio-serial device with two ports named `stdout` and

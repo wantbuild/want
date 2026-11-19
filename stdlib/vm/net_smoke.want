@@ -52,6 +52,10 @@ printf 'nameserver 1.1.1.1\n' > /etc/resolv.conf
 for m in virtio virtio_ring virtio_pci virtio_net virtiofs fuse; do
 	modprobe $m 2>/dev/null
 done
+# The smoke exercises the userspace proxy, not IPv6. Disable IPv6 so the
+# interface does not emit MLD/DAD frames, which the vhost-user backend does not
+# proxy and which leave the guest's first transmit queued ahead of the fetch.
+echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null
 ip link set eth0 up
 ip addr add 10.0.2.15/24 dev eth0
 ip route add default via 10.0.2.2
