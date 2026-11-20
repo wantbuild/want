@@ -811,7 +811,7 @@ fn launchRootLimit(alloc: std.mem.Allocator, root: sys.Cost, files: []const Fixt
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{ .limits = root });
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{ .budget = root });
     defer system.deinit();
 
     var fixtures = stores.Mem.init(alloc);
@@ -828,9 +828,9 @@ fn launchRootLimit(alloc: std.mem.Allocator, root: sys.Cost, files: []const Fixt
 
     const md = try myccanon.makeNS(io, system.store.rw().wo(), &.{});
     const spawned = try want.launch(&system, srcfs, &.{}, false, &.{}, md);
-    const limit = spawned[1].limit;
+    const budget = spawned[1].budget;
     _ = spawned[1].await() catch {};
-    return limit;
+    return budget;
 }
 
 test "launch clamps the module budget to the root budget" {
@@ -895,7 +895,7 @@ test "launch with a zero budget fails the build" {
     const own = sys.Cost{ .memory = 4 << 30, .cpu = 8 * sys.cpu_per_core, .timeout = 3600 };
 
     var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{
-        .limits = own,
+        .budget = own,
     });
     defer system.deinit();
 
@@ -914,8 +914,8 @@ test "launch with a zero budget fails the build" {
 
     const md = try myccanon.makeNS(io, rw.wo(), &.{});
     const spawned = try want.launch(&system, srcfs, &.{}, false, &.{}, md);
-    try std.testing.expectEqual(@as(u64, 0), spawned[1].limit.memory);
-    try std.testing.expectEqual(@as(u64, 0), spawned[1].limit.cpu);
+    try std.testing.expectEqual(@as(u64, 0), spawned[1].budget.memory);
+    try std.testing.expectEqual(@as(u64, 0), spawned[1].budget.cpu);
     const res = try spawned[1].await();
     switch (res) {
         .ok => return error.BudgetDidNotBreak,
@@ -2067,7 +2067,7 @@ test "Build caches the root task and keys it by build environment" {
     defer arena.deinit();
     const aalloc = arena.allocator();
     var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{
-        .limits = try sys.hostCost(),
+        .budget = try sys.hostCost(),
     });
     defer system.deinit();
 
@@ -2401,7 +2401,7 @@ fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{ .limits = try sys.hostCost() });
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{ .budget = try sys.hostCost() });
     defer system.deinit();
 
     // Get the case's tree into this system's store, then build it.
@@ -2955,7 +2955,7 @@ test "publish checks and attaches secret grants" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
-    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{ .limits = try sys.hostCost() });
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{ .budget = try sys.hostCost() });
     defer system.deinit();
 
     var fixtures = stores.Mem.init(alloc);
@@ -3032,7 +3032,7 @@ test "a failing sink reports its child's failure, not the panic mechanism" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
-    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{ .limits = try sys.hostCost() });
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{ .budget = try sys.hostCost() });
     defer system.deinit();
 
     var fixtures = stores.Mem.init(alloc);

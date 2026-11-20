@@ -32,7 +32,7 @@ const BudgetConfig = struct {
 
 /// launch starts the root `want.build` job for `rootfs`, scheduling it with
 /// the ceiling the module's WANT asks for (its optional `.budget`) clamped,
-/// dimension-wise, to the system's root budget (`system.limits`). A WANT
+/// dimension-wise, to the system's root budget (`system.budget`). A WANT
 /// without a budget, or one launch cannot read or compile, runs under the
 /// root budget alone; the build itself reports a broken WANT with the
 /// planner's diagnostics. `query` selects the targets to build (empty selects
@@ -49,7 +49,7 @@ pub fn launch(
 ) !struct { sys.FQJobID, *sys.Job } {
     const io = system.io;
     const rw = system.store.rw();
-    const limit = rootLimit(system, rootfs);
+    const budget = rootBudget(system, rootfs);
     const task = sys.Task{
         .op_name = try myccanon.SmallString.init(exec.want_exec.OP_BUILD),
         .input = try system.makeAnyValue(exec.want_exec.BuildTask, io, .{
@@ -61,17 +61,17 @@ pub fn launch(
             .metadata = metadata,
         }),
     };
-    return try system.spawnWithLimit(rw.ro(), task, limit);
+    return try system.spawnWithBudget(rw.ro(), task, budget);
 }
 
-/// rootLimit returns the ceiling the root build job runs under: the module's
-/// `.budget` clamped to `system.limits`, or `system.limits` when the WANT has
+/// rootBudget returns the ceiling the root build job runs under: the module's
+/// `.budget` clamped to `system.budget`, or `system.budget` when the WANT has
 /// none. It is best-effort: a WANT that cannot be read or compiled yields the
 /// root budget, and the build's own plan reports the failure.
-fn rootLimit(system: *sys.System, rootfs: wantfs.Segment) sys.Cost {
+fn rootBudget(system: *sys.System, rootfs: wantfs.Segment) sys.Cost {
     return moduleBudget(system, rootfs) catch |err| {
         std.log.debug("launch: cannot resolve the module budget: {s}", .{@errorName(err)});
-        return system.limits;
+        return system.budget;
     };
 }
 
@@ -122,8 +122,8 @@ fn moduleBudget(system: *sys.System, rootfs: wantfs.Segment) !sys.Cost {
 
     const mod = try session.buildScriptExtra(BudgetConfig, null, io, alloc, src, &extra);
     const cfg = try spore.moduleAsStruct(BudgetConfig, null, io, alloc, alloc, ro, mod);
-    const budget = cfg.budget orelse return system.limits;
-    return system.limits.min(budget);
+    const budget = cfg.budget orelse return system.budget;
+    return system.budget.min(budget);
 }
 
 /// wantPrelude builds the WANT preamble (Ctx, FS, LATEST) a root WANT compiles

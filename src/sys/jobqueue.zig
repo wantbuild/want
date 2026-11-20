@@ -24,8 +24,8 @@ pub const JobQueue = struct {
     /// owner is the Job whose children this queue serves (null for the root
     /// queue, whose children are the root jobs).
     owner: ?*Job,
-    /// resources gates the owner's subtree; capacity is owner.limit (or
-    /// System.limits for the root queue).
+    /// resources gates the owner's subtree; capacity is owner.budget (or
+    /// System.budget for the root queue).
     resources: ResourceSet,
 
     mutex: std.Io.Mutex = .init,
@@ -38,11 +38,11 @@ pub const JobQueue = struct {
     running_count: usize = 0,
     stopping: bool = false,
 
-    pub fn init(io: std.Io, owner: ?*Job, limit: Cost) JobQueue {
+    pub fn init(io: std.Io, owner: ?*Job, budget: Cost) JobQueue {
         return .{
             .io = io,
             .owner = owner,
-            .resources = ResourceSet.init(io, limit),
+            .resources = ResourceSet.init(io, budget),
         };
     }
 

@@ -34,7 +34,7 @@ Target = (#Struct {
 	// The Zig dependencies come from build/zig-pkg (fetched once, audited
 	// against its pinned checksum); the same package directory is mounted at
 	// /src/zig-pkg (ZIG_LOCAL_PKG_DIR) for every target's build.
-	zigctx = (zig.new jc (build.limits jc) zig.x86_64_linux zig.LATEST)
+	zigctx = (zig.new jc (build.budget jc) zig.x86_64_linux zig.LATEST)
 	pkgfs  = (build.pickRoot jc input "build/zig-pkg")
 	zigctx = (zig.withPkgfs zigctx pkgfs)
 	// targets is the release matrix: every platform to build and publish.

@@ -9,9 +9,9 @@ build = (#import "want:build")
 paths = (#import "want:build/paths")
 go    = (#import "want:lang/go")
 
-// scriptLimits bounds compiling this hello-world: two cores and 2 GiB are
+// scriptBudget bounds compiling this hello-world: two cores and 2 GiB are
 // plenty, and the target's timeout still bounds it.
-scriptLimits = (build.Cost {
+scriptBudget = (build.Cost {
 	.memory  = 2147483648
 	.cpu     = 2000000
 	.timeout = 0
@@ -37,7 +37,7 @@ pkgHash = (B256 @a04bcbb5e4465241f791d62996cca3ec810d7de33501293d17149071ea10fdd
 	src = (build.pickRoot jc ctx.input "hello-go")
 	// One Ctx for the whole pipeline: new selects the toolchain and starts
 	// with an empty module cache; pkg replaces it with the fetched one.
-	gctx = (go.new jc scriptLimits go.linux_amd64 go.LATEST)
+	gctx = (go.new jc scriptBudget go.linux_amd64 go.LATEST)
 	mods = (go.pkg gctx src pkgHash)
 	gctx = (go.withModcache gctx mods)
 	// Tests first: the binary is only built when they pass.

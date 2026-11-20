@@ -40,11 +40,11 @@ amd64Digest = \() B256 {@21ad5b3528312fb387a656e4446a2f7ecc5f2d39a973a6180ec8490
 /// toolchain pulls the pinned podman image and materializes its rootfs. It is
 /// the container root podman runs in.
 .toolchain = \(jc: bld.JobCtx) bld.FS {
-	(toolchainWith jc (bld.limits jc))
+	(toolchainWith jc (bld.budget jc))
 }
 
 /// toolchainWith is toolchain under an explicit ceiling for the rootfs
-/// unpack, so a smoke that limits itself does not hand it the whole machine.
+/// unpack, so a smoke that budget itself does not hand it the whole machine.
 .toolchainWith = \(jc: bld.JobCtx, budget: bld.Cost) bld.FS {
 	(docker.rootfsWith jc budget (docker.pull jc {
 		.url  = "https://quay.io/v2/"
@@ -87,11 +87,11 @@ runScript = \() String {
 
 /// buildImage runs `podman build` and returns the built image as an oci-dir.
 .buildImage = \(jc: bld.JobCtx, spec: BuildSpec) bld.FS {
-	(buildImageWith jc (bld.limits jc) spec)
+	(buildImageWith jc (bld.budget jc) spec)
 }
 
 /// buildImageWith is buildImage under an explicit ceiling for the podman
-/// container, so a smoke that limits itself does not hand it the whole
+/// container, so a smoke that budget itself does not hand it the whole
 /// machine.
 .buildImageWith = \(jc: bld.JobCtx, budget: bld.Cost, spec: BuildSpec) bld.FS {
 	tool = (toolchainWith jc budget)
@@ -117,11 +117,11 @@ runScript = \() String {
 /// run loads spec.image and runs it with spec.cmd, returning the container's
 /// exit code. The container's output goes to the job log.
 .run = \(jc: bld.JobCtx, spec: RunSpec) linux.CSpawnResult {
-	(runWith jc (bld.limits jc) spec)
+	(runWith jc (bld.budget jc) spec)
 }
 
 /// runWith is run under an explicit ceiling for the podman container, so a
-/// smoke that limits itself does not hand it the whole machine.
+/// smoke that budget itself does not hand it the whole machine.
 .runWith = \(jc: bld.JobCtx, budget: bld.Cost, spec: RunSpec) linux.CSpawnResult {
 	tool = (toolchainWith jc budget)
 	root = (vmRoot jc tool [

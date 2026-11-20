@@ -1,20 +1,20 @@
 b     = (#import "build")
 linux = (#import "linux")
 
-/// downloadLimits is the ceiling the Go plugin fetch's rootfs unpack runs
+/// downloadBudget is the ceiling the Go plugin fetch's rootfs unpack runs
 /// under: it is I/O-bound, so one core and 1.5 GiB are enough. The enclosing
 /// target's timeout still bounds the step.
-downloadLimits = (b.Cost {
+downloadBudget = (b.Cost {
 	.memory  = 1610612736
 	.cpu     = 1000000
 	.timeout = 0
 })
 
-/// pluginLimits bounds a `go install` plugin build. Unlike a pure fetch, it
+/// pluginBudget bounds a `go install` plugin build. Unlike a pure fetch, it
 /// compiles a real dependency graph (grpc is large), so it gets several cores
 /// and more memory; a single core makes the protobuf smoke crawl. The
 /// enclosing target's timeout still bounds it.
-pluginLimits = (b.Cost {
+pluginBudget = (b.Cost {
 	.memory  = 3221225472
 	.cpu     = 4000000
 	.timeout = 0
@@ -29,8 +29,8 @@ pluginLimits = (b.Cost {
 /// Example (a .want or .wants target that generates Go):
 ///
 ///     gctx = (protobuf.newGo
-///         (protobuf.new jc (build.limits jc) protobuf.linux_amd64 protobuf.LATEST)
-///         (go.new jc (build.limits jc) go.linux_amd64 go.LATEST))
+///         (protobuf.new jc (build.budget jc) protobuf.linux_amd64 protobuf.LATEST)
+///         (go.new jc (build.budget jc) go.linux_amd64 go.LATEST))
 ///     (protobuf.generateGo gctx ctx.input ["api/foo.proto"])
 
 /// Ctx defines a protoc environment: the job port commands spawn through, the
@@ -40,19 +40,19 @@ pluginLimits = (b.Cost {
 /// copy with env rebound.
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
-	.limits   = b.Cost
+	.budget   = b.Cost
 	.platform = Platform
 	.version  = Version
 	.env      = (#List String)
 })
 
 /// new creates a new Ctx. `platform` and `version` select the protoc
-/// distribution to fetch (see dist); `jc` and `limits` are the job resources
+/// distribution to fetch (see dist); `jc` and `budget` are the job resources
 /// commands run under. `env` starts empty; fill it with withEnv.
-.new = \(jc: b.JobCtx, limits: b.Cost, platform: Platform, version: Version) Ctx {
+.new = \(jc: b.JobCtx, budget: b.Cost, platform: Platform, version: Version) Ctx {
 	(Ctx {
 		.jc       = jc
-		.limits   = limits
+		.budget   = budget
 		.platform = platform
 		.version  = version
 		.env      = []
@@ -65,7 +65,7 @@ pluginLimits = (b.Cost {
 .withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
 	(Ctx {
 		.jc       = ctx.jc
-		.limits   = ctx.limits
+		.budget   = ctx.budget
 		.platform = ctx.platform
 		.version  = ctx.version
 		.env      = env
@@ -134,7 +134,7 @@ baseArgs = ((#List String) ["protoc", "-I/src", "-I/protoc/include"])
 /// are statically linked, so the container root is empty apart from the
 /// mounts and has no network; ctx.env is prepended to a minimal environment.
 .cmd = \(ctx: Ctx, src: b.FS, plugins: (#List Plugin), args: (#List String)) linux.CSpawnResult {
-	(linux.runWith ctx.jc ctx.limits {
+	(linux.runWith ctx.jc ctx.budget {
 		.init    = (linux.initMemfd (protoc ctx))
 		.args    = (#concat baseArgs (#concat (pluginFlags plugins) args))
 		.env     = (#concat ctx.env ((#List String) [

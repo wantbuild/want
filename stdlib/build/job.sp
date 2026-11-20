@@ -44,7 +44,7 @@ ns = (#import "core:ns")
 /// SpawnReq is the spawn request payload: the child's budget and its task
 /// (the plain `(Product SmallString AnyValue)` the host's sys.Task marshals to).
 .SpawnReq = (#Struct {
-	.limits = Cost
+	.budget = Cost
 	.task   = (#Product SmallString AnyValue)
 })
 
@@ -56,13 +56,13 @@ ns = (#import "core:ns")
 })
 
 /// JobReq is the JobCtx (sys) port motor: spawn a Task, inspect a JobID,
-/// await any of a list of JobIDs, read the current Job's own limits, or read a
+/// await any of a list of JobIDs, read the current Job's own budget, or read a
 /// child's named log stream.
 .JobReq = (#TaggedUnion {
 	.spawn    = SpawnReq
 	.inspect  = JobID
 	.awaitAny = (#List JobID)
-	.limits   = Unit
+	.budget   = Unit
 	.log      = LogReq
 })
 
@@ -72,7 +72,7 @@ ns = (#import "core:ns")
 	.spawned   = JobID
 	.inspected = JobState
 	.awaited   = JobID
-	.limits    = Cost
+	.budget    = Cost
 	.log       = AnyValue
 })
 
@@ -93,11 +93,11 @@ mkTask = \(op: SmallString, input: AnyValue) Task {
 	(#unwrap JobCtx ((ns.get ctx "sys") 1))
 }
 
-/// jobReqSpawn/jobReqInspect/jobReqAwaitAny/jobReqLimits build the JobReq motor cases.
+/// jobReqSpawn/jobReqInspect/jobReqAwaitAny/jobReqBudget build the JobReq motor cases.
 /// They give the union literals a declared return type, since a bare `{.case}`
 /// literal needs an expected TaggedUnion type.
-jobReqSpawn = \(limits: Cost, task: Task) JobReq {
-	{.spawn = {.limits = limits .task = (#base task)}}
+jobReqSpawn = \(budget: Cost, task: Task) JobReq {
+	{.spawn = {.budget = budget .task = (#base task)}}
 }
 
 jobReqInspect = \(id: JobID) JobReq {
@@ -108,18 +108,18 @@ jobReqAwaitAny = \(ids: (#List JobID)) JobReq {
 	{.awaitAny = ids}
 }
 
-jobReqLimits = \() JobReq {
-	{.limits = {}}
+jobReqBudget = \() JobReq {
+	{.budget = {}}
 }
 
 /// spawn asks the host to run the operator op on input as a child job under
-/// `limits`, returning the child's JobID immediately. The op name is a
+/// `budget`, returning the child's JobID immediately. The op name is a
 /// compile-time SmallString literal, e.g. `(SmallString "want.pick")`; the
 /// task is cast to its base Product[SmallString, AnyValue] so the host's
 /// sys.Task matches. The host answers a spawn request with the `.spawned`
 /// case, so its payload (`resp 0`) is the JobID.
-.spawn = \(jc: JobCtx, limits: Cost, op: SmallString, input: AnyValue) JobID {
-	resp = (#interact jc (jobReqSpawn limits (mkTask op input)))
+.spawn = \(jc: JobCtx, budget: Cost, op: SmallString, input: AnyValue) JobID {
+	resp = (#interact jc (jobReqSpawn budget (mkTask op input)))
 
 	(resp 0)
 }
@@ -140,12 +140,12 @@ jobReqLimits = \() JobReq {
 	(resp 1)
 }
 
-/// limits returns the current Job's spawn-time resource ceiling. Spawning a
+/// budget returns the current Job's spawn-time resource ceiling. Spawning a
 /// child with it passes the ceiling down unchanged, so no level of the job
-/// tree invents a limit of its own. The host answers with the `.limits` case
+/// tree invents a budget of its own. The host answers with the `.budget` case
 /// (resp 3), whose payload is the Cost struct.
-.limits = \(jc: JobCtx) Cost {
-	resp = (#interact jc (jobReqLimits))
+.budget = \(jc: JobCtx) Cost {
+	resp = (#interact jc (jobReqBudget))
 
 	(resp 3)
 }

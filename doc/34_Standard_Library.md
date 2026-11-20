@@ -17,7 +17,7 @@ paths = (#import "want:build/paths")
 Callers are responsible for spawning and awaiting Jobs through their job port; the standard library functions take that port (`build.JobCtx`) as their first argument, by convention.
 A tool package may set up a package-specific context
 instead and take it first: the `zig` and `go` commands take a `zig.Ctx` or
-`go.Ctx` (built with `new` from the job port, limits, platform, and version).
+`go.Ctx` (built with `new` from the job port, budget, platform, and version).
 
 ## `build`
 The core of the build library (`stdlib/build`).
@@ -40,15 +40,15 @@ The core of the build library (`stdlib/build`).
   granted a name that was not supplied.
 - `JobCtx`: the jobs port used to spawn and await child Jobs.
 - `Task`, `JobID`, `JobState`, `JobResult`: the job system's wire types.
-- `Limits`: the resource ceiling a spawn requests for its child
+- `Budget`: the resource ceiling a spawn requests for its child
   (`(#Struct { .memory = B64 .cpu = B64 .timeout = B64 })`). `memory` is
   bytes, `cpu` is microseconds per second, and `timeout` is seconds (0
   means no ceiling); a child running longer than `timeout` is cancelled.
 
 ### Jobs
-- `spawn jc limits op input -> JobID`: start a child job for a Task under
-  `limits`.
-- `limits jc -> Limits`: the current job's spawn-time ceiling. Passing it to
+- `spawn jc budget op input -> JobID`: start a child job for a Task under
+  `budget`.
+- `budget jc -> Budget`: the current job's spawn-time ceiling. Passing it to
   `spawn` propagates the ceiling down the tree unchanged.
 - `await jc id -> AnyValue`: wait for a child; a failed child faults the parent.
 - `inspect jc id -> JobState`: check a child without blocking.
@@ -234,12 +234,12 @@ want build --publish --secrets github:~/.config/want/github.sp
 ## `go`
 The pinned Go toolchain (`stdlib/lang/go`).
 
-- `Ctx`: the go environment (`(#Struct {.jc = JobCtx .limits = Limits
+- `Ctx`: the go environment (`(#Struct {.jc = JobCtx .budget = Budget
   .platform = Platform .version = Version .modcache = FS .env = (#List
   String)})`).  Every command takes it as its first argument.
-- `new jc limits platform version -> Ctx`: set up the environment once, then
+- `new jc budget platform version -> Ctx`: set up the environment once, then
   hand it to every command.  `platform`/`version` select the toolchain
-  distribution to fetch; `jc` and `limits` are the job resources commands run
+  distribution to fetch; `jc` and `budget` are the job resources commands run
   under.  The module cache starts empty.
 - `withModcache ctx modcache -> Ctx`: rebind the module cache to the tree
   returned by `pkg`.
@@ -276,12 +276,12 @@ The pinned Python toolchains: CPython (the interpreter, from
 python-build-standalone) and uv (the package manager), each fetched from its
 own release artifacts (`stdlib/lang/python`).
 
-- `Ctx`: the python environment (`(#Struct {.jc = JobCtx .limits = Limits
+- `Ctx`: the python environment (`(#Struct {.jc = JobCtx .budget = Budget
   .platform = Platform .uv = UvVersion .python = PythonVersion .venv = FS .env
   = (#List String)})`).  Every command takes it as its first argument.
-- `new jc limits platform uv python -> Ctx`: set up the environment once, then
+- `new jc budget platform uv python -> Ctx`: set up the environment once, then
   hand it to every command.  `platform` selects both distributions; `uv` and
-  `python` pin the versions to fetch (see below).  `jc` and `limits` are the
+  `python` pin the versions to fetch (see below).  `jc` and `budget` are the
   job resources commands run under.  The project environment starts empty.
 - `withVenv ctx venv -> Ctx`: rebind the project environment to the tree
   returned by `pkg`; commands mount it at /venv and prefer its `bin/` on PATH.
@@ -317,14 +317,14 @@ The pinned Rust toolchain (`stdlib/lang/rust`).  The distribution is musl-hosted
 the containers run the pinned Alpine minirootfs, and rustc links static musl
 binaries with its bundled rust-lld, so no C toolchain is needed.
 
-- `Ctx`: the rust environment (`(#Struct {.jc = JobCtx .limits = Limits
+- `Ctx`: the rust environment (`(#Struct {.jc = JobCtx .budget = Budget
   .platform = Platform .version = Version .vendor = FS .env = (#List
   String)})`).  Every command takes it as its first argument.
-- `new jc limits platform version -> Ctx`: set up the environment once, then
+- `new jc budget platform version -> Ctx`: set up the environment once, then
   hand it to every command.  `platform` and `version` select the toolchain
   distribution to fetch; any `Version` value works, so a caller can force a
   newer rust than `LATEST` tracks without editing the stdlib.  `jc` and
-  `limits` are the job resources commands run under.  The vendor directory
+  `budget` are the job resources commands run under.  The vendor directory
   starts empty.
 - `withVendor ctx vendor -> Ctx`: rebind the vendor directory to the tree
   returned by `pkg`; commands mount it at /vendor and use it as CARGO_HOME,
@@ -425,11 +425,11 @@ points Linux users at distribution packages), so the pinned release is the
 official source tarball and `dist` re-roots the expanded source tree.  A build
 that compiles it into a runnable VMM is future work.
 
-- `Ctx`: the qemu environment (`(#Struct {.jc = JobCtx .limits = Limits
+- `Ctx`: the qemu environment (`(#Struct {.jc = JobCtx .budget = Budget
   .platform = Platform .version = Version})`).
-- `new jc limits platform version -> Ctx`: set up the environment once, then
+- `new jc budget platform version -> Ctx`: set up the environment once, then
   hand it to `dist`; `platform`/`version` select the distribution, `jc` and
-  `limits` are the resources a build runs under.
+  `budget` are the resources a build runs under.
 - `dist ctx -> FS`: download the source distribution pinned by `ctx.version`
   (checked against its sha256), expand the xz-compressed tar, and re-root it so
   its top-level directory (e.g. `qemu-11.1.2`) is the tree root; mount it at
@@ -442,12 +442,12 @@ that compiles it into a runnable VMM is future work.
 ## `zig`
 The pinned Zig toolchain.
 
-- `Ctx`: the zig environment (`(#Struct {.jc = JobCtx .limits = Limits
+- `Ctx`: the zig environment (`(#Struct {.jc = JobCtx .budget = Budget
   .platform = Platform .version = Version .pkgfs = FS .env = (#List
   String)})`).  Commands take it as their first argument.
-- `new jc limits platform version -> Ctx`: set up the environment once, then
+- `new jc budget platform version -> Ctx`: set up the environment once, then
   hand it to every command.  `platform`/`version` select the toolchain; `jc`
-  and `limits` are the job resources commands run under.  The package
+  and `budget` are the job resources commands run under.  The package
   directory starts empty.
 - `withPkgfs ctx pkgfs -> Ctx`: rebind the package directory to the tree
   returned by `pkg`; commands mount it at /src/zig-pkg.

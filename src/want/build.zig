@@ -829,12 +829,12 @@ pub const Build = struct {
     /// modcfg is this module's parsed config, from the plan job's result. Set
     /// by plan.
     modcfg: ?ModuleConfig = null,
-    /// child_limits is the ceiling every child job this build spawns receives:
-    /// the build job's own limit (jc.limits), which want.launch already set to
+    /// child_budget is the ceiling every child job this build spawns receives:
+    /// the build job's own budget (jc.budget), which want.launch already set to
     /// the module budget clamped to the root budget. The job's resource set is
-    /// therefore the whole budget its subtree may draw, and the build does not
+    /// therefore the whole limit its subtree may draw, and the build does not
     /// claim anything itself. Set by init.
-    child_limits: sys.Cost = .{},
+    child_budget: sys.Cost = .{},
     /// targets is this module's planned targets, from the plan job's result,
     /// in path order. Set by plan.
     targets: ?[]const Target = null,
@@ -881,7 +881,7 @@ pub const Build = struct {
             .metadata = metadata,
             .modules = modules,
             .submodules = std.array_list.Managed(Submodule).init(state),
-            .child_limits = jc.limits,
+            .child_budget = jc.budget,
         };
     }
 
@@ -1129,7 +1129,7 @@ pub const Build = struct {
                     .metadata = self.metadata,
                 }),
             };
-            const child = self.jc.spawn(task, self.child_limits) catch |err| {
+            const child = self.jc.spawn(task, self.child_budget) catch |err| {
                 logErr("build: sink {s}: spawn failed: {s}", .{ t.defined_at.path, @errorName(err) });
                 all_ok.* = false;
                 continue;
@@ -1353,7 +1353,7 @@ pub const Build = struct {
                     .metadata = self.metadata,
                 }),
             };
-            const child = try self.jc.spawn(task, self.child_limits);
+            const child = try self.jc.spawn(task, self.child_budget);
             try self.jc.start(child);
             sm.job = child;
             // The sub-build's job reads as the module's WANT file.
@@ -1482,7 +1482,7 @@ pub const Build = struct {
                 .metadata = self.metadata,
             }),
         };
-        const planJob = try self.jc.spawn(task, self.jc.limits);
+        const planJob = try self.jc.spawn(task, self.jc.budget);
         try self.jc.start(planJob);
         var fut = try self.jc.future(planJob);
         const res = fut.await(io) catch |err| {
@@ -1907,7 +1907,7 @@ pub const Build = struct {
                 .allow_non_hermetic = 1,
             }),
         };
-        const child = try self.jc.spawn(task, self.child_limits);
+        const child = try self.jc.spawn(task, self.child_budget);
         try self.jc.start(child);
         // The renderer can label this mvm.apply job with the planning file
         // that defined it, plus the target's parsed input/output specs.

@@ -752,7 +752,7 @@ fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobHandle {
             .allow_non_hermetic = 1,
         }),
     };
-    const id = try self.jc.spawn(task, self.jc.limits);
+    const id = try self.jc.spawn(task, self.jc.budget);
     try self.jc.start(id);
     std.log.info("plan: dep \"{s}\": spawned mvm.apply job {d}", .{ dep.name, id });
     return id;

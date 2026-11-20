@@ -19,7 +19,7 @@
 /// downloadOciImage pulls the OCI image described by the task and returns it
 /// as a read-only OCI layout FS.
 .downloadOciImage = \(jc: JobCtx, task: OCIImageTask) FS {
-	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "download.oci_image") (#anyValue task))))
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "download.oci_image") (#anyValue task))))
 }
 
 /// PushOCIImageTask is the input to the io.push_oci_image operator: the
@@ -52,7 +52,7 @@
 /// --secrets map carrying usernameKey and passwordKey; they never appear in a
 /// task.
 .pushOciImage = \(jc: JobCtx, task: PushOCIImageTask) PushedOCIImage {
-	(#unwrap PushedOCIImage (await jc (spawn jc (limits jc) (SmallString "io.push_oci_image") (#anyValue task))))
+	(#unwrap PushedOCIImage (await jc (spawn jc (budget jc) (SmallString "io.push_oci_image") (#anyValue task))))
 }
 
 /// usernameKey is the secrets-map key holding the registry username. A

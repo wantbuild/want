@@ -22,7 +22,7 @@ pub const Event = struct {
     path_buf: [std.fs.max_path_bytes]u8 = undefined,
     path_len: u32 = 0,
     /// truncated is true when the path did not fit in `path_buf` (a path
-    /// deeper than the OS limit); the prefix is still valid.
+    /// deeper than the OS budget); the prefix is still valid.
     truncated: bool = false,
     /// mask is the raw inotify event mask: the action bits (`IN_CREATE`,
     /// `IN_DELETE`, `IN_MODIFY`, `IN_ATTRIB`, `IN_CLOSE_WRITE`,

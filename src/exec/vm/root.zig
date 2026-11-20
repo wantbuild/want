@@ -226,9 +226,9 @@ pub const Executor = struct {
         // RAM and cores are exactly what the task's budget carries: sizing is
         // the caller's policy (see build.downloadBudget / build.buildBudget),
         // not the executor's.
-        const limits = sys.executorClaim(jc.limits);
-        try jc.claim(limits);
-        defer jc.release(limits);
+        const budget = sys.executorClaim(jc.budget);
+        try jc.claim(budget);
+        defer jc.release(budget);
 
         // Which device, if any, the run's output comes from. Validating here
         // keeps a task that declares two outputs from booting a VM at all.
@@ -374,7 +374,7 @@ pub const Executor = struct {
         // The guest's ceilings come from the claimed slice: guest RAM maps to
         // the memory claim and the CPU bandwidth to the vCPU count. Zero means
         // no ceiling was set, so QEMU's defaults stand.
-        const cpus: u64 = if (limits.cpu == 0) 0 else @max(@as(u64, 1), limits.cpu / sys.cpu_per_core);
+        const cpus: u64 = if (budget.cpu == 0) 0 else @max(@as(u64, 1), budget.cpu / sys.cpu_per_core);
 
         var block_specs: std.ArrayList(qemu.Block) = .empty;
         for (block_names.items, task.block) |name, dev| {
@@ -448,7 +448,7 @@ pub const Executor = struct {
             .console_path = console_path,
             .qmp_socket = qmp_path,
             .kargs = task.kargs,
-            .memory_bytes = limits.memory,
+            .memory_bytes = budget.memory,
             .cpus = cpus,
         });
 

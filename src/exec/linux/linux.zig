@@ -18,7 +18,7 @@ const net = @import("usnet");
 const cache_dir = @import("../cache_dir.zig");
 
 /// warn prints a best-effort container diagnostic the caller recovers from
-/// (limits not applied, scratch not removed). Suppressed in test builds: the
+/// (budget not applied, scratch not removed). Suppressed in test builds: the
 /// container tests drive these recovery paths on purpose, and stderr written
 /// by a passing test is captured by the build runner and reported as a
 /// phantom failure (see DEV.md).
@@ -87,15 +87,15 @@ pub const Executor = struct {
         // Claim a slice of the job's budget for the container's run; the same
         // values become the container's cgroup caps. The rest stays available
         // for this executor's own Ctx.allocator scratch.
-        const limits = sys.executorClaim(jc.limits);
-        try jc.claim(limits);
+        const budget = sys.executorClaim(jc.budget);
+        try jc.claim(budget);
         // The claim is released as soon as the container has exited, before the
         // output tree is imported: the import is host scratch that can be much
-        // larger than the 10% reserve executorClaim leaves under the job limit
+        // larger than the 10% reserve executorClaim leaves under the job budget
         // (a big rootfs like Arch's needs a couple hundred MiB), while the
         // container is no longer using its share.
         var container_claimed = true;
-        defer if (container_claimed) jc.release(limits);
+        defer if (container_claimed) jc.release(budget);
 
         // A cspawn may declare at most one output mount. Count before any
         // staging, snapshotting, or forking so the error is observable without
@@ -410,8 +410,8 @@ pub const Executor = struct {
         switch (std.posix.errno(linux.pipe(&pipe_fds))) {
             .SUCCESS => gate = pipe_fds,
             else => |e| warn(
-                "warning: container limits (memory {d} bytes, cpu {d} us/s) not enforced: cannot create fork gate: {s}\n",
-                .{ limits.memory, limits.cpu, @tagName(e) },
+                "warning: container budget (memory {d} bytes, cpu {d} us/s) not enforced: cannot create fork gate: {s}\n",
+                .{ budget.memory, budget.cpu, @tagName(e) },
             ),
         }
         if (gate) |g| _ = linux.fcntl(g[1], linux.F.SETFD, linux.FD_CLOEXEC);
@@ -442,7 +442,7 @@ pub const Executor = struct {
         // then release the gate. Best-effort: a host without a systemd user
         // manager gets a loud warning and runs the container uncapped.
         if (gate) |g| {
-            applyLimitsScope(io, jc, @intCast(child.id.?), limits);
+            applyBudgetScope(io, jc, @intCast(child.id.?), budget);
             _ = linux.close(g[1]);
         }
 
@@ -489,8 +489,8 @@ pub const Executor = struct {
         };
 
         // The container is gone; return its budget before capturing the output
-        // so the import can use the whole job limit.
-        jc.release(limits);
+        // so the import can use the whole job budget.
+        jc.release(budget);
         container_claimed = false;
 
         // Capture the output staging dir into wantfs, if the task declared one.
@@ -518,25 +518,25 @@ pub const Executor = struct {
     }
 };
 
-/// applyLimitsScope places `pid` (the container shim) in a transient systemd
+/// applyBudgetScope places `pid` (the container shim) in a transient systemd
 /// user scope with hard MemoryMax, MemorySwapMax=0, and CPUQuotaPerSecUSec
-/// caps, so the kernel enforces `limits` on the container and all of its
+/// caps, so the kernel enforces `budget` on the container and all of its
 /// descendants. MemorySwapMax=0 is what makes the memory cap biting: without
 /// it the cgroup swaps instead of being OOM-killed. This is how
-/// rootless podman applies limits: the systemd user manager, not the
+/// rootless podman applies budget: the systemd user manager, not the
 /// container's user namespace, owns the cgroup (the kernel forbids cgroup
 /// management from a non-initial user namespace). On any failure it prints an
 /// obvious warning and returns; the container then runs uncapped.
-fn applyLimitsScope(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Cost) void {
-    applyLimitsScopeInner(io, jc, pid, limits) catch |err| {
+fn applyBudgetScope(io: std.Io, jc: *sys.Ctx, pid: i32, budget: sys.Cost) void {
+    applyBudgetScopeInner(io, jc, pid, budget) catch |err| {
         warn(
-            "warning: container {d} limits (memory {d} bytes, cpu {d} us/s) not enforced: {s}\n",
-            .{ pid, limits.memory, limits.cpu, @errorName(err) },
+            "warning: container {d} budget (memory {d} bytes, cpu {d} us/s) not enforced: {s}\n",
+            .{ pid, budget.memory, budget.cpu, @errorName(err) },
         );
     };
 }
 
-fn applyLimitsScopeInner(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Cost) !void {
+fn applyBudgetScopeInner(io: std.Io, jc: *sys.Ctx, pid: i32, budget: sys.Cost) !void {
     const uid = linux.getuid();
     var addr_arg_buf: [80]u8 = undefined;
     const addr_arg = try std.fmt.bufPrint(&addr_arg_buf, "--address=unix:path=/run/user/{d}/bus", .{uid});
@@ -550,17 +550,17 @@ fn applyLimitsScopeInner(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Cost) !
     var pid_buf: [16]u8 = undefined;
     const pid_str = try std.fmt.bufPrint(&pid_buf, "{d}", .{pid});
     var mem_buf: [24]u8 = undefined;
-    const mem_str = try std.fmt.bufPrint(&mem_buf, "{d}", .{limits.memory});
+    const mem_str = try std.fmt.bufPrint(&mem_buf, "{d}", .{budget.memory});
     var cpu_buf: [24]u8 = undefined;
-    const cpu_str = try std.fmt.bufPrint(&cpu_buf, "{d}", .{sys.roundCpuQuota(limits.cpu)});
+    const cpu_str = try std.fmt.bufPrint(&cpu_buf, "{d}", .{sys.roundCpuQuota(budget.cpu)});
 
     // A property is only sent when it is set to a positive value: systemd
     // rejects CPUQuotaPerSecUSec=0, and a zero memory cap would be meaningless.
     // Count the properties we will actually send so the `a(sv)` array length
     // matches; PIDs and CollectMode are always present.
     var prop_count: usize = 2;
-    if (limits.memory > 0) prop_count += 2;
-    if (limits.cpu > 0) prop_count += 1;
+    if (budget.memory > 0) prop_count += 2;
+    if (budget.cpu > 0) prop_count += 1;
     var count_buf: [8]u8 = undefined;
     const count_str = try std.fmt.bufPrint(&count_buf, "{d}", .{prop_count});
 
@@ -594,7 +594,7 @@ fn applyLimitsScopeInner(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Cost) !
     argv[n + 2] = "1";
     argv[n + 3] = pid_str;
     n += 4;
-    if (limits.memory > 0) {
+    if (budget.memory > 0) {
         argv[n] = "MemoryMax";
         argv[n + 1] = "t";
         argv[n + 2] = mem_str;
@@ -608,7 +608,7 @@ fn applyLimitsScopeInner(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Cost) !
         argv[n + 2] = "0";
         n += 3;
     }
-    if (limits.cpu > 0) {
+    if (budget.cpu > 0) {
         argv[n] = "CPUQuotaPerSecUSec";
         argv[n + 1] = "t";
         argv[n + 2] = cpu_str;
@@ -627,7 +627,7 @@ fn applyLimitsScopeInner(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Cost) !
         .stdout = .ignore,
         // The container tests run this on hosts where the scope may fail;
         // busctl's error output must not land on the test process's stderr
-        // (see DEV.md). Production keeps stderr, and applyLimitsScope's own
+        // (see DEV.md). Production keeps stderr, and applyBudgetScope's own
         // warning covers the failure.
         .stderr = if (comptime builtin.is_test) .ignore else .inherit,
     });

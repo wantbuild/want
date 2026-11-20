@@ -38,10 +38,10 @@ image = \(jc: build.JobCtx) build.FS {
 	(docker.rootfs jc (image jc))
 }
 
-/// rootfsWith is rootfs under an explicit ceiling, so a smoke that limits
+/// rootfsWith is rootfs under an explicit ceiling, so a smoke that budget
 /// itself does not hand the rootfs unpack the whole machine.
-.rootfsWith = \(jc: build.JobCtx, lim: build.Cost) build.FS {
-	(docker.rootfsWith jc lim (image jc))
+.rootfsWith = \(jc: build.JobCtx, budget: build.Cost) build.FS {
+	(docker.rootfsWith jc budget (image jc))
 }
 
 /// fileAt pulls a single file out of the image's rootfs.

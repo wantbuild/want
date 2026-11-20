@@ -12,18 +12,18 @@ b = (#import "build")
 /// dist; a later build step will read the same context.
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
-	.limits   = b.Cost
+	.budget   = b.Cost
 	.platform = Platform
 	.version  = Version
 })
 
 /// new creates a new Ctx. `platform` and `version` select the distribution to
-/// fetch (see dist); `jc` and `limits` are the job resources a build runs
+/// fetch (see dist); `jc` and `budget` are the job resources a build runs
 /// under.
-.new = \(jc: b.JobCtx, limits: b.Cost, platform: Platform, version: Version) Ctx {
+.new = \(jc: b.JobCtx, budget: b.Cost, platform: Platform, version: Version) Ctx {
 	(Ctx {
 		.jc       = jc
-		.limits   = limits
+		.budget   = budget
 		.platform = platform
 		.version  = version
 	})

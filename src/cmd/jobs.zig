@@ -47,9 +47,9 @@ pub fn write(system: *sys.System, alloc: std.mem.Allocator, w: *std.Io.Writer) !
         try w.print("{s:<33}  {s:<28}  {s:>12}  {s:>10}  {s:>9}  {s}\n", .{
             formatID(&id_buf, job.fqid),
             op,
-            formatCpu(&cpu_buf, job.limit.cpu),
-            formatBytes(&mem_buf, job.limit.memory),
-            formatTimeout(&timeout_buf, job.limit.timeout),
+            formatCpu(&cpu_buf, job.budget.cpu),
+            formatBytes(&mem_buf, job.budget.memory),
+            formatTimeout(&timeout_buf, job.budget.timeout),
             formatCreatedAt(&created_buf, job.fqid.created_at),
         });
     }
@@ -129,7 +129,7 @@ test "write renders the root-job table" {
     const rw = system.store.rw();
     const op_name = try myccanon.SmallString.init("no.such.op");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
-    const spawned = try system.spawnWithLimit(rw.ro(), .{ .op_name = op_name, .input = input }, .{
+    const spawned = try system.spawnWithBudget(rw.ro(), .{ .op_name = op_name, .input = input }, .{
         .memory = 512 * 1024 * 1024,
         .cpu = 2 * sys.cpu_per_core,
         .timeout = 30,

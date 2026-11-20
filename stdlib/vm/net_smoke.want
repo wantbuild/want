@@ -12,9 +12,9 @@ build = (#import "want:build")
 linux = (#import "want:linux")
 vm    = (#import "want:vm")
 
-// downloadLimits bounds the checked smoke run: the repack is I/O-bound, so one
-// core and 1.5 GiB are enough. The VM itself runs under vmLimits.
-downloadLimits = (build.Cost {
+// downloadBudget bounds the checked smoke run: the repack is I/O-bound, so one
+// core and 1.5 GiB are enough. The VM itself runs under vmBudget.
+downloadBudget = (build.Cost {
 	.memory  = 1610612736
 	.cpu     = 1000000
 	.timeout = 0
@@ -87,11 +87,11 @@ chmod 755 /work/init
 find . | cpio -o -H newc --quiet | gzip -9 > /out/initramfs.gz
 `)
 
-// vmLimits is the ceiling the smoke's VM runs under: a fetch is I/O-bound,
+// vmBudget is the ceiling the smoke's VM runs under: a fetch is I/O-bound,
 // so it needs one core and only a little RAM, and the guest comes up small
 // instead of inheriting the build's whole ceiling (which on a big host is a
 // multi-GiB guest).
-vmLimits = (build.Cost {
+vmBudget = (build.Cost {
 	.memory  = 536870912
 	.cpu     = 1000000
 	.timeout = 600
@@ -131,7 +131,7 @@ fetch = \(dc: build.DownloadCtx, pin: AnyValue) build.FS {
 	urlTree = (build.fsAssemble jc [
 		(build.ent "url.txt" (build.file jc netSmokeURL 0o100644)),
 	])
-	vres    = (vm.amd64 jc vmLimits {
+	vres    = (vm.amd64 jc vmBudget {
 		.kernel  = p.kernel
 		.kargs   = []
 		.initrd  = (vm.some initrd)
@@ -188,7 +188,7 @@ netSmokeHash = (B256 @6f89def3c9650fe3e02993b09063987950481a7ed8b8fefc6711852c1f
 		.rootfs    = rootfs
 	})
 
-	(build.downloadCheckedWith jc downloadLimits {
+	(build.downloadCheckedWith jc downloadBudget {
 		.fs    = fetch
 		.input = (#anyValue pin)
 		.hash  = netSmokeHash

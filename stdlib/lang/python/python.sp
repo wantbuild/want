@@ -2,10 +2,10 @@ b      = (#import "build")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
 
-/// downloadLimits is the ceiling a fetch or a rootfs unpack runs under: it is
+/// downloadBudget is the ceiling a fetch or a rootfs unpack runs under: it is
 /// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
 /// timeout still bounds the step.
-downloadLimits = (b.Cost {
+downloadBudget = (b.Cost {
 	.memory  = 1610612736
 	.cpu     = 1000000
 	.timeout = 0
@@ -25,7 +25,7 @@ downloadLimits = (b.Cost {
 /// ctx.python or fails.
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
-	.limits   = b.Cost
+	.budget   = b.Cost
 	.platform = Platform
 	.uv       = UvVersion
 	.python   = PythonVersion
@@ -34,15 +34,15 @@ downloadLimits = (b.Cost {
 })
 
 /// new creates a new Ctx. `platform` selects both toolchain distributions (see
-/// dist); `uv` and `python` pin their versions. `jc` and `limits` are the job
+/// dist); `uv` and `python` pin their versions. `jc` and `budget` are the job
 /// resources commands run under. The project environment starts empty, so a
 /// project with no dependencies runs against the bare interpreter; point it at
 /// a fetched environment with withVenv. `env` starts empty; fill it with
 /// withEnv.
-.new = \(jc: b.JobCtx, limits: b.Cost, platform: Platform, uv: UvVersion, python: PythonVersion) Ctx {
+.new = \(jc: b.JobCtx, budget: b.Cost, platform: Platform, uv: UvVersion, python: PythonVersion) Ctx {
 	(Ctx {
 		.jc       = jc
-		.limits   = limits
+		.budget   = budget
 		.platform = platform
 		.uv       = uv
 		.python   = python
@@ -61,7 +61,7 @@ downloadLimits = (b.Cost {
 .withVenv = \(ctx: Ctx, venv: b.FS) Ctx {
 	(Ctx {
 		.jc       = ctx.jc
-		.limits   = ctx.limits
+		.budget   = ctx.budget
 		.platform = ctx.platform
 		.uv       = ctx.uv
 		.python   = ctx.python
@@ -78,7 +78,7 @@ downloadLimits = (b.Cost {
 .withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
 	(Ctx {
 		.jc       = ctx.jc
-		.limits   = ctx.limits
+		.budget   = ctx.budget
 		.platform = ctx.platform
 		.uv       = ctx.uv
 		.python   = ctx.python
@@ -148,7 +148,7 @@ fetchEnv = ((#List String) [
 fetchVenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap Pin pin)
 	jc  = dc.jobs
-	res = (linux.runWith jc (b.limits jc) {
+	res = (linux.runWith jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", fetchScript]
 		.env     = (#concat p.env fetchEnv)
@@ -201,13 +201,13 @@ fetchVenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	pin = (Pin {
 		.src    = src
 		.env    = ctx.env
-		.rootfs = (debian.rootfsWith ctx.jc downloadLimits)
+		.rootfs = (debian.rootfsWith ctx.jc downloadBudget)
 		.roots  = (debian.caRoots ctx.jc)
 		.uvTool = (uvDist ctx)
 		.pyTool = (pythonDist ctx)
 	})
 
-	(b.downloadCheckedWith ctx.jc downloadLimits {
+	(b.downloadCheckedWith ctx.jc downloadBudget {
 		.fs    = fetchVenv
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -252,11 +252,11 @@ cmdEnv = ((#List String) [
 /// for a variable wins, so callers can override the fixed values. stdout/stderr
 /// stream to the job log.
 spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CSpawnResult {
-	deb    = (debian.rootfsWith ctx.jc downloadLimits)
+	deb    = (debian.rootfsWith ctx.jc downloadBudget)
 	uvTool = (uvDist ctx)
 	pyTool = (pythonDist ctx)
 
-	(linux.runWith ctx.jc ctx.limits {
+	(linux.runWith ctx.jc ctx.budget {
 		.init    = (linux.initPath init_path)
 		.args    = args
 		.env     = (#concat ctx.env cmdEnv)

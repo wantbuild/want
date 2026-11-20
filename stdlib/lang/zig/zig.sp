@@ -6,10 +6,10 @@ ns     = (#import "core:ns")
 paths  = (#import "build/paths")
 host   = (#import "host")
 
-/// downloadLimits is the ceiling a fetch or a rootfs unpack runs under: it is
+/// downloadBudget is the ceiling a fetch or a rootfs unpack runs under: it is
 /// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
 /// timeout still bounds the step.
-downloadLimits = (b.Cost {
+downloadBudget = (b.Cost {
 	.memory  = 1610612736
 	.cpu     = 1000000
 	.timeout = 0
@@ -23,7 +23,7 @@ downloadLimits = (b.Cost {
 /// rebound.
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
-	.limits   = b.Cost
+	.budget   = b.Cost
 	.platform = Platform
 	.version  = Version
 	.pkgfs    = b.FS
@@ -31,14 +31,14 @@ downloadLimits = (b.Cost {
 })
 
 /// new creates a new Ctx. `platform` and `version` select the toolchain to
-/// fetch; `jc` and `limits` are the job resources commands run under. The
+/// fetch; `jc` and `budget` are the job resources commands run under. The
 /// package directory starts empty, so a module with no remote dependencies
 /// builds as-is; point it at a fetched package directory with withPkgfs. `env`
 /// starts empty; fill it with withEnv.
-.new = \(jc: b.JobCtx, limits: b.Cost, platform: Platform, version: Version) Ctx {
+.new = \(jc: b.JobCtx, budget: b.Cost, platform: Platform, version: Version) Ctx {
 	(Ctx {
 		.jc       = jc
-		.limits   = limits
+		.budget   = budget
 		.platform = platform
 		.version  = version
 		.pkgfs    = (b.emptyDir jc)
@@ -53,7 +53,7 @@ downloadLimits = (b.Cost {
 .withPkgfs = \(ctx: Ctx, pkgfs: b.FS) Ctx {
 	(Ctx {
 		.jc       = ctx.jc
-		.limits   = ctx.limits
+		.budget   = ctx.budget
 		.platform = ctx.platform
 		.version  = ctx.version
 		.pkgfs    = pkgfs
@@ -67,7 +67,7 @@ downloadLimits = (b.Cost {
 .withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
 	(Ctx {
 		.jc       = ctx.jc
-		.limits   = ctx.limits
+		.budget   = ctx.budget
 		.platform = ctx.platform
 		.version  = ctx.version
 		.pkgfs    = ctx.pkgfs
@@ -112,7 +112,7 @@ Pin = (#Struct {
 fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap Pin pin)
 	jc  = dc.jobs
-	res = (linux.runWith jc (b.limits jc) {
+	res = (linux.runWith jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", pkgFetchScript]
 		.env     = [
@@ -173,12 +173,12 @@ fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	manifests = (b.filterPaths ctx.jc src (paths.suffix "build.zig.zon"))
 	pin       = (Pin {
 		.manifests = manifests
-		.rootfs    = (debian.rootfsWith ctx.jc downloadLimits)
+		.rootfs    = (debian.rootfsWith ctx.jc downloadBudget)
 		.roots     = (debian.caRoots ctx.jc)
 		.tool      = (dist ctx)
 	})
 
-	(b.downloadCheckedWith ctx.jc downloadLimits {
+	(b.downloadCheckedWith ctx.jc downloadBudget {
 		.fs    = fetchPkgs
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -220,11 +220,11 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 /// variable wins, so callers can override the fixed values. stdout/stderr
 /// stream to the job log.
 .cmd = \(ctx: Ctx, cwd: b.FS, args: (#List String)) linux.CSpawnResult {
-	deb  = (debian.rootfsWith ctx.jc downloadLimits)
+	deb  = (debian.rootfsWith ctx.jc downloadBudget)
 	tool = (dist ctx)
 	gitt = (git.tool ctx.jc)
 
-	(linux.runWith ctx.jc ctx.limits {
+	(linux.runWith ctx.jc ctx.budget {
 		.init    = (linux.initPath "/zig/zig")
 		.args    = args
 		.env     = (#concat ctx.env ((#List String) [
@@ -328,9 +328,9 @@ zigFailed = \(av: AnyValue) Unit {
 /// the `zig` binary. The container's exit code is returned.
 .run = \(ctx: host.Ctx, args: (#List String)) AnyValue {
 	jc   = (b.jobctx ctx)
-	zctx = (new jc (b.limits jc) x86_64_linux LATEST)
+	zctx = (new jc (b.budget jc) x86_64_linux LATEST)
 	tool = (dist zctx)
-	res  = (linux.runWith jc zctx.limits {
+	res  = (linux.runWith jc zctx.budget {
 		.init    = (linux.initPath "/zig")
 		.args    = (#concat ((#List String) ["/zig"]) args)
 		.env     = ["PATH=/usr/bin", "HOME=/root"]
@@ -369,10 +369,10 @@ StdIO = (#Port Unit Unit)
 /// a container that has the matching Wayland libraries installed.
 .watch = \(ctx: host.Ctx, stdin: StdIO, stdout: StdIO, stderr: StdIO) B8 {
 	jc   = (b.jobctx ctx)
-	zctx = (new jc (b.limits jc) x86_64_linux LATEST)
-	deb  = (debian.rootfsWith jc zctx.limits)
+	zctx = (new jc (b.budget jc) x86_64_linux LATEST)
+	deb  = (debian.rootfsWith jc zctx.budget)
 	tool = (dist zctx)
-	res  = (linux.runWith jc zctx.limits {
+	res  = (linux.runWith jc zctx.budget {
 		.init    = (linux.initPath "/zig/zig")
 		.args    = ["/zig/zig", "build", "--watch"]
 		.env     = [

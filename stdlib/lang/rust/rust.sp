@@ -4,10 +4,10 @@ linux  = (#import "linux")
 alpine = (#import "linux/dist/alpine")
 debian = (#import "linux/dist/debian")
 
-/// downloadLimits is the ceiling a fetch or an unpack runs under: it is
+/// downloadBudget is the ceiling a fetch or an unpack runs under: it is
 /// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
 /// timeout still bounds the step.
-downloadLimits = (b.Cost {
+downloadBudget = (b.Cost {
 	.memory  = 1610612736
 	.cpu     = 1000000
 	.timeout = 0
@@ -26,7 +26,7 @@ downloadLimits = (b.Cost {
 /// and the produced binaries are static.
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
-	.limits   = b.Cost
+	.budget   = b.Cost
 	.platform = Platform
 	.version  = Version
 	.vendor   = b.FS
@@ -34,16 +34,16 @@ downloadLimits = (b.Cost {
 })
 
 /// new creates a new Ctx. `platform` and `version` select the toolchain to
-/// fetch (see dist); `jc` and `limits` are the job resources commands run
+/// fetch (see dist); `jc` and `budget` are the job resources commands run
 /// under. The vendor directory starts empty, so a crate with no dependencies
 /// builds as-is; point it at a fetched directory with withVendor. `env` starts
 /// empty; fill it with withEnv. `version` is any Version value, so a caller
 /// can force a newer rust than LATEST tracks by passing its own pin (or one
 /// exported from versions.sp) without editing the stdlib.
-.new = \(jc: b.JobCtx, limits: b.Cost, platform: Platform, version: Version) Ctx {
+.new = \(jc: b.JobCtx, budget: b.Cost, platform: Platform, version: Version) Ctx {
 	(Ctx {
 		.jc       = jc
-		.limits   = limits
+		.budget   = budget
 		.platform = platform
 		.version  = version
 		.vendor   = (b.emptyDir jc)
@@ -58,7 +58,7 @@ downloadLimits = (b.Cost {
 .withVendor = \(ctx: Ctx, vendor: b.FS) Ctx {
 	(Ctx {
 		.jc       = ctx.jc
-		.limits   = ctx.limits
+		.budget   = ctx.budget
 		.platform = ctx.platform
 		.version  = ctx.version
 		.vendor   = vendor
@@ -74,7 +74,7 @@ downloadLimits = (b.Cost {
 .withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
 	(Ctx {
 		.jc       = ctx.jc
-		.limits   = ctx.limits
+		.budget   = ctx.budget
 		.platform = ctx.platform
 		.version  = ctx.version
 		.vendor   = ctx.vendor
@@ -90,11 +90,11 @@ downloadLimits = (b.Cost {
 /// that is in musl's default library search path, and the container RUSTFLAGS
 /// add it to the linker's search path.
 /// linkStubsWith is linkStubs under an explicit ceiling for its extraction
-/// container, so a smoke that limits itself does not hand it the whole
+/// container, so a smoke that budget itself does not hand it the whole
 /// machine.
-.linkStubsWith = \(jc: b.JobCtx, lim: b.Cost) b.FS {
+.linkStubsWith = \(jc: b.JobCtx, budget: b.Cost) b.FS {
 	rootfs = (alpine.rootfs jc)
-	libgcc = (alpine.libgccWith jc lim)
+	libgcc = (alpine.libgccWith jc budget)
 
 	(b.fsAssemble jc [
 		(b.ent "libc.so" (b.fileAt jc rootfs "lib/ld-musl-x86_64.so.1")),
@@ -165,7 +165,7 @@ fetchEnv = ((#List String) [
 fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap Pin pin)
 	jc  = dc.jobs
-	res = (linux.runWith jc (b.limits jc) {
+	res = (linux.runWith jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", fetchScript]
 		.env     = (#concat p.env fetchEnv)
@@ -221,13 +221,13 @@ fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.env    = ctx.env
 		.rootfs = (alpine.rootfs ctx.jc)
 		.roots  = (debian.caRoots ctx.jc)
-		.stubs  = (linkStubsWith ctx.jc downloadLimits)
+		.stubs  = (linkStubsWith ctx.jc downloadBudget)
 		.git    = (git.tool ctx.jc)
 		.rustc  = (rustcDist ctx)
 		.cargo  = (cargoDist ctx)
 	})
 
-	(b.downloadCheckedWith ctx.jc downloadLimits {
+	(b.downloadCheckedWith ctx.jc downloadBudget {
 		.fs    = fetchVendor
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -271,11 +271,11 @@ cmdEnv = ((#List String) [
 /// stdout/stderr stream to the job log.
 spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CSpawnResult {
 	rootfs    = (alpine.rootfs ctx.jc)
-	stubs     = (linkStubsWith ctx.jc downloadLimits)
+	stubs     = (linkStubsWith ctx.jc downloadBudget)
 	rustcTool = (rustcDist ctx)
 	cargoTool = (cargoDist ctx)
 
-	(linux.runWith ctx.jc ctx.limits {
+	(linux.runWith ctx.jc ctx.budget {
 		.init    = (linux.initPath init_path)
 		.args    = args
 		.env     = (#concat ctx.env cmdEnv)

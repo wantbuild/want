@@ -465,7 +465,7 @@ fn testSpawn(data: *anyopaque, alloc: std.mem.Allocator, io: std.Io, proc: myc.A
         .op_name = try myccanon.SmallString.init(mvm.OP_APPLY),
         .input = try exec_root.task_marshaller.makeAnyValue(mvm.ApplyTask, io, jc.store.wo(), apply_task),
     };
-    const id = try jc.spawn(task, jc.limits);
+    const id = try jc.spawn(task, jc.budget);
     const h = try alloc.create(TestSpawn);
     h.* = .{ .jc = jc, .alloc = alloc, .id = id };
     return @ptrCast(h);
@@ -505,7 +505,7 @@ fn runTestsOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTestsTask) !sys.Resu
         .op_name = try myccanon.SmallString.init(OP_BUILD_TEST),
         .input = try exec_root.task_marshaller.makeAnyValue(BuildTestTask, io, wo, .{ .srcs = t.srcs, .path = t.path }),
     };
-    const build_id = try jc.spawn(build_task, jc.limits);
+    const build_id = try jc.spawn(build_task, jc.budget);
     try jc.start(build_id);
     const compile_fut = try jc.future(build_id);
     const compile_res = try compile_fut.await(io);
@@ -565,7 +565,7 @@ fn runAllTestsOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunAllTestsTask) !sy
             .op_name = try myccanon.SmallString.init(OP_RUN_TESTS),
             .input = try exec_root.task_marshaller.makeAnyValue(RunTestsTask, io, wo, module_task),
         };
-        const id = try jc.spawn(task, jc.limits);
+        const id = try jc.spawn(task, jc.budget);
         runs[i] = .{ .path = path, .id = id };
     }
     for (runs) |r| {
@@ -665,7 +665,7 @@ fn runOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
         .op_name = try myccanon.SmallString.init(OP_BUILD),
         .input = try exec_root.task_marshaller.makeAnyValue(BuildTask, io, wo, .{ .srcs = t.srcs, .path = t.path }),
     };
-    const build_id = try jc.spawn(build_task, jc.limits);
+    const build_id = try jc.spawn(build_task, jc.budget);
     try jc.start(build_id);
     const compile_fut = try jc.future(build_id);
     const compile_res = try compile_fut.await(io);
@@ -707,7 +707,7 @@ fn runOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
         .op_name = try myccanon.SmallString.init(mvm.OP_APPLY),
         .input = try exec_root.task_marshaller.makeAnyValue(mvm.ApplyTask, io, wo, apply_task),
     };
-    const run_id = try jc.spawn(run_task, jc.limits);
+    const run_id = try jc.spawn(run_task, jc.budget);
     try jc.start(run_id);
     const run_fut = try jc.future(run_id);
     return try run_fut.await(io);

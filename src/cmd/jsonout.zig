@@ -61,8 +61,8 @@ pub const Event = union(enum) {
         input: Bytes,
         /// parent relation, null for a root job.
         parent: ?ParentRel,
-        /// limits is the limits spawned for the job.
-        limits: sys.Cost,
+        /// budget is the budget spawned for the job.
+        budget: sys.Cost,
     };
 
     pub const JobRunning = struct {
@@ -380,7 +380,7 @@ pub const Reporter = struct {
     }
 
     /// emitSpawned writes a live job's job_spawned event from its task, its
-    /// spawn limit, and the walker's parent relation. task/input are stack
+    /// spawn budget, and the walker's parent relation. task/input are stack
     /// references into the local copies below; both live until write() is
     /// done with them.
     fn emitSpawned(self: *Reporter, job: *sys.Job, info: sys.JobInfo, parent: ?sys.FQJobID) void {
@@ -393,7 +393,7 @@ pub const Reporter = struct {
             .op = opName(&task),
             .input = .{ .data = myc.asBytes(myc.AnyValue, &input) },
             .parent = if (parent) |p| .{ .fqid = .{ .id = p }, .handle = job.parent_handle } else null,
-            .limits = job.limit,
+            .budget = job.budget,
         } });
     }
 
@@ -490,7 +490,7 @@ pub const Reporter = struct {
             .op = opName(&task),
             .input = .{ .data = myc.asBytes(myc.AnyValue, &input) },
             .parent = .{ .fqid = .{ .id = parent }, .handle = job.parent_handle },
-            .limits = job.limit,
+            .budget = job.budget,
         } });
         if (rec.running_at.nanoseconds != 0) {
             self.write(.{ .job_running = .{
@@ -747,7 +747,7 @@ test "events round-trip through the reference client" {
             .op = op_name.str(),
             .input = .{ .data = myc.asBytes(myc.AnyValue, &task_input) },
             .parent = .{ .fqid = .{ .id = parent }, .handle = 3 },
-            .limits = .{ .memory = 1 << 30, .cpu = 2_000_000, .timeout = 60 },
+            .budget = .{ .memory = 1 << 30, .cpu = 2_000_000, .timeout = 60 },
         } },
         .{ .job_running = .{
             .fqid = .{ .id = fqid },
@@ -796,9 +796,9 @@ test "events round-trip through the reference client" {
                 try testing.expectEqual(@as(usize, myc.ANY_VALUE_BYTES), got.input.data.len);
                 try testing.expectEqual(parent, got.parent.?.fqid.id);
                 try testing.expectEqual(@as(sys.Ctx.JobHandle, 3), got.parent.?.handle);
-                try testing.expectEqual(@as(u64, 1 << 30), got.limits.memory);
-                try testing.expectEqual(@as(u64, 2_000_000), got.limits.cpu);
-                try testing.expectEqual(@as(u64, 60), got.limits.timeout);
+                try testing.expectEqual(@as(u64, 1 << 30), got.budget.memory);
+                try testing.expectEqual(@as(u64, 2_000_000), got.budget.cpu);
+                try testing.expectEqual(@as(u64, 60), got.budget.timeout);
                 try testing.expectEqual(@as(i64, 1000), got.spawned_at.ts.toMilliseconds());
             },
             .job_running => |got| {

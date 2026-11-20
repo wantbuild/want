@@ -54,12 +54,12 @@ pub const Executor = sys_exec.Executor;
 
 /// Config tunes a System's behavior.
 pub const Config = struct {
-    /// limits are the defaults for root jobs and the root queue's ceiling. A
+    /// budget are the defaults for root jobs and the root queue's ceiling. A
     /// root job spawned without an explicit ceiling gets its resource set from
-    /// `limits` (see spawn). Required: the caller decides the machine budget.
+    /// `budget` (see spawn). Required: the caller decides the machine budget.
     /// The CLI resolves it from the config's `.budget` (or the 75% default) in
     /// src/cmd/config.zig; tests and embedders pass an explicit ceiling.
-    limits: Cost,
+    budget: Cost,
     /// blob_lmdb_cutoff is the exclusive size bound for the System's inline
     /// LMDB blob tier: a posted blob strictly smaller than this is stored in
     /// LMDB, a larger one on the filesystem. Adjustable at runtime through
@@ -77,9 +77,9 @@ pub const System = struct {
     alloc: std.mem.Allocator = undefined,
     state_dir: std.Io.Dir,
     execs: Executor,
-    /// limits is Config.limits, kept on the System so spawn and loadRootJob
+    /// budget is Config.budget, kept on the System so spawn and loadRootJob
     /// can reach the configured defaults.
-    limits: Cost,
+    budget: Cost,
     /// jobs is the admission queue every started job runs through: the pool is
     /// bounded, jobs wait in claims behind it, and waits run ready work
     /// (jobqueue.zig).
@@ -104,9 +104,9 @@ pub const System = struct {
     pub const MycPort = myc.Port(void, void);
     const PortHM = std.AutoHashMap(MycPort, Capability);
 
-    /// initTest initializes a System for tests. The limits default to the
+    /// initTest initializes a System for tests. The budget default to the
     /// host's full capacity; a test that needs a tighter ceiling spawns with
-    /// spawnWithLimit.
+    /// spawnWithBudget.
     ///
     /// The System gets the shared test runtime's regular io, the same handle
     /// production uses; the test thread is executor 0 (see testingRuntime), so
@@ -114,7 +114,7 @@ pub const System = struct {
     pub fn initTest(state_dir: std.Io.Dir, execs: Executor) !System {
         const rt = try testingRuntime();
         return init(std.testing.allocator, rt.io(), rt, state_dir, execs, .{
-            .limits = try hostCost(),
+            .budget = try hostCost(),
         });
     }
 
@@ -237,14 +237,14 @@ pub const System = struct {
         store.link();
 
         const type_ctx = zigcelium.Ctx.init(allocator, store.rw().wo());
-        var jobs = JobQueue.init(io, null, cfg.limits);
+        var jobs = JobQueue.init(io, null, cfg.budget);
         errdefer jobs.deinit();
         const self = System{
             .io = io,
             .runtime = rt,
             .alloc = allocator,
             .execs = execs_var,
-            .limits = cfg.limits,
+            .budget = cfg.budget,
             .state_dir = state_dir,
 
             .jobs = jobs,
@@ -384,23 +384,23 @@ pub const System = struct {
         return zigcelium.unwrapAnyValueCtx(&self.type_ctx, T, io, alloc, self.store.rw().ro(), at);
     }
 
-    // spawn spawns a root job under the system's default limits (System.limits)
+    // spawn spawns a root job under the system's default budget (System.budget)
     // and returns it.
     pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
         try self.store.mycelium().pull(self.io, ro, myc.AnyValue, task.input);
-        return _spawn(self, null, self.store.rw().ro(), task, self.limits);
+        return _spawn(self, null, self.store.rw().ro(), task, self.budget);
     }
 
-    // spawnWithLimit spawns a root job with an explicit resource ceiling,
+    // spawnWithBudget spawns a root job with an explicit resource ceiling,
     // overriding the system default. Tests that need a tighter ceiling than
-    // the host's use it; production callers should spawn under System.limits.
-    pub fn spawnWithLimit(self: *System, ro: stores.RO, task: Task, limit: Cost) !struct { FQJobID, *Job } {
+    // the host's use it; production callers should spawn under System.budget.
+    pub fn spawnWithBudget(self: *System, ro: stores.RO, task: Task, budget: Cost) !struct { FQJobID, *Job } {
         try self.store.mycelium().pull(self.io, ro, myc.AnyValue, task.input);
-        return _spawn(self, null, self.store.rw().ro(), task, limit);
+        return _spawn(self, null, self.store.rw().ro(), task, budget);
     }
 
     pub fn _spawn(self: *System, parent: ?*Job, ro: stores.RO, task: Task, limit_in: Cost) !struct { FQJobID, *Job } {
-        var limit = limit_in;
+        var budget = limit_in;
         // A child may not exceed its parent's ceiling, and it must have a
         // positive allowance on each claimable resource: a zero memory or cpu
         // ceiling could never run (it could claim nothing), so it is rejected
@@ -412,12 +412,12 @@ pub const System = struct {
         // an explicit Cost whose timeout field is zero (see linux.runWith)
         // still cannot outlive the module's .budget.timeout.
         if (parent) |p| {
-            if (limit.memory == 0) return error.ZeroResourceLimit;
-            if (limit.cpu == 0) return error.ZeroResourceLimit;
-            if (limit.memory > p.limit.memory) return error.ResourceLimitExceeded;
-            if (limit.cpu > p.limit.cpu) return error.ResourceLimitExceeded;
-            if (p.limit.timeout != 0) {
-                limit.timeout = if (limit.timeout == 0) p.limit.timeout else @min(limit.timeout, p.limit.timeout);
+            if (budget.memory == 0) return error.ZeroResourceLimit;
+            if (budget.cpu == 0) return error.ZeroResourceLimit;
+            if (budget.memory > p.budget.memory) return error.ResourceLimitExceeded;
+            if (budget.cpu > p.budget.cpu) return error.ResourceLimitExceeded;
+            if (p.budget.timeout != 0) {
+                budget.timeout = if (budget.timeout == 0) p.budget.timeout else @min(budget.timeout, p.budget.timeout);
             }
         }
 
@@ -429,7 +429,7 @@ pub const System = struct {
         const root_job = try self.alloc.create(Job);
         // The scratch dir is set up lazily: Job.setupDir runs on the first
         // unwrap, not here (see Job.setupDir).
-        root_job.* = try Job.init(self, parent, .init(root_job, Job.setupDir), ro, task, fqid, limit);
+        root_job.* = try Job.init(self, parent, .init(root_job, Job.setupDir), ro, task, fqid, budget);
         errdefer root_job.deinit();
 
         // Persist the job before it can run anywhere. For a root job this
@@ -438,7 +438,7 @@ pub const System = struct {
         // there).
         try self.jobdb.putJob(self.io, fqid, .{
             .task = task,
-            .limit = limit,
+            .budget = budget,
             .spawned_at = root_job.spawned_at,
             .done = null,
         });

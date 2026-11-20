@@ -2,10 +2,10 @@ b      = (#import "build")
 linux  = (#import "linux")
 alpine = (#import "linux/dist/alpine")
 
-/// installLimits bounds the offline package install: it is I/O-bound, so one
+/// installBudget bounds the offline package install: it is I/O-bound, so one
 /// core and 1.5 GiB are enough. The enclosing target's timeout still bounds
 /// the step.
-installLimits = (b.Cost {
+installBudget = (b.Cost {
 	.memory  = 1610612736
 	.cpu     = 1000000
 	.timeout = 0
@@ -120,7 +120,7 @@ fetchDevenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.packages = (packagesTree jc)
 	})
 
-	(b.downloadCheckedWith jc installLimits {
+	(b.downloadCheckedWith jc installBudget {
 		.fs    = fetchDevenv
 		.input = (#anyValue pin)
 		.hash  = devenvHash

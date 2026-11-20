@@ -43,7 +43,7 @@ debian = (#import "linux/dist/debian")
 })
 
 /// GoCtx is a Go protobuf environment: a protobuf.Ctx (protoc pin, job port,
-/// limits, env) and the go.Ctx whose pinned toolchain builds the protoc
+/// budget, env) and the go.Ctx whose pinned toolchain builds the protoc
 /// plugins. Which plugins a task runs is not part of the environment; pins
 /// live with their generators and generateGoWith selects them per call. Only
 /// the go context's platform, version, and env participate in plugin
@@ -125,7 +125,7 @@ installScript = \(p: GoPlugin) String {
 fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap InstallPin pin)
 	jc  = dc.jobs
-	res = (linux.runWith jc (b.limits jc) {
+	res = (linux.runWith jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", (installScript p.plugin)]
 		.env     = (#concat p.env ((#List String) [
@@ -180,12 +180,12 @@ fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	pin = (InstallPin {
 		.plugin = p
 		.env    = ctx.go.env
-		.rootfs = (debian.rootfsWith ctx.pb.jc downloadLimits)
+		.rootfs = (debian.rootfsWith ctx.pb.jc downloadBudget)
 		.roots  = (debian.caRoots ctx.pb.jc)
 		.tool   = (go.dist ctx.go)
 	})
 
-	(b.downloadCheckedWith ctx.pb.jc pluginLimits {
+	(b.downloadCheckedWith ctx.pb.jc pluginBudget {
 		.fs    = fetchPlugin
 		.input = (#anyValue pin)
 		.hash  = p.hash

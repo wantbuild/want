@@ -23,10 +23,10 @@ runScript = (String `set -e
 grep -qx appimage-smoke-ok /tmp/report.txt
 `)
 
-// smokeLimits is this smoke's container ceiling: one core and enough memory
+// smokeBudget is this smoke's container ceiling: one core and enough memory
 // for the fixture. The wantfile's VM session runs under the build's full
 // budget; only the containers it spawns get less.
-smokeLimits = (build.Cost {
+smokeBudget = (build.Cost {
 	.memory  = 1073741824
 	.cpu     = 1000000
 	.timeout = 0
@@ -36,7 +36,7 @@ smokeLimits = (build.Cost {
 
 .do = \(ctx: build.Ctx) build.FS {
 	jc    = ctx.jobs
-	img   = (appimage.makeWith jc smokeLimits {
+	img   = (appimage.makeWith jc smokeBudget {
 		.file   = "smoke.AppImage"
 		.arch   = appimage.x86_64
 		.appdir = {
@@ -53,9 +53,9 @@ smokeLimits = (build.Cost {
 			.iconName = "smoke.png"
 		}
 	})
-	deb   = (debian.rootfsWith jc smokeLimits)
+	deb   = (debian.rootfsWith jc smokeBudget)
 	tools = (build.fsAssemble jc ((#List build.AssembleEnt) [(build.ent "smoke.AppImage" img)]))
-	res   = (linux.runWith jc smokeLimits {
+	res   = (linux.runWith jc smokeBudget {
 		.init = (linux.initPath "/bin/sh")
 		.args = ["/bin/sh", "-c", runScript]
 		.env  = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]

@@ -627,7 +627,7 @@ pub fn execChecked(system: *sys.System, jc: *sys.Ctx, task: CheckedTask) !sys.Re
         .op_name = try myccanon.SmallString.init(exec_root.mvm.OP_APPLY),
         .input = try exec_root.task_marshaller.makeAnyValue(exec_root.mvm.ApplyTask, io, wo, apply),
     };
-    const id = try jc.spawn(apply_task, jc.limits);
+    const id = try jc.spawn(apply_task, jc.budget);
     try jc.start(id);
     const fut = try jc.future(id);
     const res = try fut.await(io);

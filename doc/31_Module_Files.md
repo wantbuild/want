@@ -28,7 +28,7 @@ no want stdlib.  `want init` writes the default config above.
 ## `.budget`
 `.budget` optionally sets the total resource ceiling for a build of the
 module, including everything its child jobs claim.  It has the same shape as
-`build.Limits`: memory in bytes, cpu in microseconds per second (one core is
+`build.Budget`: memory in bytes, cpu in microseconds per second (one core is
 `1000000`), and a wall-clock timeout in seconds.
 
 ```spore
@@ -40,7 +40,7 @@ module, including everything its child jobs claim.  It has the same shape as
 ```
 
 The export is optional: a WANT with no `.budget` has no module-level ceiling,
-and the root job's own limit (the config directory's `.budget`, or 75% of the
+and the root job's own budget (the config directory's `.budget`, or 75% of the
 host) applies.  When `.budget` is present its fields are literal ceilings: the
 build job inspects its own spawn-time ceiling and claims the difference
 between it and the budget, so the module's child jobs can only draw the budget

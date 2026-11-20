@@ -9,7 +9,7 @@ const std = @import("std");
 /// friends. The text is the formatter's canonical rendering: indentation is
 /// tabs, and a multiline literal cannot carry a tab byte, so this is written
 /// as an escaped string. It deliberately omits the optional `.budget` ceiling:
-/// an absent `.budget` means no module-level ceiling (the root job's own limit
+/// an absent `.budget` means no module-level ceiling (the root job's own budget
 /// applies), whereas a present all-zero budget would be a zero ceiling and
 /// leave the build with no resources.
 pub const DEFAULT_WANT =

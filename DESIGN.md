@@ -65,7 +65,7 @@ If a Job attempts to give a child a larger budget than it has itself, that is an
 
 A Job tree, starting from any Job and including its transitive children, shares a common pool of resources.
 The job budget must be respected at every level.
-So the Job tree cannot use more than the root limit.
+So the Job tree cannot use more than the root budget.
 
 ## Executors
 The executors are defined in `src/exec`.

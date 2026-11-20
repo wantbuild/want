@@ -55,5 +55,5 @@ mkDeployTask = \(ctx: Ctx, opts: DeployOpts, assets: b.FS) DeployTask {
 .deployPreview = \(ctx: Ctx, opts: DeployOpts, assets: b.FS) Deployment {
 	task = (mkDeployTask ctx opts assets)
 
-	(#unwrap Deployment (b.await ctx.jobs (b.spawn ctx.jobs (b.limits ctx.jobs) (b.SmallString "upload.cloudflare_pages_deploy") (#anyValue task))))
+	(#unwrap Deployment (b.await ctx.jobs (b.spawn ctx.jobs (b.budget ctx.jobs) (b.SmallString "upload.cloudflare_pages_deploy") (#anyValue task))))
 }

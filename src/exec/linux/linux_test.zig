@@ -85,7 +85,7 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
 
-test "linux.cspawn enforces the memory limit" {
+test "linux.cspawn enforces the memory budget" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     // Enforcement runs through a systemd user scope; without a user bus the
     // spawner downgrades to an uncapped container, so skip rather than assert.
@@ -108,7 +108,7 @@ test "linux.cspawn enforces the memory limit" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
     const root = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
 
-    // A 64 MiB job limit, with a payload that faults in 256 MiB: the kernel
+    // A 64 MiB job budget, with a payload that faults in 256 MiB: the kernel
     // must OOM-kill it, so the container exits non-zero.
     const cspawn_task = linux.CSpawnTask{
         .init = .{ .memfd = root },
@@ -125,7 +125,7 @@ test "linux.cspawn enforces the memory limit" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawnWithLimit(rw.ro(), task, .{ .memory = 64 * 1024 * 1024 });
+    const result = try system.spawnWithBudget(rw.ro(), task, .{ .memory = 64 * 1024 * 1024 });
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -135,7 +135,7 @@ test "linux.cspawn enforces the memory limit" {
     try std.testing.expect(cspawn_result.exit_code != 0);
 }
 
-test "linux.cspawn enforces the cpu limit" {
+test "linux.cspawn enforces the cpu budget" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     // Like the memory test, enforcement runs through a systemd user scope;
     // without a user bus the spawner downgrades to an uncapped container, so
@@ -191,7 +191,7 @@ test "linux.cspawn enforces the cpu limit" {
 
     // A quarter of one core (250_000 microseconds per second), which fits
     // comfortably under the root's 75% budget on any host.
-    const result = try system.spawnWithLimit(rw.ro(), task, .{ .memory = 256 * 1024 * 1024, .cpu = 250_000 });
+    const result = try system.spawnWithBudget(rw.ro(), task, .{ .memory = 256 * 1024 * 1024, .cpu = 250_000 });
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -611,10 +611,10 @@ test "linux.cspawn job is cancelled after exceeding timeout" {
     const task = Task{ .op_name = op_list, .input = input };
 
     // A one-second ceiling, far shorter than the payload's 60-second loop.
-    var limit = try hostCost();
-    limit.timeout = 1;
+    var budget = try hostCost();
+    budget.timeout = 1;
 
-    const result = try system.spawnWithLimit(rw.ro(), task, limit);
+    const result = try system.spawnWithBudget(rw.ro(), task, budget);
     const job = result[1];
 
     // Let the container register its process group so the timeout's kill has a

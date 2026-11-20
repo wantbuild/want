@@ -33,7 +33,7 @@ fn hostSpawn(caller: *zwasm.Caller, op_name_ptr: u32, op_name_len: u32, input_pt
         .input = input_any_value,
     };
 
-    const job_id = jc.spawn(task, jc.limits) catch return 1;
+    const job_id = jc.spawn(task, jc.budget) catch return 1;
     // Spawning a job through the port admits it immediately, matching the mvm
     // job port: a guest that awaits a child expects it to run.
     jc.start(job_id) catch return 1;

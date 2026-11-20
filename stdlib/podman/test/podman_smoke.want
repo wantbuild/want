@@ -29,10 +29,10 @@ script = \() String {
      echo DONE`
 }
 
-// smokeLimits is this smoke's container ceiling: one core and enough memory
+// smokeBudget is this smoke's container ceiling: one core and enough memory
 // for the fixture. The wantfile's VM session runs under the build's full
 // budget; only the containers it spawns get less.
-smokeLimits = (build.Cost {
+smokeBudget = (build.Cost {
 	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0
@@ -47,14 +47,14 @@ smokeLimits = (build.Cost {
 		.algo = "sha256"
 		.hash = (amd64Digest)
 	})
-	proot = (docker.rootfsWith jc smokeLimits pimg)
+	proot = (docker.rootfsWith jc smokeBudget pimg)
 	dimg  = (docker.pull jc {
 		.url  = "https://ghcr.io/v2/"
 		.repo = "rblaine95/debian"
 		.algo = "sha256"
 		.hash = (debianDigest)
 	})
-	res   = (linux.runWith jc smokeLimits {
+	res   = (linux.runWith jc smokeBudget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", (script)]
 		.env     = ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"]

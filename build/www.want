@@ -15,10 +15,10 @@ cloudflare = (#import "want:com/cloudflare")
 paths      = (#import "want:build/paths")
 zig        = (#import "want:lang/zig")
 
-// scriptLimits bounds the single-file generator: capping it at the module
+// scriptBudget bounds the single-file generator: capping it at the module
 // budget would reserve the whole build's memory for a step that touches a few
 // files. Two cores and 2 GiB are plenty. The target's timeout still bounds it.
-scriptLimits = (build.Cost {
+scriptBudget = (build.Cost {
 	.memory  = 2_147_483_648
 	.cpu     = 2_000_000
 	.timeout = 0
@@ -40,10 +40,10 @@ pages_branch  = ""
 	jc = ctx.jobs
 	// gen.zig reads the mounted input (/src/www and /src/example) and writes
 	// the finished site into the /out output capture. It is a single-file Zig
-	// program, so it runs under scriptLimits. The Zig local cache is a named
+	// program, so it runs under scriptBudget. The Zig local cache is a named
 	// cache volume, so the generator is recompiled only when its source or the
 	// toolchain changes.
-	zigctx = (zig.new jc scriptLimits zig.x86_64_linux zig.LATEST)
+	zigctx = (zig.new jc scriptBudget zig.x86_64_linux zig.LATEST)
 	res    = (zig.cmd zigctx ctx.input [
 		"/zig/zig",
 		"run",

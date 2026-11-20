@@ -27,8 +27,8 @@ store: stores.RW,
 /// the job). It shares a post cache across every job, so a value repeated
 /// across jobs is hashed once.
 mycelium: *myc.Ctx,
-/// limits is the job's spawn-time resource ceiling.
-limits: Cost,
+/// budget is the job's spawn-time resource ceiling.
+budget: Cost,
 
 /// Input is a task, paired with a store that can read from it.
 pub const Input = struct {
@@ -198,7 +198,7 @@ pub fn future(self: Ctx, child_id: JobHandle) !Future {
 /// claim reserves `resources` on this job, pulling from its parent queue and
 /// every ancestor queue. The executor calls this around the work that needs
 /// the resources. It fails with ResourceLimitExceeded when the addition would
-/// pass this job's limit and ResourceDeadlock when an ancestor could never
+/// pass this job's budget and ResourceDeadlock when an ancestor could never
 /// grant it; otherwise it blocks until the resources are available.
 pub fn claim(self: Ctx, resources: Cost) ClaimError!void {
     return self.vtable.claim(self.userdata, resources);

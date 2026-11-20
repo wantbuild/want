@@ -43,14 +43,14 @@ cd /out
 /// the extraction and the output capture, so the file is directly executable
 /// when mounted.
 .mksquashfs = \(jc: b.JobCtx) b.FS {
-	(mksquashfsWith jc (b.limits jc))
+	(mksquashfsWith jc (b.budget jc))
 }
 
 /// mksquashfsWith is mksquashfs under an explicit ceiling for its extraction
-/// container, so a smoke that limits itself does not hand it the whole
+/// container, so a smoke that budget itself does not hand it the whole
 /// machine.
-.mksquashfsWith = \(jc: b.JobCtx, lim: b.Cost) b.FS {
-	deb  = (debian.rootfsWith jc lim)
+.mksquashfsWith = \(jc: b.JobCtx, budget: b.Cost) b.FS {
+	deb  = (debian.rootfsWith jc budget)
 	tool = (b.downloadFile jc {
 		.urls        = ((#List String) [appimagetoolURL])
 		.hash        = appimagetoolHash
@@ -60,7 +60,7 @@ cd /out
 	src  = (b.fsAssemble jc ((#List b.AssembleEnt) [
 		(b.ent "appimagetool.AppImage" tool),
 	]))
-	res  = (linux.runWith jc lim {
+	res  = (linux.runWith jc budget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", extractionScript]
 		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]
@@ -118,21 +118,21 @@ chmod 755 /out/$FILE
 /// assembled into a /tools tree (a flat file cannot be mounted at a path
 /// directly). The task faults if AppRun is missing or the container fails.
 .package = \(jc: b.JobCtx, spec: PackageSpec) b.FS {
-	(packageWith jc (b.limits jc) spec)
+	(packageWith jc (b.budget jc) spec)
 }
 
 /// packageWith is package under an explicit ceiling for its assembly
-/// container, so a smoke that limits itself does not hand it the whole
+/// container, so a smoke that budget itself does not hand it the whole
 /// machine.
-.packageWith = \(jc: b.JobCtx, lim: b.Cost, spec: PackageSpec) b.FS {
-	deb   = (debian.rootfsWith jc lim)
+.packageWith = \(jc: b.JobCtx, budget: b.Cost, spec: PackageSpec) b.FS {
+	deb   = (debian.rootfsWith jc budget)
 	rt    = (runtime jc spec.arch)
-	mks   = (mksquashfsWith jc lim)
+	mks   = (mksquashfsWith jc budget)
 	tools = (b.fsAssemble jc ((#List b.AssembleEnt) [
 		(b.ent "runtime" rt),
 		(b.ent "mksquashfs" mks),
 	]))
-	res   = (linux.runWith jc lim {
+	res   = (linux.runWith jc budget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", packageScript]
 		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", (#concat "FILE=" spec.file)]
@@ -248,15 +248,15 @@ symlinkMode = (B32 0o120000)
 /// make builds the AppDir described by spec.appdir with appDir and packages it
 /// with package, returning the AppImage as a flat single-file FS.
 .make = \(jc: b.JobCtx, spec: MakeSpec) b.FS {
-	(makeWith jc (b.limits jc) spec)
+	(makeWith jc (b.budget jc) spec)
 }
 
 /// makeWith is make under an explicit ceiling for its packaging container, so
-/// a smoke that limits itself does not hand it the whole machine.
-.makeWith = \(jc: b.JobCtx, lim: b.Cost, spec: MakeSpec) b.FS {
+/// a smoke that budget itself does not hand it the whole machine.
+.makeWith = \(jc: b.JobCtx, budget: b.Cost, spec: MakeSpec) b.FS {
 	dir = (appDir jc spec.appdir)
 
-	(packageWith jc lim {
+	(packageWith jc budget {
 		.appdir = dir
 		.file   = spec.file
 		.arch   = spec.arch

@@ -10,9 +10,9 @@ build  = (#import "want:build")
 docker = (#import "want:docker")
 linux  = (#import "want:linux")
 
-// scriptLimits bounds the cat container: it only reads a version file, so two
+// scriptBudget bounds the cat container: it only reads a version file, so two
 // cores and 2 GiB are plenty, and the target's timeout still bounds it.
-scriptLimits = (build.Cost {
+scriptBudget = (build.Cost {
 	.memory  = 2147483648
 	.cpu     = 2000000
 	.timeout = 0
@@ -41,8 +41,8 @@ script = "set -e; cat /etc/alpine-release > /out/release.txt; echo 'hello from a
 	rootfs = (docker.rootfs jc img)
 	// The unpacked rootfs is /: a read-only lower layer, with a small tmpfs
 	// taking its writes; /out captures the files the script produces. The
-	// container only cats a version file, so it runs under scriptLimits.
-	res = (linux.runWith jc scriptLimits {
+	// container only cats a version file, so it runs under scriptBudget.
+	res = (linux.runWith jc scriptBudget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["sh", "-c", script]
 		.env     = ["PATH=/bin:/usr/bin"]

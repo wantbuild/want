@@ -9,9 +9,9 @@ build = (#import "want:build")
 paths = (#import "want:build/paths")
 rust  = (#import "want:lang/rust")
 
-// scriptLimits bounds compiling this hello-world: two cores and 2 GiB are
+// scriptBudget bounds compiling this hello-world: two cores and 2 GiB are
 // plenty, and the target's timeout still bounds it.
-scriptLimits = (build.Cost {
+scriptBudget = (build.Cost {
 	.memory  = 2147483648
 	.cpu     = 2000000
 	.timeout = 0
@@ -37,7 +37,7 @@ pkgHash = (B256 @e422ec84f3d025d30a68ae2b0096fad647e5b11276a5e3f71ef9beffb05ae1f
 	src = (build.pickRoot jc ctx.input "hello-rust")
 	// One Ctx for the whole pipeline: new selects the toolchain and starts
 	// with an empty vendor directory; pkg replaces it with the fetched one.
-	rctx   = (rust.new jc scriptLimits rust.x86_64_linux rust.LATEST)
+	rctx   = (rust.new jc scriptBudget rust.x86_64_linux rust.LATEST)
 	vendor = (rust.pkg rctx src pkgHash)
 	rctx   = (rust.withVendor rctx vendor)
 	// Tests first: the binary is only built when they pass.

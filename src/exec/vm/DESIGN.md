@@ -113,8 +113,8 @@ The executor runs the emulator with KVM (`-accel kvm -cpu host`) when the guest
 matches the host architecture, and under TCG emulation (`-accel tcg -cpu max`)
 otherwise, on the machine the architecture uses (`q35` for amd64, `virt` for
 arm64 and riscv64). The guest's RAM and vCPU count come from the job's resource
-ceiling: `limits.memory` becomes `-m` (a 256 MiB default when unset) and
-`limits.cpu` becomes `-smp`. The admission queue reserves the ceiling before
+ceiling: `budget.memory` becomes `-m` (a 256 MiB default when unset) and
+`budget.cpu` becomes `-smp`. The admission queue reserves the ceiling before
 the job starts (as it does for `linux.cspawn`).
 
 Block devices are `-drive if=virtio` with the format pinned (`raw` or `qcow2`)

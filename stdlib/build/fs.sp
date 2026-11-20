@@ -25,7 +25,7 @@ mkPickTask = \(root: FS, path: String) PickTask {
 /// FS (the shape linux.cspawn's executable wants), or a directory's subtree
 /// becomes the new root.
 .pick = \(jc: JobCtx, root: FS, path: String) FS {
-	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "want.pick")
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "want.pick")
 		(#anyValue (mkPickTask root path)))))
 }
 
@@ -61,7 +61,7 @@ mkPlaceTask = \(segment: FS, path: String) PlaceTask {
 /// at the path and a directory subtree lands under it. It is the inverse of
 /// pick.
 .place = \(jc: JobCtx, segment: FS, path: String) FS {
-	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "want.place")
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "want.place")
 		(#anyValue (mkPlaceTask segment path)))))
 }
 
@@ -82,7 +82,7 @@ mkFileTask = \(data: String, mode: B32) FileTask {
 /// it can be a unit wantfile's whole do result. Pass the mode as an octal
 /// literal, e.g. 0o100644 for a regular file.
 .file = \(jc: JobCtx, data: String, mode: B32) FS {
-	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "want.file")
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "want.file")
 		(#anyValue (mkFileTask data mode)))))
 }
 
@@ -102,7 +102,7 @@ mkCpioTask = \(root: FS) CpioTask {
 /// from the tree are synthesized with mode 0755, so the kernel's unpacker
 /// always finds a file's directory.
 .cpio = \(jc: JobCtx, root: FS) FS {
-	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "want.cpio")
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "want.cpio")
 		(#anyValue (mkCpioTask root)))))
 }
 
@@ -122,7 +122,7 @@ mkUncpioTask = \(root: FS) UncpioTask {
 /// netboot image (busybox and kernel modules) into a build tree without a
 /// container.
 .uncpio = \(jc: JobCtx, root: FS) FS {
-	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "want.uncpio")
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "want.uncpio")
 		(#anyValue (mkUncpioTask root)))))
 }
 
@@ -141,7 +141,7 @@ mkMergeTask = \(roots: (#List FS)) MergeTask {
 /// It is how a package patches a base image, e.g. swapping an initramfs's
 /// /init for its own guest init.
 .merge = \(jc: JobCtx, roots: (#List FS)) FS {
-	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "want.merge")
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "want.merge")
 		(#anyValue (mkMergeTask roots)))))
 }
 
@@ -179,7 +179,7 @@ mkAssembleFSTask = \(ents: (#List AssembleEnt)) AssembleFSTask {
 /// Mounting a file adds the name to its index prefix, so no file data is
 /// copied.
 .fsAssemble = \(jc: JobCtx, ents: (#List AssembleEnt)) FS {
-	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "want.assemblefs")
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "want.assemblefs")
 		(#anyValue (mkAssembleFSTask ents)))))
 }
 
@@ -200,7 +200,7 @@ mkLsTask = \(root: FS, path: String) LsTask {
 /// list of names in ascending order. The path "" names the root of the tree.
 /// The host faults if path is not an existing directory.
 .ls = \(jc: JobCtx, root: FS, path: String) (#List String) {
-	(#unwrap (#List String) (await jc (spawn jc (limits jc) (SmallString "want.ls")
+	(#unwrap (#List String) (await jc (spawn jc (budget jc) (SmallString "want.ls")
 		(#anyValue (mkLsTask root path)))))
 }
 
@@ -221,7 +221,7 @@ mkFilterPathsTask = \(root: FS, set: paths.Set) FilterPathsTask {
 /// through the host want.filterPaths op. Entry paths are unchanged; the tree
 /// is filtered, not re-rooted.
 .filterPaths = \(jc: JobCtx, root: FS, set: paths.Set) FS {
-	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "want.filterPaths")
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "want.filterPaths")
 		(#anyValue (mkFilterPathsTask root set)))))
 }
 
@@ -229,6 +229,6 @@ mkFilterPathsTask = \(root: FS, set: paths.Set) FilterPathsTask {
 /// operator. It is the value callers pass where a module cache is required but
 /// the module has no dependencies.
 .emptyDir = \(jc: JobCtx) FS {
-	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "want.emptyDir")
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "want.emptyDir")
 		(#anyValue ((#Product) {})))))
 }

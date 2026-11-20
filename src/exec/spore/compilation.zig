@@ -139,7 +139,7 @@ pub const JobCompilation = struct {
         diags: *spore.Diagnostics,
     ) anyerror!myc.AnyValue {
         const task = try exec_spore.makeTask(io, jc.store.wo(), op, T, input);
-        const id = try jc.spawn(task, jc.limits);
+        const id = try jc.spawn(task, jc.budget);
         try jc.start(id);
         const fut = try jc.future(id);
         const res = try fut.await(io);
@@ -197,7 +197,7 @@ pub const RemoteEval = struct {
             .prog = lazy.prog,
             .output_type = lazy.out,
         });
-        const id = try jc.spawn(task, jc.limits);
+        const id = try jc.spawn(task, jc.budget);
         try jc.start(id);
         const fut = try jc.future(id);
         const res = try fut.await(io);

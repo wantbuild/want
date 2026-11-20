@@ -76,16 +76,16 @@ fn testExec(userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerr
     if (std.mem.eql(u8, op, "test.heavy")) {
         // Claim the whole ceiling so a sibling requesting the same ceiling
         // parks in a claim (queuing) until this one finishes and releases it.
-        ctx.claim(ctx.limits) catch return error.Canceled;
-        defer ctx.release(ctx.limits);
+        ctx.claim(ctx.budget) catch return error.Canceled;
+        defer ctx.release(ctx.budget);
         std.Io.sleep(ctx.io, std.Io.Duration.fromMilliseconds(50), .awake) catch return error.Canceled;
         return .{ .ok = .{ .value = task.input } };
     }
     if (std.mem.eql(u8, op, "test.hold")) {
         // Sleep until the job is cancelled; its claim is held the whole time,
         // so a sibling requesting the same ceiling stays queuing.
-        ctx.claim(ctx.limits) catch return error.Canceled;
-        defer ctx.release(ctx.limits);
+        ctx.claim(ctx.budget) catch return error.Canceled;
+        defer ctx.release(ctx.budget);
         std.Io.sleep(ctx.io, std.Io.Duration.fromSeconds(60), .awake) catch {};
         return error.Canceled;
     }
@@ -162,12 +162,12 @@ test "system spawns mvm.identity task and awaits result" {
     const result = try system.spawn(mem.ro(), task);
     const job = result[1];
 
-    // A root job spawned without an explicit ceiling gets both its limit and
-    // its resource set from the caller-provided System.limits.
-    try std.testing.expectEqual(system.limits.memory, job.limit.memory);
-    try std.testing.expectEqual(system.limits.cpu, job.limit.cpu);
-    try std.testing.expectEqual(system.limits.memory, system.jobs.resources.memory.capacity);
-    try std.testing.expectEqual(system.limits.cpu, system.jobs.resources.cpu.capacity);
+    // A root job spawned without an explicit ceiling gets both its budget and
+    // its resource set from the caller-provided System.budget.
+    try std.testing.expectEqual(system.budget.memory, job.budget.memory);
+    try std.testing.expectEqual(system.budget.cpu, job.budget.cpu);
+    try std.testing.expectEqual(system.budget.memory, system.jobs.resources.memory.capacity);
+    try std.testing.expectEqual(system.budget.cpu, system.jobs.resources.cpu.capacity);
 
     const res = try job.await();
     const got = switch (res) {
@@ -250,10 +250,10 @@ test "spawning into a done job fails" {
 /// root jobs immediately) and opens a state directory for it, so a test can
 /// spawn children before the parent's task runs.
 fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, Task } {
-    return startParentJobWithLimit(system, op_name, try hostCost());
+    return startParentJobWithBudget(system, op_name, try hostCost());
 }
 
-fn startParentJobWithLimit(system: *System, op_name: []const u8, limit: Cost) !struct { *job_mod.Job, Task } {
+fn startParentJobWithBudget(system: *System, op_name: []const u8, budget: Cost) !struct { *job_mod.Job, Task } {
     const io = system.io;
     const rw = system.store.rw();
     const op_list = try myccanon.SmallString.init(op_name);
@@ -266,12 +266,12 @@ fn startParentJobWithLimit(system: *System, op_name: []const u8, limit: Cost) !s
     try system.state_dir.createDirPath(io, path);
     const dir = try system.state_dir.openDir(io, path, .{ .iterate = true });
     const parent = try system.alloc.create(job_mod.Job);
-    parent.* = try job_mod.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, limit);
+    parent.* = try job_mod.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, budget);
     // A real spawn records the job before it runs; doing it here lets
     // loadJob restore the tree this test builds.
     try system.jobdb.putJob(io, fqid, .{
         .task = task,
-        .limit = parent.limit,
+        .budget = parent.budget,
         .spawned_at = parent.spawned_at,
         .done = null,
     });
@@ -295,9 +295,9 @@ test "the children record is the handle table and restores with its handles" {
     }
 
     // Handles are the in-memory indices...
-    const limit = try hostCost();
+    const budget = try hostCost();
     var ids: [3]JobID = undefined;
-    for (0..3) |i| ids[i] = try parent.spawn(started[1], limit);
+    for (0..3) |i| ids[i] = try parent.spawn(started[1], budget);
     try std.testing.expectEqual(@as(JobID, 0), ids[0]);
     try std.testing.expectEqual(@as(JobID, 1), ids[1]);
     try std.testing.expectEqual(@as(JobID, 2), ids[2]);
@@ -416,8 +416,8 @@ test "a finished job persists its done record for replay" {
     try std.testing.expect(rec.done_at.nanoseconds != 0);
     // The identity job never parks in a claim, so it queued for no time.
     try std.testing.expectEqual(@as(i96, 0), rec.queued_acc.nanoseconds);
-    // The record carries the job's limits, so a replayed tree reports them.
-    try std.testing.expectEqual(job.limit.memory, rec.limits.memory);
+    // The record carries the job's budget, so a replayed tree reports them.
+    try std.testing.expectEqual(job.budget.memory, rec.budget.memory);
     switch (rec.outcome) {
         .ok => |ok| {
             try std.testing.expectEqual(input.ref.cid, ok.value.ref.cid);
@@ -574,15 +574,15 @@ test "cancelling a queuing job releases its scratch-dir handle" {
 
     // The holder claims the parent's whole ceiling and keeps it until it is
     // cancelled, so the victim stays queuing instead of being admitted.
-    const limit = try hostCost();
+    const budget = try hostCost();
     const hold = Task{ .op_name = try myccanon.SmallString.init("test.hold"), .input = started[1].input };
-    const holder_id = try parent.spawn(hold, limit);
+    const holder_id = try parent.spawn(hold, budget);
     const holder = try parent.getChild(holder_id);
     try holder.start();
     // A distinct input keeps the victim from collapsing into the holder under
     // single-flight: the test is about queuing, not deduplication.
     const hold_victim = Task{ .op_name = try myccanon.SmallString.init("test.hold"), .input = try zmyc.makeAnyValue([]const u8, system.io, system.store.rw().wo(), @as([]const u8, "victim")) };
-    const victim_id = try parent.spawn(hold_victim, limit);
+    const victim_id = try parent.spawn(hold_victim, budget);
     const victim = try parent.getChild(victim_id);
     try victim.start();
 
@@ -673,15 +673,15 @@ test "admission queues a job whose request does not fit" {
 
     // Each heavy child requests the parent's whole ceiling, so the first is
     // admitted and the second stays queuing instead of blocking in a claim.
-    const limit = try hostCost();
+    const budget = try hostCost();
     const heavy = Task{ .op_name = try myccanon.SmallString.init("test.heavy"), .input = started[1].input };
-    const first_id = try parent.spawn(heavy, limit);
+    const first_id = try parent.spawn(heavy, budget);
     const first = try parent.getChild(first_id);
     try first.start();
     // A distinct input keeps the second from collapsing into the first under
     // single-flight: the test is about queue admission, not deduplication.
     const heavy_second = Task{ .op_name = try myccanon.SmallString.init("test.heavy"), .input = try zmyc.makeAnyValue([]const u8, system.io, system.store.rw().wo(), @as([]const u8, "second")) };
-    const second_id = try parent.spawn(heavy_second, limit);
+    const second_id = try parent.spawn(heavy_second, budget);
     const second = try parent.getChild(second_id);
     try second.start();
 
@@ -817,7 +817,7 @@ test "a failed job keeps its error and cancels its children" {
     try std.testing.expectError(error.Canceled, child.await());
 }
 
-test "spawning a child with a zero resource limit is rejected" {
+test "spawning a child with a zero resource budget is rejected" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -845,8 +845,8 @@ test "a child asking for more than its parent is rejected" {
     var system = try initSystem(tmp.dir);
     defer system.deinit();
 
-    const parent_limit = Cost{ .memory = 1 << 30, .cpu = 2 * resource.cpu_per_core, .timeout = 60 };
-    const started = try startParentJobWithLimit(&system, "mvm.identity", parent_limit);
+    const parent_budget = Cost{ .memory = 1 << 30, .cpu = 2 * resource.cpu_per_core, .timeout = 60 };
+    const started = try startParentJobWithBudget(&system, "mvm.identity", parent_budget);
     const parent = started[0];
     defer {
         parent.deinit();
@@ -867,10 +867,10 @@ test "a child asking for more than its parent is rejected" {
     }));
 
     // A child at or under the ceiling is accepted.
-    const child_id = try parent.spawn(started[1], parent_limit);
+    const child_id = try parent.spawn(started[1], parent_budget);
     const child = try parent.getChild(child_id);
-    try std.testing.expectEqual(parent_limit.memory, child.limit.memory);
-    try std.testing.expectEqual(parent_limit.cpu, child.limit.cpu);
+    try std.testing.expectEqual(parent_budget.memory, child.budget.memory);
+    try std.testing.expectEqual(parent_budget.cpu, child.budget.cpu);
 }
 
 test "job is cancelled after exceeding timeout" {
@@ -890,10 +890,10 @@ test "job is cancelled after exceeding timeout" {
     const input = try zmyc.makeAnyValue([]const u8, io, wo, @as([]const u8, ""));
     const task = Task{ .op_name = op_list, .input = input };
 
-    var limit = try hostCost();
-    limit.timeout = 1;
+    var budget = try hostCost();
+    budget.timeout = 1;
 
-    const result = try system.spawnWithLimit(rw.ro(), task, limit);
+    const result = try system.spawnWithBudget(rw.ro(), task, budget);
     const job = result[1];
 
     // The ceiling elapses and the job is cancelled automatically; its result
@@ -1082,25 +1082,25 @@ test "a child cannot outlive its parent's timeout" {
 
     var own = try hostCost();
     own.timeout = 5;
-    const parent = (try system.spawnWithLimit(rw.ro(), task, own))[1];
+    const parent = (try system.spawnWithBudget(rw.ro(), task, own))[1];
 
     // A zero timeout is "unset", not "unlimited": a helper that spawns a
     // container with its own Cost (see linux.runWith) inherits the parent's,
     // so a module WANT's .budget.timeout still bounds every descendant.
     const base = Cost{ .memory = 1 << 20, .cpu = resource.cpu_per_core };
     const inherited_id = try parent.spawn(task, base);
-    try std.testing.expectEqual(@as(u64, 5), (try parent.getChild(inherited_id)).limit.timeout);
+    try std.testing.expectEqual(@as(u64, 5), (try parent.getChild(inherited_id)).budget.timeout);
 
     // A shorter timeout stays; a longer one is capped to the parent's.
     var shorter = base;
     shorter.timeout = 2;
     const shorter_id = try parent.spawn(task, shorter);
-    try std.testing.expectEqual(@as(u64, 2), (try parent.getChild(shorter_id)).limit.timeout);
+    try std.testing.expectEqual(@as(u64, 2), (try parent.getChild(shorter_id)).budget.timeout);
 
     var longer = base;
     longer.timeout = 100;
     const longer_id = try parent.spawn(task, longer);
-    try std.testing.expectEqual(@as(u64, 5), (try parent.getChild(longer_id)).limit.timeout);
+    try std.testing.expectEqual(@as(u64, 5), (try parent.getChild(longer_id)).budget.timeout);
 
     _ = system.cancelRootJobs();
     try std.testing.expectError(error.Canceled, parent.await());

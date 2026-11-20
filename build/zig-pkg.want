@@ -29,7 +29,7 @@ pkgHash = (B256 @5f17f12b61d2d98ddedc001aa8310ed467dac77257e2e99a3ab4ddf7966f271
 .do    = \(ctx: build.Ctx) build.FS {
 	jc = ctx.jobs
 	// Fetch with the pinned Zig toolchain in a network-enabled container.
-	zigctx = (zig.new jc (build.limits jc) zig.x86_64_linux zig.LATEST)
+	zigctx = (zig.new jc (build.budget jc) zig.x86_64_linux zig.LATEST)
 
 	(zig.pkg zigctx ctx.input pkgHash)
 }

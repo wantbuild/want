@@ -1,9 +1,9 @@
 b = (#import "build")
 
-/// fetchLimits is the ceiling a git fetch runs under: it is I/O-bound, so one
+/// fetchBudget is the ceiling a git fetch runs under: it is I/O-bound, so one
 /// core and 1.5 GiB are enough. The enclosing target's timeout still bounds
 /// the step.
-fetchLimits = (b.Cost {
+fetchBudget = (b.Cost {
 	.memory  = 1610612736
 	.cpu     = 1000000
 	.timeout = 0
@@ -23,8 +23,8 @@ fetchLimits = (b.Cost {
 /// URL the git binary accepts: https, ssh, file, or a local path) and imports
 /// the commit's tree, returning the resulting FS. The repository is fetched
 /// shallowly into a bare repository, so only the requested commit's objects
-/// are transferred. The fetch runs under fetchLimits: a git fetch is
+/// are transferred. The fetch runs under fetchBudget: a git fetch is
 /// I/O-bound and needs one core.
 .dlCommitTree = \(jc: b.JobCtx, task: DlCommitTreeTask) b.FS {
-	(#unwrap b.FS (b.await jc (b.spawn jc fetchLimits (b.SmallString "download.git_commit_tree") (#anyValue task))))
+	(#unwrap b.FS (b.await jc (b.spawn jc fetchBudget (b.SmallString "download.git_commit_tree") (#anyValue task))))
 }

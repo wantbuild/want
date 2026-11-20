@@ -22,9 +22,9 @@ paths    = (#import "want:build/paths")
 go       = (#import "want:lang/go")
 protobuf = (#import "want:codec/protobuf")
 
-// scriptLimits bounds generating this example: two cores and 2 GiB are plenty,
+// scriptBudget bounds generating this example: two cores and 2 GiB are plenty,
 // and the target's timeout still bounds it.
-scriptLimits = (build.Cost {
+scriptBudget = (build.Cost {
 	.memory  = 2147483648
 	.cpu     = 2000000
 	.timeout = 0
@@ -52,8 +52,8 @@ scriptLimits = (build.Cost {
 			// One context per tool: protobuf.new selects protoc, go.new
 			// selects the toolchain that builds the plugins, and newGo
 			// combines them.
-			pb   = (protobuf.new jc scriptLimits protobuf.linux_amd64 protobuf.LATEST)
-			gtx  = (go.new jc scriptLimits go.linux_amd64 go.LATEST)
+			pb   = (protobuf.new jc scriptBudget protobuf.linux_amd64 protobuf.LATEST)
+			gtx  = (go.new jc scriptBudget go.linux_amd64 go.LATEST)
 			gctx = (protobuf.newGo pb gtx)
 			// Generate messages plus both service backends in one protoc
 			// run; the generated files keep their source-relative paths.

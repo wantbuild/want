@@ -4,19 +4,19 @@ linux  = (#import "linux")
 rust   = (#import "lang/rust")
 debian = (#import "linux/dist/debian")
 
-/// downloadLimits bounds the toolchain-distribution fetches: they are
+/// downloadBudget bounds the toolchain-distribution fetches: they are
 /// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
 /// timeout still bounds the step.
-downloadLimits = (b.Cost {
+downloadBudget = (b.Cost {
 	.memory  = 1610612736
 	.cpu     = 1000000
 	.timeout = 0
 })
 
-/// vendorLimits bounds the crate vendoring. Its vendor tree is large enough
-/// that importing it needs more headroom than downloadLimits leaves, so this
+/// vendorBudget bounds the crate vendoring. Its vendor tree is large enough
+/// that importing it needs more headroom than downloadBudget leaves, so this
 /// is four cores and 4 GiB. The enclosing target's timeout still bounds it.
-vendorLimits = (b.Cost {
+vendorBudget = (b.Cost {
 	.memory  = 4294967296
 	.cpu     = 4000000
 	.timeout = 0
@@ -108,7 +108,7 @@ vendorEnv = ((#List String) [
 fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap VendorPin pin)
 	jc  = dc.jobs
-	res = (linux.runWith jc (b.limits jc) {
+	res = (linux.runWith jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", vendorScript]
 		.env     = vendorEnv
@@ -144,7 +144,7 @@ fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// `hash`: on a checksum mismatch the build faults with the actual checksum,
 /// which should be pasted into versions.sp.
 .vendorPkgs = \(jc: b.JobCtx, src: b.FS, minijail: b.FS, devenvRoot: b.FS, hash: B256) b.FS {
-	rctx = (rust.new jc downloadLimits rust.x86_64_linux rust.LATEST)
+	rctx = (rust.new jc downloadBudget rust.x86_64_linux rust.LATEST)
 	pin  = (VendorPin {
 		.src      = src
 		.minijail = minijail
@@ -154,7 +154,7 @@ fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.cargo    = (rust.cargoDist rctx)
 	})
 
-	(b.downloadCheckedWith jc vendorLimits {
+	(b.downloadCheckedWith jc vendorBudget {
 		.fs    = fetchVendor
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -213,7 +213,7 @@ buildEnv = ((#List String) [
 /// package builds the crosvm binary and returns the output tree, with
 /// `crosvm` at its root.
 .package = \(jc: b.JobCtx, src: b.FS, minijail: b.FS, devenvRoot: b.FS, vendor: b.FS) b.FS {
-	rctx  = (rust.new jc (b.limits jc) rust.x86_64_linux rust.LATEST)
+	rctx  = (rust.new jc (b.budget jc) rust.x86_64_linux rust.LATEST)
 	rootf = (rust.rustcDist rctx)
 	cargo = (rust.cargoDist rctx)
 	res   = (linux.run jc {

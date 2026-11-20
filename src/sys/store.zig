@@ -514,7 +514,7 @@ const LruCache = struct {
     }
 
     /// put inserts or refreshes `cid` and evicts least-recently-used entries
-    /// until the byte budget is met. A blob larger than the whole budget is
+    /// until the byte limit is met. A blob larger than the whole limit is
     /// not cached. A duplicate insert only refreshes recency: blobs are
     /// immutable, so the stored copy is already correct.
     fn put(self: *LruCache, io: std.Io, cid: stores.CID, data: []const u8) anyerror!void {

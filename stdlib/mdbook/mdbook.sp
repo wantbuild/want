@@ -69,10 +69,10 @@ checkExit = \(code: B8) Unit {
 /// buildWith is build under an explicit ceiling: rendering a book is a
 /// short-lived single-process step, so a caller can hand it less than the
 /// whole build. See build.
-.buildWith = \(jc: b.JobCtx, lim: b.Cost, src: b.FS, book_toml: String, summary: String) b.FS {
+.buildWith = \(jc: b.JobCtx, budget: b.Cost, src: b.FS, book_toml: String, summary: String) b.FS {
 	rootfs = (alpine.rootfs jc)
 	toolfs = (tool jc)
-	res    = (linux.runWith jc lim {
+	res    = (linux.runWith jc budget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["sh", "-c", script]
 		.env     = ["PATH=/bin:/usr/bin", "HOME=/tmp", (#concat "BOOK_TOML=" book_toml), (#concat "BOOK_SUMMARY=" summary)]
@@ -105,5 +105,5 @@ checkExit = \(code: B8) Unit {
 /// constant snapshots; `src` is the only per-build snapshot. The build faults
 /// if mdbook exits non-zero or does not produce index.html.
 .build = \(jc: b.JobCtx, src: b.FS, book_toml: String, summary: String) b.FS {
-	(buildWith jc (b.limits jc) src book_toml summary)
+	(buildWith jc (b.budget jc) src book_toml summary)
 }

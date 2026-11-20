@@ -36,9 +36,9 @@ const JobODF = packed struct {
     /// done.
     state: u8,
     task: Task,
-    limit_memory: u64,
-    limit_cpu: u64,
-    limit_max_duration: u64,
+    budget_memory: u64,
+    budget_cpu: u64,
+    budget_max_duration: u64,
     spawned_at: i96,
     running_at: i96,
     done_at: i96,
@@ -58,7 +58,7 @@ const JobODF = packed struct {
 /// ceiling and time, and its done record (null while it is still running).
 pub const JobRecord = struct {
     task: Task,
-    limit: Cost,
+    budget: Cost,
     spawned_at: std.Io.Timestamp,
     done: ?DoneRecord,
 };
@@ -235,9 +235,9 @@ fn toODF(rec: JobRecord) JobODF {
     var odf: JobODF = .{
         .state = if (rec.done == null) 0 else 1,
         .task = rec.task,
-        .limit_memory = rec.limit.memory,
-        .limit_cpu = rec.limit.cpu,
-        .limit_max_duration = rec.limit.timeout,
+        .budget_memory = rec.budget.memory,
+        .budget_cpu = rec.budget.cpu,
+        .budget_max_duration = rec.budget.timeout,
         .spawned_at = rec.spawned_at.nanoseconds,
         .running_at = 0,
         .done_at = 0,
@@ -274,15 +274,15 @@ fn toODF(rec: JobRecord) JobODF {
 }
 
 fn fromODF(odf: JobODF) JobRecord {
-    const limit = Cost{
-        .memory = odf.limit_memory,
-        .cpu = odf.limit_cpu,
-        .timeout = odf.limit_max_duration,
+    const budget = Cost{
+        .memory = odf.budget_memory,
+        .cpu = odf.budget_cpu,
+        .timeout = odf.budget_max_duration,
     };
     const spawned_at = std.Io.Timestamp.fromNanoseconds(odf.spawned_at);
     var rec = JobRecord{
         .task = odf.task,
-        .limit = limit,
+        .budget = budget,
         .spawned_at = spawned_at,
         .done = null,
     };
@@ -298,7 +298,7 @@ fn fromODF(odf: JobODF) JobRecord {
         else => .{ .sys_error = .{ .len = 0, .buf = @splat(0) } },
     };
     rec.done = .{
-        .limits = limit,
+        .budget = budget,
         .spawned_at = spawned_at,
         .running_at = .fromNanoseconds(odf.running_at),
         .done_at = .fromNanoseconds(odf.done_at),
@@ -315,13 +315,13 @@ test "JobODF round-trips an in-flight record" {
     };
     const rec = JobRecord{
         .task = task,
-        .limit = .{ .memory = 10, .cpu = 20, .timeout = 30 },
+        .budget = .{ .memory = 10, .cpu = 20, .timeout = 30 },
         .spawned_at = .fromNanoseconds(1234),
         .done = null,
     };
     const got = fromODF(toODF(rec));
     try std.testing.expectEqual(@as(?DoneRecord, null), got.done);
-    try std.testing.expectEqual(rec.limit.memory, got.limit.memory);
+    try std.testing.expectEqual(rec.budget.memory, got.budget.memory);
     try std.testing.expectEqual(rec.spawned_at.nanoseconds, got.spawned_at.nanoseconds);
     try std.testing.expectEqual(task.input.ref.cid, got.task.input.ref.cid);
 }
@@ -333,7 +333,7 @@ test "JobODF round-trips each outcome kind" {
     };
     const base = JobRecord{
         .task = task,
-        .limit = .{ .memory = 1, .cpu = 2, .timeout = 3 },
+        .budget = .{ .memory = 1, .cpu = 2, .timeout = 3 },
         .spawned_at = .fromNanoseconds(100),
         .done = null,
     };
@@ -351,7 +351,7 @@ test "JobODF round-trips each outcome kind" {
     for (outcomes) |outcome| {
         var rec = base;
         rec.done = .{
-            .limits = base.limit,
+            .budget = base.budget,
             .spawned_at = base.spawned_at,
             .running_at = .fromNanoseconds(200),
             .done_at = .fromNanoseconds(300),

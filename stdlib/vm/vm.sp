@@ -157,33 +157,33 @@ initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc2872
 }
 
 /// amd64 boots the VM described by task through the vm.amd64 executor and
-/// returns its VmResult. `limits` is the VM job's resource ceiling: the guest
+/// returns its VmResult. `budget` is the VM job's resource ceiling: the guest
 /// gets it directly, so a caller that knows its container needs less than the
 /// build's ceiling passes a smaller one instead of handing over the machine.
-.amd64 = \(jc: build.JobCtx, limits: build.Cost, task: AMD64Task) VmResult {
+.amd64 = \(jc: build.JobCtx, budget: build.Cost, task: AMD64Task) VmResult {
 	(#unwrap VmResult (build.await
 		jc
-		(build.spawn jc limits (build.SmallString "vm.amd64") (#anyValue task))
+		(build.spawn jc budget (build.SmallString "vm.amd64") (#anyValue task))
 		))
 }
 
 /// arm64 boots the VM described by task through the vm.arm64 executor. The
 /// kernel is an arm64 Image, and the guest runs under KVM on an arm64 host or
 /// QEMU's TCG emulation everywhere else.
-.arm64 = \(jc: build.JobCtx, limits: build.Cost, task: AMD64Task) VmResult {
+.arm64 = \(jc: build.JobCtx, budget: build.Cost, task: AMD64Task) VmResult {
 	(#unwrap VmResult (build.await
 		jc
-		(build.spawn jc limits (build.SmallString "vm.arm64") (#anyValue task))
+		(build.spawn jc budget (build.SmallString "vm.arm64") (#anyValue task))
 		))
 }
 
 /// riscv64 boots the VM described by task through the vm.riscv64 executor. The
 /// kernel is a riscv64 Image, and the guest runs under KVM on a riscv64 host
 /// or QEMU's TCG emulation everywhere else.
-.riscv64 = \(jc: build.JobCtx, limits: build.Cost, task: AMD64Task) VmResult {
+.riscv64 = \(jc: build.JobCtx, budget: build.Cost, task: AMD64Task) VmResult {
 	(#unwrap VmResult (build.await
 		jc
-		(build.spawn jc limits (build.SmallString "vm.riscv64") (#anyValue task))
+		(build.spawn jc budget (build.SmallString "vm.riscv64") (#anyValue task))
 		))
 }
 

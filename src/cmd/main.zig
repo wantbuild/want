@@ -87,12 +87,12 @@ fn logEnabled(level: std.log.Level) bool {
 /// 1024 soft default (login shells, desktop sessions) and dies with
 /// ProcessFdQuotaExceeded. Growing to the hard limit -- which the user or
 /// service manager chose -- keeps the build within what the system allows;
-/// any failure leaves the inherited limits untouched.
+/// any failure leaves the inherited budget untouched.
 fn raiseOpenFileLimit() void {
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
-    const limits = std.posix.getrlimit(.NOFILE) catch return;
-    if (limits.cur >= limits.max) return;
-    std.posix.setrlimit(.NOFILE, .{ .cur = limits.max, .max = limits.max }) catch return;
+    const budget = std.posix.getrlimit(.NOFILE) catch return;
+    if (budget.cur >= budget.max) return;
+    std.posix.setrlimit(.NOFILE, .{ .cur = budget.max, .max = budget.max }) catch return;
 }
 
 /// timedLogFn is std.log's default terminal formatter with the elapsed
@@ -616,7 +616,7 @@ fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator
         error.CompileFailed => std.process.exit(1),
         else => return err,
     };
-    var system = try sys.System.init(alloc, io, rt, state_dir, try exec.Executor.create(io, alloc), .{ .limits = budget });
+    var system = try sys.System.init(alloc, io, rt, state_dir, try exec.Executor.create(io, alloc), .{ .budget = budget });
     defer system.deinit();
     ctx.system = &system;
 

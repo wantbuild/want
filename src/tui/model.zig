@@ -154,7 +154,7 @@ pub fn buildSnapshot(
         .started_ms = started_ms,
         .now_ms = now_ms,
         .roots = nodes,
-        .budget = if (roots.len > 0) roots[0].limit else .{},
+        .budget = if (roots.len > 0) roots[0].budget else .{},
     };
 }
 
@@ -206,7 +206,7 @@ fn nodeFromJob(
         .computed_by = computedBy(info.state),
         .label = meta.label,
         .transfer = try transferOf(job, op),
-        .budget = job.limit,
+        .budget = job.budget,
         .is_target = meta.is_target,
         .target_root = meta.target_root,
         .target_unit = meta.target_unit,

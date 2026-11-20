@@ -2,10 +2,10 @@ b      = (#import "build")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
 
-/// downloadLimits is the ceiling a fetch or a rootfs unpack runs under: it is
+/// downloadBudget is the ceiling a fetch or a rootfs unpack runs under: it is
 /// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
 /// timeout still bounds the step.
-downloadLimits = (b.Cost {
+downloadBudget = (b.Cost {
 	.memory  = 1610612736
 	.cpu     = 1000000
 	.timeout = 0
@@ -19,7 +19,7 @@ downloadLimits = (b.Cost {
 /// and env slots are rebound with withModcache and withEnv (or withTarget).
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
-	.limits   = b.Cost
+	.budget   = b.Cost
 	.platform = Platform
 	.version  = Version
 	.modcache = b.FS
@@ -27,14 +27,14 @@ downloadLimits = (b.Cost {
 })
 
 /// new creates a new Ctx. `platform` and `version` select the toolchain to
-/// fetch (see dist); `jc` and `limits` are the job resources commands run
+/// fetch (see dist); `jc` and `budget` are the job resources commands run
 /// under. The module cache starts empty, so a module with no dependencies
 /// builds as-is; point it at a fetched module cache with withModcache. `env`
 /// starts empty; fill it with withEnv.
-.new = \(jc: b.JobCtx, limits: b.Cost, platform: Platform, version: Version) Ctx {
+.new = \(jc: b.JobCtx, budget: b.Cost, platform: Platform, version: Version) Ctx {
 	(Ctx {
 		.jc       = jc
-		.limits   = limits
+		.budget   = budget
 		.platform = platform
 		.version  = version
 		.modcache = (b.emptyDir jc)
@@ -48,7 +48,7 @@ downloadLimits = (b.Cost {
 .withModcache = \(ctx: Ctx, modcache: b.FS) Ctx {
 	(Ctx {
 		.jc       = ctx.jc
-		.limits   = ctx.limits
+		.budget   = ctx.budget
 		.platform = ctx.platform
 		.version  = ctx.version
 		.modcache = modcache
@@ -64,7 +64,7 @@ downloadLimits = (b.Cost {
 .withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
 	(Ctx {
 		.jc       = ctx.jc
-		.limits   = ctx.limits
+		.budget   = ctx.budget
 		.platform = ctx.platform
 		.version  = ctx.version
 		.modcache = ctx.modcache
@@ -81,7 +81,7 @@ downloadLimits = (b.Cost {
 .withTarget = \(ctx: Ctx, target: Platform) Ctx {
 	(Ctx {
 		.jc       = ctx.jc
-		.limits   = ctx.limits
+		.budget   = ctx.budget
 		.platform = ctx.platform
 		.version  = ctx.version
 		.modcache = ctx.modcache
@@ -124,7 +124,7 @@ Pin = (#Struct {
 fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap Pin pin)
 	jc  = dc.jobs
-	res = (linux.runWith jc (b.limits jc) {
+	res = (linux.runWith jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", modFetchScript]
 		.env     = (#concat p.env ((#List String) [
@@ -188,12 +188,12 @@ fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	pin = (Pin {
 		.mods   = src
 		.env    = ctx.env
-		.rootfs = (debian.rootfsWith ctx.jc downloadLimits)
+		.rootfs = (debian.rootfsWith ctx.jc downloadBudget)
 		.roots  = (debian.caRoots ctx.jc)
 		.tool   = (dist ctx)
 	})
 
-	(b.downloadCheckedWith ctx.jc downloadLimits {
+	(b.downloadCheckedWith ctx.jc downloadBudget {
 		.fs    = fetchMods
 		.input = (#anyValue pin)
 		.hash  = hash
@@ -221,10 +221,10 @@ fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// environment; the first entry for a variable wins, so callers can override
 /// the fixed values.
 spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CSpawnResult {
-	deb  = (debian.rootfsWith ctx.jc downloadLimits)
+	deb  = (debian.rootfsWith ctx.jc downloadBudget)
 	tool = (dist ctx)
 
-	(linux.runWith ctx.jc ctx.limits {
+	(linux.runWith ctx.jc ctx.budget {
 		.init    = (linux.initPath init_path)
 		.args    = args
 		.env     = (#concat ctx.env ((#List String) [

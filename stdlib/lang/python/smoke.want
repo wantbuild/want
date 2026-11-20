@@ -21,10 +21,10 @@ pkgHash = (B256 @24585ab447b2a257569e86dda8fa8771d2f19440ddfe00536b7c7e5851b0aa8
 // six is what fails if VIRTUAL_ENV stops winning over the pinned interpreter.
 smokeScript = (String "set -e; python3 hello.py > /out/report.txt; python3 -m unittest test_hello >> /out/report.txt 2>&1; uv --version >> /out/report.txt; uv pip list --format=freeze >> /out/report.txt; grep -qx 'six==1.17.0' /out/report.txt")
 
-// smokeLimits is this smoke's container ceiling: one core and enough memory
+// smokeBudget is this smoke's container ceiling: one core and enough memory
 // for the fixture. The wantfile's VM session runs under the build's full
 // budget; only the containers it spawns get less.
-smokeLimits = (build.Cost {
+smokeBudget = (build.Cost {
 	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0
@@ -46,7 +46,7 @@ smokeLimits = (build.Cost {
 	src = (build.pickRoot jc ctx.input "lang/python/testdata/hello")
 	// One Ctx for the whole pipeline: new selects both toolchains and starts
 	// with an empty environment; pkg replaces it with the fetched venv.
-	pctx = (python.new jc smokeLimits python.x86_64_linux python.UV_LATEST python.PYTHON_LATEST)
+	pctx = (python.new jc smokeBudget python.x86_64_linux python.UV_LATEST python.PYTHON_LATEST)
 	venv = (python.pkg pctx src pkgHash)
 	pctx = (python.withVenv pctx venv)
 	// Run the fixture; a failure faults the target.

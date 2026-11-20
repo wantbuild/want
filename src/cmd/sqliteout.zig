@@ -198,7 +198,7 @@ pub fn initTables(self: Self, io: std.Io) !void {
 /// stores the job's task bytes in mycelium_store, references them from the
 /// jobs row, and records the job's parent relationship when it has one.
 pub fn jobCreated(self: *Self, info: sys.JobInfo, job: *sys.Job) !void {
-    const limits = job.limit;
+    const budget = job.budget;
     var task = info.task;
     const task_data = myc.asBytes(sys.Task, &task);
     const task_cid = stores.hash(0, task_data);
@@ -220,9 +220,9 @@ pub fn jobCreated(self: *Self, info: sys.JobInfo, job: *sys.Job) !void {
     );
     try insert_jobs.exec(.{}, .{
         sqlite.Blob{ .data = &id },
-        limits.cpu,
-        limits.memory,
-        limits.timeout,
+        budget.cpu,
+        budget.memory,
+        budget.timeout,
         sqlite.Blob{ .data = &task_cid_blob },
         info.opName(),
         spawned_at.sec,
@@ -792,7 +792,7 @@ test "lifecycle methods populate their tables" {
 
     var parent_job: sys.Job = undefined;
     parent_job.fqid = parent_id;
-    parent_job.limit = .{ .memory = 1 << 20, .cpu = 2_000_000, .timeout = 60 };
+    parent_job.budget = .{ .memory = 1 << 20, .cpu = 2_000_000, .timeout = 60 };
     parent_job.parent = null;
     parent_job.parent_handle = 0;
     try out.jobCreated(.{
@@ -802,7 +802,7 @@ test "lifecycle methods populate their tables" {
     }, &parent_job);
 
     var job: sys.Job = undefined;
-    job.limit = .{ .memory = 1 << 20, .cpu = 2_000_000, .timeout = 60 };
+    job.budget = .{ .memory = 1 << 20, .cpu = 2_000_000, .timeout = 60 };
     job.parent = &parent_job;
     job.parent_handle = 7;
     try out.begin();
@@ -860,7 +860,7 @@ test "lifecycle writes join an explicit transaction and roll back" {
 
     var job: sys.Job = undefined;
     job.fqid = id;
-    job.limit = .{ .memory = 1 << 20, .cpu = 2_000_000, .timeout = 60 };
+    job.budget = .{ .memory = 1 << 20, .cpu = 2_000_000, .timeout = 60 };
     job.parent = null;
     job.parent_handle = 0;
     const spawned_info = sys.JobInfo{

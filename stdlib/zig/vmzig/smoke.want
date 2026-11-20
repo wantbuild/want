@@ -35,7 +35,7 @@ pub fn main() void {
 		(build.ent "build.zig" (build.file jc buildZig 0o100644)),
 		(build.ent "main.zig" (build.file jc mainZig 0o100644)),
 	])
-	result = (vmzig.build jc (build.limits jc) src ["-Dtarget=x86_64-linux-musl"])
+	result = (vmzig.build jc (build.budget jc) src ["-Dtarget=x86_64-linux-musl"])
 
 	result
 }

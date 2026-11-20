@@ -233,7 +233,7 @@ fn waitForGone(io: std.Io, path: []const u8) bool {
 /// executor, and is returned as an error.
 fn runCapturing(system: *System, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, vtask: vm.AMD64Task) !?vm.VmResult {
     const task = try makeTask(io, wo, vtask);
-    const spawned = try system.spawnWithLimit(ro, task, .{
+    const spawned = try system.spawnWithBudget(ro, task, .{
         .memory = 256 << 20,
         .cpu = sys.cpu_per_core,
         .timeout = 120,
@@ -285,7 +285,7 @@ test "vm.amd64 rejects a tree segment as the kernel" {
     };
     const task = try makeTask(io, wo, vtask);
 
-    const spawned = try system.spawnWithLimit(rw.ro(), task, .{});
+    const spawned = try system.spawnWithBudget(rw.ro(), task, .{});
     try expectFailureCode(io, rw.ro(), spawned[1], "NotAFile");
 }
 
@@ -327,7 +327,7 @@ test "vm.amd64 rejects task output violations" {
 
     for (cases) |case| {
         const task = try makeTask(io, wo, case.task);
-        const spawned = try system.spawnWithLimit(rw.ro(), task, .{});
+        const spawned = try system.spawnWithBudget(rw.ro(), task, .{});
         try expectFailureCode(io, rw.ro(), spawned[1], case.want);
     }
 }
@@ -363,12 +363,12 @@ test "vm.amd64 reports a missing qemu as an application error" {
         .fs = &.{},
     };
     const task = try makeTask(io, wo, vtask);
-    const spawned = try system.spawnWithLimit(rw.ro(), task, .{});
+    const spawned = try system.spawnWithBudget(rw.ro(), task, .{});
     try expectFailureCode(io, rw.ro(), spawned[1], "QemuNotFound");
 
     // The same for a bare name that resolves nowhere on PATH.
     exec_root.Executor.concrete(system.execs).vm.qemu_path = "want-test-no-such-qemu";
-    const unresolved = try system.spawnWithLimit(rw.ro(), task, .{});
+    const unresolved = try system.spawnWithBudget(rw.ro(), task, .{});
     try expectFailureCode(io, rw.ro(), unresolved[1], "QemuNotFound");
 }
 
@@ -433,7 +433,7 @@ test "vm.arm64 and vm.riscv64 accept the shared task" {
     };
     for (cases) |case| {
         exec_root.Executor.concrete(system.execs).vm.qemu_path = case.path;
-        const spawned = try system.spawnWithLimit(rw.ro(), try makeTaskOp(io, wo, case.op, vtask), .{});
+        const spawned = try system.spawnWithBudget(rw.ro(), try makeTaskOp(io, wo, case.op, vtask), .{});
         try expectFailureCode(io, rw.ro(), spawned[1], "QemuNotFound");
     }
 }
@@ -473,7 +473,7 @@ test "vm.amd64 runs the resolved qemu and surfaces its diagnostics" {
     };
     const task = try makeTask(io, wo, vtask);
 
-    const spawned = try system.spawnWithLimit(rw.ro(), task, .{
+    const spawned = try system.spawnWithBudget(rw.ro(), task, .{
         .memory = 256 << 20,
         .cpu = sys.cpu_per_core,
     });
@@ -547,7 +547,7 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
 
     // A ceiling bounds the guest's RAM and vCPUs; timeout is the safety
     // net in case the guest never prints (then the job is cancelled anyway).
-    const spawned = try system.spawnWithLimit(rw.ro(), task, .{
+    const spawned = try system.spawnWithBudget(rw.ro(), task, .{
         .memory = 512 << 20,
         .cpu = sys.cpu_per_core,
         .timeout = 120,
@@ -651,7 +651,7 @@ test "vm.amd64 routes guest stdout and stderr to separate log streams" {
         .block = &.{},
         .fs = &.{},
     };
-    const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{
+    const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{
         .memory = 512 << 20,
         .cpu = sys.cpu_per_core,
         .timeout = 120,
@@ -704,7 +704,7 @@ test "vm.amd64 reports a clean poweroff as success" {
         .block = &.{},
         .fs = &.{},
     };
-    const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{
+    const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{
         .memory = 512 << 20,
         .cpu = sys.cpu_per_core,
         .timeout = 120,
@@ -753,7 +753,7 @@ test "vm.amd64 reports a panicking guest as a failure without waiting for the ce
         .block = &.{},
         .fs = &.{},
     };
-    const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{
+    const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{
         .memory = 256 << 20,
         .cpu = sys.cpu_per_core,
         .timeout = 30,
@@ -925,7 +925,7 @@ test "vm.amd64 drive and cache shares are not outputs" {
     const cases = [_]Case{ .{ .fs = with_output[0..] }, .{ .fs = no_output[0..] } };
     for (cases) |case| {
         const vtask = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = case.fs };
-        const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{});
+        const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{});
         try expectFailureCode(io, rw.ro(), spawned[1], "QemuNotFound");
     }
 }
@@ -973,7 +973,7 @@ test "vm.amd64 shares a persistent cache and removes drive scratch" {
         .block = &.{},
         .fs = shares[0..],
     };
-    const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{
+    const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{
         .memory = 256 << 20,
         .cpu = sys.cpu_per_core,
         .timeout = 120,
@@ -1032,7 +1032,7 @@ test "vm.amd64 attaches a vhost-user-net interface and boots" {
         .fs = &.{},
         .network = net[0..],
     };
-    const spawned = try system.spawnWithLimit(rw.ro(), try makeTask(io, wo, vtask), .{
+    const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{
         .memory = 512 << 20,
         .cpu = sys.cpu_per_core,
         .timeout = 120,
@@ -1099,7 +1099,7 @@ test "vm.arm64 boots a real guest under emulation" {
     const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));
     const initrd = try wantfs.importPath(io, alloc, wo, std.mem.span(initrd_env));
     const vtask = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = initrd, .block = &.{}, .fs = &.{} };
-    const spawned = try system.spawnWithLimit(rw.ro(), try makeTaskOp(io, wo, vm.OP_ARM64, vtask), .{
+    const spawned = try system.spawnWithBudget(rw.ro(), try makeTaskOp(io, wo, vm.OP_ARM64, vtask), .{
         .memory = 512 << 20,
         .cpu = sys.cpu_per_core,
         .timeout = 300,

@@ -56,5 +56,5 @@ mkUploadTask = \(ctx: Ctx, opts: UploadOpts, assets: b.FS) UploadTask {
 .uploadRelease = \(ctx: Ctx, opts: UploadOpts, assets: b.FS) ReleaseUpload {
 	task = (mkUploadTask ctx opts assets)
 
-	(#unwrap ReleaseUpload (b.await ctx.jobs (b.spawn ctx.jobs (b.limits ctx.jobs) (b.SmallString "io.push_github_release") (#anyValue task))))
+	(#unwrap ReleaseUpload (b.await ctx.jobs (b.spawn ctx.jobs (b.budget ctx.jobs) (b.SmallString "io.push_github_release") (#anyValue task))))
 }

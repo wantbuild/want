@@ -13,10 +13,10 @@ rust  = (#import "want:lang/rust")
 // checksum, which should be pasted back here.
 pkgHash = (B256 @9e7370e55a2bebb5f70567d53ff17b94e1ac11befe213104a3b1bdb5084b6e99)
 
-// smokeLimits is this smoke's container ceiling: one core and enough memory
+// smokeBudget is this smoke's container ceiling: one core and enough memory
 // for the fixture. The wantfile's VM session runs under the build's full
 // budget; only the containers it spawns get less.
-smokeLimits = (build.Cost {
+smokeBudget = (build.Cost {
 	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0
@@ -39,7 +39,7 @@ smokeLimits = (build.Cost {
 	src = (build.pickRoot jc ctx.input "lang/rust/testdata/hello")
 	// One Ctx for the whole pipeline: new selects the toolchain and starts
 	// with an empty vendor directory; pkg replaces it with the fetched one.
-	rctx   = (rust.new jc smokeLimits rust.x86_64_linux rust.LATEST)
+	rctx   = (rust.new jc smokeBudget rust.x86_64_linux rust.LATEST)
 	vendor = (rust.pkg rctx src pkgHash)
 	rctx   = (rust.withVendor rctx vendor)
 	// Run the fixture's tests; a failure faults the target.

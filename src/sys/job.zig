@@ -15,7 +15,7 @@ const myccanon = @import("myccanon");
 const stores = @import("stores");
 
 /// ClaimError is what acquiring a resource claim can fail with: cancellation
-/// while blocked, a request larger than the job's limit, or a request an
+/// while blocked, a request larger than the job's budget, or a request an
 /// ancestor could never grant (a deadlock).
 pub const ClaimError = std.Io.Cancelable || error{ ResourceLimitExceeded, ResourceDeadlock };
 
@@ -110,9 +110,9 @@ pub const Job = struct {
     /// parent is the job that spawned this one (null for a root job). Claims
     /// walk it up to the root.
     parent: ?*Job,
-    /// limit is the ceiling set at spawn: neither this job nor its subtree may
+    /// budget is the ceiling set at spawn: neither this job nor its subtree may
     /// hold more than this.
-    limit: Cost,
+    budget: Cost,
     task: Task,
     input_store: stores.RO,
     dir: Lazy(std.Io.Dir),
@@ -263,14 +263,14 @@ pub const Job = struct {
         if (self.dir.take(io)) |dir| dir.close(io);
     }
 
-    pub fn init(system: *System, parent: ?*Job, dir: Lazy(std.Io.Dir), ro: stores.RO, task: Task, fqid: FQJobID, limit: Cost) !Job {
+    pub fn init(system: *System, parent: ?*Job, dir: Lazy(std.Io.Dir), ro: stores.RO, task: Task, fqid: FQJobID, budget: Cost) !Job {
         return .{
             .alloc = system.alloc,
             .fqid = fqid,
             .dir = dir,
             .input_store = ro,
             .parent = parent,
-            .limit = limit,
+            .budget = budget,
             .system = system,
             .task = task,
             .done = null,
@@ -298,13 +298,13 @@ pub const Job = struct {
         try loadChildren(system, alloc, &children, fqid);
 
         const spawned_at = if (done_rec) |r| r.spawned_at else rec.spawned_at;
-        const job_limit = rec.limit;
+        const job_budget = rec.budget;
         const queued_acc = if (done_rec) |r| r.queued_acc else std.Io.Duration.zero;
         // Restored jobs are history and are never scheduled, but they carry a
         // queue so the Children shape is uniform and deinit is simple.
         const ch = try alloc.create(Children);
         ch.* = .{
-            .queue = JobQueue.init(system.io, null, job_limit),
+            .queue = JobQueue.init(system.io, null, job_budget),
             .jobs = children,
         };
         return .{
@@ -315,7 +315,7 @@ pub const Job = struct {
             .dir = .init(job_ptr, openExistingDir),
             .input_store = undefined,
             .parent = null,
-            .limit = job_limit,
+            .budget = job_budget,
             .system = system,
             .task = rec.task,
             .children = ch,
@@ -596,7 +596,7 @@ pub const Job = struct {
             .allocator = self.allocator(),
             .store = self.system.store.rw(),
             .mycelium = self.system.store.mycelium(),
-            .limits = self.limit,
+            .budget = self.budget,
         };
     }
 
@@ -716,10 +716,10 @@ pub const Job = struct {
         const state = self.queue().state(self);
         const done = state.done orelse return;
 
-        const rec = doneRecordFromState(done, self.limit);
+        const rec = doneRecordFromState(done, self.budget);
         self.system.jobdb.putJob(self.system.io, self.fqid, .{
             .task = self.task,
-            .limit = self.limit,
+            .budget = self.budget,
             .spawned_at = self.spawned_at,
             .done = rec,
         }) catch {};
@@ -786,18 +786,18 @@ pub const Job = struct {
     fn sleepMaxDuration(self: *Job) void {
         // Clamp rather than overflow: an out-of-range ceiling means "no
         // practical deadline", which is the same as the i64 maximum.
-        const secs: i64 = @intCast(@min(self.limit.timeout, @as(u64, std.math.maxInt(i64))));
+        const secs: i64 = @intCast(@min(self.budget.timeout, @as(u64, std.math.maxInt(i64))));
         std.Io.sleep(self.system.io, std.Io.Duration.fromSeconds(secs), .awake) catch {};
     }
 
     /// runWithTimeout runs the job body, racing it against its timeout
-    /// limit when one is set. If the limit elapses first, the job is cancelled:
+    /// budget when one is set. If the budget elapses first, the job is cancelled:
     /// its container is killed so a blocked wait observes the cancellation, the
     /// losing task is cancelled, and error.Canceled is returned. Select is
     /// threadsafe and owns both tasks, so no concurrent access to the job's
     /// future handle is needed.
     fn runWithTimeout(self: *Job) anyerror!Result {
-        if (self.limit.timeout == 0) return self.run();
+        if (self.budget.timeout == 0) return self.run();
 
         const Race = union(enum) {
             work: anyerror!Result,
@@ -822,7 +822,7 @@ pub const Job = struct {
             // Routine diagnostic; skipped in test builds like logStart/logEnd,
             // so tests that exercise the timeout path stay silent.
             if (comptime !builtin.is_test) {
-                std.log.warn("job timed out after {d}s: created_at={d}", .{ self.limit.timeout, self.fqid.created_at });
+                std.log.warn("job timed out after {d}s: created_at={d}", .{ self.budget.timeout, self.fqid.created_at });
             }
             self.killContainer();
         }
@@ -841,7 +841,7 @@ pub const Job = struct {
     }
 
     /// claim adds `resources` to this Job's own claim. It fails with
-    /// ResourceLimitExceeded when the addition would pass this Job's limit and
+    /// ResourceLimitExceeded when the addition would pass this Job's budget and
     /// with ResourceDeadlock when an ancestor could never grant it. Otherwise
     /// it blocks until every queue on the parent chain has room, reported as
     /// running with queuing_since set while it waits.
@@ -852,8 +852,8 @@ pub const Job = struct {
     }
 
     fn claimLocked(self: *Job, resources: Cost) ClaimError!void {
-        if (self.limit.memory != 0 and self.claimed.memory + resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
-        if (self.limit.cpu != 0 and self.claimed.cpu + resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
+        if (self.budget.memory != 0 and self.claimed.memory + resources.memory > self.budget.memory) return error.ResourceLimitExceeded;
+        if (self.budget.cpu != 0 and self.claimed.cpu + resources.cpu > self.budget.cpu) return error.ResourceLimitExceeded;
         try self.checkDeadlock(resources);
         self.setQueuing(true);
         errdefer self.setQueuing(false);
@@ -876,8 +876,8 @@ pub const Job = struct {
     }
 
     fn tryClaimLocked(self: *Job, resources: Cost) ClaimError!bool {
-        if (self.limit.memory != 0 and self.claimed.memory + resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
-        if (self.limit.cpu != 0 and self.claimed.cpu + resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
+        if (self.budget.memory != 0 and self.claimed.memory + resources.memory > self.budget.memory) return error.ResourceLimitExceeded;
+        if (self.budget.cpu != 0 and self.claimed.cpu + resources.cpu > self.budget.cpu) return error.ResourceLimitExceeded;
         try self.checkDeadlock(resources);
         if (!self.tryAcquireUp(resources)) return false;
         self.claimed = .{
@@ -941,14 +941,14 @@ pub const Job = struct {
     }
 
     /// checkDeadlock fails a claim an ancestor could never satisfy: the most
-    /// an ancestor can ever free is limit minus its own claim. Its other
+    /// an ancestor can ever free is budget minus its own claim. Its other
     /// descendants may finish, but the ancestor's own claim is held until it
     /// ends, and it is waiting on this subtree.
     fn checkDeadlock(self: *Job, resources: Cost) ClaimError!void {
         var a = self.parent;
         while (a) |p| : (a = p.parent) {
-            if (p.limit.memory != 0 and resources.memory > p.limit.memory -| p.claimed.memory) return error.ResourceDeadlock;
-            if (p.limit.cpu != 0 and resources.cpu > p.limit.cpu -| p.claimed.cpu) return error.ResourceDeadlock;
+            if (p.budget.memory != 0 and resources.memory > p.budget.memory -| p.claimed.memory) return error.ResourceDeadlock;
+            if (p.budget.cpu != 0 and resources.cpu > p.budget.cpu -| p.claimed.cpu) return error.ResourceDeadlock;
         }
     }
 
@@ -1031,7 +1031,7 @@ pub const Job = struct {
         if (self.children != null) return;
         const ch = try self.system.alloc.create(Children);
         ch.* = .{
-            .queue = JobQueue.init(io, self, self.limit),
+            .queue = JobQueue.init(io, self, self.budget),
             .jobs = .empty,
         };
         ch.queue.resources.memory.used = self.claimed.memory;
@@ -1039,14 +1039,14 @@ pub const Job = struct {
         self.children = ch;
     }
 
-    // spawn creates a child Job, with this Job as the parent. `limit` is the
-    // child's ceiling and may not exceed this job's limit.
+    // spawn creates a child Job, with this Job as the parent. `budget` is the
+    // child's ceiling and may not exceed this job's budget.
     //
     // The child's handle is its index in this job's children list. The list
     // append and the child's relation in JobDB happen in the same critical
     // section, and the relation is keyed by that index, so the in-memory index
     // and the stored handle cannot diverge.
-    pub fn spawn(self: *Job, task: Task, limit: Cost) !JobID {
+    pub fn spawn(self: *Job, task: Task, budget: Cost) !JobID {
         // A job that has already ended accepts no new children. This check is
         // racy on its own; `spawn_closed` (set before `done` on every ending
         // path) is the synchronized one, checked while holding children_lock.
@@ -1060,7 +1060,7 @@ pub const Job = struct {
             if (self.spawn_closed) return error.JobDone;
         }
 
-        const child = (try self.system._spawn(self, self.input_store, task, limit))[1];
+        const child = (try self.system._spawn(self, self.input_store, task, budget))[1];
         errdefer {
             child.deinit();
             self.system.alloc.destroy(child);
@@ -1498,7 +1498,7 @@ pub const Lazy = @import("misc").Lazy;
 /// variant of its JobODF in JobDB. It is what lets a later run replay a
 /// cached job tree faithfully with its transition times and result.
 pub const DoneRecord = struct {
-    limits: Cost,
+    budget: Cost,
     spawned_at: std.Io.Timestamp,
     running_at: std.Io.Timestamp,
     done_at: std.Io.Timestamp,
@@ -1532,7 +1532,7 @@ pub const DoneRecord = struct {
 };
 
 /// doneRecordFromState builds the record for the outcome `done` names.
-fn doneRecordFromState(done: Ctx.JobInfo.Done, limit: Cost) DoneRecord {
+fn doneRecordFromState(done: Ctx.JobInfo.Done, budget: Cost) DoneRecord {
     const outcome: DoneRecord.Outcome = if (done.result) |res| switch (res) {
         .ok => |ok| .{ .ok = .{
             .value = ok.value,
@@ -1548,7 +1548,7 @@ fn doneRecordFromState(done: Ctx.JobInfo.Done, limit: Cost) DoneRecord {
         break :blk .{ .sys_error = s };
     };
     return .{
-        .limits = limit,
+        .budget = budget,
         .spawned_at = done.spawned_at,
         .running_at = done.running_at,
         .done_at = done.done_at,

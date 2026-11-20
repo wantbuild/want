@@ -1,10 +1,10 @@
 build = (#import "build")
 linux = (#import "linux")
 
-/// unpackLimits is the ceiling rootfs unpacking runs under: it is I/O-bound,
+/// unpackBudget is the ceiling rootfs unpacking runs under: it is I/O-bound,
 /// so one core and 1.5 GiB are enough. The enclosing target's timeout still
 /// bounds the step.
-unpackLimits = (build.Cost {
+unpackBudget = (build.Cost {
 	.memory  = 1610612736
 	.cpu     = 1000000
 	.timeout = 0
@@ -34,15 +34,15 @@ umoci = \(jc: build.JobCtx) build.FS {
 /// OCI layout inside a fresh container: umoci raw-unpacks /image:latest into
 /// the writable /out mount, which is captured back as a wantfs tree.
 .rootfs = \(jc: build.JobCtx, img: build.FS) build.FS {
-	(rootfsWith jc unpackLimits img)
+	(rootfsWith jc unpackBudget img)
 }
 
 /// rootfsWith is rootfs under an explicit ceiling: unpacking an image is a
 /// serial, low-resource job, so a caller can hand it less than the whole
 /// machine.
-.rootfsWith = \(jc: build.JobCtx, lim: build.Cost, img: build.FS) build.FS {
+.rootfsWith = \(jc: build.JobCtx, budget: build.Cost, img: build.FS) build.FS {
 	umi = (umoci jc)
-	res = (linux.runWith jc lim {
+	res = (linux.runWith jc budget {
 		.init    = (linux.initMemfd umi)
 		.args    = ["umoci", "raw", "unpack", "--rootless", "--image", "/image:latest", "/out"]
 		.env     = ["PATH=/usr/bin"]

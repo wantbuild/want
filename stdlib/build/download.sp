@@ -29,15 +29,15 @@ ns = (#import "core:ns")
 /// runs under the caller's ceiling; a caller that wants a narrower one passes
 /// it to downloadCheckedWith.
 .downloadChecked = \(jc: JobCtx, task: CheckedTask) FS {
-	(downloadCheckedWith jc (limits jc) task)
+	(downloadCheckedWith jc (budget jc) task)
 }
 
 /// downloadCheckedWith is downloadChecked under an explicit ceiling: the
-/// callback runs as a child job with `lim`, so the containers it spawns
-/// inherit `lim` instead of the whole machine. A caller that knows the fetch
+/// callback runs as a child job with `budget`, so the containers it spawns
+/// inherit `budget` instead of the whole machine. A caller that knows the fetch
 /// needs less (a serial toolchain smoke) passes a smaller Cost.
-.downloadCheckedWith = \(jc: JobCtx, lim: Cost, task: CheckedTask) FS {
-	(#unwrap FS (await jc (spawn jc lim (SmallString "download.checked") (#anyValue task))))
+.downloadCheckedWith = \(jc: JobCtx, budget: Cost, task: CheckedTask) FS {
+	(#unwrap FS (await jc (spawn jc budget (SmallString "download.checked") (#anyValue task))))
 }
 
 /// CompressionFormat names the compression applied to a downloaded payload.
@@ -72,7 +72,7 @@ ns = (#import "core:ns")
 /// `task.hash`) and returns it as an FS. The task is sent as an annotated
 /// Struct so the host can address its fields by name.
 .downloadFile = \(jc: JobCtx, task: DownloadFileTask) FS {
-	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "download.file") (#anyValue task))))
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "download.file") (#anyValue task))))
 }
 
 /// ArchiveFormat names the archive container download.tree expands. It
@@ -101,5 +101,5 @@ ns = (#import "core:ns")
 /// downloadTree fetches an archive from one of the URLs (verified against
 /// the hash), expands it into a wantfs tree, and returns the resulting FS.
 .downloadTree = \(jc: JobCtx, task: TreeTask) FS {
-	(#unwrap FS (await jc (spawn jc (limits jc) (SmallString "download.tree") (#anyValue task))))
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "download.tree") (#anyValue task))))
 }

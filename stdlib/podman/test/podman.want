@@ -13,10 +13,10 @@ docker = (#import "want:docker")
 
 debianDigest = \() B256 {@5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2b867}
 
-// smokeLimits is this smoke's container ceiling: one core and enough memory
+// smokeBudget is this smoke's container ceiling: one core and enough memory
 // for the fixture. The wantfile's VM session runs under the build's full
 // budget; only the containers it spawns get less.
-smokeLimits = (build.Cost {
+smokeBudget = (build.Cost {
 	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0
@@ -31,7 +31,7 @@ smokeLimits = (build.Cost {
 		.algo = "sha256"
 		.hash = (debianDigest)
 	})
-	built = (podman.buildImageWith jc smokeLimits {
+	built = (podman.buildImageWith jc smokeBudget {
 		.context    = ctx.input
 		.dockerfile = "podman/test/Dockerfile"
 		.base       = {.name = "debian" .image = img}
@@ -39,7 +39,7 @@ smokeLimits = (build.Cost {
 	// Run the built image to exercise podman.run in a build context. The
 	// container's output goes to the build log.
 
-	(podman.runWith jc smokeLimits {
+	(podman.runWith jc smokeBudget {
 		.image = {.name = "out" .image = built}
 		.cmd   = "/bin/cat /marker"
 	})

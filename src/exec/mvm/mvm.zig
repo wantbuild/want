@@ -66,7 +66,7 @@ pub const JobState = union(enum) {
 /// plain `sys.Task` Product (task_marshaller never annotates sys.Task),
 /// matching build.sp's spawn shape.
 pub const SpawnReq = struct {
-    limits: sys.Cost,
+    budget: sys.Cost,
     task: sys.Task,
 };
 
@@ -79,14 +79,14 @@ pub const LogReq = struct {
 
 /// JobReq is the job port's motor: what a VM program asks the host to do.
 /// `spawn` carries a SpawnReq; `inspect` and `awaitAny` operate on the 32-bit
-/// child job index (`sys.Ctx.JobHandle`). `limits` takes no payload and asks for the
+/// child job index (`sys.Ctx.JobHandle`). `budget` takes no payload and asks for the
 /// requesting job's own spawn-time ceiling. `log` reads a child's named log
 /// stream (see LogReq).
 pub const JobReq = union(enum) {
     spawn: SpawnReq,
     inspect: sys.Ctx.JobHandle,
     awaitAny: []const sys.Ctx.JobHandle,
-    limits: void,
+    budget: void,
     log: LogReq,
 };
 
@@ -96,7 +96,7 @@ pub const JobResp = union(enum) {
     spawned: sys.Ctx.JobHandle,
     inspected: JobState,
     awaited: sys.Ctx.JobHandle,
-    limits: sys.Cost,
+    budget: sys.Cost,
     log: myc.AnyValue,
 };
 
@@ -576,7 +576,7 @@ const SysIOCtx = struct {
 
 /// askSys is the typed JobCtx handler: recover the JobReq motor, run the
 /// requested job operation (spawn(Task) -> JobID, inspect(JobID) -> JobState,
-/// awaitAny(List[JobID]) -> JobID, limits() -> Cost), and marshal the
+/// awaitAny(List[JobID]) -> JobID, budget() -> Cost), and marshal the
 /// JobResp sensor. The request's value blobs were posted into the job store
 /// by the VM, so child jobs can read them directly.
 fn askSys(ctx: *anyopaque, motor: MarshaledJobReq) anyerror!MarshaledJobResp {
@@ -592,7 +592,7 @@ fn askSys(ctx: *anyopaque, motor: MarshaledJobReq) anyerror!MarshaledJobResp {
         .spawn => |spawn_req| blk: {
             // The task's refs live in the job store (the VM writes through to
             // it), so the child can read its input without a sync.
-            const id = try jc.spawn(spawn_req.task, spawn_req.limits);
+            const id = try jc.spawn(spawn_req.task, spawn_req.budget);
             try jc.start(id);
             break :blk .{ .spawned = id };
         },
@@ -618,8 +618,8 @@ fn askSys(ctx: *anyopaque, motor: MarshaledJobReq) anyerror!MarshaledJobResp {
         },
         .awaitAny => |ids| .{ .awaited = try jc.awaitAny(ids) },
         // The caller's own spawn-time ceiling, so a child spawned with it
-        // inherits the parent's limit unchanged.
-        .limits => .{ .limits = jc.limits },
+        // inherits the parent's budget unchanged.
+        .budget => .{ .budget = jc.budget },
         .log => |l| blk: {
             // Resolve only this job's own children, so the port's access
             // control holds (future reports error.InvalidJobID otherwise).
@@ -774,7 +774,7 @@ fn testParent(system: *sys.System) !*sys.Job {
     return parent;
 }
 
-test "JobCtx port: spawn, awaitAny, inspect, limits" {
+test "JobCtx port: spawn, awaitAny, inspect, budget" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -792,7 +792,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
         parent.deinit();
         system.alloc.destroy(parent);
     }
-    const parent_limit = try sys.hostCost();
+    const parent_budget = try sys.hostCost();
 
     var jc = parent.ctx();
     var do_not_cache = false;
@@ -807,7 +807,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     // spawn(Task) -> JobID. Requests are marshaled into the job store, as the
     // VM's ASK leaves them for the typed handler, and responses are unmarshaled
     // from the same store.
-    const req_spawn = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .spawn = .{ .limits = try sys.hostCost(), .task = child_task } });
+    const req_spawn = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .spawn = .{ .budget = try sys.hostCost(), .task = child_task } });
     const resp_spawn = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_spawn));
     const id = switch (resp_spawn) {
         .spawned => |x| x,
@@ -842,17 +842,17 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     const value = try zigcelium.unwrapAnyValue(u8, io, alloc, rw.ro(), ok);
     try std.testing.expectEqual(@as(u8, 42), value);
 
-    // limits() -> Cost: the requesting job's own spawn-time ceiling, the
+    // budget() -> Cost: the requesting job's own spawn-time ceiling, the
     // value a spore caller passes straight back to spawn to propagate it down.
-    const req_limits = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .limits = {} });
-    const resp_limits = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_limits));
-    const got_limits = switch (resp_limits) {
-        .limits => |l| l,
+    const req_budget = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .budget = {} });
+    const resp_budget = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_budget));
+    const got_budget = switch (resp_budget) {
+        .budget => |l| l,
         else => return error.Unexpected,
     };
-    try std.testing.expectEqual(parent_limit.memory, got_limits.memory);
-    try std.testing.expectEqual(parent_limit.cpu, got_limits.cpu);
-    try std.testing.expectEqual(parent_limit.timeout, got_limits.timeout);
+    try std.testing.expectEqual(parent_budget.memory, got_budget.memory);
+    try std.testing.expectEqual(parent_budget.cpu, got_budget.cpu);
+    try std.testing.expectEqual(parent_budget.timeout, got_budget.timeout);
 }
 
 /// expectJobLog sends a `.log` request for one stream through the sys port and
@@ -904,7 +904,7 @@ test "JobCtx port: log reads a child stream, the empty string, and a cached prod
         .op_name = try myccanon.SmallString.init("mvm.identity"),
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 7)),
     };
-    const req_spawn = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .spawn = .{ .limits = try sys.hostCost(), .task = child_task } });
+    const req_spawn = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .spawn = .{ .budget = try sys.hostCost(), .task = child_task } });
     const resp_spawn = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_spawn));
     const id = switch (resp_spawn) {
         .spawned => |x| x,
@@ -928,7 +928,7 @@ test "JobCtx port: log reads a child stream, the empty string, and a cached prod
 
     // Spawning the identical task again is a cache hit: the second child's
     // result names the first as its producer, and the log read follows it.
-    const req_spawn2 = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .spawn = .{ .limits = try sys.hostCost(), .task = child_task } });
+    const req_spawn2 = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .spawn = .{ .budget = try sys.hostCost(), .task = child_task } });
     const resp_spawn2 = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_spawn2));
     const id2 = switch (resp_spawn2) {
         .spawned => |x| x,

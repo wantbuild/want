@@ -9,8 +9,8 @@ pub const Resource = enum {
 };
 
 /// Cost is a set of resource amounts. It is used both as a Job's
-/// spawn-time limit and as the amount an executor claims. A limit is a
-/// ceiling: a Job may use less than (but never more than) its limit.
+/// spawn-time budget and as the amount an executor claims. A budget is a
+/// ceiling: a Job may use less than (but never more than) its budget.
 pub const Cost = struct {
     /// memory is a byte ceiling.
     memory: u64 = 0,
@@ -45,7 +45,7 @@ pub const Cost = struct {
 
 /// cpu_per_core is one core's CPU bandwidth (100%) in microseconds per second.
 /// It is the unit systemd and the kernel's cpu.max use, and the multiplier
-/// that lets a limit span multiple cores.
+/// that lets a budget span multiple cores.
 pub const cpu_per_core: u64 = 1_000_000;
 
 /// hostCost returns the host's total memory and CPU bandwidth. It is a
@@ -70,16 +70,16 @@ pub fn roundCpuQuota(quota: u64) u64 {
 
 /// executorClaim returns the resources an executor reserves from a Job's
 /// budget for its container or guest. It leaves a host-scratch allowance
-/// under the Job limit for Ctx.allocator: at least 10% of memory and at least
+/// under the Job budget for Ctx.allocator: at least 10% of memory and at least
 /// 32 MiB (a container payload is staged through the Job allocator). CPU is
 /// not host-allocated, so it is passed on whole.
-pub fn executorClaim(limit: Cost) Cost {
-    const ten_percent = limit.memory / 10;
+pub fn executorClaim(budget: Cost) Cost {
+    const ten_percent = budget.memory / 10;
     const reserve = @max(ten_percent, 32 << 20);
     return .{
-        .memory = limit.memory -| reserve,
-        .cpu = limit.cpu,
-        .timeout = limit.timeout,
+        .memory = budget.memory -| reserve,
+        .cpu = budget.cpu,
+        .timeout = budget.timeout,
     };
 }
 
@@ -116,7 +116,7 @@ pub const Semaphore = struct {
     /// tryAcquire reserves `amount` if it fits, without blocking. It reports
     /// whether the reservation succeeded; a false return leaves `used`
     /// unchanged. The queue uses it to admit a job only when its declared
-    /// request would not exhaust the limit.
+    /// request would not exhaust the budget.
     pub fn tryAcquire(self: *Semaphore, amount: u64) bool {
         const want = self.clamp(amount);
         self.mutex.lockUncancelable(self.io);
@@ -146,16 +146,16 @@ pub const Semaphore = struct {
 };
 
 /// ResourceSet is one Semaphore per Resource, with capacity equal to a Job's
-/// limit. It tracks how much of that Job's budget its subtree currently holds;
+/// budget. It tracks how much of that Job's budget its subtree currently holds;
 /// a claim walks from the root down, acquiring on every job on the path.
 pub const ResourceSet = struct {
     memory: Semaphore,
     cpu: Semaphore,
 
-    pub fn init(io: std.Io, limit: Cost) ResourceSet {
+    pub fn init(io: std.Io, budget: Cost) ResourceSet {
         return .{
-            .memory = Semaphore.init(io, limit.memory),
-            .cpu = Semaphore.init(io, limit.cpu),
+            .memory = Semaphore.init(io, budget.memory),
+            .cpu = Semaphore.init(io, budget.cpu),
         };
     }
 
@@ -231,7 +231,7 @@ test "acquire blocks until capacity is released" {
     try std.testing.expect(acquired.load(.acquire));
 }
 
-test "resource set tracks a job's limit" {
+test "resource set tracks a job's budget" {
     var set = ResourceSet.init(std.testing.io, .{ .memory = 1 << 20, .cpu = 4 * cpu_per_core });
     try set.acquire(.{ .memory = 4096, .cpu = cpu_per_core });
     try std.testing.expectEqual(@as(u64, 4096), set.memory.used);
