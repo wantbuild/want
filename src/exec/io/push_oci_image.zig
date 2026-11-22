@@ -8,7 +8,7 @@
 //!
 //! The registry credentials travel in the task as a capability port and are
 //! resolved here: the port must be a `.secrets` map (a --secrets spore
-//! module) carrying username_key and password_key. Secrets stay out of the
+//! package) carrying username_key and password_key. Secrets stay out of the
 //! store: only the port token travels in the task, and the credentials never
 //! leave this op.
 
@@ -104,7 +104,7 @@ const Credentials = struct {
 };
 
 // resolveCredentials resolves the credentials port to a username and
-// password: the port must be a `.secrets` map (a --secrets spore module)
+// password: the port must be a `.secrets` map (a --secrets spore package)
 // carrying both keys. A raw `.secret` port is bytes with nowhere to carry a
 // name, so it is rejected.
 fn resolveCredentials(jc: *sys.Ctx, port: myc.Port(void, void)) !Credentials {

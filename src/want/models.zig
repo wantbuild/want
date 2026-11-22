@@ -221,7 +221,7 @@ pub const UnitFile = struct {
     do: Work,
     /// sink is the file's optional post-build side effect: absent when the
     /// file exports no `.sink`. An optional field is an optional export (see
-    /// spore.moduleAsStruct).
+    /// spore.packageAsStruct).
     sink: ?SinkWork,
 };
 

@@ -1,4 +1,4 @@
-//! Module is the compilation unit for Spore.
+//! Package is the compilation unit for Spore.
 const std = @import("std");
 const myc = @import("mycelium");
 const stores = @import("stores");
@@ -8,8 +8,8 @@ const zigcelium = @import("zigcelium");
 const spore = @import("root.zig");
 
 ns: myccanon.NS,
-/// files is a List of the source files that were used to produce this module.
-/// it must be sorted. The list is marshalled into the store so the Module
+/// files is a List of the source files that were used to produce this package.
+/// it must be sorted. The list is marshalled into the store so the Package
 /// stays non-owning, like `ns`.
 files: myc.List(zigcelium.typeOfMarshal(SourceFile)),
 

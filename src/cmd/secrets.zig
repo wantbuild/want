@@ -120,7 +120,7 @@ fn loadRaw(system: *sys.System, alloc: std.mem.Allocator, spec: Spec, config_dir
 }
 
 // loadMap interns the exported name -> string map of one secret as a `.secrets`
-// capability. The map is compiled from the spore module at `spec.path` (a host
+// capability. The map is compiled from the spore package at `spec.path` (a host
 // file, or the config secret of that name when `spec.config` is set). The
 // compile runs against an in-memory store so the secret values stay out of the
 // persistent content store; the system interns its own copy of the map before

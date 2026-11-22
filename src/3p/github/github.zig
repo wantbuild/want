@@ -337,7 +337,7 @@ pub fn execReleaseUpload(jc: *sys.Ctx, base: []const u8, task: ReleaseUploadTask
 }
 
 // resolveToken resolves the credentials port to a GitHub token: the port must
-// be a `.secrets` map (a --secrets spore module, preferably a file exporting
+// be a `.secrets` map (a --secrets spore package, preferably a file exporting
 // `.GITHUB_TOKEN`) carrying the token key. A raw `.secret` port is bytes with
 // nowhere to carry the key, so it is rejected.
 fn resolveToken(jc: *sys.Ctx, port: myc.Port(void, void)) ![]const u8 {

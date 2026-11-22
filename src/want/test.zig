@@ -629,10 +629,10 @@ test "module config parses the root WANT via spore evalScript" {
     defer session.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const mod = try session.buildScript(want.ModuleConfig, &diags, io, alloc, "{.deps = []}\n");
+    const pkg = try session.buildScript(want.ModuleConfig, &diags, io, alloc, "{.deps = []}\n");
     // The script is a struct literal (a main expression), so it is evaluated
     // as the config rather than assembled from exports.
-    var cfg = try spore.moduleMain(want.ModuleConfig, &diags, io, alloc, alloc, session.ro(), session.wo(), mod);
+    var cfg = try spore.packageMain(want.ModuleConfig, &diags, io, alloc, alloc, session.ro(), session.wo(), pkg);
     defer cfg.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), cfg.deps.len);
@@ -661,8 +661,8 @@ test "module config parses deps with the WANT preamble" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
 
-    const mod = try session.buildScript(want.ModuleConfig, &diags, io, alloc, "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}\n");
-    var cfg = try spore.moduleMain(want.ModuleConfig, &diags, io, alloc, alloc, session.ro(), session.wo(), mod);
+    const pkg = try session.buildScript(want.ModuleConfig, &diags, io, alloc, "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}\n");
+    var cfg = try spore.packageMain(want.ModuleConfig, &diags, io, alloc, alloc, session.ro(), session.wo(), pkg);
     defer cfg.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), diags.count());
@@ -759,7 +759,7 @@ test "plan parses the WANT's budget" {
     const alloc = arena.allocator();
 
     // `.budget` is a plain export, seeded with an expected type and read back
-    // from the module namespace (like the config directory's `.budget`, see
+    // from the package namespace (like the config directory's `.budget`, see
     // cmd/config.zig). Its fields are build.Cost (memory bytes, cpu
     // microseconds per second, timeout seconds).
     var f = try PlanFixture.init(alloc, &.{

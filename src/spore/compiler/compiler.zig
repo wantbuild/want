@@ -35,8 +35,8 @@ const resolveType = sc.resolveType;
 const anyTypeFor = codegen.anyTypeFor;
 
 const spore = @import("../root.zig");
-const Module = spore.Module;
-const SourceFile = spore.Module.SourceFile;
+const Package = spore.Package;
+const SourceFile = spore.Package.SourceFile;
 const NS = myccanon.NS;
 pub const NSEntry = myccanon.NSEntry;
 
@@ -47,24 +47,24 @@ pub const File = struct {
 
 pub const FileSlice = []const File;
 
-/// ImportMap is the string-keyed map of already-compiled modules a compile
+/// ImportMap is the string-keyed map of already-compiled packages a compile
 /// resolves its imports against. Keys are package paths exactly as spelled in
 /// the importing source; the Builder populates it (using scanImports to find
 /// the required keys), and a missing entry is error.ImportNotFound.
-pub const ImportMap = std.StringHashMap(Module);
+pub const ImportMap = std.StringHashMap(Package);
 
 /// EmbedTable is the compiler's type for the package's `#embedFile` contents;
 /// see scope.EmbedTable. The Session owns the table and its bytes for the
 /// compile's duration.
 pub const EmbedTable = sc.EmbedTable;
 
-/// Tests are exported in the module namespace as `test/<description>`: each
+/// Tests are exported in the package namespace as `test/<description>`: each
 /// `(test ...)` directive registers its Proc under that name, so a runner
 /// finds every test by scanning ns for the `test/` prefix.
-/// Phase selects which half of a two-pass module compile a directive runs
+/// Phase selects which half of a two-pass package compile a directive runs
 /// in. The collect pass gathers every `def`'s name and AST (so cross-file
 /// type and macro references resolve regardless of file order) and resolves
-/// import bindings; the compile pass lowers each `def`'s value into the module
+/// import bindings; the compile pass lowers each `def`'s value into the package
 /// namespace.
 const Phase = enum { collect, compile };
 
@@ -84,7 +84,7 @@ const CompileCtx = struct {
 /// directive form is still recognized here so it is rejected as an unknown
 /// directive instead of being silently compiled as a data value or main.
 /// Non-directive expressions are candidates for a script's result or a
-/// module's main.
+/// package's main.
 fn isDirective(tree: astx.Tree, node: ast_mod.Node) bool {
     const children = switch (tree.asUnion(node)) {
         .SExpr => |c| c,
@@ -122,7 +122,7 @@ fn collectElements(alloc: std.mem.Allocator, tree: astx.Tree, root: ast_mod.Node
 }
 
 /// Binding is one compile-time name a caller seeds into a script's scope, as
-/// if it were imported from a module: a name and the mycelium value it
+/// if it were imported from a package: a name and the mycelium value it
 /// resolves to. A type alias is an AnyValue whose dynamic type is an AnyType
 /// (the same shape a `(T ...)` definition produces), so `resolveTypeSym`
 /// unwraps it back into a type.
@@ -132,7 +132,7 @@ pub const Binding = struct {
 };
 
 /// Expected maps an exported symbol name to the type its value must have.
-/// The empty name constrains the module's single unassigned expression. A
+/// The empty name constrains the package's single unassigned expression. A
 /// name absent from the map is unconstrained; constrained symbols must be
 /// exported (or be the main), and a value that does not conform is a compile
 /// error.
@@ -175,7 +175,7 @@ pub const Compiler = struct {
     /// mvm is the VM the compiler constant-folds against. It is borrowed from
     /// the caller and must outlive the Compiler.
     mvm: MVM,
-    /// imports maps raw import paths to the modules already compiled for them.
+    /// imports maps raw import paths to the packages already compiled for them.
     /// The map (and its backing storage) is owned by the caller and must
     /// outlive the Compiler.
     imports: ImportMap,
@@ -201,7 +201,7 @@ pub const Compiler = struct {
     ro: stores.RO = undefined,
     /// analyzer is the compilation's program-analysis cache: every emitted
     /// program is validated through it, so a program compiled more than once
-    /// (e.g. an imported module) is analyzed only once.
+    /// (e.g. an imported package) is analyzed only once.
     analyzer: myc.Analyzer,
 
     pub fn init(allocator: std.mem.Allocator, preamble_text: []const u8, imports: ImportMap, mvm: MVM) !Self {
@@ -241,15 +241,15 @@ pub const Compiler = struct {
         return root;
     }
 
-    // Compile parses the package files and produces a marshallable Module
-    // whose NS maps each symbol to its value. Module data is written to `wo`
+    // Compile parses the package files and produces a marshallable Package
+    // whose NS maps each symbol to its value. Package data is written to `wo`
     // and temporary state uses the Compiler's allocator. Errors are collected
     // into `diags`; a failed definition or directive is recorded and the rest
-    // of the module still compiles. `expected` constrains exported symbols
-    // (and, under the empty name, the module's single unassigned expression).
+    // of the package still compiles. `expected` constrains exported symbols
+    // (and, under the empty name, the package's single unassigned expression).
     // A one-file package is a script: its entrypoint is that file's single
     // unassigned expression.
-    pub fn compile(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, package: FileSlice, expected: Expected, diags: *Diagnostics) !Module {
+    pub fn compile(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, files: FileSlice, expected: Expected, diags: *Diagnostics) !Package {
         self.ro = ro;
         self.expected = expected;
         // The preamble has no imports, but a macro defined there may expand
@@ -257,11 +257,11 @@ pub const Compiler = struct {
         self.preamble_scope.embeds = self.embeds;
         // The package files must be sorted by name and each name must be a single
         // path element (no slashes), so the source Segment stays flat.
-        for (package, 0..) |file, i| {
+        for (files, 0..) |file, i| {
             if (std.mem.indexOfScalar(u8, file.name, '/') != null) {
                 return error.NestedFileName;
             }
-            if (i > 0 and std.mem.order(u8, package[i - 1].name, file.name) != .lt) {
+            if (i > 0 and std.mem.order(u8, files[i - 1].name, file.name) != .lt) {
                 return error.UnsortedFileSlice;
             }
         }
@@ -269,7 +269,7 @@ pub const Compiler = struct {
         // Build a source tree of the files passed to compile.
         var src_writer = try wantfs.Writer.init(self.allocator, wo);
         defer src_writer.deinit();
-        for (package) |file| {
+        for (files) |file| {
             try src_writer.putFile(io, file.name, 0o100664, file.contents);
         }
 
@@ -278,19 +278,19 @@ pub const Compiler = struct {
         var values_index: ValueIndex = .{};
         defer values_index.deinit(self.allocator);
         // builtins are functions available to bodies but not exported in the
-        // module's namespace.
+        // package's namespace.
         var builtins: ValueIndex = .{};
         defer builtins.deinit(self.allocator);
         var ctx: CompileCtx = .{};
         defer ctx.deinit(self.allocator);
-        // test_names accumulates the prefixed names of the module's
+        // test_names accumulates the prefixed names of the package's
         // `(test ...)` directives, in declaration order. Each name also keys
         // the test's Proc in values_index, so buildNS emits it into the
-        // module namespace and a runner can look it up by name.
+        // package namespace and a runner can look it up by name.
         var test_names: std.ArrayList([]const u8) = .empty;
         defer test_names.deinit(self.allocator);
         // exported is the set of symbols a body wrote with `.name = value`
-        // labels (plus every `test/` entry): only these land in the module's
+        // labels (plus every `test/` entry): only these land in the package's
         // namespace.
         var exported: std.StringHashMapUnmanaged(void) = .empty;
         defer exported.deinit(self.allocator);
@@ -325,21 +325,21 @@ pub const Compiler = struct {
         // across both passes. The collect pass gathers def names and resolves
         // import bindings; the compile pass lowers def values. Splitting the
         // passes lets a file reference a type or macro defined in a later file
-        // of the same module.
+        // of the same package.
         var file_scopes: std.ArrayList(FileScope) = .empty;
         defer {
             for (file_scopes.items) |*s| s.deinit();
             file_scopes.deinit(self.allocator);
         }
 
-        for (package) |file| {
+        for (files) |file| {
             // Parse errors are recovered and collected into `diags`; the
             // (partial) tree is still compiled so later definitions survive.
             const root = try self.parseInto(file.name, file.contents, diags);
             try ctx._asts.append(self.allocator, root);
 
             // Each file has its own scope holding the aliases dumped into it
-            // by its import bindings (e.g. `bits.B8` -> bits module's B8) and
+            // by its import bindings (e.g. `bits.B8` -> bits package's B8) and
             // the caller's bindings (e.g. the WANT preamble's Ctx/FS/LATEST).
             var scope = FileScope.init(self.allocator);
             scope.embeds = self.embeds;
@@ -360,7 +360,7 @@ pub const Compiler = struct {
             try self.applyPass(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, &test_names, .collect, root);
         }
 
-        // Pass 2 (compile): lower each def's value into the module namespace
+        // Pass 2 (compile): lower each def's value into the package namespace
         // in dependency order, so a def may read another def defined later in
         // the same file or in a later file (e.g. build.sp calling job.sp's
         // spawn/await, or a constant aliasing one declared below it). Types
@@ -379,29 +379,29 @@ pub const Compiler = struct {
         try self.checkTopLevelLocals(diags, &ast_index, &exported, &def_order, ctx._asts.items[1..]);
 
         // The entrypoint is stored in the namespace under the empty key "",
-        // from where Module.main loads it. It is the package's single
+        // from where Package.main loads it. It is the package's single
         // unassigned top-level expression: a constant becomes its own value,
         // and an SExpr becomes a Lazy (so the consumer decides when to run
         // it).
         const main_av = try self.resolveMain(&zctx, io, wo, diags, &values_index, &builtins, &macro_index, ctx._asts.items[1..], file_scopes.items, &ast_index);
 
-        // files records the compiled package's source files in the module,
-        // marshalled into the store so the Module stays non-owning. The
+        // files records the compiled package's source files in the package,
+        // marshalled into the store so the Package stays non-owning. The
         // names are only borrowed for the duration of the marshal.
         var src_files: std.ArrayList(SourceFile) = .empty;
         defer src_files.deinit(self.allocator);
-        for (package) |file| {
+        for (files) |file| {
             try src_files.append(self.allocator, .{ .name = file.name });
         }
 
-        const module = Module{
+        const pkg = Package{
             .ns = try buildNS(io, wo, self.allocator, &values_index, main_av, &exported),
             .files = try zmyc.marshal([]SourceFile, io, wo, src_files.items),
         };
         // The test names are owned by test_names (values_index borrows them as
         // keys, but frees only the key array, not the strings).
         for (test_names.items) |name| self.allocator.free(name);
-        return module;
+        return pkg;
     }
 
     /// applyPass runs the collect or compile half over one file's top-level
@@ -597,7 +597,7 @@ pub const Compiler = struct {
     /// selects the behavior: an import binding requires a plain local
     /// label (imports bind a read-only qualifier); `_` compiles the value
     /// and discards it; `.sym` defines an exported symbol; a plain symbol
-    /// defines a local (resolvable module-wide, but filtered from the
+    /// defines a local (resolvable package-wide, but filtered from the
     /// final namespace). Any other qualified label is an error. A failure
     /// is recorded in `diags` at the value's range.
     fn applyAssign(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, exported: ?*std.StringHashMapUnmanaged(void), def_order: ?*std.ArrayList(DefName), phase: Phase, b: ast_mod.Bind) !void {
@@ -615,7 +615,7 @@ pub const Compiler = struct {
             .qualifier_error => return error.ExportQualifier,
             .discard => {
                 // `_` compiles the value for its effects and binds nothing:
-                // it names no module symbol.
+                // it names no package symbol.
                 if (phase != .compile) return;
                 const spans = tree.diagSpan(b.value);
                 _ = self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, b.value, ast_index) catch |e| {
@@ -629,10 +629,10 @@ pub const Compiler = struct {
                 }
                 switch (phase) {
                     .collect => {
-                        // A def may not share a name with a module binding in
+                        // A def may not share a name with a package binding in
                         // this file; the import was collected earlier in
                         // source order.
-                        if (scope.hasModule(name)) return error.DuplicateSymbol;
+                        if (scope.hasPackage(name)) return error.DuplicateSymbol;
                         const spans = tree.diagBindSpan(b.label, b.value);
                         try self.collectDefName(io, wo, ro, self.allocator, ast_index, macro_index, def_order.?, scope, name, b.value, spans[0], spans[1]);
                     },
@@ -643,19 +643,19 @@ pub const Compiler = struct {
     }
 
     /// applyImport resolves one `sym = (#import "path")` binding: `sym` must
-    /// not already name a module in this file or a def in the package, then
-    /// the module is fetched and its exported symbols are dumped into the file
+    /// not already name a package in this file or a def in the package, then
+    /// the package is fetched and its exported symbols are dumped into the file
     /// scope as `{sym}.{symbol}`.
     fn applyImport(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, scope: *FileScope, ast_index: *AstIndex, sym: []const u8, children: []const ast_mod.Node) !void {
         // The label is always a regular Symbol by grammar: assignments are
         // only formed when a Symbol is followed by `=`.
-        if (scope.hasModule(sym) or ast_index.contains(sym)) return error.DuplicateSymbol;
+        if (scope.hasPackage(sym) or ast_index.contains(sym)) return error.DuplicateSymbol;
         _ = wo;
         const pkgpath = try importPath(self.allocator, self.treeView(), children);
         defer self.allocator.free(pkgpath);
-        const mod = self.imports.get(pkgpath) orelse return error.ImportNotFound;
-        try scope.addModule(sym);
-        try self.dumpModule(io, ro, scope, sym, mod);
+        const pkg = self.imports.get(pkgpath) orelse return error.ImportNotFound;
+        try scope.addPackage(sym);
+        try self.dumpPackage(io, ro, scope, sym, pkg);
     }
 
     fn runDirective(self: *Self, io: std.Io, wo: stores.WO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.Node) anyerror!void {
@@ -825,7 +825,7 @@ pub const Compiler = struct {
         return out.toOwnedSlice(alloc);
     }
 
-    pub fn compileSnippet(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, source: []const u8, diags: *Diagnostics) !Module {
+    pub fn compileSnippet(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, source: []const u8, diags: *Diagnostics) !Package {
         const pkg = [_]File{.{ .name = "", .contents = source }};
         return self.compile(io, wo, ro, pkg[0..], .{}, diags);
     }
@@ -839,7 +839,7 @@ pub const Compiler = struct {
     };
 
     /// checkTopLevelLocals diagnoses every non-exported top-level definition
-    /// that no reference names: a module body's locals must each be used at
+    /// that no reference names: a package body's locals must each be used at
     /// least once (exports are exempt). `def_order` carries each definition's
     /// name and range from the collect pass; `roots` are the package's files.
     fn checkTopLevelLocals(self: *Self, diags: *Diagnostics, ast_index: *const AstIndex, exported: *const std.StringHashMapUnmanaged(void), def_order: *const std.ArrayList(DefName), roots: []const ast_mod.Node) !void {
@@ -920,7 +920,7 @@ pub const Compiler = struct {
     }
 
     /// compileDefName lowers one definition (from a top-level assignment) into
-    /// the module namespace.
+    /// the package namespace.
     fn compileDefName(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, scope: *const FileScope, name: []const u8, value: ast_mod.Node) anyerror!void {
         // A macro has no runtime representation; it was collected in the
         // first pass and is skipped here.
@@ -951,7 +951,7 @@ pub const Compiler = struct {
     /// two arguments: a compile-time String description and a test body that
     /// evaluates to a Proc (its precise Proc[testing.T, Unit] shape is
     /// validated by the runner, not the compiler). The body's Proc is entered
-    /// into the module namespace under the prefixed name `test/<description>`.
+    /// into the package namespace under the prefixed name `test/<description>`.
     /// The name is tracked in `test_names` so the (owned) key can be freed once
     /// the namespace is marshalled.
     fn addTest(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values: *ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, asts: *const AstIndex, test_names: *std.ArrayList([]const u8), nodes: []const ast_mod.Node) anyerror!void {
@@ -1035,7 +1035,7 @@ pub const Compiler = struct {
     }
 
     /// resolveMain finds the package's single unassigned top-level
-    /// expression, if any, and compiles it as the module entrypoint under the
+    /// expression, if any, and compiles it as the package entrypoint under the
     /// empty name. A constant becomes its own value; an SExpr becomes a Lazy.
     /// A package with more than one unassigned expression records
     /// error.AmbiguousMain. `roots` and `scopes` are the package files
@@ -1086,19 +1086,19 @@ pub const Compiler = struct {
         };
     }
 
-    // dumpModule unmarshals `mod`'s namespace and aliases every symbol into
+    // dumpPackage unmarshals `pkg`'s namespace and aliases every symbol into
     // `scope` as `{sym}.{symbol}` -> value, where `sym` is the binding symbol
     // of the import assignment. A type alias crosses the boundary as a value
     // whose dynamic type is an AnyType (see addDef), so it is dumped here like
     // any other symbol; resolveTypeSym unwraps it back into a type.
-    fn dumpModule(self: *Self, io: std.Io, ro: stores.RO, scope: *FileScope, sym: []const u8, mod: Module) !void {
-        if (mod.ns.len == 0) return;
-        const entries = try zmyc.unmarshal([]NSEntry, self.allocator, io, ro, mod.ns);
+    fn dumpPackage(self: *Self, io: std.Io, ro: stores.RO, scope: *FileScope, sym: []const u8, pkg: Package) !void {
+        if (pkg.ns.len == 0) return;
+        const entries = try zmyc.unmarshal([]NSEntry, self.allocator, io, ro, pkg.ns);
         defer self.allocator.free(entries);
         for (entries) |e| {
             const orig = try zmyc.unmarshal([]u8, self.allocator, io, ro, e.key);
             defer self.allocator.free(orig);
-            // The empty key carries the module's main entrypoint, which is
+            // The empty key carries the package's main entrypoint, which is
             // not a symbol importable under the binding symbol.
             if (orig.len == 0) continue;
             const full = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ sym, orig });
@@ -1742,7 +1742,7 @@ fn lessThanPair(_: void, a: Pair, b: Pair) bool {
 // buildNS marshals the compiled symbols into a marshallable NS, sorted by
 // key. Only a body's exports (`.name = value` labels, plus every `test/`
 // entry and the resolved main under the empty key "") are namespace
-// symbols: plain locals stay module-internal. Each symbol key is posted to
+// symbols: plain locals stay package-internal. Each symbol key is posted to
 // `wo`; values are already mycelium values.
 fn buildNS(io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, values_index: *const ValueIndex, main_av: ?myc.AnyValue, exported: *const std.StringHashMapUnmanaged(void)) !NS {
     var pairs: std.ArrayList(Pair) = .empty;

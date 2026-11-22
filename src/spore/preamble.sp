@@ -1,6 +1,6 @@
 // Standard preamble for spore compilations.
 // Defines built-in symbols available in every spore program.
-// Entries assigned with `.name = value` are exported: importers of a module
+// Entries assigned with `.name = value` are exported: importers of a package
 // see only its exported symbols, while plain assignments stay local.
 
 .Byte = (#Array #Bit 8)

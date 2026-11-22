@@ -75,10 +75,10 @@ pub fn resolveBudget(io: std.Io, alloc: std.mem.Allocator, config_path: []const 
 
 /// printConfig implements `want config`: it reports the resolved state and
 /// config directories and the vm executor's crosvm override, then compiles
-/// the config directory as a spore module (see Config.loadModule) and prints
-/// the module's exported names, one per line. A missing config directory is
-/// an empty module; a module that fails to compile has already been reported
-/// by loadModule.
+/// the config directory as a spore package (see Config.loadPackage) and prints
+/// the package's exported names, one per line. A missing config directory is
+/// an empty package; a package that fails to compile has already been reported
+/// by loadPackage.
 pub fn printConfig(io: std.Io, alloc: std.mem.Allocator, environ_map: anytype, state_path: []const u8, config_path: []const u8) !void {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
@@ -110,7 +110,7 @@ pub fn printConfig(io: std.Io, alloc: std.mem.Allocator, environ_map: anytype, s
 
     // print module exports
     try stdout_writer.print("CONFIG:\n", .{});
-    const ns = try config.loadModule(io, alloc, mem.rw());
+    const ns = try config.loadPackage(io, alloc, mem.rw());
     const entries = try myccanon.nsList(io, mem.ro(), alloc, ns);
     defer alloc.free(entries);
     for (entries) |entry| {
@@ -145,13 +145,13 @@ pub const Config = struct {
         // TODO: config will eventually watch the files in the background.
     }
 
-    /// loadModule compiles the whole config directory as one spore module:
+    /// loadPackage compiles the whole config directory as one spore package:
     /// its immediate `.sp` files are the unnamed root package, and its
-    /// subdirectories are packages importable by path. The compiled module
+    /// subdirectories are packages importable by path. The compiled package
     /// lives in `store`; the returned namespace references it, so the store
     /// must outlive the namespace. A compilation that produced diagnostics is
     /// reported to the log and fails with error.CompileFailed.
-    pub fn loadModule(self: Config, io: std.Io, alloc: std.mem.Allocator, store: stores.RW) !myccanon.NS {
+    pub fn loadPackage(self: Config, io: std.Io, alloc: std.mem.Allocator, store: stores.RW) !myccanon.NS {
         var src = spore.DirSource.init(self.dir, dirFilter);
         const srcs = [_]spore.Source{src.source()};
         var session = try spore.Session.init(alloc, &srcs, .{ .store = store });
@@ -160,11 +160,11 @@ pub const Config = struct {
         var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
         defer diags.deinit();
 
-        const mod = session.build(io, "", &diags) catch |err| {
+        const pkg = session.build(io, "", &diags) catch |err| {
             if (diags.count() > 0) reportDiags(io, alloc, self.dir, &diags);
             return err;
         };
-        return mod.ns;
+        return pkg.ns;
     }
 
     fn dirFilter(p: []const u8) bool {
@@ -176,7 +176,7 @@ pub const Config = struct {
     /// compiled into `store`; the returned Cost is a plain value, so the store
     /// only has to outlive the call.
     pub fn budget(self: Config, io: std.Io, alloc: std.mem.Allocator, store: stores.RW) !sys.Cost {
-        const ns = try self.loadModule(io, alloc, store);
+        const ns = try self.loadPackage(io, alloc, store);
         const value = try myccanon.nsGet(io, alloc, store.ro(), ns, "budget");
         if (value) |v| return zigcelium.unwrapAnyValue(sys.Cost, io, alloc, store.ro(), v);
         return defaultBudget();
@@ -217,7 +217,7 @@ pub const Config = struct {
     }
 
     /// getSecrets compiles the file at `name` in the secret directory as a
-    /// spore module and returns its exported named values as a namespace. The
+    /// spore package and returns its exported named values as a namespace. The
     /// name is looked up as written, so the file does not have to end in `.sp`
     /// (getSecret reads raw secret files the same way). The compiled namespace
     /// lives in `store`, which must outlive it; callers keeping secret values
@@ -231,22 +231,22 @@ pub const Config = struct {
         defer a.free(src);
 
         // No sources: a secret map is self-contained (its values are
-        // literals), like a `--secrets` module (see cmd/secrets.zig loadMap);
+        // literals), like a `--secrets` package (see cmd/secrets.zig loadMap);
         // the spore stdlib is appended by the session.
         var session = try spore.Session.init(a, &.{}, .{ .store = store });
         defer session.deinit();
 
         var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(a));
         defer diags.deinit();
-        const mod = session.buildScript(void, &diags, io, a, src) catch |err| {
+        const pkg = session.buildScript(void, &diags, io, a, src) catch |err| {
             if (diags.count() > 0) reportSecretDiags(io, a, sdir, name, &diags);
             return err;
         };
-        if (try mod.hasMain(io, a, session.ro())) {
+        if (try pkg.hasMain(io, a, session.ro())) {
             std.log.err("config: secret {s}: must export named values (`.NAME = \"value\"`), not end with an expression", .{name});
             return error.SecretFileInvalid;
         }
-        return mod.ns;
+        return pkg.ns;
     }
 };
 
@@ -278,7 +278,7 @@ fn reportSecretDiags(io: std.Io, alloc: std.mem.Allocator, sdir: std.Io.Dir, nam
     std.log.err("config: {s}/{s}: secret failed to compile:\n{s}", .{ dir_path, name, rendered });
 }
 
-test "loadModule compiles the whole config directory as one spore module" {
+test "loadPackage compiles the whole config directory as one spore package" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -289,14 +289,14 @@ test "loadModule compiles the whole config directory as one spore module" {
         \\.WANT_LOG_LEVEL = "info"
         \\
     });
-    // Non-spore files in the directory are invisible to the module.
-    try tmp.dir.writeFile(io, .{ .sub_path = "README.md", .data = "not part of the module\n" });
+    // Non-spore files in the directory are invisible to the package.
+    try tmp.dir.writeFile(io, .{ .sub_path = "README.md", .data = "not part of the package\n" });
 
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
 
     const config = Config.init(tmp.dir);
-    const ns = try config.loadModule(io, alloc, mem.rw());
+    const ns = try config.loadPackage(io, alloc, mem.rw());
 
     const value = try myccanon.nsGet(io, alloc, mem.ro(), ns, "WANT_LOG_LEVEL");
     try std.testing.expect(value != null);
@@ -305,7 +305,7 @@ test "loadModule compiles the whole config directory as one spore module" {
     try std.testing.expectEqualStrings("info", text);
 }
 
-test "loadModule compiles an empty config directory to an empty module" {
+test "loadPackage compiles an empty config directory to an empty package" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -316,7 +316,7 @@ test "loadModule compiles an empty config directory to an empty module" {
     defer mem.deinit();
 
     const config = Config.init(tmp.dir);
-    const ns = try config.loadModule(io, alloc, mem.rw());
+    const ns = try config.loadPackage(io, alloc, mem.rw());
     const entries = try myccanon.nsList(io, mem.ro(), alloc, ns);
     defer alloc.free(entries);
     try std.testing.expectEqual(@as(usize, 0), entries.len);

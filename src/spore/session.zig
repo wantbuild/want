@@ -55,11 +55,11 @@ fn MLPresentFieldType(comptime T: type, comptime i: usize) type {
     return MLFieldType(T, i);
 }
 
-/// evalMain loads a module's entry value and returns it as T. A Lazy entry is
-/// forced on the mvm; a constant entry is unwrapped directly. A module with
+/// evalMain loads a package's entry value and returns it as T. A Lazy entry is
+/// forced on the mvm; a constant entry is unwrapped directly. A package with
 /// no entry records the script diagnostic and fails.
-fn evalMain(comptime T: type, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, diags: *Diagnostics, mod: Module) !T {
-    const av = mod.main(io, scratch, ro) catch |e| switch (e) {
+fn evalMain(comptime T: type, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, diags: *Diagnostics, pkg: Package) !T {
+    const av = pkg.main(io, scratch, ro) catch |e| switch (e) {
         error.NoMain => {
             try diags.append("script must end with an expression", 0, 0);
             return error.CompileFailed;
@@ -76,49 +76,49 @@ fn evalMain(comptime T: type, io: std.Io, scratch: std.mem.Allocator, result_all
     return try M.unwrapAnyValue(T, io, result_alloc, ro, av);
 }
 
-/// moduleMain evaluates a compiled module's main entry as T: the single
+/// packageMain evaluates a compiled package's main entry as T: the single
 /// unassigned top-level expression a script ends with (a trailing lambda
-/// becomes a Proc, an SExpr a Lazy). A module without a main records the
+/// becomes a Proc, an SExpr a Lazy). A package without a main records the
 /// script diagnostic into `out` (or an internal arena when null) and fails
 /// with error.CompileFailed. `scratch` frees the VM state and unwrap copies
 /// as the call unwinds; `result_alloc` owns the unmarshalled result.
-pub fn moduleMain(comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, mod: Module) !T {
+pub fn packageMain(comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, pkg: Package) !T {
     var internal = Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
     defer internal.deinit();
     const diags: *Diagnostics = out orelse &internal;
-    return evalMain(T, io, scratch, result_alloc, ro, wo, diags, mod);
+    return evalMain(T, io, scratch, result_alloc, ro, wo, diags, pkg);
 }
 
-/// moduleAsStruct assembles a config-shaped T (an annotated Distinct Struct,
-/// see isConfigType) from a compiled module's exported fields, one field per
+/// packageAsStruct assembles a config-shaped T (an annotated Distinct Struct,
+/// see isConfigType) from a compiled package's exported fields, one field per
 /// export. A Zig optional field is an optional export: a missing export is
 /// null and a present one must have the payload type (the compiler constrains
-/// it when the module came from buildScript). The module's main entry is not
+/// it when the package came from buildScript). The package's main entry is not
 /// consulted: exports are the struct's fields. A non-config T has no fields
-/// to assemble — evaluate such a module with moduleMain instead — so this
+/// to assemble — evaluate such a package with packageMain instead — so this
 /// records "script must end with an expression" and fails. `scratch` frees
 /// the namespace lookups and diagnostics as the call unwinds; `result_alloc`
 /// owns the unmarshalled result.
-pub fn moduleAsStruct(comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, s: stores.RO, mod: Module) !T {
+pub fn packageAsStruct(comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, s: stores.RO, pkg: Package) !T {
     var internal = Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
     defer internal.deinit();
     const diags: *Diagnostics = out orelse &internal;
 
     if (comptime isConfigType(T)) {
-        return moduleAsStructFields(T, diags, io, scratch, result_alloc, s, mod);
+        return packageAsStructFields(T, diags, io, scratch, result_alloc, s, pkg);
     }
     try diags.append("script must end with an expression", 0, 0);
     return error.CompileFailed;
 }
 
-/// moduleAsStructFields is moduleAsStruct's field assembly for a config-shaped
+/// packageAsStructFields is packageAsStruct's field assembly for a config-shaped
 /// T: every export is looked up by field name and unmarshalled into the
 /// field. Optional fields may be absent.
-fn moduleAsStructFields(comptime T: type, diags: *Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, s: stores.RO, mod: Module) !T {
+fn packageAsStructFields(comptime T: type, diags: *Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, s: stores.RO, pkg: Package) !T {
     const M = comptime zmyc.marshallerOf(T);
     var result: T = undefined;
     inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types, 0..) |name, ftype, i| {
-        const av = try myccanon.nsGet(io, scratch, s, mod.ns, name);
+        const av = try myccanon.nsGet(io, scratch, s, pkg.ns, name);
         if (comptime isOptionalField(T, i)) {
             if (av) |present| {
                 const child = @typeInfo(ftype).optional.child;
@@ -128,7 +128,7 @@ fn moduleAsStructFields(comptime T: type, diags: *Diagnostics, io: std.Io, scrat
             }
         } else {
             const present = av orelse {
-                const msg = try std.fmt.allocPrint(scratch, "missing module export '{s}'", .{name});
+                const msg = try std.fmt.allocPrint(scratch, "missing package export '{s}'", .{name});
                 defer scratch.free(msg);
                 try diags.append(msg, 0, 0);
                 return error.CompileFailed;
@@ -143,7 +143,7 @@ fn moduleAsStructFields(comptime T: type, diags: *Diagnostics, io: std.Io, scrat
 
 pub const File = compiler.File;
 pub const FileSlice = compiler.FileSlice;
-const Module = @import("module.zig");
+const Package = @import("package.zig");
 
 const Diagnostics = compiler.Diagnostics;
 
@@ -209,7 +209,7 @@ const LockedAllocator = struct {
 //
 // A `prefix` namespaces the paths this source owns. Standard libraries use
 // "core:" and "want:"; the worktree is unnamed (prefix ""), so its paths are
-// module-relative. An import may name a source explicitly with its prefix
+// package-relative. An import may name a source explicitly with its prefix
 // (e.g. "core:ns", "want:build"); without a prefix it resolves in the source
 // that contains the importing file (see Session.qualify).
 pub const Source = struct {
@@ -265,7 +265,7 @@ fn sourceName(prefix: []const u8) []const u8 {
 }
 
 // Session is the top-level type for working with a set of spore sources: it
-// owns the source registry, the compiler service, one store, and the module
+// owns the source registry, the compiler service, one store, and the package
 // caches, and exposes build and eval operations over them. `srcs` are
 // external sources referencing state owned by the caller; the spore standard
 // library is appended automatically under the "core:" prefix.
@@ -273,14 +273,14 @@ fn sourceName(prefix: []const u8) []const u8 {
 // The Session owns the build graph: it loads source files, asks its
 // Compilation service to find each package's imports, builds every import
 // concurrently (std.Io), and then asks the Compilation to compile the package
-// given its already-compiled imports. Compiled modules are cached in
-// `modules`/`test_modules`, keyed by their canonical (prefixed) package path.
+// given its already-compiled imports. Compiled packages are cached in
+// `packages`/`test_packages`, keyed by their canonical (prefixed) package path.
 //
 // Every build and eval compiles into the session's store: reads resolve
-// imports through it and writes post the new modules into it, so the caches
-// and the store are always coherent. Callers that want compiled modules in a
+// imports through it and writes post the new packages into it, so the caches
+// and the store are always coherent. Callers that want compiled packages in a
 // particular store (e.g. the job store backing a spore.compile job) pass that
-// store at init; a Module references its session's store and so must not
+// store at init; a Package references its session's store and so must not
 // outlive it.
 //
 // Compilation is the compiler-service abstraction (see compilation.zig): the
@@ -304,8 +304,8 @@ pub const Session = struct {
 
     /// Options selects the session's store and compiler service.
     pub const Options = struct {
-        /// store receives every module the session compiles. It must outlive
-        /// the session and every Module it produced; with JobCompilation it
+        /// store receives every package the session compiles. It must outlive
+        /// the session and every Package it produced; with JobCompilation it
         /// must be the job store (the job reads its inputs from, and posts
         /// its results into, that store).
         store: stores.RW,
@@ -346,12 +346,12 @@ pub const Session = struct {
     /// store is the read-write store every compile and eval works against.
     /// It is borrowed from the caller: the Session never frees it.
     store: stores.RW,
-    modules: std.StringHashMap(Module),
-    /// test_modules caches build_test builds (which include `_test.sp`
+    packages: std.StringHashMap(Package),
+    /// test_packages caches build_test builds (which include `_test.sp`
     /// sources) keyed by package path, kept separate so the two build modes
-    /// never return each other's (differently filtered) modules.
-    test_modules: std.StringHashMap(Module),
-    /// lock guards modules/test_modules and every per-build context's
+    /// never return each other's (differently filtered) packages.
+    test_packages: std.StringHashMap(Package),
+    /// lock guards packages/test_packages and every per-build context's
     /// in-flight set, condition, and diagnostics merge. It is shared across a
     /// build's concurrent tasks; the persistent caches it also protects live
     /// as long as the Session.
@@ -359,12 +359,12 @@ pub const Session = struct {
 
     // Test running is implemented in test.zig; its API is exposed here so the
     // top-level surface stays small. The ro/wo parameters these functions take
-    // are the store the module and its results live in (normally the
+    // are the store the package and its results live in (normally the
     // session's own store).
     pub const TestOutcomeT = test_runner.TestOutcomeT;
     pub const TestEntry = test_runner.TestEntry;
     pub const RunResult = test_runner.RunResult;
-    pub const ModuleResults = test_runner.ModuleResults;
+    pub const PackageResults = test_runner.PackageResults;
     pub const AllResults = test_runner.AllResults;
     pub const Spawned = test_runner.Spawned;
     pub const WaitResult = test_runner.WaitResult;
@@ -403,8 +403,8 @@ pub const Session = struct {
             .owns_compilation = owns_compilation,
             .local_eval = local_eval,
             .store = options.store,
-            .modules = std.StringHashMap(Module).init(allocator),
-            .test_modules = std.StringHashMap(Module).init(allocator),
+            .packages = std.StringHashMap(Package).init(allocator),
+            .test_packages = std.StringHashMap(Package).init(allocator),
         };
         errdefer self.deinit();
         for (srcs) |src| {
@@ -419,8 +419,8 @@ pub const Session = struct {
         if (self.local_eval) |le| self.allocator.destroy(le);
         self.sources.deinit();
 
-        freeModuleMap(self.allocator, &self.modules);
-        freeModuleMap(self.allocator, &self.test_modules);
+        freePackageMap(self.allocator, &self.packages);
+        freePackageMap(self.allocator, &self.test_packages);
     }
 
     /// ro returns the read handle of the session's store.
@@ -433,14 +433,14 @@ pub const Session = struct {
         return self.store.wo();
     }
 
-    // build compiles the package at `path` and returns its Module. Source
-    // files come from the Session's `srcs`; modules are marshalled into the
+    // build compiles the package at `path` and returns its Package. Source
+    // files come from the Session's `srcs`; packages are marshalled into the
     // session's store. When the compilation fails (diagnostics are produced),
     // `diags` is populated with the error details and error.CompileFailed is
     // returned. A `path` that resolves to a source file (rather than a
     // directory/package) is compiled as a one-file package: its single
     // unassigned top-level expression is the entry under the empty name.
-    pub fn build(self: *Self, io: std.Io, path: []const u8, diags: *Diagnostics) !Module {
+    pub fn build(self: *Self, io: std.Io, path: []const u8, diags: *Diagnostics) !Package {
         var ctx = BuildCtx.init(self, io, self.ro(), self.wo(), diags);
         defer ctx.deinit();
         try ctx.setup();
@@ -452,9 +452,9 @@ pub const Session = struct {
     }
 
     // build_test compiles the package at `path` like build, but includes
-    // `_test.sp` sources, so the returned Module carries the package's test
+    // `_test.sp` sources, so the returned Package carries the package's test
     // Procs (populating `tests`) ready for a test runner.
-    pub fn build_test(self: *Self, io: std.Io, path: []const u8, diags: *Diagnostics) !Module {
+    pub fn build_test(self: *Self, io: std.Io, path: []const u8, diags: *Diagnostics) !Package {
         var ctx = BuildCtx.init(self, io, self.ro(), self.wo(), diags);
         defer ctx.deinit();
         try ctx.setup();
@@ -462,39 +462,39 @@ pub const Session = struct {
         return self.buildPath(&ctx, path, true, null);
     }
 
-    // evalScript compiles `script` as a one-file module and evaluates its
+    // evalScript compiles `script` as a one-file package and evaluates its
     // entry, returning the result unmarshalled into the Zig type `T`. A
-    // module with a main entry evaluates it as T (see moduleMain); otherwise
-    // a config-shaped T is assembled from the module's exported fields (see
-    // moduleAsStruct). The compiler is given the result type as an expected
+    // package with a main entry evaluates it as T (see packageMain); otherwise
+    // a config-shaped T is assembled from the package's exported fields (see
+    // packageAsStruct). The compiler is given the result type as an expected
     // type, so context-typed literals (lists, structs) coerce correctly.
     // Imports are resolved from the Session's sources and the standard
     // library; the script and its dependencies are compiled and run in the
     // session's store, and the mycelium result lives there too. One allocator
     // serves both scratch and result for one-shot evals.
     pub fn evalScript(self: *Self, comptime T: type, io: std.Io, alloc: std.mem.Allocator, script: []const u8) !T {
-        const mod = try self.buildScript(T, null, io, alloc, script);
-        if (try mod.hasMain(io, alloc, self.ro())) {
-            return moduleMain(T, null, io, alloc, alloc, self.ro(), self.wo(), mod);
+        const pkg = try self.buildScript(T, null, io, alloc, script);
+        if (try pkg.hasMain(io, alloc, self.ro())) {
+            return packageMain(T, null, io, alloc, alloc, self.ro(), self.wo(), pkg);
         }
-        return moduleAsStruct(T, null, io, alloc, alloc, self.ro(), mod);
+        return packageAsStruct(T, null, io, alloc, alloc, self.ro(), pkg);
     }
 
-    // buildScript compiles `script` (a one-file spore module) into a Module
+    // buildScript compiles `script` (a one-file spore package) into a Package
     // and returns it. The compiler is expected-type mapped from T: the result
     // type under the empty name, plus, for a config-shaped T (an annotated
     // Distinct Struct), every export field's type, so a body of exports is
     // compiled against its field types (and a trailing expression against the
     // result type). A Zig optional field is an optional export and is
     // constrained to its payload type (see MLPresentFieldType); whether it is
-    // present is moduleAsStruct's business.
+    // present is packageAsStruct's business.
     //
     // When `out` is set, compile diagnostics are recorded into it (the caller
     // owns and deinits it) and error.CompileFailed is returned once any were
     // recorded, so the caller can report them with the reason. `scratch`
     // backs everything the compile frees before returning and should be an
     // allocator that really frees (the job allocator), not a scope arena.
-    pub fn buildScript(self: *Self, comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, script: []const u8) !Module {
+    pub fn buildScript(self: *Self, comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, script: []const u8) !Package {
         return self.buildScriptExtra(T, out, io, scratch, script, &.{});
     }
 
@@ -505,7 +505,7 @@ pub const Session = struct {
     // wire type must be derived under T's own marshaller, exactly as T's
     // fields are; extra entries may be absent from the compiled body without
     // error (they are only constrained when present).
-    pub fn buildScriptExtra(self: *Self, comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, script: []const u8, extra: []const compiler.Expected.Entry) !Module {
+    pub fn buildScriptExtra(self: *Self, comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, script: []const u8, extra: []const compiler.Expected.Entry) !Package {
         const store_ro = self.ro();
         const store_wo = self.wo();
 
@@ -562,9 +562,9 @@ pub const Session = struct {
         @memcpy(entries[n..][0..extra.len], extra);
         n += extra.len;
 
-        const mod = try self.compilation.compile(io, ctx.galloc, store_ro, store_wo, files[0..], .{ .entries = table }, embed_table, .{ .entries = entries[0..n] }, self.prelude, diags);
+        const pkg = try self.compilation.compile(io, ctx.galloc, store_ro, store_wo, files[0..], .{ .entries = table }, embed_table, .{ .entries = entries[0..n] }, self.prelude, diags);
         if (diags.count() > 0) return error.CompileFailed;
-        return mod;
+        return pkg;
     }
 
     // sourceFor returns the source that owns `path`: a "name:path" import
@@ -607,12 +607,12 @@ pub const Session = struct {
     }
 
     // buildFile compiles the single file at `path` as a one-file package and
-    // returns its Module. Imports are resolved from the Session's sources and
+    // returns its Package. Imports are resolved from the Session's sources and
     // the standard library; the imported packages are built into the same store
     // first, exactly like build. The file's single unassigned top-level
-    // expression is the module's entry under the empty name: a trailing lambda
+    // expression is the package's entry under the empty name: a trailing lambda
     // becomes a Proc ready for spore.run, and an SExpr becomes a Lazy.
-    fn buildFile(self: *Self, ctx: *BuildCtx, path: []const u8, chain: ?*const Chain) !Module {
+    fn buildFile(self: *Self, ctx: *BuildCtx, path: []const u8, chain: ?*const Chain) !Package {
         const current = self.sourceFor(path);
         const files = try self.loadRawFileSlice(ctx, path);
         defer freeFileSlice(ctx.galloc, files);
@@ -636,17 +636,17 @@ pub const Session = struct {
         return src.import(ctx.io, ctx.galloc, path);
     }
 
-    // buildPath builds (or returns the cached) Module for `path`, recursively
+    // buildPath builds (or returns the cached) Package for `path`, recursively
     // building any imported packages first. Concurrent requests for the same
     // path share one build via the context's in-flight map; `chain` names the
     // package's ancestors so import cycles fail instead of self-waiting.
     // Diagnostic details of a failed compilation are written to ctx.diags.
-    fn buildPath(self: *Self, ctx: *BuildCtx, path: []const u8, include_tests: bool, chain: ?*const Chain) anyerror!Module {
-        const cache = if (include_tests) ctx.test_modules else ctx.modules;
+    fn buildPath(self: *Self, ctx: *BuildCtx, path: []const u8, include_tests: bool, chain: ?*const Chain) anyerror!Package {
+        const cache = if (include_tests) ctx.test_packages else ctx.packages;
         try self.lock.lock(ctx.io);
-        if (cache.get(path)) |mod| {
+        if (cache.get(path)) |pkg| {
             self.lock.unlock(ctx.io);
-            return mod;
+            return pkg;
         }
         if (ctx.inflight.get(path)) |slot| {
             while (!slot.done) {
@@ -680,14 +680,14 @@ pub const Session = struct {
         self.lock.lockUncancelable(ctx.io);
         slot.result = res;
         slot.done = true;
-        if (res) |mod| {
+        if (res) |pkg| {
             // Under self.lock, so the check and the insert are atomic. A
             // concurrent eval sharing this cache may have cached `path`
             // first; inserting again would leave our duplicated key
             // unreferenced (StringHashMap.put keeps the existing key).
             if (!cache.contains(path)) {
                 const owned = ctx.galloc.dupe(u8, path) catch null;
-                if (owned) |k| cache.put(k, mod) catch ctx.galloc.free(k);
+                if (owned) |k| cache.put(k, pkg) catch ctx.galloc.free(k);
             }
         } else |_| {}
         _ = ctx.inflight.remove(path);
@@ -696,7 +696,7 @@ pub const Session = struct {
         return res;
     }
 
-    fn buildPathWork(self: *Self, ctx: *BuildCtx, path: []const u8, include_tests: bool, chain: ?*const Chain) anyerror!Module {
+    fn buildPathWork(self: *Self, ctx: *BuildCtx, path: []const u8, include_tests: bool, chain: ?*const Chain) anyerror!Package {
         const current = self.sourceFor(path);
         const file_slice = try self.loadFileSlice(ctx, path, include_tests);
         defer freeFileSlice(ctx.galloc, file_slice);
@@ -726,7 +726,7 @@ pub const Session = struct {
     // compileFiles scans `files` for imports, builds every import concurrently
     // (recursing through buildPath), and then compiles the package with the
     // resulting import table. A compilation that produced diagnostics fails
-    // the build (the module is partial and must not be used).
+    // the build (the package is partial and must not be used).
     fn compileFiles(
         self: *Self,
         ctx: *BuildCtx,
@@ -735,7 +735,7 @@ pub const Session = struct {
         files: FileSlice,
         include_tests: bool,
         chain: ?*const Chain,
-    ) anyerror!Module {
+    ) anyerror!Package {
         const imports = try self.compilation.scanImports(ctx.io, ctx.galloc, files);
         defer freeImportSlice(ctx.galloc, imports);
         const embeds = try self.compilation.scanEmbeds(ctx.io, ctx.galloc, files);
@@ -747,7 +747,7 @@ pub const Session = struct {
 
         var local = Diagnostics.init(std.heap.ArenaAllocator.init(ctx.galloc));
         defer local.deinit();
-        const mod = self.compilation.compile(ctx.io, ctx.galloc, ctx.ro, ctx.wo, files, .{ .entries = table }, embed_table, .{}, &.{}, &local) catch |err| {
+        const pkg = self.compilation.compile(ctx.io, ctx.galloc, ctx.ro, ctx.wo, files, .{ .entries = table }, embed_table, .{}, &.{}, &local) catch |err| {
             self.mergeDiags(ctx, &local);
             return err;
         };
@@ -755,16 +755,16 @@ pub const Session = struct {
             self.mergeDiags(ctx, &local);
             return error.CompileFailed;
         }
-        return mod;
+        return pkg;
     }
 
     // checkRootCycles walks the full reachable import graph from the build
     // root and fails with error.ImportCycle if it contains a cycle. It runs
-    // before any parallel building: a cycle that reaches the same module
+    // before any parallel building: a cycle that reaches the same package
     // through two independent paths (e.g. pkg imports both a and b, and a and
     // b import each other) would otherwise deadlock two tasks waiting on each
     // other's in-flight build. A depth-first walk with an explicit ancestor
-    // chain detects such cycles; `seen` keeps each module's subtree to one
+    // chain detects such cycles; `seen` keeps each package's subtree to one
     // visit.
     fn checkRootCycles(self: *Self, ctx: *BuildCtx, path: []const u8, include_tests: bool) !void {
         const current = self.sourceFor(path);
@@ -846,14 +846,14 @@ pub const Session = struct {
         errdefer ctx.alloc.free(jobs);
         var group: std.Io.Group = .init;
         for (imports, 0..) |raw, i| {
-            table[i] = .{ .raw_path = raw, .module = undefined };
+            table[i] = .{ .raw_path = raw, .package = undefined };
             jobs[i] = .{
                 .session = self,
                 .ctx = ctx,
                 .path = qpaths[i],
                 .include_tests = include_tests,
                 .chain = &here,
-                .out = &table[i].module,
+                .out = &table[i].package,
                 .err = null,
             };
             group.async(ctx.io, buildImportTask, .{&jobs[i]});
@@ -888,8 +888,8 @@ const BuildCtx = struct {
     ro: stores.RO,
     wo: stores.WO,
     diags: *Diagnostics,
-    modules: *std.StringHashMap(Module),
-    test_modules: *std.StringHashMap(Module),
+    packages: *std.StringHashMap(Package),
+    test_packages: *std.StringHashMap(Package),
     base_allocator: std.mem.Allocator,
 
     arena: std.heap.ArenaAllocator = undefined,
@@ -912,8 +912,8 @@ const BuildCtx = struct {
             .ro = ro,
             .wo = wo,
             .diags = diags,
-            .modules = &session.modules,
-            .test_modules = &session.test_modules,
+            .packages = &session.packages,
+            .test_packages = &session.test_packages,
             .base_allocator = session.allocator,
         };
     }
@@ -948,7 +948,7 @@ const BuildCtx = struct {
 // read `result`. Slots live in the build context's arena.
 const Slot = struct {
     done: bool = false,
-    result: anyerror!Module = error.BuildNotDone,
+    result: anyerror!Package = error.BuildNotDone,
 };
 
 // Chain is an ancestor list for import-cycle detection, threaded through the
@@ -967,14 +967,14 @@ const Chain = struct {
 };
 
 // ImportJob is one concurrent import build: it recurses into `path` and stores
-// either its Module or its error for compileFiles to collect.
+// either its Package or its error for compileFiles to collect.
 const ImportJob = struct {
     session: *Session,
     ctx: *BuildCtx,
     path: []const u8,
     include_tests: bool,
     chain: *const Chain,
-    out: *Module,
+    out: *Package,
     err: ?anyerror = null,
 };
 
@@ -985,8 +985,8 @@ fn buildImportTask(job: *ImportJob) std.Io.Cancelable!void {
     };
 }
 
-// freeModuleMap frees the owned keys of a module cache, then deinits it.
-fn freeModuleMap(alloc: std.mem.Allocator, map: *std.StringHashMap(Module)) void {
+// freePackageMap frees the owned keys of a package cache, then deinits it.
+fn freePackageMap(alloc: std.mem.Allocator, map: *std.StringHashMap(Package)) void {
     var it = map.keyIterator();
     while (it.next()) |key| alloc.free(key.*);
     map.deinit();

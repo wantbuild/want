@@ -754,7 +754,7 @@ pub const JobMetadata = struct {
     wantfile: []const u8 = "",
     /// target is the parsed target a target or sink job runs; null for jobs
     /// not tied to a target (e.g. a submodule build). Its input/output specs
-    /// and Work describe the parsed spore module.
+    /// and Work describe the parsed spore package.
     target: ?*const Target = null,
 };
 

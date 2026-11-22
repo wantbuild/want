@@ -27,16 +27,16 @@ pub const WantFSSource = session.WantFSSource;
 pub const JSONSource = session.JSONSource;
 pub const DirSource = session.DirSource;
 pub const Compilation = session.Session.Compilation;
-/// moduleAsStruct assembles a config-shaped struct from a compiled module's
-/// exported fields; moduleMain evaluates its main entry. Session.buildScript
-/// compiles a one-file script into the Module they take.
-pub const moduleAsStruct = session.moduleAsStruct;
-pub const moduleMain = session.moduleMain;
+/// packageAsStruct assembles a config-shaped struct from a compiled package's
+/// exported fields; packageMain evaluates its main entry. Session.buildScript
+/// compiles a one-file script into the Package they take.
+pub const packageAsStruct = session.packageAsStruct;
+pub const packageMain = session.packageMain;
 
 pub const LocalCompilation = @import("compilation.zig").LocalCompilation;
 pub const LocalEval = @import("eval.zig").LocalEval;
 
-pub const Module = @import("module.zig");
+pub const Package = @import("package.zig");
 
 test {
     _ = @import("compilation.zig");

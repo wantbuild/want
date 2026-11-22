@@ -120,8 +120,8 @@ fn moduleBudget(system: *sys.System, rootfs: wantfs.Segment) !sys.Cost {
         .{ .name = "secrets", .ty = try zigcelium.deriveAnyType(M.typeOfMarshal([]const models.Secret), io, rw.wo()) },
     };
 
-    const mod = try session.buildScriptExtra(BudgetConfig, null, io, alloc, src, &extra);
-    const cfg = try spore.moduleAsStruct(BudgetConfig, null, io, alloc, alloc, ro, mod);
+    const pkg = try session.buildScriptExtra(BudgetConfig, null, io, alloc, src, &extra);
+    const cfg = try spore.packageAsStruct(BudgetConfig, null, io, alloc, alloc, ro, pkg);
     const budget = cfg.budget orelse return system.budget;
     return system.budget.min(budget);
 }

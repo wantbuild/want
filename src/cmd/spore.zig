@@ -64,7 +64,7 @@ fn view(io: std.Io, bsys: *sys.System, path: []const u8) !View {
     errdefer wt.deinit(io);
     const segment = try wt.loadfs(bsys);
 
-    // The worktree is the unnamed source, so the target path is module-relative
+    // The worktree is the unnamed source, so the target path is package-relative
     // as given.
     const target = try bsys.alloc.dupe(u8, path);
     errdefer bsys.alloc.free(target);
@@ -123,9 +123,9 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     try stdout_writer.flush();
 }
 
-/// test builds the module at `path` including its `_test.sp` sources and runs
+/// test builds the package at `path` including its `_test.sp` sources and runs
 /// every test, printing a line per test along with the count of pass/fail. The
-/// path `./...` (mirroring `go test ./...`) instead runs every module in the
+/// path `./...` (mirroring `go test ./...`) instead runs every package in the
 /// tree via the spore.run_all_tests op.
 fn testCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     if (args.len < 1) return error.MissingArgument;
@@ -191,19 +191,19 @@ fn printTestResults(w: *std.Io.Writer, io: std.Io, bsys: *sys.System, ro: stores
     try w.print("passed {d}, failed {d}\n", .{ passed, failed });
 }
 
-/// printTestAll unmarshals a run_all_tests result (per-module groups) and
-/// prints each module's tests, followed by a total pass/fail summary.
+/// printTestAll unmarshals a run_all_tests result (per-package groups) and
+/// prints each package's tests, followed by a total pass/fail summary.
 fn printTestAll(w: *std.Io.Writer, io: std.Io, bsys: *sys.System, ro: stores.RO, value: myc.AnyValue) !void {
     const alloc = bsys.alloc;
-    const groups = try zmyc.unwrapAnyValue([]spore.Session.ModuleResults, io, alloc, ro, value);
+    const groups = try zmyc.unwrapAnyValue([]spore.Session.PackageResults, io, alloc, ro, value);
     defer alloc.free(groups);
 
     var total_passed: usize = 0;
     var total_failed: usize = 0;
     for (groups) |g| {
-        const module = try zmyc.unmarshal([]u8, alloc, io, ro, g.module);
-        defer alloc.free(module);
-        try w.print("{s}:\n", .{module});
+        const package = try zmyc.unmarshal([]u8, alloc, io, ro, g.package);
+        defer alloc.free(package);
+        try w.print("{s}:\n", .{package});
 
         const results = try zmyc.unmarshal([]spore.Session.TestEntry, alloc, io, ro, g.results);
         defer alloc.free(results);

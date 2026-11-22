@@ -15,7 +15,7 @@ fn evalScript(s: *spore.Session, comptime T: type, io: std.Io, allocator: std.me
     };
 }
 
-test "session builds a simple multi-file module" {
+test "session builds a simple multi-file package" {
     // The Session owns the loaded source FileSlices, so an arena is used to
     // release them all at once.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -39,12 +39,12 @@ test "session builds a simple multi-file module" {
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
     defer session.deinit();
 
-    const module = try buildExpectClean(&session, "");
+    const package = try buildExpectClean(&session, "");
 
-    try std.testing.expectEqual(2, module.files.len);
+    try std.testing.expectEqual(2, package.files.len);
 
     // Each file defined one symbol.
-    try std.testing.expectEqual(@as(usize, 2), module.ns.len);
+    try std.testing.expectEqual(@as(usize, 2), package.ns.len);
 }
 
 test "JSONSource resolves stdlib packages" {
@@ -286,7 +286,7 @@ test "session resolves imports and references alias definitions" {
 
     // main.sp imports the stdlib "bits" package and aliases one of its symbols.
     // The file lives in a package directory, so building "pkg" compiles it as a
-    // module.
+    // package.
     var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "pkg/main.sp", 0o100644, "bits = (#import \"core:bits\")\n.B8 = bits.B8\n.Alias = bits.B16\n");
@@ -297,16 +297,16 @@ test "session resolves imports and references alias definitions" {
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
     defer session.deinit();
 
-    // The main module defines B8 and Alias, referencing symbols from the
+    // The main package defines B8 and Alias, referencing symbols from the
     // imported bits package (added implicitly as the Session's last source);
-    // those aliases are bumped into this Module's NS.
-    const module = try buildExpectClean(&session, "pkg");
-    try std.testing.expectEqual(@as(usize, 2), module.ns.len);
+    // those aliases are bumped into this Package's NS.
+    const package = try buildExpectClean(&session, "pkg");
+    try std.testing.expectEqual(@as(usize, 2), package.ns.len);
 
     // The imported bits package was compiled and cached too: six bit-width
     // aliases plus the five exported bit procs.
-    const bits_mod = session.modules.get("core:bits").?;
-    try std.testing.expectEqual(@as(usize, 11), bits_mod.ns.len);
+    const bits_pkg = session.packages.get("core:bits").?;
+    try std.testing.expectEqual(@as(usize, 11), bits_pkg.ns.len);
 }
 
 test "session import binding symbol is user-chosen" {
@@ -319,7 +319,7 @@ test "session import binding symbol is user-chosen" {
     const io = std.testing.io;
 
     // The binding symbol need not match the import path: `alias` names the
-    // module and `alias.B8` resolves to the bits package's B8.
+    // package and `alias.B8` resolves to the bits package's B8.
     var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "pkg/main.sp", 0o100644, "alias = (#import \"core:bits\")\n.B8 = alias.B8\n.B16 = alias.B16\n");
@@ -330,8 +330,8 @@ test "session import binding symbol is user-chosen" {
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
     defer session.deinit();
 
-    const module = try buildExpectClean(&session, "pkg");
-    try std.testing.expectEqual(@as(usize, 2), module.ns.len);
+    const package = try buildExpectClean(&session, "pkg");
+    try std.testing.expectEqual(@as(usize, 2), package.ns.len);
 }
 
 test "session compiles the ns stdlib package" {
@@ -458,7 +458,7 @@ test "lambda body calls an imported ns.get without a local alias" {
     // (ns.get ...) and annotates its parameter with ns.NS directly — no
     // top-level `(def ns_get ns.get)` alias. The call head resolves from the
     // file scope's imported `ns.get` entry. The package directory makes this a
-    // module build.
+    // package build.
     var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "pkg/main.sp", 0o100644, "ns = (#import \"core:ns\")\n.lookup = \\(ns: ns.NS, name: String) (Maybe AnyValue) {\n    (ns.get ns name)\n}\n");
@@ -470,8 +470,8 @@ test "lambda body calls an imported ns.get without a local alias" {
     defer session.deinit();
 
     // Compiles cleanly: zero diagnostics.
-    const module = try buildExpectClean(&session, "pkg");
-    try std.testing.expectEqual(@as(usize, 1), module.ns.len);
+    const package = try buildExpectClean(&session, "pkg");
+    try std.testing.expectEqual(@as(usize, 1), package.ns.len);
 }
 
 test "session rejects import cycles" {
@@ -529,8 +529,8 @@ test "imported type alias resolves in a type position" {
     // Compiles cleanly: zero diagnostics, and every def defined by b. Use and
     // MountSrc are exported as values whose dynamic type is an AnyType (see
     // addDef), so a.SomeType resolved across the package boundary.
-    const module = try buildExpectClean(&session, "b");
-    try std.testing.expectEqual(@as(usize, 3), module.ns.len);
+    const package = try buildExpectClean(&session, "b");
+    try std.testing.expectEqual(@as(usize, 3), package.ns.len);
 }
 
 test "cross-package typed product compiles cleanly" {
@@ -567,18 +567,18 @@ test "cross-package typed product compiles cleanly" {
     var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
     defer session.deinit();
 
-    const module = try buildExpectClean(&session, "b");
-    try std.testing.expectEqual(@as(usize, 1), module.ns.len);
+    const package = try buildExpectClean(&session, "b");
+    try std.testing.expectEqual(@as(usize, 1), package.ns.len);
 }
 
 /// buildExpectClean builds `path` via `session`, requiring that no diagnostics
-/// were produced. It owns the diagnostics buffer and returns the Module.
-fn buildExpectClean(session: *spore.Session, path: []const u8) !spore.Module {
+/// were produced. It owns the diagnostics buffer and returns the Package.
+fn buildExpectClean(session: *spore.Session, path: []const u8) !spore.Package {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
-    const mod = try session.build(std.testing.io, path, &diags);
+    const pkg = try session.build(std.testing.io, path, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
-    return mod;
+    return pkg;
 }
 
 test "build_test includes _test.sp sources" {
@@ -604,8 +604,8 @@ test "build_test includes _test.sp sources" {
     defer session.deinit();
 
     // A regular build excludes the _test.sp file: only X is defined.
-    const mod = try buildExpectClean(&session, "lib");
-    try std.testing.expectEqual(@as(usize, 1), mod.ns.len);
+    const pkg = try buildExpectClean(&session, "lib");
+    try std.testing.expectEqual(@as(usize, 1), pkg.ns.len);
 
     // build_test includes it: X plus the test's registered Proc.
     const test_mod = try buildExpectCleanTest(&session, "lib");
@@ -614,15 +614,15 @@ test "build_test includes _test.sp sources" {
 }
 
 /// buildExpectCleanTest is build_test with no diagnostics required.
-fn buildExpectCleanTest(session: *spore.Session, path: []const u8) !spore.Module {
+fn buildExpectCleanTest(session: *spore.Session, path: []const u8) !spore.Package {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
-    const mod = try session.build_test(std.testing.io, path, &diags);
+    const pkg = try session.build_test(std.testing.io, path, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
-    return mod;
+    return pkg;
 }
 
-test "session evalScript evaluates the module entry" {
+test "session evalScript evaluates the package entry" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -663,7 +663,7 @@ test "session prelude bindings resolve in value and type positions" {
 
     // A caller seeds a value binding (a plain AnyValue) and a type binding
     // (an AnyValue whose dynamic type is an AnyType), the two shapes the want
-    // module's WANT preamble uses.
+    // package's WANT preamble uses.
     const answer = try zmyc.makeAnyValue(u8, io, store.wo(), @as(u8, 41));
     const byte_at = try zmyc.deriveAnyType(u8, io, store.wo());
     const byte_av = try zmyc.makeAnyValue(myc.AnyType, io, store.wo(), byte_at);
@@ -758,7 +758,7 @@ test "session build compiles a file path as a script" {
     defer store.deinit();
 
     // The source root holds a single .sp file; building it by name compiles a
-    // one-file module, whose unassigned expression becomes the `""` entry.
+    // one-file package, whose unassigned expression becomes the `""` entry.
     var w = try wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "app.sp", 0o100644, "bits = (#import \"core:bits\")\n\\() bits.B8 {9}\n");
@@ -771,9 +771,9 @@ test "session build compiles a file path as a script" {
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer diags.deinit();
-    const mod = try session.build(io, "app.sp", &diags);
+    const pkg = try session.build(io, "app.sp", &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
-    const entry = try mod.main(io, allocator, store.ro());
+    const entry = try pkg.main(io, allocator, store.ro());
     try std.testing.expectEqual(myc.TypeCode.PROC, entry._type.type2.code);
 }

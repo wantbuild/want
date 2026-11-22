@@ -338,12 +338,12 @@ fn parseConfig(self: *Self) anyerror!Config {
 /// evalConfig compiles and assembles the root WANT into its config and secret
 /// evalConfig compiles and assembles the root WANT into its config, secret
 /// grants, and budget ceiling. The `.secrets` and `.budget` exports are seeded
-/// with expected types and read back from the module namespace as plain
+/// with expected types and read back from the package namespace as plain
 /// exports (like the config directory's `.budget`, see cmd/config.zig), never
 /// as ModuleConfig fields: the WANT may be a struct literal, whose body must
 /// name every declared field, so separate exports leave existing WANTs valid.
 /// `result_alloc` (the plan arena) owns the assembled config, grants, and
-/// budget; the module lives in the session's store.
+/// budget; the package lives in the session's store.
 fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, src: []const u8, diags: *spore.Diagnostics) !Config {
     const session = self.cfg_session;
     const ro = session.ro();
@@ -360,14 +360,14 @@ fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc:
         },
     };
 
-    const mod = try session.buildScriptExtra(models.ModuleConfig, diags, io, scratch, src, &extra);
-    const modcfg = if (try mod.hasMain(io, scratch, ro))
-        try spore.moduleMain(models.ModuleConfig, diags, io, scratch, result_alloc, ro, session.wo(), mod)
+    const pkg = try session.buildScriptExtra(models.ModuleConfig, diags, io, scratch, src, &extra);
+    const modcfg = if (try pkg.hasMain(io, scratch, ro))
+        try spore.packageMain(models.ModuleConfig, diags, io, scratch, result_alloc, ro, session.wo(), pkg)
     else
-        try spore.moduleAsStruct(models.ModuleConfig, diags, io, scratch, result_alloc, ro, mod);
+        try spore.packageAsStruct(models.ModuleConfig, diags, io, scratch, result_alloc, ro, pkg);
 
     var secrets: []const models.Secret = &.{};
-    if (try myccanon.nsGet(io, scratch, ro, mod.ns, "secrets")) |av| {
+    if (try myccanon.nsGet(io, scratch, ro, pkg.ns, "secrets")) |av| {
         secrets = M.unwrapAnyValue([]const models.Secret, io, result_alloc, ro, av) catch |err| {
             const msg = try std.fmt.allocPrint(scratch, "invalid .secrets: {s}", .{@errorName(err)});
             defer scratch.free(msg);
@@ -376,7 +376,7 @@ fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc:
         };
     }
     var budget: ?sys.Cost = null;
-    if (try myccanon.nsGet(io, scratch, ro, mod.ns, "budget")) |av| {
+    if (try myccanon.nsGet(io, scratch, ro, pkg.ns, "budget")) |av| {
         budget = M.unwrapAnyValue(sys.Cost, io, result_alloc, ro, av) catch |err| {
             const msg = try std.fmt.allocPrint(scratch, "invalid .budget: {s}", .{@errorName(err)});
             defer scratch.free(msg);
@@ -388,20 +388,20 @@ fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc:
 }
 
 /// parseScript is the plan-time evaluation of one planning input: the file's
-/// source is first compiled into a spore Module through `session` (with T's
-/// expected export types), then T is assembled from the module. A module with
-/// a main entry (e.g. a WANT written as a struct literal) evaluates it as T
-/// through moduleMain; one whose value is its exports (e.g. a `.want` body of
-/// `.input`/`.do`) is assembled by moduleAsStruct. The module is built first
-/// so the compile and the assembly fail separately, each with its own
+/// source is first compiled into a spore Package through `session` (with T's
+/// expected export types), then T is assembled from the package. A package
+/// with a main entry (e.g. a WANT written as a struct literal) evaluates it as
+/// T through packageMain; one whose value is its exports (e.g. a `.want` body
+/// of `.input`/`.do`) is assembled by packageAsStruct. The package is built
+/// first so the compile and the assembly fail separately, each with its own
 /// diagnostics. `result_alloc` (the plan arena) owns the assembled value,
 /// whose Procs live in the session's store.
 fn parseScript(session: *spore.Session, comptime T: type, src: []const u8, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, diags: *spore.Diagnostics) !T {
-    const mod = try session.buildScript(T, diags, io, scratch, src);
-    if (try mod.hasMain(io, scratch, session.ro())) {
-        return spore.moduleMain(T, diags, io, scratch, result_alloc, session.ro(), session.wo(), mod);
+    const pkg = try session.buildScript(T, diags, io, scratch, src);
+    if (try pkg.hasMain(io, scratch, session.ro())) {
+        return spore.packageMain(T, diags, io, scratch, result_alloc, session.ro(), session.wo(), pkg);
     }
-    return spore.moduleAsStruct(T, diags, io, scratch, result_alloc, session.ro(), mod);
+    return spore.packageAsStruct(T, diags, io, scratch, result_alloc, session.ro(), pkg);
 }
 
 /// parseFile compiles the planning file at `path` through the Planner's

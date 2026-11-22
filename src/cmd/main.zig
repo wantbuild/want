@@ -358,7 +358,7 @@ const Cmds = [_]Cmd{
     .{
         .name = "sp",
         .usage = "sp <build|run|test|fmt> ...",
-        .help = "Compile and run a spore module",
+        .help = "Compile and run a spore package",
         .run = cmdSp,
     },
     .{
@@ -404,7 +404,7 @@ const Cmds = [_]Cmd{
     .{
         .name = "config",
         .usage = "config",
-        .help = "Print the resolved state and config directories and the config module's exports",
+        .help = "Print the resolved state and config directories and the config package's exports",
         .run = cmdConfig,
         .needs_system = false,
     },
@@ -450,8 +450,8 @@ fn cmdLoop(ctx: *const CmdContext) !void {
 }
 
 fn cmdConfig(ctx: *const CmdContext) !void {
-    // A config module that fails to compile was already reported by
-    // loadModule; exit non-zero without an error trace.
+    // A config package that fails to compile was already reported by
+    // loadPackage; exit non-zero without an error trace.
     config.printConfig(ctx.io, ctx.alloc, ctx.init.environ_map, ctx.state_path, ctx.config_path) catch |err| switch (err) {
         error.CompileFailed => std.process.exit(1),
         else => return err,
@@ -610,7 +610,7 @@ fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator
 
     // The root job's ceiling comes from the config's `.budget`, or the 75%
     // default when it is unset (a missing config directory included). A config
-    // module that fails to compile was already reported by loadModule; exit
+    // package that fails to compile was already reported by loadPackage; exit
     // non-zero without an error trace.
     const budget = config.resolveBudget(io, alloc, config_path) catch |err| switch (err) {
         error.CompileFailed => std.process.exit(1),

@@ -123,7 +123,7 @@ When `want build` is run:
 4. Validate that the targets together are a valid build Plan.  Targets are not allowed to write to submodules, collide with other targets or existing source files, or import relative paths above the Module root.
 5. Run the build according to the Plan.
 
-Both `.want` and `.wants` files are evaluated independently, as single file Spore modules.
+Both `.want` and `.wants` files are evaluated independently, as single file Spore packages.
 The files are evaluated as spore bodies and must produce the required fields as described below.
 
 ### Target

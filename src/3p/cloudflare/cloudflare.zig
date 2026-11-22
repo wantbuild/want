@@ -493,7 +493,7 @@ const Credentials = struct {
 };
 
 // resolveCredentials resolves the credentials port to an account id and API
-// token: the port must be a `.secrets` map (a --secrets spore module) carrying
+// token: the port must be a `.secrets` map (a --secrets spore package) carrying
 // both keys. A raw `.secret` port is bytes with nowhere to carry an account,
 // so it is rejected.
 fn resolveCredentials(jc: *sys.Ctx, port: myc.Port(void, void)) !Credentials {

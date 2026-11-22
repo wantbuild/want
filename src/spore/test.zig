@@ -3,7 +3,7 @@ const stores = @import("stores");
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const compiler = @import("compiler/compiler.zig");
-const Module = @import("module.zig");
+const Package = @import("package.zig");
 
 /// TestOutcomeT is the marshalled form of the spore `testing.TestOutcome` type:
 /// a `(Sum {pass: Unit, fail: AnyValue})`. A passing test is case 0 with a
@@ -22,19 +22,19 @@ pub const TestEntry = struct {
 /// the value the spore.run_tests op returns.
 pub const RunResult = myc.List(zmyc.typeOfMarshal(TestEntry));
 
-/// ModuleResults is the marshalled form of one module's test outcome group:
-/// `(Product String (List (Product String TestOutcome)))` — the module path
+/// PackageResults is the marshalled form of one package's test outcome group:
+/// `(Product String (List (Product String TestOutcome)))` — the package path
 /// and its per-test results. It is the element of the spore.run_all_tests op's
 /// result.
-pub const ModuleResults = struct {
-    module: myc.String,
+pub const PackageResults = struct {
+    package: myc.String,
     results: RunResult,
 };
 
 /// AllResults is the marshalled form of a run_all_tests result:
 /// `(List (Product String (List (Product String TestOutcome))))`, one entry
-/// per module that had tests.
-pub const AllResults = myc.List(zmyc.typeOfMarshal(ModuleResults));
+/// per package that had tests.
+pub const AllResults = myc.List(zmyc.typeOfMarshal(PackageResults));
 
 /// Spawned is an opaque handle to an in-flight test execution (e.g. a child
 /// job), owned by the spawning layer.
@@ -76,7 +76,7 @@ pub const Runner = struct {
     }
 };
 
-/// runTests runs every test of `mod` and marshals the result as a
+/// runTests runs every test of `pkg` and marshals the result as a
 /// `(List (Product String TestOutcome))`. Tests are the namespace symbols
 /// prefixed with `test/`; each entry's Proc is validated against the
 /// `testing.T -> Unit` shape (an empty-product in/out — the runner, not the
@@ -84,8 +84,8 @@ pub const Runner = struct {
 /// launched before any is started or awaited, so the executor runs them
 /// concurrently. A `test/` symbol whose Proc is not test-shaped is recorded as
 /// a failure without running.
-pub fn runTests(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, wo: stores.WO, mod: Module, runner: Runner) !RunResult {
-    const entries = try zmyc.unmarshal([]compiler.NSEntry, alloc, io, ro, mod.ns);
+pub fn runTests(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, wo: stores.WO, pkg: Package, runner: Runner) !RunResult {
+    const entries = try zmyc.unmarshal([]compiler.NSEntry, alloc, io, ro, pkg.ns);
     defer alloc.free(entries);
 
     const out = try alloc.alloc(TestEntry, entries.len);
@@ -139,13 +139,13 @@ pub fn unmarshalResult(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, at: 
 }
 
 /// failRunResult marshals a RunResult containing a single failing entry named
-/// `module`, whose failure payload is `err` (or a synthesized message when
-/// null). It is used by run_all_tests to record a module whose tests could not
+/// `package`, whose failure payload is `err` (or a synthesized message when
+/// null). It is used by run_all_tests to record a package whose tests could not
 /// be built or run.
-pub fn failRunResult(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, module: []const u8, err: ?myc.AnyValue) !RunResult {
+pub fn failRunResult(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, package: []const u8, err: ?myc.AnyValue) !RunResult {
     _ = .{ alloc, ro };
-    const name = try myc.String.init(io, wo, module);
-    const outcome = if (err) |e| fail(e) else try failAny(io, wo, "module tests failed");
+    const name = try myc.String.init(io, wo, package);
+    const outcome = if (err) |e| fail(e) else try failAny(io, wo, "package tests failed");
     var entries = [_]TestEntry{.{ .name = name, .outcome = outcome }};
     return zmyc.marshal([]TestEntry, io, wo, entries[0..]);
 }

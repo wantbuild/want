@@ -682,8 +682,8 @@ pub const Gen = struct {
     ab: *astx.Builder,
     values: *const ValueIndex,
     builtins: *const ValueIndex,
-    /// file_scope holds the importing file's namespace: imported modules dump
-    /// `{pkg}.{symbol}` entries here (see dumpModule), so a lambda body may
+    /// file_scope holds the importing file's namespace: imported packages dump
+    /// `{pkg}.{symbol}` entries here (see dumpPackage), so a lambda body may
     /// reference and call them without a local alias.
     file_scope: *const FileScope,
     /// macros resolves Symbols to compile-time macro definitions.
@@ -1457,7 +1457,7 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     const code = try switch (tree.asUnion(node)) {
         .Number => |s| compileNumber(io, wo, gen, diags, node, s, expected),
         .Symbol => |s| compileSymbolRef(io, wo, gen, scope, diags, node, s, expected),
-        // A dotted name resolves as a whole first (an imported module's
+        // A dotted name resolves as a whole first (an imported package's
         // symbol, e.g. `ns.get`, or a type alias); failing that, its first
         // segment is a value and the rest are symbolically named field/case
         // accesses.
@@ -1794,7 +1794,7 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
             return .{ .node = try gen.pb.selfNode() };
         }
         // An imported symbol (e.g. `ns.get`) dumped into the file's scope
-        // by dumpModule is a mycelium value; reference it directly, carrying
+        // by dumpPackage is a mycelium value; reference it directly, carrying
         // its static type when it has one.
         if (gen.file_scope.get(s)) |v| {
             const ty = typeFromAnyType(gen.alloc, io, gen.ro, v._type) catch null;
@@ -2013,7 +2013,7 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
     // A lambda compiled against a plain Proc expected type is a proc: procs
     // cannot capture, so its free variables must resolve at compile time
     // (the values index / file scope) rather than as enclosing-scope
-    // captures. This is the shape module defs compile with (their lambdas
+    // captures. This is the shape package defs compile with (their lambdas
     // get a null parent), and the shape a script's exported do proc needs:
     // the script's top-level locals are compile-time values, so a reference
     // resolves without a capture, and the proc value conforms to the plain
@@ -5007,7 +5007,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     }
     // Resolve the callee as a plain function: a primitive/def'd Proc in
     // the builtin or values indexes, or an imported symbol (`ns.get`)
-    // dumped into the file's scope by dumpModule. Container values (an
+    // dumped into the file's scope by dumpPackage. Container values (an
     // imported array/list/product/sum) are not plain functions; those use
     // compileContainerCall, so only a Proc-typed scope value qualifies.
     var callee: ?myc.AnyValue = gen.builtins.get(head) orelse gen.values.get(head);
@@ -5475,7 +5475,7 @@ pub fn compileDotAccess(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     defer segs.deinit(gen.alloc);
     try dotSegments(gen.alloc, gen.ab.tree(), node, &segs);
     if (segs.items.len < 2) return error.NoFieldNames;
-    // A local binding shadows any module-level type of the same name, so it
+    // A local binding shadows any package-level type of the same name, so it
     // always takes the value path.
     const first_name = gen.ab.tree().symbolText(segs.items[0]) orelse return error.NoFieldNames;
     if (scope.get(first_name) == null) {

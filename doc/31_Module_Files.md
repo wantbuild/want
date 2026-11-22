@@ -77,7 +77,7 @@ with `(#listslot ctx.secrets 0)`.  The names must be supplied on the command
 line:
 
 - `--secret NAME:PATH` — a single secret: the file's bytes.
-- `--secrets NAME:PATH` — a spore module whose exports are the map entries:
+- `--secrets NAME:PATH` — a spore package whose exports are the map entries:
 
   ```spore
   .CLOUDFLARE_API_TOKEN = "..."

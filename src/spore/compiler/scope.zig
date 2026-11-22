@@ -93,7 +93,7 @@ pub const FuncDef = struct {
 };
 
 /// MacroDef is one compile-time macro. Macros have no runtime
-/// representation, so their definitions are dropped from module output.
+/// representation, so their definitions are dropped from package output.
 pub const MacroDef = union(enum) {
     fnr: FnrDef,
     func: FuncDef,
@@ -298,18 +298,18 @@ pub fn primFromName(name: []const u8) ?Prim {
 }
 
 // FileScope maps the aliases visible in a single file's namespace to values.
-// An import binding `sym = (#import "path")` dumps the module's symbols here
-// as `{sym}.{symbol}` entries and records `sym` in `modules`. A type alias is
+// An import binding `sym = (#import "path")` dumps the package's symbols here
+// as `{sym}.{symbol}` entries and records `sym` in `packages`. A type alias is
 // exported as a value whose dynamic type is an AnyType — "a value that is a
 // type" — so resolveTypeSym recovers it by unwrapping that value. Keys are
 // duplicated and owned by the scope, freed on deinit.
 pub const FileScope = struct {
     allocator: std.mem.Allocator,
     map: std.StringHashMap(myc.AnyValue),
-    /// modules is the set of module symbols bound in this file's namespace by
+    /// packages is the set of package symbols bound in this file's namespace by
     /// import assignments. It is per-file (each file has its own imports), so
     /// it tracks bindings independently of the `{sym}.{symbol}` entries.
-    modules: std.StringHashMap(void),
+    packages: std.StringHashMap(void),
     /// embeds holds the package's `#embedFile` bytes, loaded by the Session
     /// and lowered by codegen. It is the same table for every file scope of a
     /// compile; the default empty table means no embedded files.
@@ -319,7 +319,7 @@ pub const FileScope = struct {
         return .{
             .allocator = allocator,
             .map = std.StringHashMap(myc.AnyValue).init(allocator),
-            .modules = std.StringHashMap(void).init(allocator),
+            .packages = std.StringHashMap(void).init(allocator),
         };
     }
 
@@ -327,9 +327,9 @@ pub const FileScope = struct {
         var it = self.map.keyIterator();
         while (it.next()) |key| self.allocator.free(key.*);
         self.map.deinit();
-        var mit = self.modules.keyIterator();
+        var mit = self.packages.keyIterator();
         while (mit.next()) |key| self.allocator.free(key.*);
-        self.modules.deinit();
+        self.packages.deinit();
     }
 
     pub fn get(self: *const FileScope, key: []const u8) ?myc.AnyValue {
@@ -342,17 +342,17 @@ pub const FileScope = struct {
         try self.map.put(owned, value);
     }
 
-    /// hasModule reports whether `sym` is bound to a module in this file.
-    pub fn hasModule(self: *const FileScope, sym: []const u8) bool {
-        return self.modules.contains(sym);
+    /// hasPackage reports whether `sym` is bound to a package in this file.
+    pub fn hasPackage(self: *const FileScope, sym: []const u8) bool {
+        return self.packages.contains(sym);
     }
 
-    /// addModule records `sym` as a module binding. The key is duplicated and
+    /// addPackage records `sym` as a package binding. The key is duplicated and
     /// owned by the scope, freed on deinit.
-    pub fn addModule(self: *FileScope, sym: []const u8) !void {
+    pub fn addPackage(self: *FileScope, sym: []const u8) !void {
         const owned = try self.allocator.dupe(u8, sym);
         errdefer self.allocator.free(owned);
-        try self.modules.put(owned, {});
+        try self.packages.put(owned, {});
     }
 };
 
@@ -451,7 +451,7 @@ pub const CaptureWalker = struct {
 
     fn walkSExpr(self: *CaptureWalker, children: []const ast_mod.Node) anyerror!void {
         if (children.len == 0) return;
-        // The head of an application resolves at compile time (a module-level
+        // The head of an application resolves at compile time (a package-level
         // value), so only the arguments are walked as references. A type in
         // head position (a type application `(T expr)`) is likewise not a
         // value reference; only its value argument is walked.
@@ -525,7 +525,7 @@ fn buildTypeInfo(alloc: std.mem.Allocator, fields: []const StructLayoutField) an
 /// dyn.Type. It understands the built-in type constructors (spelled either
 /// bare or as `#name` intrinsics) and the prelude aliases; named types are
 /// resolved by re-evaluating their `def` AST from `ast_index`, or, for a
-/// compound `{pkg}.{symbol}` name, from the imported module's type alias
+/// compound `{pkg}.{symbol}` name, from the imported package's type alias
 /// dumped into `file_scope`. Alias chains are bounded by
 /// `max_type_alias_depth`, so a cyclic alias resolves to InvalidTypeExpr
 /// instead of recursing forever.
@@ -589,8 +589,8 @@ fn resolveTypeSymDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, 
     if (ast_index.get(s)) |def| {
         return resolveTypeDepth(allocator, io, wo, ro, def.scope, ast_index, tree, def.node, depth + 1);
     }
-    // A cross-package type alias (`{pkg}.{symbol}`, dumped by dumpModule): the
-    // imported module exports it as a value whose dynamic type is an AnyType,
+    // A cross-package type alias (`{pkg}.{symbol}`, dumped by dumpPackage): the
+    // imported package exports it as a value whose dynamic type is an AnyType,
     // wrapping the resolved descriptor. Unwrap that value to recover the type.
     if (file_scope.get(s)) |v| {
         if (v._type.type2 == myc.Type2.AnyType) {
@@ -762,7 +762,7 @@ pub fn resolveStructLayoutDepth(allocator: std.mem.Allocator, io: std.Io, wo: st
             if (ast_index.get(s)) |def| {
                 return resolveStructLayoutDepth(allocator, io, wo, ro, def.scope, ast_index, tree, def.node, depth + 1);
             }
-            // A symbol imported from a module this compile did not compile:
+            // A symbol imported from a package this compile did not compile:
             // rebuild the layout from the imported type's posted descriptor.
             return structLayoutFromScope(allocator, io, ro, file_scope, s);
         },
@@ -833,7 +833,7 @@ pub fn resolveUnionLayoutDepth(allocator: std.mem.Allocator, io: std.Io, wo: sto
             if (ast_index.get(s)) |def| {
                 return resolveUnionLayoutDepth(allocator, io, wo, ro, def.scope, ast_index, tree, def.node, depth + 1);
             }
-            // A symbol imported from a module this compile did not compile:
+            // A symbol imported from a package this compile did not compile:
             // rebuild the layout from the imported type's posted descriptor.
             return unionLayoutFromScope(allocator, io, ro, file_scope, s);
         },
@@ -1017,7 +1017,7 @@ fn layoutFromDistinct(comptime Layout: type, comptime kind: LayoutKind, alloc: s
 }
 
 /// structLayoutFromScope rebuilds a Struct layout for a foreign type: `s` is
-/// resolved in the file scope (a symbol imported from a module this compile
+/// resolved in the file scope (a symbol imported from a package this compile
 /// did not compile), unwrapped to its Distinct descriptor, recognized via
 /// myccanon.isStruct, and rebuilt from the base and mark. Returns null when
 /// `s` does not denote a Struct. The layout's slice is owned by `alloc`.
@@ -1468,7 +1468,7 @@ pub fn isImport(tree: Tree, children: []const ast_mod.Node) bool {
     return p == .import;
 }
 
-/// importPath extracts the module path from an import SExpr's arguments
+/// importPath extracts the package path from an import SExpr's arguments
 /// (`(#import "path")`). Comments and newlines are ignored. It requires
 /// exactly one String argument, returning ImportArity when the count is wrong
 /// and ImportPath when the argument is not a String. The returned path is the

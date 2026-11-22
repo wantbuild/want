@@ -31,8 +31,8 @@ Lisp-like language that compiles to Mycelium values.
 | `want generate <path...> [--json]` | Build the local workspace over the query (exactly as `build`), then write every derived file the query covers into the working tree. Refuses to overwrite a file that is part of the source tree: add generated paths (e.g. `*.pb.go`) to `.wantignore` to allow clobbering. At least one pattern is required. |
 | `want serve-http <addr>` | Build, then serve the output filesystem over HTTP on `<addr>` (an IP literal with a port, e.g. `127.0.0.1:8080`; `:8080` binds all interfaces). Directories render an HTML index of links, files get a content type from their extension. Ctrl-C stops the server. |
 | `want run [--net [<name>:]<backend>] <path>` | Compile and run a Spore program's `main` with a **system context**. |
-| `want sp build <path>` | Compile a Spore module and print its AST (debugging). |
-| `want sp run <path>` | Run a Spore module's `main` with an empty context. |
+| `want sp build <path>` | Compile a Spore package and print its AST (debugging). |
+| `want sp run <path>` | Run a Spore package's `main` with an empty context. |
 | `want sp test <path>` | Build and run tests. `<path>` may be `./...` to run every module in the tree. |
 | `want sp fmt [-w] <dir>` | Check (or with `-w`, rewrite) formatting of `.sp` files. |
 | `want fmt [-w]` | Check/rewrite formatting of `.sp` **and** config (`.want`/`.wants`/`WANT`) files. |
@@ -304,7 +304,7 @@ paths = (#import "want:build/paths")
 
 Only `want build --publish` uses them. Supply each name on the command line:
 `--secret NAME:PATH` reads the file's bytes as one secret; `--secrets
-NAME:PATH` compiles a spore module whose exports are name → string map
+NAME:PATH` compiles a spore package whose exports are name → string map
 entries (e.g. `.CLOUDFLARE_API_TOKEN = "..."`). A matching file's build and
 sink contexts get `ctx.secrets`, a `(#List (#Port Unit Unit))` in grant order
 with duplicates removed; read one with `(#listslot ctx.secrets 0)`. Only

@@ -2,12 +2,12 @@
 Spore is a programming language cosmetically resembling a LISP.
 
 ## Build Context
-A spord build context is a mapping from arbitrary string paths to module source files.
+A spord build context is a mapping from arbitrary string paths to package source files.
 
 ## AST
 
 ### Intrinsics
-Intrinsics are directives to the compiler to perform some basic action, like creating a definition, or importing another module, or defining constant data, or arranging for a computation to be performed at runtime.
+Intrinsics are directives to the compiler to perform some basic action, like creating a definition, or importing another package, or defining constant data, or arranging for a computation to be performed at runtime.
 
 All intrinsics start with `#`
 Below are some examples
@@ -38,7 +38,7 @@ bytes, like a string literal whose contents come from a file. The path is
 resolved like an import (relative to the containing source, or explicitly
 prefixed such as `"core:..."`), and the Session loads the bytes at build time;
 an unknown or unreadable path is a compile error. It may appear in any value
-position, not only at a module top level.
+position, not only at a package top level.
 
 ### Symbols
 Symbols are used to refer to something else by name
@@ -52,7 +52,7 @@ abc123
 
 A name with one or more `.`s is a DotPair: a sequence of symbols separated
 by dots, e.g. `alpha.beta` or `alpha.beta.gamma`. Its first segments name an
-imported module and the segment after the module names one of its exports:
+imported package and the segment after the package names one of its exports:
 `bits = (#import "core:bits")` makes `bits.b8Add` and `bits.NS` available. When
 the whole dotted name does not resolve to an import, its first segment is a
 value and each following segment names a field of a `#Struct` or the active
@@ -311,7 +311,7 @@ been written `(#compileAST ...)`. For example:
 
 Function macros expand in expression and type positions. A return-type
 annotation cannot expand one yet (`#fnr` still can). Macros have no runtime
-representation: their definitions are dropped from the module namespace, and
+representation: their definitions are dropped from the package namespace, and
 macros are package-local.
 
 ### Lazy
@@ -382,10 +382,10 @@ Every local variable must be read at least once; exports and `_` are
 exempt. Lambda and Lazy bodies may contain exports, but they carry no
 meaning beyond the local binding.
 
-At file scope a plain assignment (`x = expr`) is a local of the module's
+At file scope a plain assignment (`x = expr`) is a local of the package's
 body: resolvable while compiling, but only `.x = expr` writes to the
 Spore's exported namespace — and only exported symbols (plus `test/`
-entries and the main) appear in the final module namespace.
+entries and the main) appear in the final package namespace.
 
 Spore's are used by some of the # primitives to specify data.
 Struct and TaggedUnion types are declared with Spores whose exports name
@@ -438,7 +438,7 @@ compile error. Spore code that needs a wider literal than its natural width
 writes it with an explicit type application, e.g. `(B32 42)`.
 
 ## Compiler
-The compiler always produces a Module, from a set of files or from a single file (a script).
+The compiler always produces a Package, from a set of files or from a single file (a script).
 A script is a one-file package: its single unassigned top-level expression is its result.
 
 ### Expected Types
@@ -449,20 +449,20 @@ from the map is unconstrained and may still be exported. A constrained value
 that does not conform is a compile error, and an expected type enables the
 coercions listed under Natural Types.
 
-### Module Roots
+### Package Roots
 Each file is a forest of AST nodes.
 These AST's are called the root AST nodes for the file.
 A file can have any number of roots.
-When compiling a module (from a set of files), no definition can be defined multiple times across the whole set of files.
+When compiling a package (from a set of files), no definition can be defined multiple times across the whole set of files.
 
-A module level definition is a top-level assignment. The label is defined
-in the module's namespace and its value may reference earlier assignments,
+A package level definition is a top-level assignment. The label is defined
+in the package's namespace and its value may reference earlier assignments,
 definitions, imports, and builtins.
 ```spore
 symbol = "string value"
 ```
 
-Import a module by path and bind it to a symbol. The module's exported
+Import a package by path and bind it to a symbol. The package's exported
 symbols become available as qualified symbols (QSymbols) `symbol.name`
 anywhere in the file. The binding is a top-level assignment whose value is
 `(#import "path")`; the symbol is the qualifier and is not itself a value. The
@@ -470,14 +470,14 @@ import must name exactly one path. A standard library is selected with its
 namespace prefix (`want:`, `core:`); a path with no colon resolves in the same
 source as the importing file.
 ```spore
-mymodule = (#import "path/to/mymodule")
-// mymodule.aFunction, mymodule.aConstant, mymodule.aType
+mypackage = (#import "path/to/mypackage")
+// mypackage.aFunction, mypackage.aConstant, mypackage.aType
 ```
 
-Mark the entrypoint for a module by leaving a single unassigned top-level
-expression in its files. A module may have no entrypoint, but it may not have
+Mark the entrypoint for a package by leaving a single unassigned top-level
+expression in its files. A package may have no entrypoint, but it may not have
 more than one unassigned expression across all of its files. The entrypoint
-is stored in the module namespace under the empty name:
+is stored in the package namespace under the empty name:
 * a constant expression is stored as its value, wrapped in an AnyValue like
   every other namespace entry;
 * an SExpr is compiled to a Lazy, so the consumer decides when to run it.

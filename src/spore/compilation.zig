@@ -1,6 +1,6 @@
 //! Compilation is the compiler-service abstraction the spore Session talks
 //! to. It is a vtable-erased interface (like build.Source): the Session owns
-//! the build graph, source loading, module cache, and diagnostics, and asks
+//! the build graph, source loading, package cache, and diagnostics, and asks
 //! the Compilation only to (a) find a package's direct imports and (b)
 //! compile one package given its already-compiled imports.
 //!
@@ -12,13 +12,13 @@
 //!     component depends on the want job system.
 //!
 //! Both operations write into Session-owned memory: `scanImports` allocates
-//! its result from the Session's allocator, and `compile` posts its Module
+//! its result from the Session's allocator, and `compile` posts its Package
 //! into the store the Session passes in (using the Session's allocator for
 //! temporaries).
 const std = @import("std");
 const stores = @import("stores");
 const compiler = @import("compiler/compiler.zig");
-const Module = @import("module.zig");
+const Package = @import("package.zig");
 
 pub const File = compiler.File;
 pub const FileSlice = compiler.FileSlice;
@@ -36,7 +36,7 @@ pub const Compilation = struct {
     vtable: *const VTable,
 
     /// ImportTable maps an import path exactly as spelled in the importing
-    /// source to the Module already compiled for it. The compiler asks for
+    /// source to the Package already compiled for it. The compiler asks for
     /// imports by their raw spelling, so keys are raw paths (not qualified
     /// with the importing source's prefix); the Session built each entry by
     /// qualifying the raw path and recursing.
@@ -45,12 +45,12 @@ pub const Compilation = struct {
 
         pub const Entry = struct {
             raw_path: []const u8,
-            module: Module,
+            package: Package,
         };
 
-        pub fn get(self: ImportTable, raw_path: []const u8) ?Module {
+        pub fn get(self: ImportTable, raw_path: []const u8) ?Package {
             for (self.entries) |e| {
-                if (std.mem.eql(u8, e.raw_path, raw_path)) return e.module;
+                if (std.mem.eql(u8, e.raw_path, raw_path)) return e.package;
             }
             return null;
         }
@@ -77,10 +77,10 @@ pub const Compilation = struct {
             files: FileSlice,
         ) anyerror![][]const u8,
 
-        /// compile compiles `files` into a Module. Imports resolve against
+        /// compile compiles `files` into a Package. Imports resolve against
         /// `imports`; `embeds` supplies each `#embedFile` path's bytes;
         /// `expected` constrains exported symbols (and the main under the
-        /// empty name); `bindings` are seeded into every file scope. Module
+        /// empty name); `bindings` are seeded into every file scope. Package
         /// data is posted to `wo`; `ro` is the read handle for the same store.
         /// Temporaries come from `alloc`.
         compile: *const fn (
@@ -95,7 +95,7 @@ pub const Compilation = struct {
             expected: Expected,
             bindings: []const Binding,
             diags: *Diagnostics,
-        ) anyerror!Module,
+        ) anyerror!Package,
 
         /// deinit frees the implementation's state. `allocator` is the
         /// allocator the implementation was built with (or is otherwise
@@ -123,7 +123,7 @@ pub const Compilation = struct {
         expected: Expected,
         bindings: []const Binding,
         diags: *Diagnostics,
-    ) anyerror!Module {
+    ) anyerror!Package {
         return self.vtable.compile(self.data, io, alloc, ro, wo, files, imports, embeds, expected, bindings, diags);
     }
 
@@ -201,7 +201,7 @@ pub const LocalCompilation = struct {
         expected: Expected,
         bindings: []const Binding,
         diags: *Diagnostics,
-    ) anyerror!Module {
+    ) anyerror!Package {
         const self: *LocalCompilation = @ptrCast(@alignCast(data));
         var map = try importMap(alloc, imports);
         defer map.deinit();
@@ -216,12 +216,12 @@ pub const LocalCompilation = struct {
 /// importMap materializes a Compilation.ImportTable as the string-keyed map
 /// the compiler resolves imports against. Keys are the raw import paths (the
 /// compiler asks for imports by their source spelling); both the paths and
-/// the modules are borrowed from the table.
+/// the packages are borrowed from the table.
 fn importMap(alloc: std.mem.Allocator, table: Compilation.ImportTable) !compiler.ImportMap {
     var map = compiler.ImportMap.init(alloc);
     errdefer map.deinit();
     for (table.entries) |entry| {
-        try map.put(entry.raw_path, entry.module);
+        try map.put(entry.raw_path, entry.package);
     }
     return map;
 }

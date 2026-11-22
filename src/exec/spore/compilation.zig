@@ -1,7 +1,7 @@
 //! JobCompilation is the spore Compilation service backed by a sys.Ctx.
 //! Each compile is a `spore.compile` child job, so compilation is cached,
 //! single-flighted, observable, and resource-limited like any other job. It
-//! lives outside the spore module (which must not depend on the want job
+//! lives outside the spore package (which must not depend on the want job
 //! system); the Session only sees the erased spore.Compilation vtable.
 //!
 //! The Session owns the build graph and passes each package's already-loaded
@@ -86,7 +86,7 @@ pub const JobCompilation = struct {
         expected: spore.Expected,
         bindings: []const spore.Binding,
         diags: *spore.Diagnostics,
-    ) anyerror!spore.Module {
+    ) anyerror!spore.Package {
         const self: *JobCompilation = @ptrCast(@alignCast(data));
         const jc = &self.jc;
 
@@ -97,7 +97,7 @@ pub const JobCompilation = struct {
         defer alloc.free(task_imports);
         // Embedded file bytes travel by value in the task, so the compile
         // job's cache key covers them: changing an embedded file invalidates
-        // the cached module.
+        // the cached package.
         const task_embeds = try toCompileEmbeds(alloc, embeds);
         defer alloc.free(task_embeds);
         // The expected descriptors and bindings travel with the task, so its
@@ -121,7 +121,7 @@ pub const JobCompilation = struct {
         };
         const av = try runCompileRaw(jc, io, alloc, exec_spore.OP_COMPILE, exec_spore.CompileTask, ct, diags);
         try jc.mycelium.push(io, wo, myc.AnyValue, av);
-        return exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, ro, av);
+        return exec_root.task_marshaller.unwrapAnyValue(spore.Package, io, alloc, ro, av);
     }
 
     // runCompileRaw marshals `task_input` into the job store, spawns `op` as a
@@ -209,7 +209,7 @@ pub const RemoteEval = struct {
 };
 
 // toCompileImports converts the Session's import table into the wire form,
-// syncing each module from the Session's store (`ro`) into the job store
+// syncing each package from the Session's store (`ro`) into the job store
 // (`dst`). The Session's store normally IS the job store, so each sync is a
 // cheap existence check.
 fn toCompileImports(
@@ -222,10 +222,10 @@ fn toCompileImports(
     const out = try alloc.alloc(exec_spore.CompileImport, imports.entries.len);
     errdefer alloc.free(out);
     for (imports.entries, 0..) |e, i| {
-        // spore.Module is a marshaller type, not a mycelium value, so it goes
+        // spore.Package is a marshaller type, not a mycelium value, so it goes
         // through the marshaller's sync rather than Ctx.pull.
-        try exec_root.task_marshaller.sync(spore.Module, io, alloc, ro, dst, e.module);
-        out[i] = .{ .raw_path = e.raw_path, .module = e.module };
+        try exec_root.task_marshaller.sync(spore.Package, io, alloc, ro, dst, e.package);
+        out[i] = .{ .raw_path = e.raw_path, .package = e.package };
     }
     return out;
 }
@@ -281,7 +281,7 @@ fn decodeFailure(jc: *sys.Ctx, io: std.Io, alloc: std.mem.Allocator, err: myc.An
     try diags.append(msg, 0, 0);
 }
 
-test "JobCompilation compiles a module and a script through jobs" {
+test "JobCompilation compiles a package and a script through jobs" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -326,11 +326,11 @@ test "JobCompilation compiles a module and a script through jobs" {
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const mod = try session.build(io, "lib", &diags);
+    const pkg = try session.build(io, "lib", &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
     // lib exports one symbol (`.y`); its imported file compiled into the same
-    // module, so the module has a populated namespace.
-    try std.testing.expect(mod.ns.len > 0);
+    // package, so the package has a populated namespace.
+    try std.testing.expect(pkg.ns.len > 0);
 
     // Every constant a compile job folds is a RemoteEval mvm.eval child, and
     // the fold's task is cacheable, so its result is in the executor cache.

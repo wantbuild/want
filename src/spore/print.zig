@@ -27,11 +27,11 @@ pub fn printAST(
 }
 
 /// BodyKind selects how a Spore is laid out. The same brace syntax means
-/// different things in different positions (a module, a lambda body, a struct
+/// different things in different positions (a package, a lambda body, a struct
 /// literal, ...), and that changes when it stays on one line.
 const BodyKind = enum {
     /// A whole file: always one statement per line.
-    module,
+    package,
     /// A lambda or lazy body: vertical unless its only statement is an atom.
     lambda,
     /// A brace literal in argument position (a `#Struct`/`#TaggedUnion` body,
@@ -1009,7 +1009,7 @@ const Printer = struct {
 
     fn bodyIsVertical(self: *Printer, spore: ast.Spore, kind: BodyKind) bool {
         switch (kind) {
-            .module => return true,
+            .package => return true,
             .lambda => {
                 if (sporeElementCount(spore) != 1) return true;
                 var it = SporeIterator{ .spore = spore };
@@ -1127,7 +1127,7 @@ fn isSpace(ch: u8) bool {
     return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
 }
 
-test "module body: alignment, underscore, and return separation" {
+test "package body: alignment, underscore, and return separation" {
     const allocator = std.testing.allocator;
     const cases = [_][2][]const u8{
         .{

@@ -302,7 +302,7 @@ pub const Quote = struct {
 /// DotPair is two Nodes separated by a `.`: the first is nodes[beg] and the
 /// second is nodes[beg + 1]. Each of the two Nodes is a Symbol, or another
 /// DotPair when the name has more than two segments. In expression position
-/// it names something exported by an imported module (via its first
+/// it names something exported by an imported package (via its first
 /// segments) or follows a chain of symbolically named field accesses on a
 /// value (e.g. `st.field`). An assignment label with an empty first segment
 /// (`.sym`) writes to the body's exported symbols; any other qualified
