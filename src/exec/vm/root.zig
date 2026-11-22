@@ -37,7 +37,10 @@ pub const NetworkConfig = struct {
     backend: NetBackend,
 };
 
-pub const AMD64Task = struct {
+// MachineTask is a task that runs on a full machine.
+// This Task is suitable for running operating systems that expect to
+// run in the most privellged mode.
+pub const MachineTask = struct {
     /// kernel is the kernel image to boot for the op's guest architecture (a
     /// bzImage on amd64, an Image on arm64 and riscv64), a flat single-file
     /// Segment.
@@ -198,9 +201,9 @@ pub const Executor = struct {
 
         const taskUnion = try sys.unmarshalTask(
             .{
-                .{ "amd64", OP_AMD64, AMD64Task },
-                .{ "arm64", OP_ARM64, AMD64Task },
-                .{ "riscv64", OP_RISCV64, AMD64Task },
+                .{ "amd64", OP_AMD64, MachineTask },
+                .{ "arm64", OP_ARM64, MachineTask },
+                .{ "riscv64", OP_RISCV64, MachineTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -215,7 +218,7 @@ pub const Executor = struct {
         };
     }
 
-    fn run(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: AMD64Task) !sys.Result {
+    fn run(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: MachineTask) !sys.Result {
         const io = jc.io;
         const ro = jc.store.ro();
         // The job's scratch dir is set up lazily; blocks until ready.
@@ -474,7 +477,7 @@ pub const Executor = struct {
         // Watch QEMU's QMP monitor so a guest shutdown (success) can be told
         // from a reset or panic (failure). The watcher stops QEMU once it has
         // an answer, which releases the wait below.
-        var qmp_outcome = std.atomic.Value(u8).init(@intFromEnum(qemu.qmp.Outcome.unknown));
+        var qmp_outcome = std.atomic.Value(u8).init(@backingInt(qemu.qmp.Outcome.unknown));
         const qmp_thread = try std.Thread.spawn(.{}, qmpWatch, .{ io, qmp_path, &qmp_outcome, child.pid });
         defer qmp_thread.join();
 
@@ -486,7 +489,7 @@ pub const Executor = struct {
 
         // A guest shutdown is the only success. A status of 0 without that
         // event means QEMU stopped for some other reason, so it fails too.
-        const outcome: qemu.qmp.Outcome = @enumFromInt(qmp_outcome.load(.acquire));
+        const outcome: qemu.qmp.Outcome = @fromBackingInt(@intCast(qmp_outcome.load(.acquire)));
         const exit_code: u8 = if (outcome == .success) 0 else switch (term) {
             .exited => |code| if (code == 0) 1 else code,
             .signal => 255,
@@ -539,7 +542,7 @@ fn serveNet(alloc: std.mem.Allocator, listen_fd: i32, cfg: vhost_net.Config, sto
 /// monitor that cannot be reached does not leave a guest-shutdown VM running.
 fn qmpWatch(io: std.Io, socket_path: []const u8, outcome: *std.atomic.Value(u8), pid: linux.pid_t) void {
     const result = qemu.qmp.watch(io, socket_path);
-    outcome.store(@intFromEnum(result), .release);
+    outcome.store(@backingInt(result), .release);
     _ = linux.kill(-pid, linux.SIG.TERM);
 }
 
@@ -630,7 +633,7 @@ const OutputSel = union(enum) {
 /// an output device is writable and nonzero-sized. A violation is an
 /// application error (never cached): it is a property of the task, not of
 /// the host.
-fn selectOutput(task: AMD64Task) !OutputSel {
+fn selectOutput(task: MachineTask) !OutputSel {
     var out: OutputSel = .none;
     for (task.block, 0..) |dev, i| {
         const size = switch (dev.source) {
@@ -901,9 +904,9 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
     defer arena.deinit();
     const t = sys.unmarshalTask(
         .{
-            .{ "amd64", OP_AMD64, AMD64Task },
-            .{ "arm64", OP_ARM64, AMD64Task },
-            .{ "riscv64", OP_RISCV64, AMD64Task },
+            .{ "amd64", OP_AMD64, MachineTask },
+            .{ "arm64", OP_ARM64, MachineTask },
+            .{ "riscv64", OP_RISCV64, MachineTask },
         },
         exec_root.task_marshaller,
         arena.allocator(),

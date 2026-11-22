@@ -33,16 +33,16 @@ fn dirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
 }
 
 /// makeTask marshals `vtask` as the sys.Task for vm.amd64.
-fn makeTask(io: std.Io, wo: stores.WO, vtask: vm.AMD64Task) !Task {
+fn makeTask(io: std.Io, wo: stores.WO, vtask: vm.MachineTask) !Task {
     return makeTaskOp(io, wo, vm.OP_AMD64, vtask);
 }
 
 /// makeTaskOp marshals `vtask` as the sys.Task for the given vm op. Every vm
 /// op takes the same AMD64Task shape; only the op name picks the guest arch.
-fn makeTaskOp(io: std.Io, wo: stores.WO, op: []const u8, vtask: vm.AMD64Task) !Task {
+fn makeTaskOp(io: std.Io, wo: stores.WO, op: []const u8, vtask: vm.MachineTask) !Task {
     return .{
         .op_name = try myccanon.SmallString.init(op),
-        .input = try exec_root.task_marshaller.makeAnyValue(vm.AMD64Task, io, wo, vtask),
+        .input = try exec_root.task_marshaller.makeAnyValue(vm.MachineTask, io, wo, vtask),
     };
 }
 
@@ -231,7 +231,7 @@ fn waitForGone(io: std.Io, path: []const u8) bool {
 /// did not stop cleanly on this host (the failure value is then the VMM's
 /// status, and no capture happened). Any other failure is a bug in the
 /// executor, and is returned as an error.
-fn runCapturing(system: *System, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, vtask: vm.AMD64Task) !?vm.VmResult {
+fn runCapturing(system: *System, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, vtask: vm.MachineTask) !?vm.VmResult {
     const task = try makeTask(io, wo, vtask);
     const spawned = try system.spawnWithBudget(ro, task, .{
         .memory = 256 << 20,
@@ -276,7 +276,7 @@ test "vm.amd64 rejects a tree segment as the kernel" {
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "tree");
     defer kernel.deinit(alloc);
 
-    const vtask = vm.AMD64Task{
+    const vtask = vm.MachineTask{
         .kernel = kernel,
         .kargs = &.{},
         .initrd = null,
@@ -314,7 +314,7 @@ test "vm.amd64 rejects task output violations" {
     const zero_dev = [_]vm.BlockDev{.{ .read_only = false, .source = .{ .output = 0 } }};
     const zero_share = [_]vm.FSDev{.{ .output = .{ .size = 0 } }};
 
-    const Case = struct { task: vm.AMD64Task, want: []const u8 };
+    const Case = struct { task: vm.MachineTask, want: []const u8 };
     const cases = [_]Case{
         // One output per task: a block output and a share output together.
         .{ .task = .{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = out_dev[0..], .fs = out_share[0..] }, .want = "TooManyOutputs" },
@@ -355,7 +355,7 @@ test "vm.amd64 reports a missing qemu as an application error" {
     // not reap a child that failed its exec.
     exec_root.Executor.concrete(system.execs).vm.qemu_path = "/nonexistent/qemu-system-x86_64";
 
-    const vtask = vm.AMD64Task{
+    const vtask = vm.MachineTask{
         .kernel = kernel,
         .kargs = &.{},
         .initrd = null,
@@ -422,7 +422,7 @@ test "vm.arm64 and vm.riscv64 accept the shared task" {
 
     try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "vmlinuz");
-    const vtask = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{} };
+    const vtask = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{} };
 
     // A nonexistent explicit binary fails as QemuNotFound, proving the op
     // decoded and dispatched. Neither op needs KVM, so the failure is the
@@ -464,7 +464,7 @@ test "vm.amd64 runs the resolved qemu and surfaces its diagnostics" {
     try tmp.dir.writeFile(io, .{ .sub_path = "not-a-kernel", .data = "not a kernel\n" });
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "not-a-kernel");
 
-    const vtask = vm.AMD64Task{
+    const vtask = vm.MachineTask{
         .kernel = kernel,
         .kargs = &.{},
         .initrd = null,
@@ -536,7 +536,7 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
         .{ .snapshot = tree },
         .{ .output = .{ .size = 1 << 20 } },
     };
-    const vtask = vm.AMD64Task{
+    const vtask = vm.MachineTask{
         .kernel = kernel,
         .kargs = &.{},
         .initrd = initrd,
@@ -644,7 +644,7 @@ test "vm.amd64 routes guest stdout and stderr to separate log streams" {
 
     const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));
     const initrd = try wantfs.importPath(io, alloc, wo, std.mem.span(initrd_env));
-    const vtask = vm.AMD64Task{
+    const vtask = vm.MachineTask{
         .kernel = kernel,
         .kargs = &.{},
         .initrd = initrd,
@@ -697,7 +697,7 @@ test "vm.amd64 reports a clean poweroff as success" {
     const rw = system.store.rw();
     const wo = rw.wo();
 
-    const vtask = vm.AMD64Task{
+    const vtask = vm.MachineTask{
         .kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env)),
         .kargs = &.{},
         .initrd = try wantfs.importPath(io, alloc, wo, std.mem.span(initrd_env)),
@@ -746,7 +746,7 @@ test "vm.amd64 reports a panicking guest as a failure without waiting for the ce
     try tmp.dir.writeFile(io, .{ .sub_path = "not-an-initramfs", .data = "not an initramfs\n" });
     const initrd = try importTmpFile(io, alloc, wo, tmp.dir, "not-an-initramfs");
 
-    const vtask = vm.AMD64Task{
+    const vtask = vm.MachineTask{
         .kernel = kernel,
         .kargs = &.{},
         .initrd = initrd,
@@ -810,7 +810,7 @@ test "vm.amd64 captures its output on a clean stop" {
         const blocks = [_]vm.BlockDev{
             .{ .read_only = false, .source = .{ .output = 4096 } },
         };
-        const vtask = vm.AMD64Task{
+        const vtask = vm.MachineTask{
             .kernel = kernel,
             .kargs = &.{},
             .initrd = initrd,
@@ -837,7 +837,7 @@ test "vm.amd64 captures its output on a clean stop" {
             .{ .snapshot = tree },
             .{ .output = .{ .size = 1 << 20 } },
         };
-        const vtask = vm.AMD64Task{
+        const vtask = vm.MachineTask{
             .kernel = kernel,
             .kargs = &.{},
             .initrd = initrd,
@@ -877,9 +877,9 @@ test "vm.amd64 cache shares make a task non-hermetic" {
     // A cache volume persists across runs, so a task that mounts one depends
     // on external state and must never be cached. A drive is fresh per run, so
     // it leaves the task hermetic.
-    const plain = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{} };
-    const with_drive = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{.{ .drive = 1 << 20 }} };
-    const with_cache = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{.{ .cache = "want-test-cache" }} };
+    const plain = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{} };
+    const with_drive = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{.{ .drive = 1 << 20 }} };
+    const with_cache = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{.{ .cache = "want-test-cache" }} };
 
     try std.testing.expect(!vm.taskUsesCache(io, alloc, rw.ro(), try makeTask(io, wo, plain)));
     try std.testing.expect(!vm.taskUsesCache(io, alloc, rw.ro(), try makeTask(io, wo, with_drive)));
@@ -924,7 +924,7 @@ test "vm.amd64 drive and cache shares are not outputs" {
     const Case = struct { fs: []const vm.FSDev };
     const cases = [_]Case{ .{ .fs = with_output[0..] }, .{ .fs = no_output[0..] } };
     for (cases) |case| {
-        const vtask = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = case.fs };
+        const vtask = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = case.fs };
         const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{});
         try expectFailureCode(io, rw.ro(), spawned[1], "QemuNotFound");
     }
@@ -966,7 +966,7 @@ test "vm.amd64 shares a persistent cache and removes drive scratch" {
         .{ .cache = cache_name },
         .{ .drive = 1 << 20 },
     };
-    const vtask = vm.AMD64Task{
+    const vtask = vm.MachineTask{
         .kernel = kernel,
         .kargs = &.{},
         .initrd = initrd,
@@ -1024,7 +1024,7 @@ test "vm.amd64 attaches a vhost-user-net interface and boots" {
     // A private interface needs no capability: it exercises the backend's
     // listener, negotiation, and vring setup without granting the network.
     const net = [_]vm.NetworkConfig{.{ .name = "eth0", .backend = .{ .private = {} } }};
-    const vtask = vm.AMD64Task{
+    const vtask = vm.MachineTask{
         .kernel = kernel,
         .kargs = &.{},
         .initrd = initrd,
@@ -1098,7 +1098,7 @@ test "vm.arm64 boots a real guest under emulation" {
 
     const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));
     const initrd = try wantfs.importPath(io, alloc, wo, std.mem.span(initrd_env));
-    const vtask = vm.AMD64Task{ .kernel = kernel, .kargs = &.{}, .initrd = initrd, .block = &.{}, .fs = &.{} };
+    const vtask = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = initrd, .block = &.{}, .fs = &.{} };
     const spawned = try system.spawnWithBudget(rw.ro(), try makeTaskOp(io, wo, vm.OP_ARM64, vtask), .{
         .memory = 512 << 20,
         .cpu = sys.cpu_per_core,

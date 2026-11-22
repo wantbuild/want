@@ -13,7 +13,7 @@ reach the host except through the emulated devices.
 
 ## Task
 
-Every vm op takes the same `AMD64Task` (the name is historical: the op name,
+Every vm op takes the same `MachineTask` (the name is historical: the op name,
 not the task, selects the guest architecture):
 
 | field    | meaning |
