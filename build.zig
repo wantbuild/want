@@ -300,6 +300,29 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    // `sandbox` is a user-mode sandbox: it runs a guest under ptrace and
+    // delivers its syscalls to a handler. It is standalone (std only) and does
+    // not use std.Io, so it can be exercised without the want runtime.
+    const sandbox_mod = b.addModule("sandbox", .{
+        .root_source_file = b.path("src/sandbox/root.zig"),
+        .target = target,
+    });
+
+    // sandbox_bench measures the per-syscall cost of ptrace interception. It
+    // spawns its own executable as the guest, so it needs no extra artifact.
+    // Run it with `zig build sandbox-bench -Doptimize=ReleaseFast`.
+    const sandbox_bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/sandbox/bench.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const sandbox_bench_exe = b.addExecutable(.{
+        .name = "sandbox-bench",
+        .root_module = sandbox_bench_mod,
+    });
+    const sandbox_bench_step = b.step("sandbox-bench", "Run the syscall interception benchmark");
+    sandbox_bench_step.dependOn(&b.addRunArtifact(sandbox_bench_exe).step);
+
     // `exec` is the executor module (src/exec/root.zig): the job executors
     // System drives (linux, wasm, mvm, io, spore, want) plus the shared task
     // marshaller and single-flight/cache helpers. It imports `sys`
@@ -676,6 +699,11 @@ pub fn build(b: *std.Build) void {
     const usnet_tests = b.addTest(.{
         .root_module = usnet_mod,
     });
+    // `sandbox` tests fork and trace a real guest process; they need no
+    // embedded binaries or runtime.
+    const sandbox_tests = b.addTest(.{
+        .root_module = sandbox_mod,
+    });
     // `zio` tests exercise the async runtime dependency itself (task
     // scheduling, the blocking path for plain threads, child processes, and
     // loopback HTTP). The artifact is self-contained: it imports only zio, so
@@ -875,6 +903,9 @@ pub fn build(b: *std.Build) void {
     const usnet_step = b.step("usnet", "Build and test the userspace networking module");
     usnet_step.dependOn(&b.addRunArtifact(usnet_tests).step);
 
+    const sandbox_step = b.step("sandbox", "Build and test the user-mode sandbox module");
+    sandbox_step.dependOn(&b.addRunArtifact(sandbox_tests).step);
+
     // `exec` is the aggregate step. Each executor subsystem also gets its own
     // `exec-<name>` step (see exec_test_groups above), so e.g.
     // `zig build exec-mvm` rebuilds and runs only the mvm executor's tests.
@@ -916,6 +947,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(sys_step);
     test_step.dependOn(nnc_step);
     test_step.dependOn(usnet_step);
+    test_step.dependOn(sandbox_step);
     test_step.dependOn(exec_step);
     test_step.dependOn(want_step);
     test_step.dependOn(zio_step);
@@ -945,6 +977,7 @@ pub fn build(b: *std.Build) void {
     test_fast_step.dependOn(zigcelium_step);
     test_fast_step.dependOn(wantfs_step);
     test_fast_step.dependOn(tui_step);
+    test_fast_step.dependOn(sandbox_step);
     test_fast_step.dependOn(oci_step);
     test_fast_step.dependOn(zio_step);
 
@@ -961,6 +994,7 @@ pub fn build(b: *std.Build) void {
     // Entry points: the two installed executables.
     const check_exes = [_]struct { name: []const u8, module: *std.Build.Module }{
         .{ .name = "want", .module = cmd_mod },
+        .{ .name = "sandbox-bench", .module = sandbox_bench_mod },
     };
     for (check_exes) |spec| {
         const check = b.addExecutable(.{ .name = spec.name, .root_module = spec.module });
@@ -986,6 +1020,7 @@ pub fn build(b: *std.Build) void {
         tui_tests.root_module,
         sys_tests.root_module,
         nnc_tests.root_module,
+        sandbox_tests.root_module,
         exec_tests.root_module,
         want_test_mod,
         exe_tests.root_module,
