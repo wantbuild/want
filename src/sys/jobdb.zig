@@ -215,6 +215,80 @@ pub const JobDB = struct {
         }
         return list.toOwnedSlice(alloc);
     }
+
+    /// forEachJob calls `func(ctx, id, rec)` for every job row in the jobs
+    /// table, in (created_at, random) order. The record is decoded into
+    /// caller-owned storage (no allocation).
+    pub fn forEachJob(self: *JobDB, io: std.Io, ctx: anytype, comptime func: fn (@TypeOf(ctx), FQJobID, JobRecord) anyerror!void) !void {
+        _ = io;
+        const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
+        defer txn.abort();
+        const db = lmdb.Database{ .txn = txn, .dbi = self.jobs_dbi };
+        var cursor = try db.cursor();
+        defer cursor.deinit();
+
+        var key = (try cursor.goToFirst()) orelse return;
+        while (true) {
+            const ent = try cursor.getCurrentEntry();
+            if (ent.key.len == 16 and ent.value.len == @sizeOf(JobODF)) {
+                var odf: JobODF = undefined;
+                @memcpy(std.mem.asBytes(&odf), ent.value[0..@sizeOf(JobODF)]);
+                try func(ctx, readFqid(ent.key[0..16]), fromODF(odf));
+            }
+            key = (try cursor.goToNext()) orelse break;
+        }
+    }
+
+    /// deleteJobs removes the jobs table rows, the job_roots rows, and every
+    /// job_children row that names one of `ids` as its parent or its child.
+    /// The whole removal is one write transaction. The jobs' scratch/log
+    /// directories are the caller's responsibility.
+    pub fn deleteJobs(self: *JobDB, io: std.Io, alloc: std.mem.Allocator, ids: []const FQJobID) !void {
+        _ = io;
+        if (ids.len == 0) return;
+
+        var set: std.AutoHashMapUnmanaged(FQJobID, void) = .{};
+        defer set.deinit(alloc);
+        try set.ensureTotalCapacity(alloc, @intCast(ids.len));
+        for (ids) |id| set.putAssumeCapacity(id, {});
+
+        const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
+        {
+            errdefer txn.abort();
+            const jobs_table = lmdb.Database{ .txn = txn, .dbi = self.jobs_dbi };
+            const roots_table = lmdb.Database{ .txn = txn, .dbi = self.roots_dbi };
+            for (ids) |id| {
+                const key = fqidKey(id);
+                jobs_table.delete(&key) catch |err| switch (err) {
+                    error.MDB_NOTFOUND => {},
+                    else => return err,
+                };
+                roots_table.delete(&key) catch |err| switch (err) {
+                    error.MDB_NOTFOUND => {},
+                    else => return err,
+                };
+            }
+
+            // A child row is keyed by parent||handle and valued by the child
+            // id: drop it when either endpoint is being removed.
+            const db = lmdb.Database{ .txn = txn, .dbi = self.children_dbi };
+            var cursor = try db.cursor();
+            defer cursor.deinit();
+            var key = (try cursor.goToFirst()) orelse null;
+            while (key != null) {
+                const ent = try cursor.getCurrentEntry();
+                var remove = ent.key.len == 20 and set.contains(readFqid(ent.key[0..16]));
+                if (!remove and ent.value.len == 16) {
+                    remove = set.contains(readFqid(ent.value[0..16]));
+                }
+                if (remove) try cursor.deleteCurrentKey();
+                key = (try cursor.goToNext()) orelse null;
+            }
+        }
+        // A failed commit already aborted the txn; aborting again would end
+        // the shared write txn twice.
+        try txn.commit();
+    }
 };
 
 fn fqidKey(id: FQJobID) [16]u8 {

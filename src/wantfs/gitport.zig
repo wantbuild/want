@@ -231,6 +231,96 @@ pub const Importer = struct {
             try txn.commit();
         }
 
+        /// forEachBlobCid calls `func(ctx, cid)` for every extent ref cached
+        /// in the blob table, in key order. The value is parsed in place; no
+        /// allocation is made. A malformed value is skipped.
+        pub fn forEachBlobCid(self: *Cache, io: std.Io, ctx: anytype, comptime func: fn (@TypeOf(ctx), stores.CID) anyerror!void) !void {
+            _ = io;
+            const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
+            defer txn.abort();
+            const db = lmdb.Database{ .txn = txn, .dbi = self.dbi };
+            var cursor = try db.cursor();
+            defer cursor.deinit();
+            var key = (try cursor.goToFirst()) orelse return;
+            while (true) {
+                const raw = try cursor.getCurrentValue();
+                if (raw.len >= header_len) {
+                    const count = std.mem.readInt(u32, raw[0..@sizeOf(u32)], .little);
+                    const expected = header_len + @as(usize, count) * extent_len;
+                    if (raw.len == expected) {
+                        var off: usize = header_len;
+                        var i: usize = 0;
+                        while (i < count) : (i += 1) {
+                            const cid: u256 = @bitCast(raw[off..][0..@sizeOf(u256)].*);
+                            try func(ctx, cid);
+                            off += extent_len;
+                        }
+                    }
+                }
+                key = (try cursor.goToNext()) orelse break;
+            }
+        }
+
+        /// forEachRootSegment calls `func(ctx, segment)` for every imported
+        /// root cached in the roots table. Parsed-tree rows are skipped: they
+        /// name git objects, not store blobs. The segment borrows the store
+        /// the import wrote to, so the caller must only read it.
+        pub fn forEachRootSegment(self: *Cache, io: std.Io, ctx: anytype, comptime func: fn (@TypeOf(ctx), wantfs.Segment) anyerror!void) !void {
+            _ = io;
+            const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
+            defer txn.abort();
+            const db = lmdb.Database{ .txn = txn, .dbi = self.roots_dbi };
+            var cursor = try db.cursor();
+            defer cursor.deinit();
+            var key = (try cursor.goToFirst()) orelse return;
+            while (true) {
+                if (key.len >= 1 and key[0] == root_tag) {
+                    const raw = try cursor.getCurrentValue();
+                    if (raw.len == root_value_len) {
+                        const root = try decodeRoot(raw);
+                        try func(ctx, root.segment());
+                    }
+                }
+                key = (try cursor.goToNext()) orelse break;
+            }
+        }
+
+        /// purge removes every cached blob extent, imported root, and parsed
+        /// tree, returning how many rows it removed. A later import misses the
+        /// cache and re-fetches from git. Writes are serialized with `put`.
+        pub fn purge(self: *Cache, io: std.Io) !usize {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+
+            const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
+            var removed: usize = 0;
+            {
+                errdefer txn.abort();
+                removed += try clearTable(txn, self.dbi);
+                removed += try clearTable(txn, self.roots_dbi);
+            }
+            // A failed commit already aborted the txn; aborting again would
+            // end the shared write txn twice.
+            try txn.commit();
+            return removed;
+        }
+
+        /// clearTable deletes every row of `dbi` through one cursor and
+        /// returns the number removed. The caller owns `txn`.
+        fn clearTable(txn: lmdb.Transaction, dbi: lmdb.Database.DBI) !usize {
+            const db = lmdb.Database{ .txn = txn, .dbi = dbi };
+            var cursor = try db.cursor();
+            defer cursor.deinit();
+            var count: usize = 0;
+            var key = (try cursor.goToFirst()) orelse return 0;
+            while (true) {
+                try cursor.deleteCurrentKey();
+                count += 1;
+                key = (try cursor.goToNext()) orelse break;
+            }
+            return count;
+        }
+
         /// decode validates `raw` and copies its extents into `alloc`.
         fn decode(alloc: std.mem.Allocator, raw: []const u8) ![]const Extent {
             if (raw.len < header_len) return error.InvalidGitImportCacheValue;
@@ -688,4 +778,51 @@ const Window = struct {
 fn joinPath(a: std.mem.Allocator, prefix: []const u8, name: []const u8) ![]u8 {
     if (prefix.len == 0) return a.dupe(u8, name);
     return std.fs.path.join(a, &.{ prefix, name });
+}
+
+test "Cache.purge empties the blob and root tables" {
+    if (builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64) return error.SkipZigTest;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "gitcache");
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_len = try std.Io.Dir.realPath(tmp.dir, io, &real_buf);
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/gitcache", .{real_buf[0..real_len]});
+    path_buf[path.len] = 0;
+    const env = try lmdb.Environment.init(@ptrCast(path.ptr), .{ .max_dbs = 4 });
+    defer env.deinit();
+
+    var cache = try Importer.Cache.init(env);
+    defer cache.deinit();
+
+    const id = git.ID{ .sha1 = 0x1234 };
+    const ext = [_]Extent{.{ .ref = 0xdead, .len = 3 }};
+    try cache.put(alloc, io, id, &ext);
+    const root = wantfs.Root{
+        .index = .{
+            .ref = 0xbeef,
+            .imm_count = 0,
+            .cumm_count = 0,
+            .first = .{ .backup = 0, .append = "", .end_at_delta = 0 },
+            .last = .{ .backup = 0, .append = "", .end_at_delta = 0 },
+        },
+        .depth = 0,
+    };
+    try cache.putRoot(io, id, root);
+
+    {
+        const got = (try cache.lookup(alloc, id)) orelse return error.TestUnexpectedResult;
+        defer alloc.free(got);
+    }
+    try std.testing.expect((try cache.lookupRoot(io, id)) != null);
+
+    const removed = try cache.purge(io);
+    try std.testing.expectEqual(@as(usize, 2), removed);
+    try std.testing.expect((try cache.lookup(alloc, id)) == null);
+    try std.testing.expect((try cache.lookupRoot(io, id)) == null);
 }

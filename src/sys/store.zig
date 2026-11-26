@@ -276,6 +276,42 @@ pub const Store = struct {
         return true;
     }
 
+    /// listPersistentCids returns every blob CID held by the persistent tiers
+    /// (the inline LMDB table and the filesystem). The in-memory LRU cache is
+    /// deliberately excluded: it only mirrors blobs that also live in a
+    /// persistent tier. A blob lives in exactly one tier (see the Store
+    /// comment), so the result has no duplicates. The caller owns the slice.
+    pub fn listPersistentCids(self: *Store, io: std.Io, alloc: std.mem.Allocator) ![]stores.CID {
+        var out: std.ArrayList(stores.CID) = .empty;
+        errdefer out.deinit(alloc);
+        try self.db.listCids(alloc, &out);
+        try self.fs.listCids(io, alloc, &out);
+        return out.toOwnedSlice(alloc);
+    }
+
+    /// delete removes each CID from both persistent tiers and the in-memory
+    /// read cache. A blob present in only one tier is removed from that tier;
+    /// a CID present in neither is ignored, so double deletion is safe. The
+    /// caller must ensure no concurrent reader needs the blobs being removed
+    /// (the GC runs when no job is in flight).
+    pub fn delete(self: *Store, io: std.Io, cids: []const stores.CID) !void {
+        try self.db.deleteCids(io, cids);
+        for (cids) |cid| {
+            try self.fs.delete(io, cid);
+            self.cache.remove(io, cid);
+        }
+    }
+
+    /// clearMemory drops every in-memory cache: the LRU read cache, the
+    /// filesystem tier's presence set, and the mycelium post cache. After a GC
+    /// sweep those caches may name blobs that no longer exist, and a re-post
+    /// must rewrite the blob instead of answering from the post cache.
+    pub fn clearMemory(self: *Store, io: std.Io) void {
+        self.cache.clear(io);
+        self.fs.forgetAll(io);
+        self.mctx.bind(.{ .rw = self.rawRw() });
+    }
+
     pub fn post(self: *Store, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
         const cid = stores.hash(key, data);
         // Enforce the storage invariant: a blob lives in exactly one tier
@@ -380,6 +416,46 @@ const LmdbStore = struct {
         defer txn.abort();
         const db = lmdb.Database{ .txn = txn, .dbi = self.dbi };
         return (try db.get(&key)) != null;
+    }
+
+    /// listCids appends every CID in the inline table to `out`. Keys are the
+    /// raw 32-byte CID (see put); a malformed key is skipped.
+    fn listCids(self: *LmdbStore, alloc: std.mem.Allocator, out: *std.ArrayList(stores.CID)) !void {
+        const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
+        defer txn.abort();
+        const db = lmdb.Database{ .txn = txn, .dbi = self.dbi };
+        var cursor = try db.cursor();
+        defer cursor.deinit();
+        var key = (try cursor.goToFirst()) orelse return;
+        while (true) {
+            if (key.len == @sizeOf(stores.CID)) {
+                try out.append(alloc, @as(stores.CID, @bitCast(key[0..@sizeOf(stores.CID)].*)));
+            }
+            key = (try cursor.goToNext()) orelse break;
+        }
+    }
+
+    /// deleteCids removes each CID's key from the inline table in one write
+    /// transaction. A key that is not present is ignored.
+    fn deleteCids(self: *LmdbStore, io: std.Io, cids: []const stores.CID) !void {
+        if (cids.len == 0) return;
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
+        {
+            errdefer txn.abort();
+            const db = lmdb.Database{ .txn = txn, .dbi = self.dbi };
+            for (cids) |cid| {
+                var key: [32]u8 = @bitCast(cid);
+                db.delete(&key) catch |err| switch (err) {
+                    error.MDB_NOTFOUND => {},
+                    else => return err,
+                };
+            }
+        }
+        // A failed commit already aborted the txn; aborting again would end
+        // the shared write txn twice.
+        try txn.commit();
     }
 
     /// put stores `data` under the caller-provided `cid` without hashing. Only
@@ -511,6 +587,19 @@ const LruCache = struct {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
         return self.map.contains(cid);
+    }
+
+    /// remove drops `cid` from the cache if present, freeing its node. A
+    /// missing CID is a no-op.
+    fn remove(self: *LruCache, io: std.Io, cid: stores.CID) void {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        const removed = self.map.fetchRemove(cid) orelse return;
+        const n = removed.value;
+        self.unlink(n);
+        self.bytes -= n.data.len;
+        self.alloc.free(n.data);
+        self.alloc.destroy(n);
     }
 
     /// put inserts or refreshes `cid` and evicts least-recently-used entries
@@ -698,6 +787,45 @@ const FSStore = struct {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
         self.known.put(self.alloc, cid, {}) catch {};
+    }
+
+    /// forget drops `cid` from the presence set after its file is removed.
+    fn forget(self: *FSStore, io: std.Io, cid: stores.CID) void {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        _ = self.known.remove(cid);
+    }
+
+    /// forgetAll empties the presence set. Called after a GC sweep, when the
+    /// set's entries may name blobs that no longer exist.
+    fn forgetAll(self: *FSStore, io: std.Io) void {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        self.known.clearRetainingCapacity();
+    }
+
+    /// listCids appends the CID of every blob file in the directory to `out`.
+    /// A name that is not 32 lowercase hex digits (or not a file) is skipped;
+    /// only Store writes here, so such entries are foreign and ignored.
+    fn listCids(self: *FSStore, io: std.Io, alloc: std.mem.Allocator, out: *std.ArrayList(stores.CID)) !void {
+        var it = self.dir.iterate();
+        while (try it.next(io)) |ent| {
+            if (ent.kind != .file) continue;
+            if (ent.name.len != 32) continue;
+            const low = std.fmt.parseInt(u128, ent.name, 16) catch continue;
+            try out.append(alloc, @as(stores.CID, low));
+        }
+    }
+
+    /// delete removes `cid`'s blob file. A missing file is not an error: the
+    /// caller may be sweeping a CID that lived only in the LMDB tier.
+    fn delete(self: *FSStore, io: std.Io, cid: stores.CID) !void {
+        const name = fileName(cid);
+        self.dir.deleteFile(io, name[0..]) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        self.forget(io, cid);
     }
 };
 

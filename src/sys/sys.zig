@@ -11,6 +11,7 @@ const git = @import("git");
 const jobm = @import("job.zig");
 const Job = jobm.Job;
 const JobDB = @import("jobdb.zig").JobDB;
+const JobRecord = @import("jobdb.zig").JobRecord;
 const Task = jobm.Task;
 const Result = jobm.Result;
 
@@ -21,6 +22,7 @@ const hostCost = @import("resource.zig").hostCost;
 const cpu_per_core = @import("resource.zig").cpu_per_core;
 const store_mod = @import("store.zig");
 const Store = store_mod.Store;
+const gc_mod = @import("gc.zig");
 
 const btree_branching_factor = 8;
 
@@ -230,7 +232,8 @@ pub const System = struct {
         // The blob store's filesystem tier lives under {state_dir}/blob; its
         // inline tier is the named "blobs" table in the same LMDB environment.
         try state_dir.createDirPath(io, "blob");
-        const blob_dir = try state_dir.openDir(io, "blob", .{});
+        // Opened iterable: the GC's sweep walks the blob directory.
+        const blob_dir = try state_dir.openDir(io, "blob", .{ .iterate = true });
         const store = try allocator.create(Store);
         errdefer allocator.destroy(store);
         store.* = try Store.init(allocator, io, blob_dir, lmdb_env, cfg.blob_lmdb_cutoff);
@@ -561,6 +564,75 @@ pub const System = struct {
         return self.execs.producerFor(alloc, io, task);
     }
 
+    /// pruneJobs removes every job record older than `cutoff_ms` (a Unix
+    /// millisecond timestamp) whose task has no surviving cache entry, and
+    /// returns how many it removed. The job's scratch/log directory is deleted
+    /// with the record. A recent job, or one whose result the cache
+    /// preserves, is kept. Pruning only drops roots; `gc` then reclaims the
+    /// blobs they alone held.
+    pub fn pruneJobs(self: *System, cutoff_ms: u64) !usize {
+        const io = self.io;
+        const alloc = self.alloc;
+
+        // The cache probe opens its own read transaction, and LMDB allows one
+        // transaction per thread, so collect the old candidates under
+        // forEachJob's transaction first and probe the cache after it closes.
+        var candidates: std.ArrayList(OldJob) = .empty;
+        defer candidates.deinit(alloc);
+        var ctx = PruneCtx{
+            .alloc = alloc,
+            .cutoff_ms = cutoff_ms,
+            .candidates = &candidates,
+        };
+        try self.jobdb.forEachJob(io, &ctx, collectOldJob);
+
+        var stale: std.ArrayList(FQJobID) = .empty;
+        defer stale.deinit(alloc);
+        for (candidates.items) |candidate| {
+            if (try self.execs.cache.contains(io, candidate.task)) continue;
+            try stale.append(alloc, candidate.id);
+        }
+        if (stale.items.len == 0) return 0;
+
+        // Remove each pruned job's scratch/log directory before its record.
+        for (stale.items) |id| {
+            const hex = id.toString();
+            var path_buf: [4 + 32 + 1]u8 = undefined;
+            const path = try std.fmt.bufPrint(&path_buf, "job/{s}", .{hex[0..]});
+            self.state_dir.deleteTree(io, path) catch {};
+        }
+        try self.jobdb.deleteJobs(io, alloc, stale.items);
+        return stale.items.len;
+    }
+
+    /// purgeGitCache empties the shared git importer cache (blob extents,
+    /// imported roots, and parsed trees) and returns how many rows it removed.
+    /// A later git import misses the cache and re-fetches from the network.
+    pub fn purgeGitCache(self: *System) !usize {
+        return self.git_import_cache.purge(self.io);
+    }
+
+    /// purgeCache removes every task-cache entry whose op `keep` rejects and
+    /// returns how many it removed. A surviving entry (one `keep` accepts)
+    /// stays a root for the next `gc`. `want purge` passes a predicate that
+    /// keeps the network-IO ops, whose results are expensive to recompute.
+    pub fn purgeCache(self: *System, keep: *const fn (op: []const u8) bool) !usize {
+        return self.execs.cache.purge(self.io, keep);
+    }
+
+    /// gc runs the store's mark-and-sweep collector (see gc.zig): it keeps
+    /// every blob reachable from the surviving task-cache entries and the git
+    /// importer cache, and deletes the rest. It must not run while jobs are
+    /// in flight.
+    pub fn gc(self: *System) !gc_mod.Stats {
+        const stats = try gc_mod.collect(self, self.io, self.alloc);
+        // The collector may have deleted descriptor blobs that type_ctx still
+        // names. Drop the cache so the next use re-derives and re-posts them.
+        self.type_ctx.deinit();
+        self.type_ctx = zigcelium.Ctx.init(self.alloc, self.store.rw().wo());
+        return stats;
+    }
+
     // loadRootJob loads a single root job from JobDB into the cache on demand.
     fn loadRootJob(self: *System, id: FQJobID) !*Job {
         const rec = (try self.jobdb.getJob(self.io, id)) orelse return error.RootJobNotFound;
@@ -653,6 +725,23 @@ pub const System = struct {
         }
     }
 };
+
+/// OldJob is a job record whose id is old enough to consider pruning.
+const OldJob = struct { id: FQJobID, task: Task };
+
+/// PruneCtx is the collector pruneJobs hands to JobDB.forEachJob.
+const PruneCtx = struct {
+    alloc: std.mem.Allocator,
+    cutoff_ms: u64,
+    candidates: *std.ArrayList(OldJob),
+};
+
+/// collectOldJob appends a candidate when it is older than the cutoff. The
+/// cache probe happens later, outside forEachJob's read transaction.
+fn collectOldJob(ctx: *PruneCtx, id: FQJobID, rec: JobRecord) !void {
+    if (id.created_at >= ctx.cutoff_ms) return;
+    try ctx.candidates.append(ctx.alloc, .{ .id = id, .task = rec.task });
+}
 
 /// Capability represents access to an external resource.
 /// The System can intern ports representing resources

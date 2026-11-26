@@ -18,6 +18,8 @@ const build_cmd = @import("build.zig");
 const jobs_cmd = @import("jobs.zig");
 const logs_cmd = @import("logs.zig");
 const loop_cmd = @import("loop.zig");
+const purge_cmd = @import("purge.zig");
+const prune_cmd = @import("prune.zig");
 
 /// interrupted tracks whether the user has signalled the process while a
 /// command was running (the watcher cancelled its root jobs; the command
@@ -409,6 +411,18 @@ const Cmds = [_]Cmd{
         .needs_system = false,
     },
     .{
+        .name = "purge",
+        .usage = "purge",
+        .help = "Clear the local and git import caches and cached non-IO tasks",
+        .run = cmdPurge,
+    },
+    .{
+        .name = "prune",
+        .usage = "prune",
+        .help = "Remove job history older than an hour with no cache entry, then garbage-collect the blob store",
+        .run = cmdPrune,
+    },
+    .{
         .name = "help",
         .usage = "help",
         .help = "Show this help message",
@@ -447,6 +461,14 @@ fn cmdLoop(ctx: *const CmdContext) !void {
     var dir = try std.Io.Dir.cwd().openDir(ctx.io, ".", .{ .iterate = true });
     defer dir.close(ctx.io);
     try loop_cmd.run(ctx.io, dir, ctx.alloc);
+}
+
+fn cmdPurge(ctx: *const CmdContext) !void {
+    try purge_cmd.run(ctx.io, ctx.dir.?, ctx.system.?);
+}
+
+fn cmdPrune(ctx: *const CmdContext) !void {
+    try prune_cmd.run(ctx.io, ctx.system.?);
 }
 
 fn cmdConfig(ctx: *const CmdContext) !void {
@@ -1019,4 +1041,6 @@ test {
     _ = @import("jobs.zig");
     _ = @import("logs.zig");
     _ = @import("joblogs.zig");
+    _ = @import("purge.zig");
+    _ = @import("prune.zig");
 }

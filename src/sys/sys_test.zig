@@ -1105,3 +1105,253 @@ test "a child cannot outlive its parent's timeout" {
     _ = system.cancelRootJobs();
     try std.testing.expectError(error.Canceled, parent.await());
 }
+
+test "gc keeps surviving cache roots and sweeps the rest" {
+    const io = System.testIo();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const keep_av = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "keep-me"));
+    const drop_av = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "drop-me"));
+
+    const fqid = FQJobID{ .created_at = 1, .random = 2 };
+
+    // An IO entry survives the purge and roots `keep_av`.
+    const io_task = Task{
+        .op_name = try myccanon.SmallString.init("download.file"),
+        .input = keep_av,
+    };
+    try system.execs.cache.put(io, io_task, fqid, keep_av);
+
+    // A compute entry is purged, leaving `drop_av` unreachable.
+    const compute_task = Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = drop_av,
+    };
+    try system.execs.cache.put(io, compute_task, fqid, drop_av);
+
+    const removed = try system.purgeCache(struct {
+        fn keep(op: []const u8) bool {
+            return std.mem.eql(u8, op, "download.file");
+        }
+    }.keep);
+    try std.testing.expectEqual(@as(usize, 1), removed);
+
+    const stats = try system.gc();
+    try std.testing.expect(stats.deleted >= 1);
+
+    var keep_cids = [_]stores.CID{keep_av.ref.cid};
+    try std.testing.expect(try system.store.exists(io, &keep_cids));
+    var drop_cids = [_]stores.CID{drop_av.ref.cid};
+    try std.testing.expect(!try system.store.exists(io, &drop_cids));
+}
+
+test "gc walks opaque Segment closures and drops unreachable ones" {
+    const io = System.testIo();
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+    const rw = system.store.rw();
+
+    // Two filesystem segments, written straight to the System store. Their
+    // node and extent blobs live in the store; only the kept one is rooted.
+    var keep_w = try wantfs.Writer.init(alloc, rw.wo());
+    defer keep_w.deinit();
+    try keep_w.putFile(io, "keep.txt", 0o100644, "keep");
+    const keep_seg = try keep_w.flush(io);
+
+    var drop_w = try wantfs.Writer.init(alloc, rw.wo());
+    defer drop_w.deinit();
+    try drop_w.putFile(io, "drop.txt", 0o100644, "drop");
+    const drop_seg = try drop_w.flush(io);
+
+    // The kept segment travels as an opaque ref inside the cache entry's
+    // value. Marking it forces the GC's opaque handler to walk its closure.
+    const av = try wantfs.Segment.marshaller.makeAnyValue(wantfs.Segment, io, rw.wo(), keep_seg);
+    const task = Task{
+        .op_name = try myccanon.SmallString.init("download.git_commit_tree"),
+        .input = av,
+    };
+    const fqid = FQJobID{ .created_at = 1, .random = 2 };
+    try system.execs.cache.put(io, task, fqid, av);
+
+    _ = try system.gc();
+
+    // The kept segment's node blob and the dropped one's must be handled
+    // oppositely: the kept node survives, the dropped node is swept.
+    var keep_node = [_]stores.CID{keep_seg.index.ref};
+    try std.testing.expect(try system.store.exists(io, &keep_node));
+    var drop_node = [_]stores.CID{drop_seg.index.ref};
+    try std.testing.expect(!try system.store.exists(io, &drop_node));
+}
+
+test "prune removes old uncached jobs and keeps recent or cached ones" {
+    const io = System.testIo();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+    const rw = system.store.rw();
+
+    const old_av = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "old"));
+    const cached_av = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "cached"));
+    const recent_av = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "recent"));
+
+    const now_ms: u64 = @intCast(std.Io.Timestamp.now(io, .real).toMilliseconds());
+    const old_ms = now_ms - 2 * 60 * 60 * 1000;
+    const cutoff_ms = now_ms - 60 * 60 * 1000;
+
+    const base_budget = Cost{ .memory = 1, .cpu = 1, .timeout = 0 };
+
+    // An old job with no cache entry: its input/output roots must go.
+    const old_id = FQJobID{ .created_at = old_ms, .random = 1 };
+    const old_task = Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = old_av,
+    };
+    try system.jobdb.putJob(io, old_id, .{
+        .task = old_task,
+        .budget = base_budget,
+        .spawned_at = .fromNanoseconds(0),
+        .done = .{
+            .budget = base_budget,
+            .spawned_at = .fromNanoseconds(0),
+            .running_at = .fromNanoseconds(0),
+            .done_at = .fromNanoseconds(0),
+            .queued_acc = std.Io.Duration.zero,
+            .outcome = .{ .ok = .{ .value = old_av, .computed_by = null, .do_not_cache = false } },
+        },
+    });
+
+    // An old job whose task is cached: the cache preserves its result, so the
+    // record stays even though it is old.
+    const cached_id = FQJobID{ .created_at = old_ms, .random = 2 };
+    const cached_task = Task{
+        .op_name = try myccanon.SmallString.init("download.file"),
+        .input = cached_av,
+    };
+    try system.execs.cache.put(io, cached_task, cached_id, cached_av);
+    try system.jobdb.putJob(io, cached_id, .{
+        .task = cached_task,
+        .budget = base_budget,
+        .spawned_at = .fromNanoseconds(0),
+        .done = null,
+    });
+
+    // A recent job with no cache entry: too young to prune.
+    const recent_id = FQJobID{ .created_at = now_ms, .random = 3 };
+    const recent_task = Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = recent_av,
+    };
+    try system.jobdb.putJob(io, recent_id, .{
+        .task = recent_task,
+        .budget = base_budget,
+        .spawned_at = .fromNanoseconds(0),
+        .done = null,
+    });
+
+    const pruned = try system.pruneJobs(cutoff_ms);
+    try std.testing.expectEqual(@as(usize, 1), pruned);
+    try std.testing.expect((try system.jobdb.getJob(io, old_id)) == null);
+    try std.testing.expect((try system.jobdb.getJob(io, cached_id)) != null);
+    try std.testing.expect((try system.jobdb.getJob(io, recent_id)) != null);
+
+    _ = try system.gc();
+
+    var old_cids = [_]stores.CID{old_av.ref.cid};
+    try std.testing.expect(!try system.store.exists(io, &old_cids));
+    var cached_cids = [_]stores.CID{cached_av.ref.cid};
+    try std.testing.expect(try system.store.exists(io, &cached_cids));
+    var recent_cids = [_]stores.CID{recent_av.ref.cid};
+    try std.testing.expect(try system.store.exists(io, &recent_cids));
+}
+
+test "gc marks Segments nested in a struct root" {
+    const io = System.testIo();
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+    const rw = system.store.rw();
+
+    var wa = try wantfs.Writer.init(alloc, rw.wo());
+    defer wa.deinit();
+    try wa.putFile(io, "a.txt", 0o100644, "aaaa");
+    const seg_a = try wa.flush(io);
+
+    var wb = try wantfs.Writer.init(alloc, rw.wo());
+    defer wb.deinit();
+    try wb.putFile(io, "b.txt", 0o100644, "bbbbbbbb");
+    const seg_b = try wb.flush(io);
+
+    const Outer = struct { a: wantfs.Segment, b: wantfs.Segment, n: u32 };
+    const m: zmyc.Marshaller = .{ .marshalRefOpaque = wantfs.ref_opaque };
+    const av = try m.makeAnyValue(Outer, io, rw.wo(), .{ .a = seg_a, .b = seg_b, .n = 7 });
+
+    const task = Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = av,
+    };
+    try system.execs.cache.put(io, task, FQJobID{ .created_at = 1, .random = 2 }, av);
+
+    _ = try system.gc();
+
+    // Re-emit each segment; Writer.push fails with ExtentRefIntegrity if a
+    // referenced extent blob was swept.
+    try reemitSegment(&system, io, alloc, seg_a);
+    try reemitSegment(&system, io, alloc, seg_b);
+}
+
+fn reemitSegment(system: *System, io: std.Io, alloc: std.mem.Allocator, seg: wantfs.Segment) !void {
+    var it = try wantfs.Iter.init(io, alloc, system.store.rw().ro(), seg, .{});
+    defer it.deinit();
+    var w = try wantfs.Writer.init(alloc, system.store.rw().wo());
+    defer w.deinit();
+    while (try it.next(io)) |ent| {
+        try w.push(io, ent);
+    }
+    _ = try w.flush(io);
+}
+
+test "gc keeps reachable filesystem-tier blobs" {
+    const io = System.testIo();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    // Force every blob to the filesystem tier, whose on-disk name keeps only
+    // the low 128 bits of the CID. The sweep must still recognize the full
+    // CID as marked and keep the blob.
+    system.store.setCutoff(0);
+    const rw = system.store.rw();
+    const av = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "fs-resident"));
+
+    const task = Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = av,
+    };
+    try system.execs.cache.put(io, task, FQJobID{ .created_at = 1, .random = 2 }, av);
+
+    _ = try system.gc();
+
+    var cids = [_]stores.CID{av.ref.cid};
+    try std.testing.expect(try system.store.exists(io, &cids));
+}

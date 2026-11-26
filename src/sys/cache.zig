@@ -40,6 +40,91 @@ pub const Cache = struct {
         return try deserialize(alloc, io, value);
     }
 
+    /// contains reports whether `task` has a cache entry, without decoding
+    /// the entry's value. It is the cheap probe `want prune` uses to keep the
+    /// job records whose results the cache already preserves.
+    pub fn contains(self: *Cache, io: std.Io, task: jobs.Task) !bool {
+        _ = io;
+        var t = task;
+        const key = myc.asBytes(jobs.Task, &t);
+        const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
+        defer txn.abort();
+        return (try txn.get(key)) != null;
+    }
+
+    /// Row is one decoded cache entry: the Task that keys it and the entry
+    /// (producing job id plus result value) it holds. It is what the GC reads
+    /// to root the store's reachability walk.
+    pub const Row = struct { task: jobs.Task, entry: Entry };
+
+    /// task_key_len is the on-disk key length of a Task: the packed byte size
+    /// Mycelium uses (`@bitSizeOf` rounded up), not Zig's `@sizeOf`, which
+    /// pads the struct to a larger byte count.
+    const task_key_len = (@bitSizeOf(jobs.Task) + 7) / 8;
+
+    /// purge removes every entry whose task op is rejected by `keep` and
+    /// returns how many it removed. `keep` receives the op name (for example
+    /// "download.file") and returns true when the entry must survive. Writes
+    /// are serialized with `put`.
+    pub fn purge(self: *Cache, io: std.Io, keep: *const fn (op: []const u8) bool) !usize {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+
+        const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
+        var removed: usize = 0;
+        {
+            errdefer txn.abort();
+            const db = try txn.database(null, .{});
+            var cursor = try db.cursor();
+            defer cursor.deinit();
+            var key = (try cursor.goToFirst()) orelse {
+                try txn.commit();
+                return 0;
+            };
+            while (true) {
+                if (key.len == task_key_len) {
+                    var task: jobs.Task = undefined;
+                    @memcpy(std.mem.asBytes(&task)[0..task_key_len], key[0..task_key_len]);
+                    const op_name = task.op_name;
+                    if (!keep(op_name.str())) {
+                        try cursor.deleteCurrentKey();
+                        removed += 1;
+                    }
+                }
+                key = (try cursor.goToNext()) orelse break;
+            }
+        }
+        // A failed commit already aborted the txn; aborting again would end
+        // the shared write txn twice.
+        try txn.commit();
+        return removed;
+    }
+
+    /// listRows returns every cache entry as a Row. The caller owns the slice
+    /// and frees it with `alloc`.
+    pub fn listRows(self: *Cache, io: std.Io, alloc: std.mem.Allocator) ![]Row {
+        const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
+        defer txn.abort();
+        const db = try txn.database(null, .{});
+        var cursor = try db.cursor();
+        defer cursor.deinit();
+
+        var out: std.ArrayList(Row) = .empty;
+        errdefer out.deinit(alloc);
+        var key = (try cursor.goToFirst()) orelse return out.toOwnedSlice(alloc);
+        while (true) {
+            if (key.len == task_key_len) {
+                const raw = try cursor.getCurrentEntry();
+                var task: jobs.Task = undefined;
+                @memcpy(std.mem.asBytes(&task)[0..task_key_len], raw.key[0..task_key_len]);
+                const entry = try deserialize(alloc, io, raw.value);
+                try out.append(alloc, .{ .task = task, .entry = entry });
+            }
+            key = (try cursor.goToNext()) orelse break;
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
     // put stores the entry for `task`. Writes are serialized because LMDB
     // permits only one write transaction at a time.
     pub fn put(self: *Cache, io: std.Io, task: jobs.Task, fqid: sys.FQJobID, result: myc.AnyValue) !void {

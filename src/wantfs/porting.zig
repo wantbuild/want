@@ -649,8 +649,16 @@ pub const Importer = struct {
                         // The scan frees every extent with the importer's
                         // allocator, so a cache hit must allocate there too.
                         if (try c.lookup(self.alloc, cache_key.?, e.size, e.mtime_ns)) |exts| {
-                            try scan.put(io, e.path, exts);
-                            continue;
+                            // A GC may have swept the cached extents' blobs
+                            // since the entry was written (the worktree import
+                            // cache is not a store root). A stale entry is a
+                            // miss: free it and re-read the file below, which
+                            // reposts the blobs under the same key.
+                            if (try extentsPosted(self.wo, io, exts)) {
+                                try scan.put(io, e.path, exts);
+                                continue;
+                            }
+                            self.alloc.free(exts);
                         }
                     }
                     group.async(io, importPathTask, .{ImportCtx{
@@ -679,6 +687,16 @@ pub const Importer = struct {
         }
         try group.await(io);
         if (first_err) |err| return err;
+    }
+
+    /// extentsPosted reports whether every extent's blob is still present in
+    /// `dst`. It guards the import cache against a store GC: a cached entry
+    /// whose blobs were swept must not be handed out as if it were live.
+    fn extentsPosted(dst: stores.WO, io: std.Io, exts: []const Extent) !bool {
+        for (exts) |ext| {
+            if (!try dst.existsUnit(io, ext.ref)) return false;
+        }
+        return true;
     }
 
     /// buildEntries converts the imported `collected` entries into
