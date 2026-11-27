@@ -97,6 +97,23 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mycelium", .module = mycelium_mod },
         },
     });
+    // `mach` is the per-architecture machine state: the hart registers and the
+    // page-table entry layout. It is target-agnostic, so each compilation unit
+    // that imports it resolves it for that unit's target.
+    const mach_mod = b.addModule("mach", .{
+        .root_source_file = b.path("src/mach/mach.zig"),
+    });
+    // `machemu` is the machine-emulation layer. Its root re-exports the
+    // riscv64 user-mode hart, which pulls in its own sources by path, so the
+    // root build needs no package for it. The Sv48 page-table entry comes from
+    // `mach`.
+    const machemu_mod = b.addModule("machemu", .{
+        .root_source_file = b.path("src/machemu/root.zig"),
+        .target = b.graph.host,
+        .imports = &.{
+            .{ .name = "mach", .module = mach_mod },
+        },
+    });
     const wantfs_mod = b.addModule("wantfs", .{
         .root_source_file = b.path("src/wantfs/wantfs.zig"),
         .target = target,
@@ -730,6 +747,13 @@ pub fn build(b: *std.Build) void {
     const sys_tests = b.addTest(.{
         .root_module = sys_mod,
     });
+    // `machemu` tests run the machine-emulation layer's suite
+    // (src/machemu/riscv64/test.zig, pulled in by the module root's test
+    // block). It is a pure interpreter with no host dependencies, so the
+    // artifact needs nothing else.
+    const machemu_tests = b.addTest(.{
+        .root_module = machemu_mod,
+    });
 
     // `exec` runs the tests declared inside the exec module itself in one
     // artifact (src/exec/root.zig pulls in every executor's test file, e.g.
@@ -897,6 +921,9 @@ pub fn build(b: *std.Build) void {
     const sys_step = b.step("sys", "Build and test the sys module");
     sys_step.dependOn(&b.addRunArtifact(sys_tests).step);
 
+    const machemu_step = b.step("machemu", "Build and test the machine-emulation module");
+    machemu_step.dependOn(&b.addRunArtifact(machemu_tests).step);
+
     const nnc_step = b.step("nnc", "Build and test the nnc container module");
     nnc_step.dependOn(&b.addRunArtifact(nnc_tests).step);
 
@@ -945,6 +972,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(worktree_step);
     test_step.dependOn(tui_step);
     test_step.dependOn(sys_step);
+    test_step.dependOn(machemu_step);
     test_step.dependOn(nnc_step);
     test_step.dependOn(usnet_step);
     test_step.dependOn(sandbox_step);
@@ -977,6 +1005,7 @@ pub fn build(b: *std.Build) void {
     test_fast_step.dependOn(zigcelium_step);
     test_fast_step.dependOn(wantfs_step);
     test_fast_step.dependOn(tui_step);
+    test_fast_step.dependOn(machemu_step);
     test_fast_step.dependOn(sandbox_step);
     test_fast_step.dependOn(oci_step);
     test_fast_step.dependOn(zio_step);
@@ -1019,6 +1048,7 @@ pub fn build(b: *std.Build) void {
         worktree_tests.root_module,
         tui_tests.root_module,
         sys_tests.root_module,
+        machemu_tests.root_module,
         nnc_tests.root_module,
         sandbox_tests.root_module,
         exec_tests.root_module,
