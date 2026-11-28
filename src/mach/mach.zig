@@ -22,3 +22,6 @@ pub const arm64 = @import("arm64.zig");
 
 pub const Thread = Mach.Thread;
 pub const Space = Mach.Space;
+
+/// elf loads a static riscv64 userspace image into a `Space`.
+pub const elf = @import("elf.zig");

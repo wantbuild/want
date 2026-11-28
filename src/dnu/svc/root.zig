@@ -1,0 +1,113 @@
+//! svc is the guest-side service layer: request/response protocols spoken over
+//! `dev.Pipe` devices, plus the services built on them.
+//!
+//! `AskProtocol` is the generic protocol: a request goes out on lane 0 and a response
+//! comes back on lane 1. Both lanes are single-producer single-consumer, so the
+//! two ends synchronize through `dev.Pipe.Lane`'s `wait`/`wake` rather than a lock.
+
+const std = @import("std");
+const dev = @import("dev");
+
+pub const cap = @import("cap.zig");
+/// caps is an alias for the capability service, so callers can spell the
+/// client `svc.caps.Client` and the type `svc.caps.Cap`.
+pub const caps = cap;
+pub const Cap = cap.Cap;
+
+pub const health = @import("health.zig");
+/// HealthNode is one end of the heartbeat service; `health.Side` says which.
+pub const HealthNode = health.Node;
+
+pub const time = @import("time.zig");
+/// TimeClient and TimeServer are the two ends of the clock service.
+pub const TimeClient = time.Client;
+pub const TimeServer = time.Server;
+
+pub const mem = @import("mem.zig");
+pub const DynMemClient = mem.Client;
+pub const DynMemServer = mem.Server;
+
+pub const compute = @import("compute.zig");
+/// ComputeClient and ComputeServer are the two ends of the compute service.
+pub const ComputeClient = compute.Client;
+pub const ComputeServer = compute.Server;
+
+pub const http = @import("http.zig");
+pub const HTTPSession = http.Session;
+
+pub const cache = @import("cache.zig");
+/// Cache keeps capabilities mounted in one space, least recently used first.
+pub const MappedCache = cache.Cache;
+
+/// bytestream is the one-way byte stream service: a `Sink` writes bytes into a
+/// lane and a `Source` reads them out. The console is built on it.
+pub const bytestream = @import("bytestream.zig");
+pub const ByteSink = bytestream.Sink;
+pub const ByteSource = bytestream.Source;
+
+pub const socket = @import("socket.zig");
+/// SocketsClient and SocketsServer are the two ends of the socket service. The
+/// plural names are deliberate: one pipe carries any number of sockets.
+pub const SocketsClient = socket.Client;
+pub const SocketsServer = socket.Server;
+
+pub const AskProtocol = @import("ask.zig").AskProtocol;
+
+/// mach is the per-architecture thread state, so a service can hold a hart's
+/// registers without depending on a particular machine.
+pub const mach = @import("mach");
+/// Thread is the hart state for this target.
+pub const Thread = mach.Thread;
+
+/// Fallible pairs a payload with a status code, so a fixed-size reply can
+/// carry either a result or the reason there is none.
+pub fn Fallible(comptime T: type, comptime E: type) type {
+    return extern struct {
+        payload: T,
+        err: E, // OK means the payload is valid
+    };
+}
+
+/// WireUnion tags an extern union so it can cross a device lane.
+///
+/// A wire message is a union of per-operation payloads plus a discriminator the
+/// sender owns, and the protocol does not interpret either: the caller sets the
+/// tag and reads the matching member. `U` must be an extern union, because the
+/// result is an extern struct written straight to a lane, and every member must
+/// be named by a field of `Tag`, so the payload and the discriminator cannot
+/// drift apart.
+///
+/// `Tag` must be an enum with an explicit backing type (`enum(u32) { ... }`),
+/// so both ends agree on the number of bytes the discriminator takes, and it
+/// should be non-exhaustive (`{ ..., _ }`): the tag arrives from the other end
+/// of the pipe, and a `_` lets a server switch on it with an `else` arm that
+/// rejects what it does not know instead of trapping on an invalid enum value.
+pub fn WireUnion(comptime U: type, comptime Tag: type) type {
+    const info = @typeInfo(U);
+    if (info != .@"union")
+        @compileError("WireUnion requires an extern union, got " ++ @tagName(info));
+    if (info.@"union".layout != .@"extern")
+        @compileError("WireUnion requires an extern union, got a " ++ @tagName(info.@"union".layout) ++ " union");
+
+    const tag_info = @typeInfo(Tag);
+    if (tag_info != .@"enum")
+        @compileError("WireUnion requires an enum tag, got " ++ @tagName(tag_info));
+    // A tag is peer-supplied data, so it must be able to hold a value the enum
+    // does not name: an exhaustive enum would make the server's `else` arm dead
+    // code and turn an unknown tag into an invalid enum value.
+    if (tag_info.@"enum".mode != .nonexhaustive)
+        @compileError("WireUnion tag " ++ @typeName(Tag) ++
+            " must be non-exhaustive: add a '_' field so unknown tags survive the wire");
+
+    // Every payload has to be selectable, or a request could be sent that no
+    // tag can name.
+    for (info.@"union".field_names) |name| {
+        if (!@hasField(Tag, name))
+            @compileError("WireUnion tag " ++ @typeName(Tag) ++ " has no field named '" ++ name ++ "'");
+    }
+
+    return extern struct {
+        data: U,
+        tag: Tag,
+    };
+}

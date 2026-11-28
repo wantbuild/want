@@ -1,0 +1,1031 @@
+//! io adapts the rvm user-space syscalls to `std.Io`.
+//!
+//! The syscalls themselves are synchronization only (AWAIT_UNIT, AWAIT_ANY,
+//! AWAIT_2, AWAIT_3 and NOTIFY), so what this file can genuinely implement is
+//! the futex pair, cancelation, and — when the state was built with a clock —
+//! the clock. Everything else is taken from the standard library's
+//! "system with no I/O" table (`std.Io.failing`): a bare hart has no
+//! filesystem, network, or entropy, so those operations report the errors
+//! `std.Io` defines for them.
+//!
+//! A guest has no clock of its own, so the time methods ask the clock service
+//! in `svc/time.zig`. A wait with a deadline is a sleep request the server
+//! leaves unanswered until the deadline: the guest blocks on the reply lane and
+//! the answer is what wakes it. Nothing polls, and no timer device is needed.
+//!
+//! Nothing here is global: `IO` is the state, `initIO` fills in a caller-owned
+//! one and returns the interface over it, and the interface holds a pointer to
+//! that state. A program that builds two of them gets two independent clocks.
+//!
+//! The work is in methods on `IO`; `trampolines` is the thin skin that turns
+//! `std.Io`'s untyped `userdata` back into a `*IO`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const user = @import("root.zig");
+const bytestream = @import("svc").bytestream;
+const caps = @import("svc").caps;
+const time = @import("svc").time;
+
+const WatchAny = user.WatchAny;
+
+/// max_fibers is how many tasks an `IO` can have alive at once. Each costs a
+/// stack from the caller's allocator, so it is deliberately small.
+pub const max_fibers = 16;
+/// max_watches is the size of the AWAIT_ANY set. A blocked task registers one
+/// watch per word it waits on; a futex with a deadline registers two.
+pub const max_watches = 32;
+/// fiber_stack_bytes is the stack each task runs on.
+pub const fiber_stack_bytes = 16 * 1024;
+
+/// Start is the task body `async`/`concurrent` hand the scheduler: the caller's
+/// context (a copy the scheduler owns) and where to write the result.
+const Start = *const fn (context: *const anyopaque, result: *anyopaque) void;
+
+/// ctxMake builds a saved-context value from the generic (sp, fp, pc) triple.
+/// `std.Io.fiber.Context` names those registers differently per architecture
+/// (`rsp`/`rbp`/`rip` on x86_64), so the scheduler works in these three names.
+inline fn ctxMake(sp: u64, fp: u64, pc: u64) std.Io.fiber.Context {
+    return switch (builtin.cpu.arch) {
+        .riscv64, .aarch64 => .{ .sp = sp, .fp = fp, .pc = pc },
+        .x86_64 => .{ .rsp = sp, .rbp = fp, .rip = pc },
+        else => @compileError("no saved-context fields for " ++ @tagName(builtin.cpu.arch)),
+    };
+}
+
+/// Fiber is one suspended task: its saved registers, its stack and the copies
+/// of the arguments and result the scheduler owns, plus the task-local state a
+/// hart would otherwise keep in `IO` (cancelation and the stderr lock depth).
+const Fiber = struct {
+    io: *IO = undefined,
+    /// index is the fiber's slot in the scheduler's array, so a running task can
+    /// name itself without pointer arithmetic.
+    index: u16 = 0,
+    /// ctx is the fiber's saved machine state; contextSwitch writes it on the
+    /// way out and reads it to resume.
+    ctx: std.Io.fiber.Context = ctxMake(0, 0, 0),
+    stack_mem: []u8 = &.{},
+    stack_align: std.mem.Alignment = .@"1",
+    args_mem: []u8 = &.{},
+    args_align: std.mem.Alignment = .@"1",
+    result_mem: []u8 = &.{},
+    result_align: std.mem.Alignment = .@"1",
+    start: Start = undefined,
+    state: State = .free,
+    /// cancel is set by `Future.cancel`/`Group.cancel`; every cancelation point
+    /// checks it.
+    cancel: bool = false,
+    cancel_protection: std.Io.CancelProtection = .unblocked,
+    /// stderr_depth is this task's recursion depth on the shared stderr lock,
+    /// so a task holding it can log again without the depth belonging to another.
+    stderr_depth: usize = 0,
+    /// awaited_by is the task parked in `Future.await` on this one.
+    awaited_by: ?u16 = null,
+
+    const State = enum { free, ready, running, blocked, done };
+};
+
+/// IO is the `userdata` for the interface: the cancel-protection bit, the clock
+/// when the program has one, and the stderr sink. It is the caller's state, not
+/// a global, so `io()` can be built as often as a program likes.
+pub const IO = struct {
+    cancel_protection: std.Io.CancelProtection = .unblocked,
+    /// cancel is the root's cancelation request. A fiber keeps its own in its
+    /// `Fiber`; the root has no fiber to keep it, so it lives here.
+    cancel: bool = false,
+    /// time is the clock service. Without one the time methods report the
+    /// failures `std.Io` defines for a clock that is not there.
+    time: ?*time.Client = null,
+    /// console, when given, is the bytestream sink `lockStderr` writes through.
+    /// Its own buffer holds the output between chunks; the writer is built on
+    /// first use (`stderrFile`).
+    console: ?*bytestream.Sink = null,
+    /// caps, when given, is the capability client `futexWake` notifies through,
+    /// so a wake reaches waiters by way of the trusted server rather than the
+    /// raw syscall. Without one the raw syscall is used.
+    caps: ?*caps.Client = null,
+    /// stderr is where `lockStderr` output goes. `std.Io.LockedStderr` is
+    /// defined in terms of a file writer, so the console writer sits inside one;
+    /// its file handle is never used, only its interface. A program with no
+    /// console gets a discarding sink here, so logging is never a trap.
+    stderr: std.Io.File.Writer = undefined,
+    stderr_ready: bool = false,
+    /// stderr_lock serializes stderr, and stderr_depth makes that lock
+    /// recursive: a panic may log while the code it interrupted already holds
+    /// it. A hart has one thread, so the depth alone is the owner.
+    stderr_lock: std.Io.Mutex = .init,
+    stderr_depth: usize = 0,
+
+    /// alloc backs fiber stacks and the per-task copies of arguments and
+    /// results. Without one there is no concurrency: `concurrent` reports
+    /// `ConcurrencyUnavailable` and `async` runs its function synchronously.
+    alloc: ?std.mem.Allocator = null,
+    /// The fiber scheduler. The root runs the loop; `ready` is the ring of
+    /// tasks waiting to run and `current` is the task running now, or null
+    /// while the root itself executes. `watches` is the AWAIT_ANY set, and
+    /// `watch_owner` maps each slot to the task that registered it.
+    fibers: [max_fibers]Fiber = undefined,
+    ready: [max_fibers]u16 = undefined,
+    /// sched_ready guards the one-time initialization of the scheduler tables.
+    /// They are left undefined otherwise, so a program that never spawns a task
+    /// does not pay to clear them.
+    sched_ready: bool = false,
+    ready_head: u16 = 0,
+    ready_len: u16 = 0,
+    watches: [max_watches]WatchAny = undefined,
+    watch_owner: [max_watches]u16 = undefined,
+    watch_len: u16 = 0,
+    current: ?u16 = null,
+    /// sched_ctx is where a task's yield lands: the root saves its state here
+    /// when it switches into a task and the task restores it to come back.
+    sched_ctx: std.Io.fiber.Context = ctxMake(0, 0, 0),
+
+    /// Options says what the interface should be built on.
+    pub const Options = struct {
+        /// time, when given, is the clock behind `now`, `clockResolution`,
+        /// `sleep`, and futex timeouts. Without one they report
+        /// `ClockUnavailable`, sleep does nothing, and timeouts are ignored, as
+        /// in `std.Io.failing`.
+        time: ?*time.Client = null,
+        /// console, when given, is the bytestream sink `lockStderr` writes
+        /// through. Its own buffer holds the output between chunks.
+        console: ?*bytestream.Sink = null,
+        /// caps, when given, is the capability client wakes go through instead
+        /// of the raw syscall.
+        caps: ?*caps.Client = null,
+    };
+
+    /// init returns the state an interface can be built on. Build it where it
+    /// will live: from here on the state points at itself in places, so a copy
+    /// is only ever made before it is used.
+    pub inline fn init(options: Options) IO {
+        return .{
+            .time = options.time,
+            .console = options.console,
+            .caps = options.caps,
+        };
+    }
+
+    /// io returns the `std.Io` interface over this state. The state must
+    /// outlive the interface, which only holds a pointer to it.
+    pub fn io(self: *IO) std.Io {
+        return .{ .userdata = self, .vtable = &vtable };
+    }
+
+    /// stderrWriter is the stderr sink as an ordinary writer, so a program can
+    /// print to it directly instead of going through `lockStderr`. It is null
+    /// when the program was built without a console.
+    pub fn stderrWriter(self: *IO) ?std.Io.Writer {
+        if (self.console == null) return null;
+        return self.stderrFile().interface;
+    }
+
+    /// stderrFile is the file-writer wrapper `LockedStderr` insists on, built on
+    /// first use: it has to hold the interface, and the interface has to point
+    /// at this state, which is not settled until the state is where the caller
+    /// put it. That is why this cannot happen in `init`.
+    fn stderrFile(self: *IO) *std.Io.File.Writer {
+        if (!self.stderr_ready) {
+            const i = self.io();
+            self.stderr = .{
+                .io = i,
+                // The file is never touched: everything goes through
+                // `interface`, which is the console writer or the discarding
+                // sink.
+                .file = .{ .handle = undefined, .flags = .{ .nonblocking = false } },
+                .interface = if (self.console) |sink|
+                    sink.writer(i)
+                else
+                    .{ .vtable = &discarding_vtable, .buffer = &.{} },
+            };
+            self.stderr_ready = true;
+        }
+        return &self.stderr;
+    }
+
+    /// futexWait blocks while the word at `ptr` equals its current value.
+    ///
+    /// With a clock wired, a timeout is honoured: the deadline is posted as a
+    /// sleep to the time service, and the wait ends on whichever comes first,
+    /// the word moving or the sleep being answered. Without a clock a timeout is
+    /// ignored (there is nothing to time it with) and the wait runs until the
+    /// word moves.
+    pub fn futexWait(self: *IO, ptr: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        if (@as(u32, @truncate(wordAt(ptr))) != expected) return; // already changed
+        // Inside a task the wait parks the task, not the hart, so the deadline
+        // is another watch the task blocks on rather than something the root
+        // waits out itself.
+        if (self.current != null) return self.futexWaitFiber(ptr, expected, timeout);
+        const clock = self.time orelse return waitUnit(ptr);
+        const iface = self.io();
+
+        // Where the reply will land: the sleep's answer moves this word, so it
+        // is the second watch of the wait. Reading it before posting the request
+        // means an answer that arrives immediately is still seen as a change.
+        const reply_word = clock.wakeWord();
+        const reply = reply_word.*;
+        const id = switch (timeout) {
+            .none => return waitUnit(ptr),
+            .duration => |d| clock.submitSleepFor(iface, nanosToU64(d.raw.toNanoseconds())) catch
+                return waitUnit(ptr),
+            .deadline => |t| clock.submitSleepUntil(iface, nanosToU64(t.raw.toNanoseconds())) catch
+                return waitUnit(ptr),
+        };
+        waitWordOrSleep(clock, iface, ptr, id, reply);
+    }
+
+    /// futexWaitUncancelable is `futexWait` without a cancelation point, and so
+    /// without a timeout.
+    pub fn futexWaitUncancelable(self: *IO, ptr: *const u32, expected: u32) void {
+        if (@as(u32, @truncate(wordAt(ptr))) != expected) return;
+        if (self.current != null) return self.futexWaitFiberUncancelable(ptr, expected);
+        waitUnit(ptr);
+    }
+
+    /// futexWake wakes at most `max_waiters` of the waiters on `ptr`; as in
+    /// `std.Io.futexWake`, zero wakes none.
+    ///
+    /// With a capability client wired, the wake goes to the server as a one-way
+    /// notify, which carries both the address and the count. The notify never
+    /// blocks: if its lane is full it reports `WouldBlock`, and the wake falls
+    /// back to the raw syscall so it is not lost.
+    pub fn futexWake(self: *IO, ptr: *const u32, max_waiters: u32) void {
+        if (max_waiters == 0) return;
+        if (self.caps) |client| {
+            client.notify(self.io(), @intFromPtr(ptr), max_waiters) catch {
+                user.notify(@intFromPtr(ptr), max_waiters);
+            };
+            return;
+        }
+        user.notify(@intFromPtr(ptr), max_waiters);
+    }
+
+    /// checkCancel reports `error.Canceled` when the running task has a
+    /// cancelation request and is not shielding itself.
+    /// checkCancel reports `error.Canceled` when the running task has a
+    /// cancelation request and is not shielding itself. A request signals only
+    /// the next cancelation point, so reporting it consumes it; `recancel` arms
+    /// it again for code that wants to keep propagating.
+    pub fn checkCancel(self: *IO) std.Io.Cancelable!void {
+        if (self.protection() == .blocked) return;
+        if (self.current) |i| {
+            if (self.fibers[i].cancel) {
+                self.fibers[i].cancel = false;
+                return error.Canceled;
+            }
+        } else if (self.cancel) {
+            self.cancel = false;
+            return error.Canceled;
+        }
+    }
+
+    /// swapCancelProtection records and returns the previous protection bit for
+    /// the running task.
+    pub fn swapCancelProtection(self: *IO, new: std.Io.CancelProtection) std.Io.CancelProtection {
+        const old = self.protection();
+        if (self.current) |i| self.fibers[i].cancel_protection = new else self.cancel_protection = new;
+        return old;
+    }
+
+    /// recancel re-arms a cancelation request the running task already
+    /// observed, so the next cancelation point reports it again.
+    pub fn recancel(self: *IO) void {
+        if (self.current) |i| self.fibers[i].cancel = true else self.cancel = true;
+    }
+
+    /// now reads the clock service's time, or reports that there is no clock.
+    pub fn now(self: *IO, clock: std.Io.Clock) std.Io.Timestamp {
+        _ = clock;
+        const client = self.time orelse return .zero;
+        const nanos = client.now(self.io()) catch return .zero;
+        return .fromNanoseconds(@intCast(nanos));
+    }
+
+    /// clockResolution reports the granularity the clock service claims, or that
+    /// no clock is available.
+    pub fn clockResolution(self: *IO, clock: std.Io.Clock) std.Io.Clock.ResolutionError!std.Io.Duration {
+        _ = clock;
+        const client = self.time orelse return error.ClockUnavailable;
+        const nanos = client.resolution(self.io()) catch return error.ClockUnavailable;
+        return .fromNanoseconds(@intCast(nanos));
+    }
+
+    /// sleep blocks until the timeout has passed on the clock service. Without a
+    /// clock there is nothing to wait on, matching `std.Io.failing`.
+    pub fn sleep(self: *IO, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        const client = self.time orelse return;
+        const iface = self.io();
+        switch (timeout) {
+            .none => {},
+            // The service adds the duration to its own clock, so the guest never
+            // needs a reading of its own to turn a duration into a deadline.
+            .duration => |d| _ = client.sleepFor(iface, nanosToU64(d.raw.toNanoseconds())) catch {},
+            .deadline => |t| _ = client.sleepUntil(iface, nanosToU64(t.raw.toNanoseconds())) catch {},
+        }
+    }
+
+    /// lockStderr takes the stderr lock and hands back the sink, so logging can
+    /// format into it. The lock is recursive: taking it again on the same hart
+    /// only bumps the depth, which is what lets a panic handler log while the
+    /// code it interrupted is mid-log.
+    pub fn lockStderr(self: *IO, terminal_mode: ?std.Io.Terminal.Mode) std.Io.Cancelable!std.Io.LockedStderr {
+        const depth = self.stderrDepth();
+        if (depth.* == 0) try self.stderr_lock.lock(self.io());
+        depth.* += 1;
+        return .{ .file_writer = self.stderrFile(), .terminal_mode = terminal_mode orelse .no_color };
+    }
+
+    /// tryLockStderr is `lockStderr` without waiting: it reports null instead of
+    /// blocking when another holder has it.
+    pub fn tryLockStderr(self: *IO, terminal_mode: ?std.Io.Terminal.Mode) std.Io.Cancelable!?std.Io.LockedStderr {
+        const depth = self.stderrDepth();
+        if (depth.* == 0 and !self.stderr_lock.tryLock()) return null;
+        depth.* += 1;
+        return .{ .file_writer = self.stderrFile(), .terminal_mode = terminal_mode orelse .no_color };
+    }
+
+    /// unlockStderr sends whatever the last holder buffered and then releases
+    /// the lock, which is the point where output becomes visible.
+    pub fn unlockStderr(self: *IO) void {
+        const depth = self.stderrDepth();
+        if (depth.* == 0) return;
+        depth.* -= 1;
+        if (depth.* != 0) return;
+        self.stderrFile().interface.flush() catch {};
+        self.stderr_lock.unlock(self.io());
+    }
+
+    // --- the fiber scheduler ------------------------------------------------
+
+    /// stderrDepth is the running task's stderr recursion depth: the task's own
+    /// when a fiber runs, the state's when the root does.
+    fn stderrDepth(self: *IO) *usize {
+        if (self.current) |i| return &self.fibers[i].stderr_depth;
+        return &self.stderr_depth;
+    }
+
+    /// protection is the running task's cancel-protection bit.
+    fn protection(self: *IO) std.Io.CancelProtection {
+        if (self.current) |i| return self.fibers[i].cancel_protection;
+        return self.cancel_protection;
+    }
+
+    /// futexWaitFiber parks the running task on the futex word until it changes,
+    /// the deadline passes, or the task is canceled. With a clock and a deadline
+    /// it watches the sleep's reply lane too, so a task that sleeps concurrently
+    /// with others has its own answer routed to it by the ask client.
+    fn futexWaitFiber(self: *IO, ptr: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        const client = switch (timeout) {
+            .none => return self.futexWaitFiberNone(ptr, expected),
+            else => self.time orelse return self.futexWaitFiberNone(ptr, expected),
+        };
+        const iface = self.io();
+
+        // Where the answer will land: the sleep's reply moves this word, so it
+        // is the second watch. Read it before posting the request so an answer
+        // that comes at once is still seen as a change.
+        const reply_word = client.wakeWord();
+        const reply = reply_word.*;
+        const id = switch (timeout) {
+            .none => unreachable,
+            .duration => |d| client.submitSleepFor(iface, nanosToU64(d.raw.toNanoseconds())),
+            .deadline => |t| client.submitSleepUntil(iface, nanosToU64(t.raw.toNanoseconds())),
+        } catch return self.futexWaitFiberNone(ptr, expected);
+
+        const word_watch = watchOf(ptr);
+        const reply_watch = watchOf(@ptrCast(reply_word));
+        while (true) {
+            // A cancelation while the sleep is parked must drop it too, or its
+            // answer would arrive later with no one to collect it.
+            self.checkCancel() catch |err| {
+                client.cancel(iface, id) catch client.forget(id);
+                return err;
+            };
+            if (@as(u32, @truncate(wordAt(ptr))) != expected) {
+                // The word moved, so the deadline no longer matters: drop the
+                // parked sleep, collecting its reply if it was answered anyway.
+                client.cancel(iface, id) catch client.forget(id);
+                return;
+            }
+            if (reply_word.* != reply) {
+                // The sleep was answered, which is what a timeout means. `await`
+                // files replies for other sleeping tasks on the way and parks
+                // again until this one's answer arrives.
+                _ = client.await(iface, id) catch {};
+                return;
+            }
+            self.blockOn(&.{ word_watch, reply_watch });
+        }
+    }
+
+    /// futexWaitFiberNone parks the running task on the futex word alone.
+    fn futexWaitFiberNone(self: *IO, ptr: *const u32, expected: u32) std.Io.Cancelable!void {
+        while (true) {
+            try self.checkCancel();
+            if (@as(u32, @truncate(wordAt(ptr))) != expected) return;
+            self.blockOn(&.{watchOf(ptr)});
+        }
+    }
+
+    /// futexWaitFiberUncancelable is `futexWaitFiber` without a cancelation point.
+    fn futexWaitFiberUncancelable(self: *IO, ptr: *const u32, expected: u32) void {
+        while (true) {
+            if (@as(u32, @truncate(wordAt(ptr))) != expected) return;
+            self.blockOn(&.{watchOf(ptr)});
+        }
+    }
+
+    /// ensureSched clears the scheduler tables on first use.
+    fn ensureSched(self: *IO) void {
+        if (self.sched_ready) return;
+        @memset(&self.fibers, Fiber{});
+        self.ready_head = 0;
+        self.ready_len = 0;
+        self.watch_len = 0;
+        self.sched_ready = true;
+    }
+
+    /// spawn builds a task from `start` and its context: it allocates the stack
+    /// and the copies of the context and result buffer the task owns, points a
+    /// fresh context at the trampoline with the task in fp, and makes it ready.
+    /// It does not run it.
+    fn spawn(
+        self: *IO,
+        result_len: usize,
+        result_alignment: std.mem.Alignment,
+        context: []const u8,
+        context_alignment: std.mem.Alignment,
+        start: Start,
+    ) !u16 {
+        const a = self.alloc orelse return error.ConcurrencyUnavailable;
+        self.ensureSched();
+        var idx: u16 = 0;
+        while (idx < max_fibers) : (idx += 1) {
+            if (self.fibers[idx].state == .free) break;
+        } else return error.ConcurrencyUnavailable;
+
+        const stack_align = std.mem.Alignment.fromByteUnits(16);
+        const stack = try allocRaw(a, fiber_stack_bytes, stack_align);
+        errdefer a.rawFree(stack, stack_align, @returnAddress());
+        // A zero-length context or result still needs a correctly aligned
+        // pointer for `start` to cast, so allocate one byte and keep the
+        // requested length only for the memset below.
+        const args = try allocRaw(a, @max(context.len, 1), context_alignment);
+        errdefer a.rawFree(args, context_alignment, @returnAddress());
+        @memcpy(args[0..context.len], context);
+        const result = try allocRaw(a, @max(result_len, 1), result_alignment);
+        errdefer a.rawFree(result, result_alignment, @returnAddress());
+
+        // The trampoline finds its task in s0: the switch restores sp/fp/pc, and
+        // fp is free because a fresh task has no frame to keep.
+        const f = &self.fibers[idx];
+        const top = @intFromPtr(stack.ptr) + stack.len;
+        f.* = .{
+            .io = self,
+            .index = idx,
+            .ctx = ctxMake(top, @intFromPtr(f), @intFromPtr(&fiberTrampoline)),
+            .stack_mem = stack,
+            .stack_align = stack_align,
+            .args_mem = args,
+            .args_align = context_alignment,
+            .result_mem = result,
+            .result_align = result_alignment,
+            .start = start,
+        };
+        self.makeReady(idx);
+        return idx;
+    }
+
+    /// makeReady enqueues a task to run, once.
+    fn makeReady(self: *IO, idx: u16) void {
+        const f = &self.fibers[idx];
+        if (f.state == .ready) return;
+        f.state = .ready;
+        self.ready[(self.ready_head + self.ready_len) % max_fibers] = idx;
+        self.ready_len += 1;
+    }
+
+    fn popReady(self: *IO) ?u16 {
+        if (self.ready_len == 0) return null;
+        const idx = self.ready[self.ready_head];
+        self.ready_head = (self.ready_head + 1) % max_fibers;
+        self.ready_len -= 1;
+        return idx;
+    }
+
+    /// blockOn registers the running task's watches and switches to the root.
+    /// It returns when the task is resumed; `watches` may be empty to wait on
+    /// something other than the watch set (a task completion).
+    fn blockOn(self: *IO, ws: []const WatchAny) void {
+        const idx = self.current.?;
+        for (ws) |w| {
+            self.watches[self.watch_len] = w;
+            self.watch_owner[self.watch_len] = idx;
+            self.watch_len += 1;
+        }
+        const f = &self.fibers[idx];
+        f.state = .blocked;
+        switchCtx(&f.ctx, &self.sched_ctx);
+    }
+
+    /// removeWatches drops every watch a task registered, compacting the set.
+    fn removeWatches(self: *IO, idx: u16) void {
+        var i: usize = 0;
+        while (i < self.watch_len) {
+            if (self.watch_owner[i] == idx) {
+                var j = i;
+                while (j + 1 < self.watch_len) : (j += 1) {
+                    self.watches[j] = self.watches[j + 1];
+                    self.watch_owner[j] = self.watch_owner[j + 1];
+                }
+                self.watch_len -= 1;
+            } else i += 1;
+        }
+    }
+
+    /// switchTo runs a task until it blocks or finishes, then returns.
+    fn switchTo(self: *IO, idx: u16) void {
+        const f = &self.fibers[idx];
+        self.current = idx;
+        f.state = .running;
+        switchCtx(&self.sched_ctx, &f.ctx);
+        self.current = null;
+    }
+
+    /// runReady drains the ready ring, running each task to its next block.
+    fn runReady(self: *IO) void {
+        while (self.popReady()) |idx| {
+            if (self.fibers[idx].state != .ready) continue;
+            self.switchTo(idx);
+            if (self.fibers[idx].state == .done) self.finishFiber(&self.fibers[idx]);
+        }
+    }
+
+    /// park makes the task that owns the first already-changed watch ready
+    /// without trapping. Only when nothing has changed does it call AWAIT_ANY,
+    /// so a wake that makes several watches ready costs one trap rather than one
+    /// per watch.
+    fn park(self: *IO) void {
+        if (self.watch_len == 0) return;
+        if (self.firstChanged()) |owner| {
+            self.removeWatches(owner);
+            self.makeReady(owner);
+            return;
+        }
+        const idx = user.await(self.watches[0..self.watch_len]);
+        // The host refuses a set it cannot hold. It should never happen, but a
+        // refused index must not become an out-of-bounds owner lookup.
+        if (idx >= self.watch_len) return;
+        const owner = self.watch_owner[idx];
+        self.removeWatches(owner);
+        self.makeReady(owner);
+    }
+
+    /// firstChanged is the owner of the first watch whose word already differs
+    /// from its belief, or null when none has. It is the same scan AWAIT_ANY
+    /// makes in the host, so deciding it here changes only the number of traps.
+    fn firstChanged(self: *IO) ?u16 {
+        var i: usize = 0;
+        while (i < self.watch_len) : (i += 1) {
+            const w = self.watches[i];
+            if (w.changed(wordAtAddr(w.address()))) return self.watch_owner[i];
+        }
+        return null;
+    }
+
+    /// runUntil drives the scheduler until a task finishes. Only the root may
+    /// call it; a task that awaits another parks on the completion instead.
+    fn runUntil(self: *IO, idx: u16) void {
+        while (self.fibers[idx].state != .done) {
+            self.runReady();
+            if (self.fibers[idx].state == .done) return;
+            if (self.watch_len == 0) return; // every task is waiting on a task: deadlock
+            self.park();
+        }
+    }
+
+    /// finishFiber wakes whatever awaited the task. The result and stack stay
+    /// until `releaseFiber`, so the awaiter can copy the result out.
+    fn finishFiber(self: *IO, f: *Fiber) void {
+        if (f.awaited_by) |w| {
+            f.awaited_by = null;
+            self.makeReady(w);
+        }
+    }
+
+    /// awaitFiber waits for a task to finish: the root runs the scheduler, a
+    /// task parks on the completion.
+    fn awaitFiber(self: *IO, idx: u16) void {
+        if (self.fibers[idx].state == .done) return;
+        if (self.current) |me| {
+            self.fibers[idx].awaited_by = me;
+            self.blockOn(&.{});
+        } else {
+            self.runUntil(idx);
+        }
+    }
+
+    /// releaseFiber returns a finished task's memory to the allocator.
+    fn releaseFiber(self: *IO, idx: u16) void {
+        const a = self.alloc orelse return;
+        const f = &self.fibers[idx];
+        if (f.stack_mem.len != 0) a.rawFree(f.stack_mem, f.stack_align, @returnAddress());
+        if (f.args_mem.len != 0) a.rawFree(f.args_mem, f.args_align, @returnAddress());
+        if (f.result_mem.len != 0) a.rawFree(f.result_mem, f.result_align, @returnAddress());
+        f.* = .{};
+    }
+
+    /// asyncTask spawns a task, or runs it synchronously when there is no
+    /// allocator to put it on a stack. Returning null means the result was
+    /// written directly and `await` is a no-op.
+    fn asyncTask(
+        self: *IO,
+        result: []u8,
+        result_alignment: std.mem.Alignment,
+        context: []const u8,
+        context_alignment: std.mem.Alignment,
+        start: Start,
+    ) ?*std.Io.AnyFuture {
+        return self.concurrentTask(result.len, result_alignment, context, context_alignment, start) catch {
+            start(context.ptr, result.ptr);
+            return null;
+        };
+    }
+
+    /// concurrentTask spawns a task and returns its handle without running it.
+    fn concurrentTask(
+        self: *IO,
+        result_len: usize,
+        result_alignment: std.mem.Alignment,
+        context: []const u8,
+        context_alignment: std.mem.Alignment,
+        start: Start,
+    ) std.Io.ConcurrentError!*std.Io.AnyFuture {
+        const idx = self.spawn(result_len, result_alignment, context, context_alignment, start) catch
+            return error.ConcurrencyUnavailable;
+        return @ptrCast(&self.fibers[idx]);
+    }
+
+    /// awaitTask waits for a task, optionally requesting cancelation first,
+    /// copies its result into `result`, and releases it.
+    fn awaitTask(self: *IO, any_future: *std.Io.AnyFuture, result: []u8, result_alignment: std.mem.Alignment, should_cancel: bool) void {
+        _ = result_alignment;
+        const f: *Fiber = @ptrCast(@alignCast(any_future));
+        const idx = f.index;
+        if (should_cancel) {
+            f.cancel = true;
+            if (f.state == .blocked) {
+                self.removeWatches(idx);
+                self.makeReady(idx);
+            }
+        }
+        self.awaitFiber(idx);
+        // A correct program always finishes the task. If every task is waiting
+        // on another, `awaitFiber` returns with this one still blocked; leave it
+        // and its memory alone rather than reuse a live stack.
+        if (f.state != .done) return;
+        const n = @min(result.len, f.result_mem.len);
+        @memcpy(result[0..n], f.result_mem[0..n]);
+        self.releaseFiber(idx);
+    }
+};
+
+/// initIO initializes `storage` and returns the interface over it. The entry
+/// keeps `storage` for the life of the program; a program that wants its own can
+/// build one anywhere it likes, since nothing is global.
+pub fn initIO(storage: *IO, options: IO.Options) std.Io {
+    storage.* = IO.init(options);
+    return storage.io();
+}
+
+/// trampolines adapts `std.Io`'s calling convention — an untyped `userdata`
+/// pointer and no `self` — to the methods on `IO`.
+const trampolines = struct {
+    fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        return stateOf(userdata).futexWait(ptr, expected, timeout);
+    }
+
+    fn futexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u32) void {
+        stateOf(userdata).futexWaitUncancelable(ptr, expected);
+    }
+
+    fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
+        stateOf(userdata).futexWake(ptr, max_waiters);
+    }
+
+    fn checkCancel(userdata: ?*anyopaque) std.Io.Cancelable!void {
+        return stateOf(userdata).checkCancel();
+    }
+
+    fn swapCancelProtection(userdata: ?*anyopaque, new: std.Io.CancelProtection) std.Io.CancelProtection {
+        return stateOf(userdata).swapCancelProtection(new);
+    }
+
+    fn recancel(userdata: ?*anyopaque) void {
+        stateOf(userdata).recancel();
+    }
+
+    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        return stateOf(userdata).now(clock);
+    }
+
+    fn clockResolution(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Clock.ResolutionError!std.Io.Duration {
+        return stateOf(userdata).clockResolution(clock);
+    }
+
+    fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+        return stateOf(userdata).sleep(timeout);
+    }
+
+    fn lockStderr(userdata: ?*anyopaque, terminal_mode: ?std.Io.Terminal.Mode) std.Io.Cancelable!std.Io.LockedStderr {
+        return stateOf(userdata).lockStderr(terminal_mode);
+    }
+
+    fn tryLockStderr(userdata: ?*anyopaque, terminal_mode: ?std.Io.Terminal.Mode) std.Io.Cancelable!?std.Io.LockedStderr {
+        return stateOf(userdata).tryLockStderr(terminal_mode);
+    }
+
+    fn unlockStderr(userdata: ?*anyopaque) void {
+        stateOf(userdata).unlockStderr();
+    }
+
+    fn async(
+        userdata: ?*anyopaque,
+        result: []u8,
+        result_alignment: std.mem.Alignment,
+        context: []const u8,
+        context_alignment: std.mem.Alignment,
+        start: Start,
+    ) ?*std.Io.AnyFuture {
+        return stateOf(userdata).asyncTask(result, result_alignment, context, context_alignment, start);
+    }
+
+    fn concurrent(
+        userdata: ?*anyopaque,
+        result_len: usize,
+        result_alignment: std.mem.Alignment,
+        context: []const u8,
+        context_alignment: std.mem.Alignment,
+        start: Start,
+    ) std.Io.ConcurrentError!*std.Io.AnyFuture {
+        return stateOf(userdata).concurrentTask(result_len, result_alignment, context, context_alignment, start);
+    }
+
+    fn await(userdata: ?*anyopaque, any_future: *std.Io.AnyFuture, result: []u8, result_alignment: std.mem.Alignment) void {
+        stateOf(userdata).awaitTask(any_future, result, result_alignment, false);
+    }
+
+    fn cancel(userdata: ?*anyopaque, any_future: *std.Io.AnyFuture, result: []u8, result_alignment: std.mem.Alignment) void {
+        stateOf(userdata).awaitTask(any_future, result, result_alignment, true);
+    }
+};
+
+const vtable: std.Io.VTable = blk: {
+    // Start from `std.Io.failing` and replace the synchronization, time, and
+    // stderr entry points with the methods above.
+    var vt = std.Io.failing.vtable.*;
+    vt.futexWait = trampolines.futexWait;
+    vt.futexWaitUncancelable = trampolines.futexWaitUncancelable;
+    vt.futexWake = trampolines.futexWake;
+    vt.checkCancel = trampolines.checkCancel;
+    vt.swapCancelProtection = trampolines.swapCancelProtection;
+    vt.recancel = trampolines.recancel;
+    vt.now = trampolines.now;
+    vt.clockResolution = trampolines.clockResolution;
+    vt.sleep = trampolines.sleep;
+    vt.lockStderr = trampolines.lockStderr;
+    vt.tryLockStderr = trampolines.tryLockStderr;
+    vt.unlockStderr = trampolines.unlockStderr;
+    // Concurrency: spawn, await, and cancel tasks over the fiber scheduler.
+    // `async` falls back to running the function itself when there is no
+    // allocator; `concurrent` reports that. Groups keep the std default, which
+    // runs members synchronously and never sets the group token.
+    vt.async = trampolines.async;
+    vt.concurrent = trampolines.concurrent;
+    vt.await = trampolines.await;
+    vt.cancel = trampolines.cancel;
+    break :blk vt;
+};
+
+fn stateOf(userdata: ?*anyopaque) *IO {
+    return @ptrCast(@alignCast(userdata.?));
+}
+
+/// wordAt reads the 64-bit word containing the futex `ptr`. The syscall ABI
+/// compares 64-bit values, while `std.Io`'s futex word is 32 bits; devices such
+/// as `dev.Pipe` keep 64-bit cursors, so the wait must carry the whole word or
+/// it would never match and the caller would spin.
+fn wordAt(ptr: *const u32) u64 {
+    return wordAtAddr(@intFromPtr(ptr));
+}
+
+/// wordAtAddr reads the machine word at `at`.
+fn wordAtAddr(at: usize) u64 {
+    const p: *align(1) const u64 = @ptrFromInt(at);
+    return p.*;
+}
+
+/// wideAt reports whether the word at `ptr` is a whole machine word. The
+/// `std.Io` futex interface only hands over a `*const u32`, so the width is
+/// inferred from alignment: a pipe cursor is 8-byte aligned and 64-bit wide,
+/// while a 32-bit futex word is only 4-byte aligned.
+fn wideAt(ptr: *const u32) bool {
+    return @intFromPtr(ptr) % 8 == 0;
+}
+
+/// switchCtx suspends the current context into `old` and resumes `new`. It
+/// takes the two pointers directly rather than `std.Io.fiber.contextSwitch`'s
+/// `Switch` struct: the compiler aliased that struct's address with a context
+/// pointer, so the switch read `sched_ctx.sp` (zero) as the save address.
+/// Saving only sp/fp and returning through the trailing label is the standard
+/// coroutine switch. Every register the switch does not save must be named in
+/// the clobber list, or the compiler keeps a live value in one across the
+/// switch and it is silently replaced by the other task's. s1 is the easy one
+/// to forget: it is callee-saved, so the ABI would have it preserved anyway.
+inline fn switchCtx(old: *std.Io.fiber.Context, new: *const std.Io.fiber.Context) void {
+    switch (builtin.cpu.arch) {
+        .riscv64 => asm volatile (
+            \\ lla t0, 0f
+            \\ sd t0, 16(a0)
+            \\ sd sp, 0(a0)
+            \\ sd s0, 8(a0)
+            \\ ld sp, 0(a1)
+            \\ ld s0, 8(a1)
+            \\ ld t0, 16(a1)
+            \\ jr t0
+            \\0:
+            :
+            : [old] "{a0}" (old),
+              [new] "{a1}" (new),
+            : .{
+              .x1 = true,
+              .x5 = true,
+              .x6 = true,
+              .x7 = true,
+              .x9 = true,
+              .x10 = true,
+              .x11 = true,
+              .x12 = true,
+              .x13 = true,
+              .x14 = true,
+              .x15 = true,
+              .x16 = true,
+              .x17 = true,
+              .x18 = true,
+              .x19 = true,
+              .x20 = true,
+              .x21 = true,
+              .x22 = true,
+              .x23 = true,
+              .x24 = true,
+              .x25 = true,
+              .x26 = true,
+              .x27 = true,
+              .x28 = true,
+              .x29 = true,
+              .x30 = true,
+              .x31 = true,
+              .memory = true,
+            }),
+        .x86_64 => asm volatile (
+            \\ leaq 0f(%%rip), %%rdx
+            \\ movq %%rsp, 0(%%rdi)
+            \\ movq %%rbp, 8(%%rdi)
+            \\ movq %%rdx, 16(%%rdi)
+            \\ movq 0(%%rsi), %%rsp
+            \\ movq 8(%%rsi), %%rbp
+            \\ jmpq *16(%%rsi)
+            \\0:
+            :
+            : [old] "{rdi}" (old),
+              [new] "{rsi}" (new),
+            : .{
+              .rax = true,
+              .rcx = true,
+              .rdx = true,
+              .rbx = true,
+              .rsi = true,
+              .rdi = true,
+              .r8 = true,
+              .r9 = true,
+              .r10 = true,
+              .r11 = true,
+              .r12 = true,
+              .r13 = true,
+              .r14 = true,
+              .r15 = true,
+              .memory = true,
+            }),
+        else => @compileError("switchCtx has no implementation for " ++ @tagName(builtin.cpu.arch)),
+    }
+}
+
+/// allocRaw allocates `len` raw bytes at `alignment`, so the caller can use a
+/// runtime alignment (the `Allocator.alignedAlloc` form requires a comptime one).
+fn allocRaw(a: std.mem.Allocator, len: usize, alignment: std.mem.Alignment) ![]u8 {
+    const p = a.rawAlloc(len, alignment, @returnAddress()) orelse return error.OutOfMemory;
+    return p[0..len];
+}
+
+/// watchOf builds the wire watch for the futex word at `ptr`, tagged with its
+/// width so the environment compares the right bytes.
+fn watchOf(ptr: *const u32) WatchAny {
+    if (wideAt(ptr)) return user.Watch64.init(@ptrFromInt(@intFromPtr(ptr)), wordAt(ptr)).any();
+    return user.Watch32.init(@constCast(ptr), @truncate(wordAt(ptr))).any();
+}
+
+/// fiberTrampoline is how a new task starts: the switch restored the task
+/// pointer into s0, so it moves that to the argument register and enters the
+/// body. It never returns.
+fn fiberTrampoline() callconv(.naked) noreturn {
+    switch (builtin.cpu.arch) {
+        .riscv64 => asm volatile (
+            \\ mv a0, s0
+            \\ j rvm_fiber_entry
+        ),
+        // switchCtx restores the task pointer into rbp on x86_64.
+        .x86_64 => asm volatile (
+            \\ movq %%rbp, %%rdi
+            \\ jmp rvm_fiber_entry
+        ),
+        else => @compileError("fiberTrampoline has no implementation for " ++ @tagName(builtin.cpu.arch)),
+    }
+}
+
+comptime {
+    // The trampoline names this entry from assembly, so it has to be emitted as
+    // a symbol even though no Zig call reaches it.
+    @export(&fiberEntry, .{ .name = "rvm_fiber_entry" });
+}
+
+/// fiberEntry runs a task's body, marks it done, wakes whoever awaited it, and
+/// switches back to the root for the last time.
+fn fiberEntry(raw: *anyopaque) callconv(.c) noreturn {
+    const f: *Fiber = @ptrCast(@alignCast(raw));
+    const self = f.io;
+    f.start(f.args_mem.ptr, f.result_mem.ptr);
+    f.state = .done;
+    self.finishFiber(f);
+    switchCtx(&f.ctx, &self.sched_ctx);
+    unreachable;
+}
+
+/// waitUnit blocks until the word at `ptr` changes.
+fn waitUnit(ptr: *const u32) void {
+    if (wideAt(ptr)) {
+        _ = user.awaitUnit(user.Watch64.init(@ptrFromInt(@intFromPtr(ptr)), wordAt(ptr)).any());
+    } else {
+        _ = user.awaitUnit(user.Watch32.init(@constCast(ptr), @truncate(wordAt(ptr))).any());
+    }
+}
+
+/// waitWordOrSleep waits for the futex word at `ptr` or for the reply to the
+/// sleep `id`, whichever moves first, and then collects or drops the sleep.
+///
+/// Only one sleep is outstanding at a time (guest code here is sequential), so
+/// a reply lane that moves is this sleep's answer.
+fn waitWordOrSleep(clock: *time.Client, io: std.Io, ptr: *const u32, id: u64, reply: u64) void {
+    const reply_watch = user.Watch64.init(@constCast(clock.wakeWord()), reply).any();
+    if (wideAt(ptr)) {
+        waitPair(clock, io, user.Watch64.init(@ptrFromInt(@intFromPtr(ptr)), wordAt(ptr)).any(), reply_watch, id);
+    } else {
+        waitPair(clock, io, user.Watch32.init(@constCast(ptr), @truncate(wordAt(ptr))).any(), reply_watch, id);
+    }
+}
+
+/// waitPair waits for either of two watches and then settles the parked sleep.
+fn waitPair(clock: *time.Client, io: std.Io, watch: user.WatchAny, reply_watch: user.WatchAny, id: u64) void {
+    while (true) {
+        if (watch.changed(wordAtAddr(watch.address()))) {
+            // The word moved, so the deadline no longer matters: drop the parked
+            // sleep. If it was answered anyway, `cancel` collects that reply.
+            clock.cancel(io, id) catch clock.forget(id);
+            return;
+        }
+        if (reply_watch.changed(wordAtAddr(reply_watch.address()))) {
+            // The sleep was answered, which is what a timeout means.
+            _ = clock.await(io, id) catch {};
+            return;
+        }
+        // A spurious wakeup is expected: re-check both words and wait again.
+        _ = user.await2(watch, reply_watch);
+    }
+}
+
+/// discarding_vtable is the sink a program without a console logs into: the
+/// bytes are counted and dropped.
+const discarding_vtable: std.Io.Writer.VTable = .{ .drain = discardDrain, .flush = std.Io.Writer.noopFlush };
+
+fn discardDrain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+    _ = w;
+    var n: usize = 0;
+    for (data, 0..) |slice, i| n += slice.len * (if (i + 1 == data.len) splat else 1);
+    return n;
+}
+
+/// nanosToU64 clamps a signed duration to the u64 range.
+fn nanosToU64(ns: i96) u64 {
+    if (ns <= 0) return 0;
+    if (ns >= std.math.maxInt(u64)) return std.math.maxInt(u64);
+    return @intCast(ns);
+}

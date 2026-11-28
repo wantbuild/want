@@ -1,0 +1,27 @@
+//! dev is the guest's view of the memory-mapped devices: the `Pipe`, the
+//! `Timer`, and the `Uart`, plus `DynPipe`, which builds a pipe's memory at
+//! runtime. Everything else about a device (lane layout, cursors, sizes) hangs
+//! off those types.
+//!
+//! The module depends on nothing but `std`: blocking device operations take a
+//! `std.Io`, so the caller decides how waits are implemented (on a hart that is
+//! the synchronization syscalls, on the host it can be anything else).
+const std = @import("std");
+
+/// Pipe is a single-producer single-consumer pipe device.
+pub const Pipe = @import("Pipe.zig");
+pub const Timer = @import("Timer.zig").Timer;
+/// Uart is the SiFive UART a riscv64 `virt` machine maps.
+pub const UART = @import("UART.zig");
+/// DynPipe is a `Pipe` whose lanes are added and dropped at runtime, with the
+/// queue memory allocated from an arena the pipe owns.
+pub const DynPipe = @import("DynPipe.zig");
+
+pub const PipeView = struct {
+    pipe: Pipe,
+    lane_offset: usize,
+};
+
+test {
+    _ = @import("test.zig");
+}

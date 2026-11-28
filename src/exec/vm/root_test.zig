@@ -76,8 +76,12 @@ fn hasQemu(io: std.Io) bool {
 }
 
 /// hasVirtiofsd reports whether a usable virtiofsd exists. QEMU has no
-/// built-in virtio-fs, so tests that mount shares skip without one.
+/// built-in virtio-fs, so tests that mount shares skip without one. virtiofsd
+/// backs each share with a FUSE mount, so it is unusable without `/dev/fuse`
+/// even when the binary itself runs.
 fn hasVirtiofsd(io: std.Io) bool {
+    const fuse = std.Io.Dir.openFileAbsolute(io, "/dev/fuse", .{ .mode = .read_write }) catch return false;
+    fuse.close(io);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const path = qemu.virtiofsd.resolve(arena.allocator(), io, null) catch return false;

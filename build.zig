@@ -1,4 +1,5 @@
 const std = @import("std");
+const dnu_build = @import("src/dnu/build.zig");
 
 pub fn build(b: *std.Build) void {
     // Standard target options allow the person running `zig build` to choose
@@ -102,17 +103,6 @@ pub fn build(b: *std.Build) void {
     // that imports it resolves it for that unit's target.
     const mach_mod = b.addModule("mach", .{
         .root_source_file = b.path("src/mach/mach.zig"),
-    });
-    // `machemu` is the machine-emulation layer. Its root re-exports the
-    // riscv64 user-mode hart, which pulls in its own sources by path, so the
-    // root build needs no package for it. The Sv48 page-table entry comes from
-    // `mach`.
-    const machemu_mod = b.addModule("machemu", .{
-        .root_source_file = b.path("src/machemu/root.zig"),
-        .target = b.graph.host,
-        .imports = &.{
-            .{ .name = "mach", .module = mach_mod },
-        },
     });
     const wantfs_mod = b.addModule("wantfs", .{
         .root_source_file = b.path("src/wantfs/wantfs.zig"),
@@ -747,12 +737,16 @@ pub fn build(b: *std.Build) void {
     const sys_tests = b.addTest(.{
         .root_module = sys_mod,
     });
-    // `machemu` tests run the machine-emulation layer's suite
-    // (src/machemu/riscv64/test.zig, pulled in by the module root's test
-    // block). It is a pure interpreter with no host dependencies, so the
-    // artifact needs nothing else.
-    const machemu_tests = b.addTest(.{
-        .root_module = machemu_mod,
+    // `mach` tests run the machine module's suite (the page table and the
+    // riscv64 hart, pulled in by the module's test blocks). It is a pure
+    // interpreter with no host dependencies, so the artifact needs nothing
+    // else.
+    const mach_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/mach/mach.zig"),
+        .target = b.graph.host,
+    });
+    const mach_tests = b.addTest(.{
+        .root_module = mach_test_mod,
     });
 
     // `exec` runs the tests declared inside the exec module itself in one
@@ -921,8 +915,8 @@ pub fn build(b: *std.Build) void {
     const sys_step = b.step("sys", "Build and test the sys module");
     sys_step.dependOn(&b.addRunArtifact(sys_tests).step);
 
-    const machemu_step = b.step("machemu", "Build and test the machine-emulation module");
-    machemu_step.dependOn(&b.addRunArtifact(machemu_tests).step);
+    const mach_step = b.step("mach", "Build and test the machine module");
+    mach_step.dependOn(&b.addRunArtifact(mach_tests).step);
 
     const nnc_step = b.step("nnc", "Build and test the nnc container module");
     nnc_step.dependOn(&b.addRunArtifact(nnc_tests).step);
@@ -972,7 +966,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(worktree_step);
     test_step.dependOn(tui_step);
     test_step.dependOn(sys_step);
-    test_step.dependOn(machemu_step);
+    test_step.dependOn(mach_step);
     test_step.dependOn(nnc_step);
     test_step.dependOn(usnet_step);
     test_step.dependOn(sandbox_step);
@@ -1005,7 +999,7 @@ pub fn build(b: *std.Build) void {
     test_fast_step.dependOn(zigcelium_step);
     test_fast_step.dependOn(wantfs_step);
     test_fast_step.dependOn(tui_step);
-    test_fast_step.dependOn(machemu_step);
+    test_fast_step.dependOn(mach_step);
     test_fast_step.dependOn(sandbox_step);
     test_fast_step.dependOn(oci_step);
     test_fast_step.dependOn(zio_step);
@@ -1020,6 +1014,12 @@ pub fn build(b: *std.Build) void {
     // the real artifacts use, so coverage cannot drift.
     const check_step = b.step("check", "Check that the project compiles");
 
+    // The dnu build targets: the guest-side modules, the bare-metal guests
+    // they embed, the boot path, the benches, and the tests. src/dnu/build.zig
+    // owns them and hangs the dnu tests off the aggregate and check steps, so
+    // nothing needs to be handed back.
+    dnu_build.add(b, target, optimize, zio_module, ordered_module, mach_mod, test_step, test_fast_step, check_step);
+
     // Entry points: the two installed executables.
     const check_exes = [_]struct { name: []const u8, module: *std.Build.Module }{
         .{ .name = "want", .module = cmd_mod },
@@ -1031,10 +1031,12 @@ pub fn build(b: *std.Build) void {
         check_step.dependOn(&check.step);
     }
 
-    // Every test root. Executables do not compile `test` blocks, so each root
-    // is duplicated as a check-only `addTest` (no matching `addRunArtifact`, so
-    // the tests are type-checked but never run). Several @embedFile the
-    // generated shim/payload binaries, hence the `embedded_bins` dependency.
+    // Every remaining test root. Executables do not compile `test` blocks, so
+    // each root is duplicated as a check-only `addTest` (no matching
+    // `addRunArtifact`, so the tests are type-checked but never run). The dnu
+    // roots are added by `dnu_build.add`; this lists the rest. Several
+    // @embedFile the generated shim/payload binaries, hence the `embedded_bins`
+    // dependency.
     const check_test_modules = [_]*std.Build.Module{
         stores_tests.root_module,
         dirhash_tests.root_module,
@@ -1048,7 +1050,7 @@ pub fn build(b: *std.Build) void {
         worktree_tests.root_module,
         tui_tests.root_module,
         sys_tests.root_module,
-        machemu_tests.root_module,
+        mach_tests.root_module,
         nnc_tests.root_module,
         sandbox_tests.root_module,
         exec_tests.root_module,
@@ -1071,6 +1073,12 @@ pub fn build(b: *std.Build) void {
     const binaries_step = b.step("binaries", "Install the static want CLI for the requested target");
     const install_bin = b.addInstallFile(exe.getEmittedBin(), "want");
     binaries_step.dependOn(&install_bin.step);
+}
+
+/// guestLessThan orders the discovered guest programs by stem, so the embedded
+/// entries and the built executables have a stable order.
+fn guestLessThan(_: void, a: []const u8, c: []const u8) bool {
+    return std.mem.lessThan(u8, a, c);
 }
 
 /// wantTestFilterGuard panics at configure time if any `test "..."` declared in

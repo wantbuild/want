@@ -1,0 +1,105 @@
+const cap = @import("svc").cap;
+pub const Server = cap.Server(root.Thread);
+pub const Client = cap.Client;
+const CapService = cap.Service(root.Thread);
+
+const root = @import("root.zig");
+const Kernel = root.Kernel;
+const ID = root.ID;
+
+/// Service is the kernel's side of the capability service. Its context is
+/// the `*Kernel`, so one service owns every environment.
+pub const Service = struct {
+    const vtable: CapService.VTable = .{
+        .mint_space = mint_space,
+        .mount = mount,
+        .unmount = unmount,
+        .create = create,
+        .getState = get_state,
+        .waitFor = wait_for,
+        .setState = set_state,
+        .destroy = destroy,
+        .schedSet = sched_set,
+        .schedGet = sched_get,
+        .schedUnset = sched_unset,
+        .notify = notify,
+        .currentSlice = current_slice,
+    };
+
+    /// service erases a `Kernel` and this vtable for the cap server.
+    pub fn service(kernel: *Kernel) CapService {
+        return .init(kernel, &vtable);
+    }
+
+    fn kernelOf(ctx: ?*anyopaque) *Kernel {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+
+    /// mint_space resolves a range in the caller's own space to the hardware
+    /// pages behind it. `svc.cap.span` is still typed against the emulator's
+    /// `Space`, so the kernel cannot call it yet; nothing here relies on it.
+    fn mint_space(ctx: ?*anyopaque, caller_id: ID, addr: u64, len: u64) cap.Error!cap.MemPrefix {
+        return kernelOf(ctx).mintSpace(caller_id, addr, len);
+    }
+
+    fn mount(ctx: ?*anyopaque, _: ID, target: ID, prefix: cap.MemPrefix, dst: cap.MemPrefix) cap.Error!u64 {
+        kernelOf(ctx).mount(target, dst.start, prefix) catch |err| return cap.initSpace(err);
+        return prefix.bytes();
+    }
+
+    fn unmount(ctx: ?*anyopaque, _: ID, target: ID, dst: cap.MemPrefix) cap.Error!void {
+        kernelOf(ctx).unmount(target, dst.start, dst.bytes()) catch |err| return cap.initSpace(err);
+    }
+
+    fn create(ctx: ?*anyopaque, caller_id: ID) cap.Error!ID {
+        const k = kernelOf(ctx);
+        var c = root.Ctx{ .identity = caller_id, .deadline = 0 };
+        const id = k.create(&c) catch return error.NotMapped;
+        // Every environment gets the capability service, at the address its
+        // creator uses, so a child can manage its own memory and children.
+        if (k.capAddr(caller_id)) |addr| {
+            k.attachCapServer(id, addr) catch return error.NotMapped;
+        }
+        return id;
+    }
+
+    fn get_state(ctx: ?*anyopaque, _: ID, target: ID) cap.Error!root.Thread {
+        return kernelOf(ctx).getState(target);
+    }
+
+    /// wait_for reports the status when `target` has already halted, or null to
+    /// tell the capability server to hold the request until it does.
+    fn wait_for(ctx: ?*anyopaque, _: ID, target: ID) cap.Error!?u64 {
+        const k = kernelOf(ctx);
+        if (!k.isHalted(target)) return null;
+        return (k.getState(target) catch return null).regs[10];
+    }
+
+    fn set_state(ctx: ?*anyopaque, _: ID, target: ID, state: root.Thread) cap.Error!void {
+        return kernelOf(ctx).setState(target, state);
+    }
+
+    fn destroy(ctx: ?*anyopaque, _: ID, target: ID) cap.Error!void {
+        return kernelOf(ctx).destroy(target);
+    }
+
+    fn sched_set(ctx: ?*anyopaque, _: ID, target: ID, slice: cap.ComputeSlice) cap.Error!void {
+        kernelOf(ctx).schedSet(slice, target) catch return error.NotScheduled;
+    }
+
+    fn sched_get(ctx: ?*anyopaque, _: ID, slice: cap.ComputeSlice) cap.Error!?cap.Identity {
+        return kernelOf(ctx).schedGet(slice) catch return error.NotScheduled;
+    }
+
+    fn sched_unset(ctx: ?*anyopaque, _: ID, target: ID, slice: cap.ComputeSlice) cap.Error!void {
+        kernelOf(ctx).schedUnset(slice, target) catch return error.NotScheduled;
+    }
+
+    fn notify(ctx: ?*anyopaque, caller_id: ID, addr: u64, num_waiter: u32) cap.Error!void {
+        kernelOf(ctx).notify(caller_id, addr, num_waiter);
+    }
+
+    fn current_slice(ctx: ?*anyopaque, caller_id: ID) cap.Error!cap.ComputeSlice {
+        return kernelOf(ctx).currentSlice(caller_id) catch return error.NotScheduled;
+    }
+};
