@@ -51,10 +51,10 @@ pub const Service = struct {
         kernelOf(ctx).unmount(target, dst.start, dst.bytes()) catch |err| return cap.initSpace(err);
     }
 
-    fn create(ctx: ?*anyopaque, caller_id: ID) cap.Error!ID {
+    fn create(ctx: ?*anyopaque, caller_id: ID, config: ?cap.ECallConfig) cap.Error!ID {
         const k = kernelOf(ctx);
         var c = root.Ctx{ .identity = caller_id, .deadline = 0 };
-        const id = k.create(&c) catch return error.NotMapped;
+        const id = k.create(&c, config) catch return error.NotMapped;
         // Every environment gets the capability service, at the address its
         // creator uses, so a child can manage its own memory and children.
         if (k.capAddr(caller_id)) |addr| {

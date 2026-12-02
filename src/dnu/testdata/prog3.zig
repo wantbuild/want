@@ -5,7 +5,6 @@
 const std = @import("std");
 const user = @import("user");
 const svc = @import("svc");
-const time_pipe = @import("test_shared.zig").time_pipe;
 
 // The `std.Io` implementation is built on `std.Io.failing`, which reaches
 // `std.heap`, so a bare-metal guest has to state its page size.
@@ -17,8 +16,8 @@ pub const std_options: std.Options = .{
 fn main(init: user.Init) !void {
     // The service pipe is the whole transport: two requests fit at once, which
     // is all a program that waits for one answer at a time needs.
-    const size = comptime svc.time.Client.pipe_config.size();
-    const queue = @as([*]const u8, @ptrFromInt(time_pipe))[0..size];
+    // The parent's Config names the clock pipe.
+    const queue = init.config.?.time_queue orelse user.exit(0xee);
     var ask = try svc.time.proto.FixedClient(2).init(queue);
     var client = svc.time.Client.init(ask.service());
 
@@ -28,5 +27,5 @@ fn main(init: user.Init) !void {
 }
 
 comptime {
-    user.entrypoint(&main, .{});
+    user.entrypoint(&main);
 }

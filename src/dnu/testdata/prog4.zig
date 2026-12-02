@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const user = @import("user");
-const time_pipe = @import("test_shared.zig").time_pipe;
 
 pub const std_options: std.Options = .{
     .page_size_min = 4096,
@@ -27,6 +26,6 @@ fn main(init: user.Init) !void {
 }
 
 comptime {
-    // The queue arms `init.io`'s clock; without it the timeout would be ignored.
-    user.entrypoint(&main, .{ .time_queue = @as([*]const u8, @ptrFromInt(time_pipe))[0..@import("svc").time.Client.pipe_config.size()] });
+    // The parent's Config arms `init.io`'s clock; without it the timeout would be ignored.
+    user.entrypoint(&main);
 }

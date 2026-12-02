@@ -55,21 +55,34 @@ pub fn add(
             .{ .name = "mach", .module = mach },
         },
     });
-    // `user` is the user-space package. It imports the ABI, the services, and
-    // the hart.
+    // `plan` is the scenario descriptor the host writes ahead of the scenario
+    // ELF and `testinit` reads back. It is plain data, shared by both builds.
+    const plan_mod = b.addModule("plan", .{
+        .root_source_file = b.path("src/dnu/plan.zig"),
+    });
+    // `boot` is the host side of the boot image: it assembles the boot ELF, a
+    // PID 1 program, and an optional scenario into what QEMU loads. It also
+    // names the `InitConfig`/`Slice` handoff, so `user` and the boot share one
+    // type without `user` importing the image builder.
+    const boot_mod = b.addModule("boot", .{
+        .root_source_file = b.path("src/dnu/boot/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "plan", .module = plan_mod },
+            .{ .name = "svc", .module = svc },
+        },
+    });
+    // `user` is the user-space package. It imports the ABI, the services, the
+    // handoff, and the hart.
     const user = b.addModule("user", .{
         .root_source_file = b.path("src/dnu/user/root.zig"),
         .imports = &.{
             .{ .name = "mach", .module = mach },
             .{ .name = "dev", .module = dev },
             .{ .name = "svc", .module = svc },
+            .{ .name = "boot", .module = boot_mod },
             .{ .name = "faayn", .module = faayn },
         },
-    });
-    // `plan` is the scenario descriptor the host writes ahead of the scenario
-    // ELF and `testinit` reads back. It is plain data, shared by both builds.
-    const plan_mod = b.addModule("plan", .{
-        .root_source_file = b.path("src/dnu/plan.zig"),
     });
     // kernel is still being built. It gets a root so the `dnu` aggregate can
     // name it; nothing compiles the aggregate, so its unfinished half is never
@@ -119,6 +132,72 @@ pub fn add(
         .cpu_arch = .riscv64,
         .os_tag = .freestanding,
     });
+
+    // linuxemu hosts a Linux/RISC-V binary. Its guest image is a real Linux ELF
+    // cross-compiled here, embedded as bytes so the test is self-contained.
+    const linux_guest_target = b.resolveTargetQuery(.{
+        .cpu_arch = .riscv64,
+        .os_tag = .linux,
+        .abi = .musl,
+    });
+    const linux_guest_exe = b.addExecutable(.{
+        .name = "linux-guest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ecall/linux/linuxemu/testdata/guest.zig"),
+            .target = linux_guest_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    const linux_guest_wf = b.addWriteFiles();
+    _ = linux_guest_wf.addCopyFile(linux_guest_exe.getEmittedBin(), "linux_guest.elf");
+    const linux_guest = b.addModule("linux_guest", .{
+        .root_source_file = linux_guest_wf.add("linux_guest.zig", "pub const elf = @embedFile(\"linux_guest.elf\");\n"),
+        .target = faayn_user_target,
+    });
+
+    // The Go runtime is the real test of the emulator: it is a full-sized
+    // Linux program whose startup alone exercises mmap, sched, clocks, signals
+    // and clone. It is built here with the host's Go toolchain and embedded
+    // like the tiny guest, so `prog15` hosts it without a separate blob. The
+    // binary is a build artifact, not source: it lands in the cache (and, when
+    // `testdata/gotest/rebuild.sh` is run by hand, next to the source, where
+    // `.gitignore` keeps it out of the tree).
+    // `go` is not necessarily on the build runner's PATH: a hermetic container
+    // fixes PATH, and Zig's environment map keeps the last duplicate, so a
+    // caller cannot put `go` on PATH by prepending one. A caller that supplies
+    // a toolchain names its root in GOROOT, so prefer `<GOROOT>/bin/go` and
+    // fall back to a PATH lookup otherwise.
+    const go_exe = if (b.graph.environ_map.get("GOROOT")) |goroot|
+        b.fmt("{s}/bin/go", .{goroot})
+    else
+        "go";
+    const go_build = b.addSystemCommand(&.{ go_exe, "build", "-trimpath", "-ldflags=-s -w", "-o" });
+    const go_elf = go_build.addOutputFileArg("go_guest.elf");
+    go_build.setCwd(b.path("src/ecall/linux/linuxemu/testdata/gotest"));
+    go_build.setEnvironmentVariable("GOOS", "linux");
+    go_build.setEnvironmentVariable("GOARCH", "riscv64");
+    const go_guest_wf = b.addWriteFiles();
+    _ = go_guest_wf.addCopyFile(go_elf, "go_guest.elf");
+    const go_guest = b.addModule("go_guest", .{
+        .root_source_file = go_guest_wf.add("go_guest.zig", "pub const elf = @embedFile(\"go_guest.elf\");\n"),
+        .target = faayn_user_target,
+    });
+    // `linux` is the Linux/RISC-V ABI: the syscall table, the constants an
+    // ecall carries, and the host `Service` interface the emulator implements.
+    const linux_abi = b.addModule("linux", .{
+        .root_source_file = b.path("src/ecall/linux/linux.zig"),
+    });
+    // `linuxemu` is the emulator itself, as a module a guest can import.
+    const linuxemu = b.addModule("linuxemu", .{
+        .root_source_file = b.path("src/ecall/linux/linuxemu/linuxemu.zig"),
+        .target = faayn_user_target,
+        .imports = &.{
+            .{ .name = "user", .module = user },
+            .{ .name = "svc", .module = svc },
+            .{ .name = "dev", .module = dev },
+            .{ .name = "linux", .module = linux_abi },
+        },
+    });
     const guest_dir = "src/dnu/testdata";
     b.dependOnDirectoryContents(b.path(guest_dir));
     const guest_io = b.graph.io;
@@ -155,6 +234,9 @@ pub fn add(
                 .imports = &.{
                     .{ .name = "user", .module = user },
                     .{ .name = "svc", .module = svc },
+                    .{ .name = "linuxemu", .module = linuxemu },
+                    .{ .name = "linux_guest", .module = linux_guest },
+                    .{ .name = "go_guest", .module = go_guest },
                 },
             }),
         });
@@ -169,6 +251,28 @@ pub fn add(
         .root_source_file = guest_zig,
         .target = faayn_user_target,
     });
+    // linuxemu is a dnu user-space program that hosts a Linux/RISC-V binary,
+    // forwarding and emulating its syscalls. It embeds one guest image so the
+    // build type-checks the whole emulator for the target it runs on.
+    const linuxemu_exe = b.addExecutable(.{
+        .name = "faayn-riscv-linuxemu",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ecall/linux/linuxemu/main.zig"),
+            .target = faayn_user_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "user", .module = user },
+                .{ .name = "svc", .module = svc },
+                .{ .name = "dev", .module = dev },
+                .{ .name = "linuxemu", .module = linuxemu },
+                .{ .name = "linux_guest", .module = linux_guest },
+            },
+        }),
+    });
+    guest_steps.append(b.allocator, &linuxemu_exe.step) catch @panic("OOM");
+    const linuxemu_step = b.step("linuxemu", "Build the linuxemu guest program");
+    linuxemu_step.dependOn(&linuxemu_exe.step);
+
     // testinit is the kernel's first userspace process. It is built like a
     // guest but is not one of the `prog*` scenarios, so it is staged on its own.
     const testinit_exe = b.addExecutable(.{
@@ -204,8 +308,10 @@ pub fn add(
                 .{ .name = "dev", .module = dev },
                 .{ .name = "mach", .module = mach },
                 .{ .name = "svc", .module = svc },
+                .{ .name = "boot", .module = boot_mod },
                 .{ .name = "kernel", .module = kernel },
                 .{ .name = "init", .module = init_mod },
+                .{ .name = "plan", .module = plan_mod },
             },
         }),
     });
@@ -268,6 +374,16 @@ pub fn add(
     const dev_tests = b.addTest(.{
         .root_module = dev,
     });
+    // The Linux ABI's own test anchors the syscall table, so a wrong table is
+    // caught without booting anything. The ABI module itself is target-agnostic
+    // so `linuxemu` can import it for the guest; the test needs a host root of
+    // its own.
+    const linux_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ecall/linux/linux.zig"),
+            .target = target,
+        }),
+    });
     // The service layer's own tests. Its server halves resolve capabilities
     // through the hart's `Space`, so this compilation unit imports the
     // emulator as well as the device view.
@@ -320,6 +436,7 @@ pub fn add(
                 .{ .name = "testinit_image", .module = testinit_image },
                 .{ .name = "user_guest", .module = user_guest },
                 .{ .name = "plan", .module = plan_mod },
+                .{ .name = "boot", .module = boot_mod },
             },
         }),
     });
@@ -330,6 +447,7 @@ pub fn add(
     // semantic analysis.
     const check_modules = [_]*std.Build.Module{
         dev_tests.root_module,
+        linux_tests.root_module,
         svc_tests.root_module,
         sched_tests.root_module,
         kernel_tests.root_module,
@@ -344,6 +462,7 @@ pub fn add(
     // guests. It is the aggregate the root's test steps depend on.
     const faayn_step = b.step("faayn", "Build and test faayn: the riscv64 hart, its services, and the host-arch sandbox guests");
     faayn_step.dependOn(&b.addRunArtifact(dev_tests).step);
+    faayn_step.dependOn(&b.addRunArtifact(linux_tests).step);
     faayn_step.dependOn(&b.addRunArtifact(svc_tests).step);
     faayn_step.dependOn(&b.addRunArtifact(sched_tests).step);
     faayn_step.dependOn(&b.addRunArtifact(kernel_tests).step);
@@ -369,6 +488,7 @@ pub fn add(
     // tests and builds the guests they embed.
     const dnu_step = b.step("dnu", "Build and test the dnu guest-side layer");
     dnu_step.dependOn(&b.addRunArtifact(dev_tests).step);
+    dnu_step.dependOn(&b.addRunArtifact(linux_tests).step);
     dnu_step.dependOn(&b.addRunArtifact(svc_tests).step);
     dnu_step.dependOn(&b.addRunArtifact(sched_tests).step);
     dnu_step.dependOn(&b.addRunArtifact(kernel_tests).step);

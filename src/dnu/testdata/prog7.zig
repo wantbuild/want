@@ -6,7 +6,6 @@
 
 const std = @import("std");
 const user = @import("user");
-const console_pipe = @import("test_shared.zig").console_pipe;
 
 pub const std_options: std.Options = .{
     .page_size_min = 4096,
@@ -48,7 +47,5 @@ fn main(init: user.Init) !void {
 }
 
 comptime {
-    user.entrypoint(&main, .{
-        .console_queue = @as([*]const u8, @ptrFromInt(console_pipe))[0..@import("svc").bytestream.pipe_config.size()],
-    });
+    user.entrypoint(&main);
 }

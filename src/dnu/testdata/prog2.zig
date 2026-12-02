@@ -33,5 +33,5 @@ fn main(init: user.Init) !void {
 }
 
 comptime {
-    user.entrypoint(&main, .{});
+    user.entrypoint(&main);
 }

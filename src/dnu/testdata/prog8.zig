@@ -16,8 +16,6 @@ const std = @import("std");
 const user = @import("user");
 const svc = @import("svc");
 
-const mem_pipe: usize = 0x1_0000_4000;
-const caps_pipe: usize = 0x1_0000_8000;
 const shared: usize = 0x1_0000_0000;
 const heap_base: u64 = 0x4_0000_0000;
 
@@ -62,9 +60,5 @@ fn main(init: user.Init) !void {
 }
 
 comptime {
-    user.entrypoint(&main, .{
-        .caps_queue = @as([*]const u8, @ptrFromInt(caps_pipe))[0..svc.caps.Client.pipe_config.size()],
-        .mem_queue = @as([*]const u8, @ptrFromInt(mem_pipe))[0..svc.mem.Client.pipe_config.size()],
-        .alloc_base = heap_base,
-    });
+    user.entrypoint(&main);
 }

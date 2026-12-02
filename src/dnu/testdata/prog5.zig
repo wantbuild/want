@@ -18,12 +18,6 @@ const std = @import("std");
 const user = @import("user");
 const svc = @import("svc");
 
-/// mem_pipe and caps_pipe are the addresses the host maps the DynMem and
-/// capability pipes at. They are repeated from `test_shared.zig`, which this
-/// module cannot import without colliding with the rvm module's own copy.
-const mem_pipe: usize = 0x1_0000_4000;
-const caps_pipe: usize = 0x1_0000_8000;
-
 /// heap_base is where the page allocator starts handing out memory: above the
 /// program's image and stack, and clear of the device mappings.
 const heap_base: u64 = 0x4_0000_0000;
@@ -75,11 +69,7 @@ fn main(init: user.Init) !void {
 }
 
 comptime {
-    // Giving both queues lets the entry wire the two service clients and build
-    // the PageAllocator that `main` sees as `init.alloc`.
-    user.entrypoint(&main, .{
-        .caps_queue = @as([*]const u8, @ptrFromInt(caps_pipe))[0..svc.caps.Client.pipe_config.size()],
-        .mem_queue = @as([*]const u8, @ptrFromInt(mem_pipe))[0..svc.mem.Client.pipe_config.size()],
-        .alloc_base = heap_base,
-    });
+    // The parent's Config wires the two service clients and builds the
+    // PageAllocator that `main` sees as `init.alloc`.
+    user.entrypoint(&main);
 }

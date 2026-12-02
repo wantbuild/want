@@ -34,7 +34,7 @@ pub const page_size: u64 = Space.PAGE_BYTES;
 /// so the allocator needs no allocator of its own -- and since the table sits
 /// inside the allocator, its size is also the allocator's footprint in the
 /// caller's frame.
-pub const max_blocks = 32;
+pub const max_blocks = 64;
 
 /// max_chunks is how many DynMem allocations one block may be built from. A
 /// growth appends one; when a block is out of chunks it stops growing and the

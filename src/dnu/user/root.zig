@@ -14,6 +14,7 @@ const mem = svc.mem;
 const time = svc.time;
 const socket = svc.socket;
 const bytestream = svc.bytestream;
+const boot = @import("boot");
 
 /// ECall and the watch types are the ABI: they live in the faayn module, so
 /// the guest wrappers and the host decoder share one definition.
@@ -61,21 +62,27 @@ pub const Init = struct {
     /// io is the user `std.Io` adapter.
     io: std.Io,
     /// alloc hands out DynMem-backed pages: a `PageAllocator` over the service
-    /// queues named in `Options`, or a failing allocator when the program asked
+    /// queues named in `Config`, or a failing allocator when the program asked
     /// for no heap.
     alloc: std.mem.Allocator,
-    /// socket is the socket service client, when `Options.socket_queue` named a
+    /// socket is the socket service client, when `Config.socket_queue` named a
     /// pipe for it. Its buffers must be memory the program owns: it grants them
     /// to the service through the same capability client the heap uses.
     socket: ?*socket.Client = null,
-    /// stderr is the console writer, when `Options.console_queue` named a pipe
+    /// stderr is the console writer, when `Config.console_queue` named a pipe
     /// for it: buffered, and the same sink `io.lockStderr` logs into. It is null
     /// when the program has no console, in which case logging is discarded.
     stderr: ?std.Io.Writer = null,
-    /// caps is the capability client, when `Options.caps_queue` named a pipe for
-    /// it. A program that is itself a root server uses it to mount memory and
-    /// manage identities directly.
+    /// caps is the capability client the parent wired. Every dnu program has
+    /// one; a root server uses it to mount memory and manage identities.
     caps: ?*caps.Client = null,
+    /// config is the `Config` a dnu parent pointed the last register at. It is
+    /// null for the first process, whose handoff is `boot` instead.
+    config: ?*const Config = null,
+    /// boot is the `boot.InitConfig` the first process's parent pointed the last
+    /// register at. It carries the raw resources (`memory`, `cores`, `uarts`,
+    /// `timers`) ID 1 sets userspace up from; null for a scenario.
+    boot: ?*const boot.InitConfig = null,
 };
 
 /// Main is a guest program's entry point. Returning normally is a clean exit;
@@ -83,56 +90,46 @@ pub const Init = struct {
 /// apart without every program spelling out its own `exit`.
 pub const Main = fn (Init) anyerror!void;
 
-/// Options configures `entrypoint`. The defaults describe the bare program: no
-/// heap, so every allocation from `Init.alloc` fails.
-pub const Options = struct {
+/// Config is the runtime environment a dnu parent hands the programs it
+/// launches: the service pipes (and the heap base) that `entrypoint` wires.
+pub const Config = struct {
     /// caps_queue and mem_queue are the queue memory of the capability and
     /// DynMem service pipes, sized with the clients' `pipe_config`.
-    ///
-    /// Give both and the entry wires the two clients to them and builds a
-    /// `PageAllocator` over the pair, so `Init.alloc` hands out DynMem-backed
-    /// pages. Give neither for a program with no heap.
     caps_queue: ?[]const u8 = null,
     mem_queue: ?[]const u8 = null,
-    /// alloc_base is where that PageAllocator starts handing out pages. It must
+    /// alloc_base is where the PageAllocator starts handing out pages. It must
     /// sit above everything the program already maps.
     alloc_base: u64 = 0x4_0000_0000,
-    /// time_queue is the queue memory of the clock service pipe, sized with
-    /// `svc.time.Client.pipe_config`. Give it and `Init.io` knows the time:
-    /// `now`, `sleep`, and futex timeouts are asked of the service instead of
-    /// being reported as unavailable.
+    /// time_queue is the queue memory of the clock service pipe.
     time_queue: ?[]const u8 = null,
-    /// socket_queue is the queue memory of the socket service pipe, sized with
-    /// `svc.socket.Client.pipe_config`. Give it and `Init.socket` is a client
-    /// for that service. It needs `caps_queue` too: a buffer reaches the
-    /// service as a capability, which the capability client grants.
+    /// socket_queue is the queue memory of the socket service pipe.
     socket_queue: ?[]const u8 = null,
-    /// console_queue is the queue memory of the console's bytestream lane, sized
-    /// with `svc.bytestream.pipe_config`. Give it and `Init.stderr` is a writer
-    /// on that console, and `Init.io` logs into it: `io.lockStderr` formats into
-    /// the same sink that `main` can print to directly.
+    /// console_queue is the queue memory of the console's bytestream lane.
     console_queue: ?[]const u8 = null,
 };
 
 /// entrypoint installs `main` as the program's `_start`, which exits for it:
 /// status 0 when `main` returns, the error's code when it returns an error.
 ///
-/// Call it from a comptime block:
+/// It is the handoff for a scenario: the parent places a `Config` and points
+/// the last register at it, and the entry wires the services it names.
 ///
-///     comptime { user.entrypoint(&main, .{}); }
-///
-/// or, with a heap built from the two service pipes:
-///
-///     comptime { user.entrypoint(&main, .{
-///         .caps_queue = caps_mem,
-///         .mem_queue = mem_mem,
-///         .time_queue = time_mem,
-///     }); }
-pub fn entrypoint(comptime main: *const Main, comptime options: Options) void {
-    begin(main, options);
+///     comptime { user.entrypoint(&main); }
+pub fn entrypoint(comptime main: *const Main) void {
+    begin(main, false);
 }
 
-/// Services is what the entry builds for a program: the clients `Options`
+/// entrypointBoot is `entrypoint` for ID 1: the last register points at a
+/// `boot.InitConfig` (raw resources) instead of a `Config`. The entry builds
+/// the capability client and leaves the resources reachable through `Init.boot`
+/// for testinit to set userspace up from.
+///
+///     comptime { user.entrypointBoot(&main); }
+pub fn entrypointBoot(comptime main: *const Main) void {
+    begin(main, true);
+}
+
+/// Services is what the entry builds for a program: the clients `Config`
 /// named, the allocator over them, and the `std.Io` on which they talk. It
 /// lives in the thunk's frame, and the thunk never returns, so it lasts as long
 /// as the program without anything being global.
@@ -160,57 +157,67 @@ const Services = struct {
     console_pipe: dev.Pipe = undefined,
     console_sink: bytestream.Sink = undefined,
 
-    /// wire builds everything `options` asked for. The order matters: the
-    /// capability client comes before the socket client (which grants through
-    /// it), and the interface comes before the allocator (which uses it).
-    fn wire(self: *Services, comptime options: Options) void {
+    /// wire builds the services `config` names: the capability client, the
+    /// optional DynMem/clock/console/socket pipes, and the heap over them. The
+    /// capability client comes first (the socket client grants through it), and
+    /// the interface comes before the allocator (which uses it).
+    fn wire(self: *Services, config: Config) void {
         self.alloc = std.mem.Allocator.failing;
         self.sock = null;
         // Every slice below comes from a `pipe_config`, so a rejected one is a
         // programming error rather than a runtime condition: `catch unreachable`
-        // is a bug in the caller's Options, not a failure to report.
-        if (options.caps_queue) |queue_mem| {
+        // is a bug in the parent's Config, not a failure to report.
+        if (config.caps_queue) |queue_mem| {
             const pipe = dev.Pipe.init(queue_mem, &caps.client_lanes) catch unreachable;
             self.caps_ask = caps.proto.FixedClient(8).initOn(pipe, caps.ask_base) catch unreachable;
             self.caps_client = .init(self.caps_ask.service(), pipe.lane(caps.notify_lane));
         }
-        if (options.mem_queue) |queue_mem| {
+        if (config.mem_queue) |queue_mem| {
             self.mem_ask = mem.proto.FixedClient(8).init(queue_mem) catch unreachable;
             self.mem_client = .init(self.mem_ask.service());
         }
-
-        if (options.time_queue) |queue_mem| {
+        if (config.time_queue) |queue_mem| {
             self.time_ask = time.proto.FixedClient(4).init(queue_mem) catch unreachable;
             self.time_client = .init(self.time_ask.service());
         }
-        // The console is a one-way bytestream, so it needs no client of the ask
-        // protocol, only the sink the io wraps.
-        if (options.console_queue) |queue_mem| {
+        if (config.console_queue) |queue_mem| {
             self.console_pipe = dev.Pipe.init(queue_mem, &bytestream.lanes) catch unreachable;
             self.console_sink = bytestream.Sink.init(.{ .pipe = self.console_pipe, .lane_offset = 0 });
         }
         self.io = initIO(&self.io_state, .{
-            .time = if (options.time_queue != null) &self.time_client else null,
-            .console = if (options.console_queue != null) &self.console_sink else null,
-            .caps = if (options.caps_queue != null) &self.caps_client else null,
+            .time = if (config.time_queue != null) &self.time_client else null,
+            .console = if (config.console_queue != null) &self.console_sink else null,
+            .caps = if (config.caps_queue != null) &self.caps_client else null,
         });
 
         // Both service queues make a heap; anything less means no heap. The
         // scheduler hands each task a stack from it, so a program with no heap
         // has no concurrency either (`async` runs synchronously).
-        if (options.caps_queue != null and options.mem_queue != null) {
-            self.pages.init(&self.caps_client, &self.mem_client, self.io, options.alloc_base);
+        if (config.caps_queue != null and config.mem_queue != null) {
+            self.pages.init(&self.caps_client, &self.mem_client, self.io, config.alloc_base);
             self.alloc = self.pages.allocator();
             self.io_state.alloc = self.alloc;
         }
 
-        if (options.socket_queue) |queue_mem| {
-            if (options.caps_queue == null)
-                @compileError("Options.socket_queue needs Options.caps_queue: the socket client grants buffers through it");
+        if (config.socket_queue) |queue_mem| {
+            if (config.caps_queue == null) exit(0xee);
             self.socket_ask = socket.proto.FixedClient(4).init(queue_mem) catch unreachable;
             self.socket_client = .init(self.socket_ask.service(), &self.caps_client);
             self.sock = &self.socket_client;
         }
+    }
+
+    /// wireBoot builds the capability client ID 1 gets from the queue
+    /// `boot.InitConfig` names, and the bare interface it runs on. The raw
+    /// resources (`memory`, `cores`, `uarts`, `timers`) stay reachable through
+    /// `Init.boot` for testinit to set userspace up from.
+    fn wireBoot(self: *Services, config: boot.InitConfig) void {
+        self.alloc = std.mem.Allocator.failing;
+        self.sock = null;
+        const pipe = dev.Pipe.init(config.cap_queue.slice(), &caps.client_lanes) catch unreachable;
+        self.caps_ask = caps.proto.FixedClient(8).initOn(pipe, caps.ask_base) catch unreachable;
+        self.caps_client = .init(self.caps_ask.service(), pipe.lane(caps.notify_lane));
+        self.io = initIO(&self.io_state, .{ .caps = &self.caps_client });
     }
 };
 
@@ -221,8 +228,8 @@ const Services = struct {
 /// it, then jumps to `thunk` with the saved block as its only argument. The
 /// thunk runs as ordinary code: it calls `setup` if the program has one, builds
 /// `Init`, calls `main`, and exits with 0 if `main` returns.
-fn begin(comptime main: *const Main, comptime options: Options) void {
-    const Entry = entryFor(main, options);
+fn begin(comptime main: *const Main, comptime is_boot: bool) void {
+    const Entry = entryFor(main, is_boot);
     comptime {
         @export(&Entry.thunk, .{ .name = "user_entry_thunk" });
         @export(&Entry.entry, .{ .name = "_start" });
@@ -234,24 +241,42 @@ fn begin(comptime main: *const Main, comptime options: Options) void {
 /// function so the generated code can refer to `main` and `setup` directly:
 /// container declarations cannot capture an enclosing function's parameters
 /// any other way.
-fn entryFor(comptime main: *const Main, comptime options: Options) type {
+fn entryFor(comptime main: *const Main, comptime is_boot: bool) type {
     return struct {
         fn thunk(regs: *const [32]u64) callconv(.c) noreturn {
             // Everything the program's services need lives in this frame: the
             // thunk never returns, so it is as long-lived as a global would be.
-            // It starts undefined: `wire` fills in what `options` asked for,
-            // and paying to clear a multi-kilobyte table the program may never
-            // use would be the first thing every guest did.
+            // It starts undefined: `wire`/`wireBoot` fill in what the config
+            // asked for, and paying to clear a multi-kilobyte table the program
+            // may never use would be the first thing every guest did.
             var services: Services = undefined;
-            services.wire(options);
-            main(.{
-                .regs = regs,
-                .io = services.io,
-                .alloc = services.alloc,
-                .socket = services.sock,
-                .stderr = services.io_state.stderrWriter(),
-                .caps = if (options.caps_queue != null) &services.caps_client else null,
-            }) catch |err| exit(@intFromError(err));
+            if (is_boot) {
+                // ID 1: the last register points at a `boot.InitConfig`, the
+                // raw resources testinit sets userspace up from.
+                const config: *const boot.InitConfig = @ptrFromInt(regs[31]);
+                services.wireBoot(config.*);
+                main(.{
+                    .regs = regs,
+                    .boot = config,
+                    .io = services.io,
+                    .alloc = services.alloc,
+                    .caps = &services.caps_client,
+                }) catch |err| exit(@intFromError(err));
+            } else {
+                // A scenario: the last register points at a `Config` its dnu
+                // parent wired.
+                const config: *const Config = @ptrFromInt(regs[31]);
+                services.wire(config.*);
+                main(.{
+                    .regs = regs,
+                    .config = config,
+                    .io = services.io,
+                    .alloc = services.alloc,
+                    .socket = services.sock,
+                    .stderr = services.io_state.stderrWriter(),
+                    .caps = if (config.caps_queue != null) &services.caps_client else null,
+                }) catch |err| exit(@intFromError(err));
+            }
             exit(0);
         }
 
@@ -311,12 +336,14 @@ fn entryFor(comptime main: *const Main, comptime options: Options) type {
         }
 
         /// nativeEntry is the body `_start` jumps to on x86_64 and aarch64: the
-        /// environment sets the role in the first argument register, so no raw
-        /// register file is needed. It synthesizes a register block with the role
-        /// in slot 10, matching the riscv `a0` the guest programs read.
+        /// environment sets the `Config` pointer in the first argument register,
+        /// so no raw register file is needed. It synthesizes a register block
+        /// with the pointer in slot 31 (the last register, matching riscv `x31`)
+        /// and, for the older role-in-a0 convention, slot 10.
         fn nativeEntry(role: u64) callconv(.c) noreturn {
             var regs: [32]u64 = @splat(0);
             regs[10] = role;
+            regs[31] = role;
             thunk(&regs);
         }
     };

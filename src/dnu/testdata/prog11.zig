@@ -10,7 +10,6 @@ const std = @import("std");
 const user = @import("user");
 const svc = @import("svc");
 const shared = @import("test_shared.zig").shared;
-const cap_pipe = @import("test_shared.zig").cap_pipe;
 
 pub const std_options: std.Options = .{
     .page_size_min = 4096,
@@ -33,10 +32,7 @@ fn main(init: user.Init) !void {
 }
 
 comptime {
-    // The capability pipe is what makes the notifier's `futexWake` go through
-    // the service: without a capability client it would fall back to the raw
-    // syscall and never involve the server.
-    user.entrypoint(&main, .{
-        .caps_queue = @as([*]const u8, @ptrFromInt(cap_pipe))[0..svc.caps.Client.pipe_config.size()],
-    });
+    // The parent's Config includes the capability client, so the notifier's
+    // `futexWake` goes through the service instead of the raw syscall.
+    user.entrypoint(&main);
 }

@@ -6,21 +6,13 @@
 //! the other QEMU tests.
 
 const std = @import("std");
+const boot_mod = @import("boot");
 const boot_image = @import("boot_image");
 const testinit_image = @import("testinit_image");
 const user_guest = @import("user_guest");
 const plan_mod = @import("plan");
 
-/// load_addr is where the host loads the `testinit` blob. The boot reads
-/// `testinit` at `load_addr + page_bytes`.
-const load_addr: u64 = 0x8400_0000;
-/// page_bytes is the descriptor page ahead of `testinit` the boot skips.
-const page_bytes: usize = 4096;
-/// scenario_addr is where the host loads the scenario blob; the boot maps it
-/// into `testinit`.
-const scenario_addr: u64 = 0x8500_0000;
-/// scenario_max is the scenario region size the boot maps.
-const scenario_max: usize = 1 << 20;
+/// scenario_max is the scenario region size the boot maps into `testinit`.
 
 /// qemuExe is the QEMU the test runs: `WANT_QEMU` when set, matching the vm
 /// executor's resolution, and the arch's default binary otherwise.
@@ -54,7 +46,9 @@ fn hasQemu(io: std.Io) bool {
 /// page, the scenario ELF at `plan.blob_off`, zero-padded to the region size so
 /// every mapped page is defined.
 fn scenarioBlob(a: std.mem.Allocator, elf: []const u8, plan: plan_mod.Plan) ![]u8 {
-    const blob = try a.alloc(u8, scenario_max);
+    // Only the bytes that are actually used: the boot maps the whole fixed
+    // scenario region, but QEMU zeroes the pages past the loaded blob.
+    const blob = try a.alloc(u8, plan_mod.blob_off + elf.len);
     @memset(blob, 0);
     const p: *plan_mod.Plan = @ptrCast(@alignCast(blob.ptr));
     p.* = plan;
@@ -63,43 +57,37 @@ fn scenarioBlob(a: std.mem.Allocator, elf: []const u8, plan: plan_mod.Plan) ![]u
 }
 
 /// boot loads the kernel, `testinit`, and one scenario under QEMU and returns
-/// the serial output.
+/// the serial output. The image is built by `boot.createBootImage`: the host
+/// picks the program's address and the scratch size, and the boot reads them
+/// from the descriptor, so no size is compiled into the boot.
 fn boot(a: std.mem.Allocator, io: std.Io, elf: []const u8, plan: plan_mod.Plan) ![]u8 {
-    const user = try a.alloc(u8, page_bytes + testinit_image.elf.len);
-    defer a.free(user);
-    @memset(user, 0);
-    @memcpy(user[page_bytes..], testinit_image.elf);
+    return bootSized(a, io, elf, plan, boot_mod.default_scratch);
+}
 
+/// bootSized is `boot` with an explicit PID 1 scratch size, for a scenario
+/// that needs more than the default.
+fn bootSized(a: std.mem.Allocator, io: std.Io, elf: []const u8, plan: plan_mod.Plan, scratch_bytes: u64) ![]u8 {
+    return bootSerial(a, io, elf, plan, scratch_bytes, null);
+}
+
+/// bootSerial is `bootSized` with an explicit serial target, so a hanging guest
+/// can be inspected in a file.
+fn bootSerial(a: std.mem.Allocator, io: std.Io, elf: []const u8, plan: plan_mod.Plan, scratch_bytes: u64, serial: ?[]const u8) ![]u8 {
     const scenario = try scenarioBlob(a, elf, plan);
     defer a.free(scenario);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "kernel.elf", .data = boot_image.elf });
-    try tmp.dir.writeFile(io, .{ .sub_path = "user.bin", .data = user });
-    try tmp.dir.writeFile(io, .{ .sub_path = "scenario.bin", .data = scenario });
-    var kernel_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const kernel_len = try tmp.dir.realPathFile(io, "kernel.elf", &kernel_buf);
-    var user_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const user_len = try tmp.dir.realPathFile(io, "user.bin", &user_buf);
-    var scen_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const scen_len = try tmp.dir.realPathFile(io, "scenario.bin", &scen_buf);
 
-    const user_loader = try std.fmt.allocPrint(a, "loader,file={s},addr=0x{x},force-raw=on", .{ user_buf[0..user_len], load_addr });
-    defer a.free(user_loader);
-    const scen_loader = try std.fmt.allocPrint(a, "loader,file={s},addr=0x{x},force-raw=on", .{ scen_buf[0..scen_len], scenario_addr });
-    defer a.free(scen_loader);
+    // The QEMU argument strings are owned by the arena; the result below is
+    // owned by `a` and returned to the caller.
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const image = try boot_mod.createBootImage(boot_image.elf, testinit_image.elf, .{ .scenario = scenario, .scratch_bytes = scratch_bytes, .serial = serial });
+    const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe());
 
     const result = try std.process.run(a, io, .{
-        .argv = &.{
-            qemuExe(),   "-machine",    "virt",
-            "-cpu",      "rv64,zkr=on", "-bios",
-            "none",      "-kernel",     kernel_buf[0..kernel_len],
-            "-device",   user_loader,   "-device",
-            scen_loader, "-display",    "none",
-            "-monitor",  "none",        "-serial",
-            "stdio",     "-no-reboot",
-        },
+        .argv = argv,
         // A guest that never powers off would otherwise leave the suite waiting
         // on QEMU forever.
         .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .boot } },
@@ -118,12 +106,79 @@ fn boot(a: std.mem.Allocator, io: std.Io, elf: []const u8, plan: plan_mod.Plan) 
     return result.stdout;
 }
 
+/// bootProgram loads the kernel with `program` as PID 1, not `testinit`, and
+/// `scratch_bytes` of memory, and returns the serial output. It is how a test
+/// exercises a first process the boot sizes for directly.
+fn bootProgram(a: std.mem.Allocator, io: std.Io, program: []const u8, scratch_bytes: u64) ![]u8 {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const image = try boot_mod.createBootImage(boot_image.elf, program, .{ .scratch_bytes = scratch_bytes });
+    const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe());
+
+    const result = try std.process.run(a, io, .{
+        .argv = argv,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .boot } },
+    });
+    defer a.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("bootSerial qemu exit={d} stderr={s}\n", .{ code, result.stderr });
+            a.free(result.stdout);
+            return error.QemuFailed;
+        },
+        else => {
+            std.debug.print("bootSerial qemu term={any} stderr={s}\n", .{ result.term, result.stderr });
+            a.free(result.stdout);
+            return error.QemuFailed;
+        },
+    }
+    return result.stdout;
+}
+
 /// twoEnv is a plan with two roles and a shared page.
 fn twoEnv(first: u64, second: u64) plan_mod.Plan {
     var plan = plan_mod.Plan{ .num_envs = 2, .flags = plan_mod.Plan.flag_shared };
     plan.roles[0] = first;
     plan.roles[1] = second;
     return plan;
+}
+
+test "prog15: linuxemu runs a Go program" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    if (!hasQemu(io)) return error.SkipZigTest;
+
+    // The scenario is linuxemu hosting a statically linked Go program built for
+    // `linux/riscv64`. `testinit` is the host: it gives linuxemu a large heap,
+    // and linuxemu creates a dnu environment for the Go binary, forwards its
+    // ecalls, and emulates them. The Go runtime starts, prints a line, and
+    // exits.
+    const plan = plan_mod.Plan{
+        .num_envs = 1,
+        .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_console,
+        .wait_mask = 1,
+    };
+    const out = try bootSized(a, io, user_guest.prog15, plan, 128 << 20);
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "hello from go") != null);
+}
+
+test "createBootImage sizes the first process's memory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    if (!hasQemu(io)) return error.SkipZigTest;
+
+    // `prog14` is PID 1 directly. It writes a page pattern across 32 MiB of the
+    // scratch the descriptor asked for, verifies it, and exits 0x77. The boot a
+    // test used to link gave PID 1 a fixed 1 MiB scratch, so this only passes
+    // because the size now comes from the image.
+    const out = try bootProgram(a, io, user_guest.prog14, 64 << 20);
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "ok") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "init status = 0x77") != null);
 }
 
 test "prog1: two environments synchronize on a shared page" {
@@ -161,6 +216,42 @@ test "prog11: a wake through the capability service releases a raw waiter" {
     const out = try boot(a, io, user_guest.prog11, twoEnv(0, 1));
     defer a.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "env status = 0xfeed") != null);
+}
+
+test "prog12: a forwarded ecall is answered by the parent" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    if (!hasQemu(io)) return error.SkipZigTest;
+
+    // The child makes an ordinary ecall, checks the `op + a0` the parent
+    // answers with, and exits 0x5a only when it matched. The parent owns that
+    // EXIT too: it records the status and destroys the child. The child is not
+    // awaited, because its EXIT is itself a forwarded ecall.
+    const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_ecall, .wait_mask = 0 };
+    const out = try boot(a, io, user_guest.prog12, plan);
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "env status = 0x5a") != null);
+}
+
+test "prog13: linuxemu runs a Linux/RISC-V guest" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    if (!hasQemu(io)) return error.SkipZigTest;
+
+    // `prog13` is linuxemu: it creates a child environment, loads an embedded
+    // Linux ELF into it, and emulates the guest's syscalls. The guest writes to
+    // its stdout (which linuxemu forwards to the console), maps a page, reads
+    // the clock, and exits 0. A DynMem heap and a console are its resources.
+    const plan = plan_mod.Plan{
+        .num_envs = 1,
+        .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_console,
+        .wait_mask = 1,
+    };
+    const out = try boot(a, io, user_guest.prog13, plan);
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "linuxemu: hello from linux") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "linuxemu: done") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "env status = 0x0") != null);
 }
 
 test "prog5: the hosted DynMem service backs the allocator" {

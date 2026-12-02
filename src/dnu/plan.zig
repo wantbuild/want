@@ -66,6 +66,11 @@ pub const Plan = extern struct {
     /// flag_console maps a console pipe into every environment and has the
     /// first process drain it to the UART.
     pub const flag_console: u32 = 8;
+
+    /// flag_ecall has the first process host a forwarded-ecall queue for every
+    /// environment it creates: the children make ordinary ecalls, which the
+    /// kernel forwards to the first process instead of running the faayn ABI.
+    pub const flag_ecall: u32 = 16;
 };
 
 /// Action is one scripted host write. `kind` selects the operation; `offset` is
@@ -81,3 +86,22 @@ pub const Action = extern struct {
 /// action_write stores `value` as a u32 at the offset and notifies it, waking
 /// any environment parked on that word.
 pub const action_write: u32 = 1;
+
+/// boot_magic identifies the boot descriptor, so a misloaded or stale boot
+/// blob is caught before the first process runs.
+pub const boot_magic: u32 = 0x31425044; // "DPB1"
+
+/// BootPlan is the descriptor the boot reads to find the first process and how
+/// much memory to give it. The host writes it at the fixed `boot.plan_addr`
+/// with QEMU's `-device loader`; the boot reads it there, so no size or address
+/// is compiled into the image and a boot can run a program of any size.
+pub const BootPlan = extern struct {
+    magic: u32 = boot_magic,
+    reserved: u32 = 0,
+    /// program_at and program_len locate the first process's ELF in RAM.
+    program_at: u64 = 0,
+    program_len: u64 = 0,
+    /// scratch_bytes is how much of the arena the first process may carve
+    /// child stacks, service buffers, and heaps from.
+    scratch_bytes: u64 = 0,
+};

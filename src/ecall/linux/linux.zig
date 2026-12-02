@@ -1,0 +1,400 @@
+//! linux is the Linux/RISC-V ABI: the syscall numbers, the ABI constants a
+//! Linux program's ecalls carry, and the host interface a Linux emulator
+//! drives. It depends on nothing but `std`, so both a guest-side helper and
+//! the emulator can share one definition of the numbers.
+//!
+//! The numbers are the RISC-V (`asm-generic`) table, which is also the table
+//! aarch64 uses; x86_64 has its own. The emulator switches on these, so they
+//! live here rather than in the emulator, and `linuxemu` reads them by name.
+
+const std = @import("std");
+
+/// SYS is the RISC-V Linux syscall table, from the Zig standard library
+/// (`std.os.linux.syscalls.RiscV64`). It is the `asm-generic` numbering; the
+/// emulator answers the subset a statically linked program needs and reports
+/// `ENOSYS` for the rest. Table entries are enum members, so comparisons use
+/// `@intFromEnum`.
+pub const SYS = std.os.linux.syscalls.RiscV64;
+
+/// Errno is the subset of Linux error numbers the emulator returns. Linux
+/// reports an error as `-errno`.
+pub const Errno = struct {
+    pub const PERM: i64 = 1;
+    pub const NOENT: i64 = 2;
+    pub const SRCH: i64 = 3;
+    pub const INTR: i64 = 4;
+    pub const IO: i64 = 5;
+    pub const NXIO: i64 = 6;
+    pub const BADF: i64 = 9;
+    pub const AGAIN: i64 = 11;
+    pub const NOMEM: i64 = 12;
+    pub const ACCES: i64 = 13;
+    pub const FAULT: i64 = 14;
+    pub const BUSY: i64 = 16;
+    pub const EXIST: i64 = 17;
+    pub const NODEV: i64 = 19;
+    pub const NOTDIR: i64 = 20;
+    pub const ISDIR: i64 = 21;
+    pub const INVAL: i64 = 22;
+    pub const NOSPC: i64 = 28;
+    pub const RANGE: i64 = 34;
+    pub const NOSYS: i64 = 38;
+    pub const NOTEMPTY: i64 = 39;
+    pub const OPNOTSUPP: i64 = 95;
+};
+
+/// PROT is `mmap`/`mprotect` protection.
+pub const PROT = struct {
+    pub const NONE: u64 = 0;
+    pub const READ: u64 = 1;
+    pub const WRITE: u64 = 2;
+    pub const EXEC: u64 = 4;
+};
+
+/// MAP is `mmap` flags.
+pub const MAP = struct {
+    pub const SHARED: u64 = 0x01;
+    pub const PRIVATE: u64 = 0x02;
+    pub const FIXED: u64 = 0x10;
+    pub const ANONYMOUS: u64 = 0x20;
+    pub const NORESERVE: u64 = 0x4000;
+    pub const FIXED_NOREPLACE: u64 = 0x100000;
+};
+
+/// FUTEX is the futex operation, with `PRIVATE` as a flag bit.
+pub const FUTEX = struct {
+    pub const WAIT: u64 = 0;
+    pub const WAKE: u64 = 1;
+    pub const FD: u64 = 2;
+    pub const REQUEUE: u64 = 3;
+    pub const WAIT_BITSET: u64 = 9;
+    pub const WAKE_BITSET: u64 = 10;
+    pub const PRIVATE: u64 = 128;
+    pub const CMD_MASK: u64 = 0x7f;
+};
+
+/// AT is the `auxv` type. The value follows.
+pub const AT = struct {
+    pub const NULL: u64 = 0;
+    pub const IGNORE: u64 = 1;
+    pub const EXECFD: u64 = 2;
+    pub const PHDR: u64 = 3;
+    pub const PHENT: u64 = 4;
+    pub const PHNUM: u64 = 5;
+    pub const PAGESZ: u64 = 6;
+    pub const BASE: u64 = 7;
+    pub const FLAGS: u64 = 8;
+    pub const ENTRY: u64 = 9;
+    pub const UID: u64 = 11;
+    pub const EUID: u64 = 12;
+    pub const GID: u64 = 13;
+    pub const EGID: u64 = 14;
+    pub const HWCAP: u64 = 16;
+    pub const SECURE: u64 = 23;
+    pub const RANDOM: u64 = 25;
+    pub const EXECFN: u64 = 31;
+};
+
+/// CLONE is the `clone` flag word. `VM` is what makes a call a thread rather
+/// than a process.
+pub const CLONE = struct {
+    pub const VM: u64 = 0x0000_0100;
+    pub const FS: u64 = 0x0000_0200;
+    pub const FILES: u64 = 0x0000_0400;
+    pub const SIGHAND: u64 = 0x0000_0800;
+    pub const THREAD: u64 = 0x0001_0000;
+    pub const SYSVSEM: u64 = 0x0004_0000;
+    pub const SETTLS: u64 = 0x0008_0000;
+    pub const PARENT_SETTID: u64 = 0x0010_0000;
+    pub const CHILD_CLEARTID: u64 = 0x0020_0000;
+};
+
+/// ElfHeader is the leading ELF64 file header.
+pub const ElfHeader = extern struct {
+    ident: [16]u8,
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+};
+
+/// ProgramHeader is one ELF64 program header; `e_phentsize` is its stride.
+pub const ProgramHeader = extern struct {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+};
+
+/// Result is what a syscall handler returns: the value to leave in `a0`, or a
+/// promise to answer later. A handler reports an error as `errno(...)`.
+pub const Result = union(enum) {
+    value: u64,
+    /// parked means the handler kept the request and will answer it later (a
+    /// `futex(WAIT)` waiting for a wake); the caller posts no reply now.
+    parked,
+};
+
+/// Service is the syscall interface a thread answers forwarded ecalls through.
+/// It is the same shape as the service layer's other interfaces: an erased
+/// context and a table. Each thread has its own `Service` because a syscall's
+/// effect depends on the calling thread, but the table is shared. There is one
+/// method per Linux syscall, so a handler reads and writes real arguments
+/// rather than an opaque register array.
+pub const Service = struct {
+    userdata: ?*anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// `write` (3 args).
+        write: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `writev` (3 args).
+        writev: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `read` (3 args).
+        read: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `readv` (3 args).
+        readv: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `close` (1 args).
+        close: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `lseek` (3 args).
+        lseek: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `openat` (4 args).
+        openat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `faccessat` (4 args).
+        faccessat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `chdir` (1 args).
+        chdir: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `fchdir` (1 args).
+        fchdir: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `readlinkat` (4 args).
+        readlinkat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `fstatat` (4 args).
+        fstatat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `fstat` (2 args).
+        fstat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `getdents64` (3 args).
+        getdents64: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `getcwd` (2 args).
+        getcwd: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `fcntl` (3 args).
+        fcntl: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `ioctl` (3 args).
+        ioctl: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `dup` (1 args).
+        dup: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `dup3` (3 args).
+        dup3: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `pipe2` (2 args).
+        pipe2: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `mmap` (6 args).
+        mmap: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) Result,
+        /// `munmap` (2 args).
+        munmap: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `mprotect` (3 args).
+        mprotect: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `mremap` (5 args).
+        mremap: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) Result,
+        /// `msync` (3 args).
+        msync: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `mlock` (2 args).
+        mlock: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `madvise` (3 args).
+        madvise: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `brk` (1 args).
+        brk: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `futex` (6 args).
+        futex: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) Result,
+        /// `nanosleep` (2 args).
+        nanosleep: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `clock_nanosleep` (4 args).
+        clock_nanosleep: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `clock_gettime` (2 args).
+        clock_gettime: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `clock_getres` (2 args).
+        clock_getres: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `sched_getaffinity` (3 args).
+        sched_getaffinity: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `sched_setaffinity` (3 args).
+        sched_setaffinity: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `sched_yield` (0 args).
+        sched_yield: *const fn (ctx: ?*anyopaque) Result,
+        /// `getpid` (0 args).
+        getpid: *const fn (ctx: ?*anyopaque) Result,
+        /// `getppid` (0 args).
+        getppid: *const fn (ctx: ?*anyopaque) Result,
+        /// `gettid` (0 args).
+        gettid: *const fn (ctx: ?*anyopaque) Result,
+        /// `getuid` (0 args).
+        getuid: *const fn (ctx: ?*anyopaque) Result,
+        /// `geteuid` (0 args).
+        geteuid: *const fn (ctx: ?*anyopaque) Result,
+        /// `getgid` (0 args).
+        getgid: *const fn (ctx: ?*anyopaque) Result,
+        /// `getegid` (0 args).
+        getegid: *const fn (ctx: ?*anyopaque) Result,
+        /// `set_tid_address` (1 args).
+        set_tid_address: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `set_robust_list` (2 args).
+        set_robust_list: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `get_robust_list` (3 args).
+        get_robust_list: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `rt_sigaction` (4 args).
+        rt_sigaction: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `rt_sigprocmask` (4 args).
+        rt_sigprocmask: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `sigaltstack` (2 args).
+        sigaltstack: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `rt_sigreturn` (0 args).
+        rt_sigreturn: *const fn (ctx: ?*anyopaque) Result,
+        /// `rt_sigsuspend` (2 args).
+        rt_sigsuspend: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `kill` (2 args).
+        kill: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `tkill` (2 args).
+        tkill: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `tgkill` (3 args).
+        tgkill: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `prctl` (5 args).
+        prctl: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) Result,
+        /// `setpgid` (2 args).
+        setpgid: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `getpgid` (1 args).
+        getpgid: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `getsid` (1 args).
+        getsid: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `setsid` (0 args).
+        setsid: *const fn (ctx: ?*anyopaque) Result,
+        /// `prlimit64` (4 args).
+        prlimit64: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `getrandom` (3 args).
+        getrandom: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `riscv_hwprobe` (5 args).
+        riscv_hwprobe: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) Result,
+        /// `uname` (1 args).
+        uname: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `sysinfo` (1 args).
+        sysinfo: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `clone` (5 args).
+        clone: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) Result,
+        /// `execve` (3 args).
+        execve: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `execveat` (5 args).
+        execveat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) Result,
+        /// `exit` (1 args).
+        exit: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `exit_group` (1 args).
+        exit_group: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+    };
+
+    /// init erases a concrete thread and its syscall table.
+    pub fn init(userdata: ?*anyopaque, vtable: *const VTable) Service {
+        return .{ .userdata = userdata, .vtable = vtable };
+    }
+
+    /// call runs the vtable method for `op` against this service's thread. An
+    /// unknown number is `ENOSYS`. The table is named per syscall, so this is
+    /// just the mapping from a number to its method.
+    pub fn call(self: Service, op: u64, args: [6]u64) Result {
+        return switch (op) {
+            @backingInt(SYS.write) => self.vtable.write(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.writev) => self.vtable.writev(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.read) => self.vtable.read(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.readv) => self.vtable.readv(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.close) => self.vtable.close(self.userdata, args[0]),
+            @backingInt(SYS.lseek) => self.vtable.lseek(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.openat) => self.vtable.openat(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.faccessat) => self.vtable.faccessat(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.chdir) => self.vtable.chdir(self.userdata, args[0]),
+            @backingInt(SYS.fchdir) => self.vtable.fchdir(self.userdata, args[0]),
+            @backingInt(SYS.readlinkat) => self.vtable.readlinkat(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.newfstatat) => self.vtable.fstatat(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.fstat) => self.vtable.fstat(self.userdata, args[0], args[1]),
+            @backingInt(SYS.getdents64) => self.vtable.getdents64(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.getcwd) => self.vtable.getcwd(self.userdata, args[0], args[1]),
+            @backingInt(SYS.fcntl) => self.vtable.fcntl(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.ioctl) => self.vtable.ioctl(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.dup) => self.vtable.dup(self.userdata, args[0]),
+            @backingInt(SYS.dup3) => self.vtable.dup3(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.pipe2) => self.vtable.pipe2(self.userdata, args[0], args[1]),
+            @backingInt(SYS.mmap) => self.vtable.mmap(self.userdata, args[0], args[1], args[2], args[3], args[4], args[5]),
+            @backingInt(SYS.munmap) => self.vtable.munmap(self.userdata, args[0], args[1]),
+            @backingInt(SYS.mprotect) => self.vtable.mprotect(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.mremap) => self.vtable.mremap(self.userdata, args[0], args[1], args[2], args[3], args[4]),
+            @backingInt(SYS.msync) => self.vtable.msync(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.mlock) => self.vtable.mlock(self.userdata, args[0], args[1]),
+            @backingInt(SYS.madvise) => self.vtable.madvise(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.brk) => self.vtable.brk(self.userdata, args[0]),
+            @backingInt(SYS.futex) => self.vtable.futex(self.userdata, args[0], args[1], args[2], args[3], args[4], args[5]),
+            @backingInt(SYS.nanosleep) => self.vtable.nanosleep(self.userdata, args[0], args[1]),
+            @backingInt(SYS.clock_nanosleep) => self.vtable.clock_nanosleep(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.clock_gettime) => self.vtable.clock_gettime(self.userdata, args[0], args[1]),
+            @backingInt(SYS.clock_getres) => self.vtable.clock_getres(self.userdata, args[0], args[1]),
+            @backingInt(SYS.sched_getaffinity) => self.vtable.sched_getaffinity(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.sched_setaffinity) => self.vtable.sched_setaffinity(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.sched_yield) => self.vtable.sched_yield(self.userdata),
+            @backingInt(SYS.getpid) => self.vtable.getpid(self.userdata),
+            @backingInt(SYS.getppid) => self.vtable.getppid(self.userdata),
+            @backingInt(SYS.gettid) => self.vtable.gettid(self.userdata),
+            @backingInt(SYS.getuid) => self.vtable.getuid(self.userdata),
+            @backingInt(SYS.geteuid) => self.vtable.geteuid(self.userdata),
+            @backingInt(SYS.getgid) => self.vtable.getgid(self.userdata),
+            @backingInt(SYS.getegid) => self.vtable.getegid(self.userdata),
+            @backingInt(SYS.set_tid_address) => self.vtable.set_tid_address(self.userdata, args[0]),
+            @backingInt(SYS.set_robust_list) => self.vtable.set_robust_list(self.userdata, args[0], args[1]),
+            @backingInt(SYS.get_robust_list) => self.vtable.get_robust_list(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.rt_sigaction) => self.vtable.rt_sigaction(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.rt_sigprocmask) => self.vtable.rt_sigprocmask(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.sigaltstack) => self.vtable.sigaltstack(self.userdata, args[0], args[1]),
+            @backingInt(SYS.rt_sigreturn) => self.vtable.rt_sigreturn(self.userdata),
+            @backingInt(SYS.rt_sigsuspend) => self.vtable.rt_sigsuspend(self.userdata, args[0], args[1]),
+            @backingInt(SYS.kill) => self.vtable.kill(self.userdata, args[0], args[1]),
+            @backingInt(SYS.tkill) => self.vtable.tkill(self.userdata, args[0], args[1]),
+            @backingInt(SYS.tgkill) => self.vtable.tgkill(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.prctl) => self.vtable.prctl(self.userdata, args[0], args[1], args[2], args[3], args[4]),
+            @backingInt(SYS.setpgid) => self.vtable.setpgid(self.userdata, args[0], args[1]),
+            @backingInt(SYS.getpgid) => self.vtable.getpgid(self.userdata, args[0]),
+            @backingInt(SYS.getsid) => self.vtable.getsid(self.userdata, args[0]),
+            @backingInt(SYS.setsid) => self.vtable.setsid(self.userdata),
+            @backingInt(SYS.prlimit64) => self.vtable.prlimit64(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.getrandom) => self.vtable.getrandom(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.riscv_hwprobe) => self.vtable.riscv_hwprobe(self.userdata, args[0], args[1], args[2], args[3], args[4]),
+            @backingInt(SYS.uname) => self.vtable.uname(self.userdata, args[0]),
+            @backingInt(SYS.sysinfo) => self.vtable.sysinfo(self.userdata, args[0]),
+            @backingInt(SYS.clone) => self.vtable.clone(self.userdata, args[0], args[1], args[2], args[3], args[4]),
+            @backingInt(SYS.execve) => self.vtable.execve(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.execveat) => self.vtable.execveat(self.userdata, args[0], args[1], args[2], args[3], args[4]),
+            @backingInt(SYS.exit) => self.vtable.exit(self.userdata, args[0]),
+            @backingInt(SYS.exit_group) => self.vtable.exit_group(self.userdata, args[0]),
+            else => .{ .value = errno(Errno.NOSYS) },
+        };
+    }
+};
+
+/// errno encodes a Linux return value: the negative of an `Errno`.
+pub fn errno(e: i64) u64 {
+    return @bitCast(-e);
+}
+
+test "the syscall table is the asm-generic numbering" {
+    // A few anchors from `asm-generic/unistd.h`, so a wrong table is caught.
+    try std.testing.expectEqual(@as(usize, 63), @backingInt(SYS.read));
+    try std.testing.expectEqual(@as(usize, 64), @backingInt(SYS.write));
+    try std.testing.expectEqual(@as(usize, 98), @backingInt(SYS.futex));
+    try std.testing.expectEqual(@as(usize, 113), @backingInt(SYS.clock_gettime));
+    try std.testing.expectEqual(@as(usize, 220), @backingInt(SYS.clone));
+    try std.testing.expectEqual(@as(usize, 222), @backingInt(SYS.mmap));
+    try std.testing.expectEqual(@as(usize, 258), @backingInt(SYS.riscv_hwprobe));
+}

@@ -533,6 +533,12 @@ pub fn run(hart: *Hart, thread: *Thread, space: anytype, ticks: u64) void {
         :
         : [mtie] "r" (@as(u64, 1 << 7)),
     );
+    // Let user mode read `cycle`, `time`, and `instret`: a libc or runtime that
+    // reads them (Go's `cputicks` reads `time`) would otherwise trap.
+    asm volatile ("csrw mcounteren, %[all]"
+        :
+        : [all] "r" (@as(u64, 7)),
+    );
     // Call the naked entry. Zig refuses to call a `callconv(.naked)` function
     // directly, and the entry replaces the whole register file, so every
     // caller-saved register is declared clobbered.
@@ -588,8 +594,10 @@ fn enterUser() callconv(.naked) void {
         \\ ld t1, 8(t0)
         \\ csrw satp, t1
         \\ sfence.vma zero, zero
-        \\ li t1, 0x88
+        \\ li t1, 0x6088
         \\ csrw mstatus, t1
+        \\ li t1, 7
+        \\ csrw mcounteren, t1
         \\ ld t0, 16(t0)
         \\ ld t1, 0(t0)
         \\ csrw mepc, t1

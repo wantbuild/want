@@ -8,6 +8,7 @@
 const std = @import("std");
 const dev = @import("dev");
 const mach = @import("mach");
+const plan = @import("plan");
 const kernel_mod = @import("kernel");
 
 const launch = @import("launch.zig").launch;
@@ -22,47 +23,28 @@ const test_finisher: *volatile u32 = @ptrFromInt(0x10_0000);
 const finisher_pass: u32 = 0x5555;
 const finisher_fail: u32 = 0x3333;
 
-/// elf_max bounds the slice the loader parses.
-const elf_max: usize = 1 << 20;
+/// plan_addr is where the host places the `plan.BootPlan` descriptor with
+/// QEMU's `-device loader`; the boot reads it there. It is the one address the
+/// host and boot must agree on beyond the board itself.
+const plan_addr: u64 = 0x8100_0000;
 
-/// image_addr is where the host places the userspace ELF with QEMU's
-/// `-device loader`. It is the old plan's `load_addr + page_bytes`, inlined now
-/// that the boot carries its own config.
-const image_addr: u64 = 0x8400_1000;
+/// arena_start is the first byte of the RAM the boot hands the first process.
+/// It sits above the boot image (whose `pool` and stack are linked here) and
+/// the descriptor page, so nothing the boot already owns is reused.
+const arena_start: u64 = 0x8190_0000;
 
 /// scenario_addr is where the host places the scenario blob with QEMU's
-/// `-device loader`: a `plan.Plan` page followed by the scenario ELF.
-const scenario_addr: u64 = 0x8500_0000;
+/// `-device loader`: a `plan.Plan` page followed by the scenario ELF. It sits
+/// below the arena, so the two never overlap.
+const scenario_addr: u64 = 0x8110_0000;
 /// scenario_max bounds the scenario region the boot maps into the first
 /// process.
-const scenario_max: u64 = 1 << 20;
+const scenario_max: u64 = 8 << 20;
 /// scenario_va is where that region appears in the first process.
 const scenario_va: u64 = 0x6_0000_0000;
 /// scratch_va is where the region the first process carves child memory from
 /// appears.
 const scratch_va: u64 = 0x7_0000_0000;
-/// scratch_pages is how much scratch the first process gets: child stacks,
-/// shared pages, and service buffers.
-const scratch_pages: u64 = 256;
-
-/// config is the one bootstrap this image always runs: `testinit`, the first
-/// userspace process and payload of the boot, at `image_addr`, plus the board
-/// addresses the first environment uses. A test varies the blob the host loads
-/// here; the image itself does not change.
-const config: Config = .{
-    .image = @as([*]const u8, @ptrFromInt(image_addr))[0..elf_max],
-    .stack_top = 0x2_0000_0000,
-    .stack_pages = 16,
-    .caps_addr = 0x1_0000_8000,
-    .tokens_addr = 0x3_0000_0000,
-    .round_cycles = 100_000,
-    .slot_min_cycles = 1000,
-    .scenario_addr = scenario_addr,
-    .scenario_max = scenario_max,
-    .scenario_va = scenario_va,
-    .scratch_va = scratch_va,
-    .scratch_pages = scratch_pages,
-};
 
 /// pool backs the kernel's allocator, including its page tables, the pipe, and
 /// the userspace pages.
@@ -128,7 +110,7 @@ fn sleep(cycles: u64) void {
 
 /// VM is the kernel's guest type, derived from its public `Runner` so the
 /// boot need not name it.
-const RunnerFn = @typeInfo(kernel_mod.Kernel.Runner).pointer.child;
+const RunnerFn = @typeInfo(kernel_mod.Env.Runner).pointer.child;
 const VM = @typeInfo(@typeInfo(RunnerFn).@"fn".param_types[0].?).pointer.child;
 
 /// runner enters the guest for one slice through the riscv64 runner.
@@ -151,12 +133,37 @@ export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
 export fn bootMain() callconv(.c) noreturn {
     uart.write("dnu init: riscv64 qemu virt\n");
 
+    // The descriptor the host placed in RAM with QEMU's `-device loader`. It
+    // names the first process and the arena; nothing about them is linked in,
+    // so one boot runs any program.
+    const bp: *const plan.BootPlan = @ptrFromInt(plan_addr);
+    if (bp.magic != plan.boot_magic) {
+        uart.write("dnu init: bad boot plan\n");
+        test_finisher.* = finisher_fail;
+        unreachable;
+    }
+    const image = @as([*]const u8, @ptrFromInt(bp.program_at))[0..@intCast(bp.program_len)];
+    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..@intCast(bp.program_at - arena_start)];
+    const config = Config{
+        .image = image,
+        .arena = arena,
+        .stack_top = 0x2_0000_0000,
+        .stack_pages = 16,
+        .caps_addr = 0x1_0000_8000,
+        .round_cycles = 100_000,
+        .slot_min_cycles = 1000,
+        .scenario_addr = scenario_addr,
+        .scenario_max = scenario_max,
+        .scenario_va = scenario_va,
+    };
+
     var fba = std.heap.FixedBufferAllocator.init(&pool);
     const a = fba.allocator();
     kernel = kernel_mod.Kernel.init(.{
         .random = randomFill,
         .allocator = a,
         .sleep = sleep,
+        .runner = &runner,
     }, 1, .{
         .round_cycles = config.round_cycles,
         .slot_min_cycles = config.slot_min_cycles,
@@ -167,8 +174,7 @@ export fn bootMain() callconv(.c) noreturn {
     };
     mach.riscv64.install(&hart, ecall);
 
-    // The image the host placed in RAM with QEMU's `-device loader`.
-    const status = launch(&kernel, config, &runner) catch unreachable;
+    const status = launch(&kernel, config) catch unreachable;
 
     uart.write("init status = ");
     putHex(status);
@@ -185,26 +191,11 @@ export fn bootMain() callconv(.c) noreturn {
     unreachable;
 }
 
-/// ecall is the machine trap handler: it decodes the futex ABI and hands every
-/// operation straight to the kernel. The guest re-executes an AWAIT ecall on
-/// resume, so nothing here advances its pc.
+/// ecall is the machine trap handler: it forwards the trap to the kernel, which
+/// owns the decoding and the policy.
 pub fn ecall(hart_ptr: *mach.riscv64.Hart, thread: *mach.riscv64.Thread, cause: u64, tval: u64) void {
     _ = hart_ptr;
-    _ = tval;
-    // 8 is "environment call from U-mode"; anything else ends the hart.
-    if (cause != 8) {
-        kernel.exit(kernel.currentOf(0), cause);
-        return;
-    }
-    const raw: i64 = @bitCast(thread.regs[17]);
-    if (raw == 0) {
-        kernel.exit(kernel.currentOf(0), thread.regs[10]);
-    } else if (raw < 0) {
-        kernel.notify(kernel.currentOf(0), thread.regs[10], @intCast(-raw));
-        thread.pc += 4;
-    } else {
-        kernel.await(kernel.currentOf(0), @intCast(raw), thread.regs[10]);
-    }
+    kernel.trap(thread, cause, tval);
 }
 
 /// putHex writes `value` in hexadecimal with a `0x` prefix.

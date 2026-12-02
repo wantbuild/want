@@ -11,10 +11,6 @@
 const std = @import("std");
 const user = @import("user");
 const svc = @import("svc");
-const shared = @import("test_shared.zig");
-const socket_pipe = shared.socket_pipe;
-const caps_pipe = shared.cap_pipe;
-const mem_pipe = shared.mem_pipe;
 
 pub const std_options: std.Options = .{
     .page_size_min = 4096,
@@ -66,10 +62,5 @@ fn main(init: user.Init) !void {
 comptime {
     // The heap needs the two capability/DynMem queues; the socket client needs
     // the same capability client to grant buffers through.
-    user.entrypoint(&main, .{
-        .caps_queue = @as([*]const u8, @ptrFromInt(caps_pipe))[0..svc.caps.Client.pipe_config.size()],
-        .mem_queue = @as([*]const u8, @ptrFromInt(mem_pipe))[0..svc.mem.Client.pipe_config.size()],
-        .socket_queue = @as([*]const u8, @ptrFromInt(socket_pipe))[0..svc.socket.Client.pipe_config.size()],
-        .alloc_base = 0x4_0000_0000,
-    });
+    user.entrypoint(&main);
 }

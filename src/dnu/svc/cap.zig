@@ -196,6 +196,8 @@ pub const Tag = enum(u32) {
     mint_space,
     /// mint_compute seals a capability naming the caller's current timeslice.
     mint_compute,
+    /// current_compute reports the caller's current timeslice itself.
+    current_compute,
     /// split_compute splits a timeslice capability in two.
     split_compute,
     /// mount maps a contents capability into the space of an identity.
@@ -233,6 +235,21 @@ pub const Notify = extern struct {
     num_waiter: u32,
 };
 
+/// ECallConfig describes the ecall queues a created identity should get. It is
+/// the optional payload of the `create` request: `addr == 0` means the new
+/// identity inherits its parent's configuration, so there is no separate tag on
+/// the wire. A non-zero `addr` points at queue memory in the parent's space
+/// that the kernel maps for the child and reads and writes directly.
+pub const ECallConfig = extern struct {
+    /// addr is where the child's ecall queues are mapped, or 0 to inherit the
+    /// parent's queues rather than override them.
+    addr: u64 = 0,
+    /// req_queue_len is how many elements each request queue holds.
+    req_queue_len: u32 = 0,
+    /// resp_queue_len is how many elements the response queue holds.
+    resp_queue_len: u32 = 0,
+};
+
 /// Protocol builds the wire types for a capability service whose thread
 /// operations carry `Thread`. A `Client` always uses the current
 /// architecture's; a `Server` is instantiated with the architecture of the peer
@@ -246,6 +263,7 @@ fn Protocol(comptime Thread: type) type {
                 len: u64,
             },
             mint_compute: extern struct {},
+            current_compute: extern struct {},
             split_compute: extern struct {
                 /// slice names the timeslice to split.
                 slice: Cap.Token,
@@ -270,7 +288,9 @@ fn Protocol(comptime Thread: type) type {
                 tok: Cap.Token,
                 dest: Identity,
             },
-            create: extern struct {},
+            /// create carries the child's ecall queues as `ECallConfig`; its
+            /// `addr` is the discriminator and 0 means inherit.
+            create: ECallConfig,
             setState: extern struct {
                 /// iden names the identity whose thread state is set.
                 iden: Cap.Token,
@@ -310,6 +330,7 @@ fn Protocol(comptime Thread: type) type {
         pub const RespBody = extern union {
             pub const MintSpace = svc.Fallible(Cap.Token, WireError);
             pub const MintCompute = svc.Fallible(Cap.Token, WireError);
+            pub const CurrentCompute = svc.Fallible(u64, WireError);
             pub const SplitCompute = svc.Fallible([2]Cap.Token, WireError);
             /// Mount reports how many bytes it mapped, which is what a server
             /// that cannot read the token needs to bound a later access.
@@ -330,6 +351,7 @@ fn Protocol(comptime Thread: type) type {
             whoami: IdentityCap,
             mint_space: MintSpace,
             mint_compute: MintCompute,
+            current_compute: CurrentCompute,
             split_compute: SplitCompute,
             mount: Mount,
             unmount: Unmount,
@@ -554,6 +576,15 @@ pub const Client = struct {
         return r.mint_space.payload;
     }
 
+    /// currentCompute reads the caller's current timeslice. A caller that
+    /// wants to split its slice into shares needs its length, and the
+    /// capability is sealed, so it is read here instead.
+    pub fn currentCompute(self: *Client, io: std.Io) SendError!u64 {
+        const r = try self.transport.ask(io, .{ .tag = .current_compute, .data = .{ .current_compute = .{} } });
+        try r.current_compute.err.asError();
+        return r.current_compute.payload;
+    }
+
     /// mint_compute returns a capability naming the caller's current
     /// timeslice, so it can schedule itself or split the slice further.
     pub fn mint_compute(self: *Client, io: std.Io) SendError!Cap.Token {
@@ -680,8 +711,13 @@ pub const Client = struct {
     /// with a capability to it. The capability grants every identity
     /// permission: run it, mount into it, unmount from it, read and install
     /// its thread state, and destroy it.
-    pub fn create(self: *Client, io: std.Io) SendError!IdentityCap {
-        const r = try self.transport.ask(io, .{ .tag = .create, .data = .{ .create = .{} } });
+    ///
+    /// `config`, when given, replaces the child's ecall queues; null inherits
+    /// the caller's. The two are one wire payload: a null config is sent as an
+    /// `ECallConfig` whose `addr` is zero, which is what the server reads as
+    /// "inherit".
+    pub fn create(self: *Client, io: std.Io, config: ?ECallConfig) SendError!IdentityCap {
+        const r = try self.transport.ask(io, .{ .tag = .create, .data = .{ .create = config orelse .{} } });
         try r.create.err.asError();
         return r.create.payload;
     }
@@ -728,8 +764,10 @@ pub fn Service(comptime Thread: type) type {
             /// unmount drops the mount named by `dst` from `target`'s space.
             unmount: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, dst: MemPrefix) Error!void,
             /// create makes one new identity for `id`, the identity the request
-            /// came in under.
-            create: *const fn (ctx: ?*anyopaque, caller_id: Identity) Error!Identity,
+            /// came in under. `config` is the child's ecall queues, or null to
+            /// inherit the caller's; the server has already turned the wire's
+            /// `addr == 0` into null.
+            create: *const fn (ctx: ?*anyopaque, caller_id: Identity, config: ?ECallConfig) Error!Identity,
             /// getState reads the hart state of `target`'s thread.
             getState: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity) Error!Thread,
             /// waitFor reports the status of `target`'s thread if it has
@@ -769,8 +807,8 @@ pub fn Service(comptime Thread: type) type {
         pub fn unmount(self: Self, caller_id: Identity, target: Identity, dst: MemPrefix) Error!void {
             return self.vtable.unmount(self.ctx, caller_id, target, dst);
         }
-        pub fn create(self: Self, caller_id: Identity) Error!Identity {
-            return self.vtable.create(self.ctx, caller_id);
+        pub fn create(self: Self, caller_id: Identity, config: ?ECallConfig) Error!Identity {
+            return self.vtable.create(self.ctx, caller_id, config);
         }
         pub fn getState(self: Self, caller_id: Identity, target: Identity) Error!Thread {
             return self.vtable.getState(self.ctx, caller_id, target);
@@ -965,6 +1003,10 @@ pub fn Server(comptime Thread: type) type {
                     const cap: Cap = .{ .target = .{ .time = .{ .slice = slice, .read = true, .write = true } }, .tag = .time };
                     return .{ .mint_compute = .{ .payload = cap.encrypt(&deriveKey(self.secret, self.id)), .err = .OK } };
                 },
+                .current_compute => {
+                    const slice = try self.service.currentSlice(self.id);
+                    return .{ .current_compute = .{ .payload = slice.slice.len, .err = .OK } };
+                },
                 .split_compute => {
                     const m = req.data.split_compute;
                     const parent = Cap.decrypt(&deriveKey(self.secret, self.id), m.slice) catch return error.CapDecryptFailed;
@@ -1006,7 +1048,10 @@ pub fn Server(comptime Thread: type) type {
                     return .{ .transfer = .{ .payload = cap.encrypt(&deriveKey(self.secret, t.dest)), .err = .OK } };
                 },
                 .create => {
-                    const new_id = try self.service.create(self.id);
+                    // The wire has no tag: a zero `addr` is what "inherit"
+                    // looks like, so the service only sees the override.
+                    const config: ?ECallConfig = if (req.data.create.addr == 0) null else req.data.create;
+                    const new_id = try self.service.create(self.id, config);
                     return .{ .create = .{ .payload = .{
                         .id = new_id,
                         .cap = self.identityCap(new_id),

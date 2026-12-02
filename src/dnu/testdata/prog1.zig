@@ -38,5 +38,5 @@ comptime {
     // yet, so it cannot rot silently. The state is the caller's; a non-null
     // build of it is all this needs.
     _ = &user.initIO;
-    user.entrypoint(&main, .{});
+    user.entrypoint(&main);
 }

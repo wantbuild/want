@@ -1,0 +1,3 @@
+# The Go guest is a build artifact: `zig build` compiles it, and
+# testdata/gotest/rebuild.sh writes it here for inspection. Neither is source.
+testdata/gotest/go_guest.elf

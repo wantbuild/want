@@ -10,6 +10,7 @@
 build = (#import "want:build")
 paths = (#import "want:build/paths")
 zig   = (#import "want:lang/zig")
+go    = (#import "want:lang/go")
 
 // The source `zig build check` reads: the build files, the first-party
 // modules under src/ (which embed the stdlib trees), and the vendored path
@@ -37,6 +38,18 @@ zig   = (#import "want:lang/zig")
 	zigctx = (zig.new jc (build.budget jc) zig.x86_64_linux zig.LATEST)
 	pkgfs  = (build.pickRoot jc input "build/zig-pkg")
 	zigctx = (zig.withPkgfs zigctx pkgfs)
+	// `zig build check` builds the guest executables too (including `prog15`,
+	// which embeds the Go guest), and `src/dnu/build.zig` shells out to `go`
+	// for it. The hermetic Zig container has no Go toolchain, so fetch the
+	// pinned distribution, put it in the source tree at /src/go, and put its
+	// bin first on PATH. A release `go` hardcodes GOROOT=/usr/local/go, so name
+	// GOROOT explicitly, and pin GOTOOLCHAIN so it never tries to fetch a
+	// toolchain the network-less container cannot reach.
+	gctx   = (go.new jc (build.budget jc) go.linux_amd64 go.LATEST)
+	gotool = (go.dist gctx)
+	gotree = (build.place jc gotool "go/")
+	input  = (build.merge jc [input, gotree])
+	zigctx = (zig.withEnv zigctx ["PATH=/src/go/bin:/git:/usr/bin:/bin", "GOROOT=/src/go", "GOTOOLCHAIN=local"])
 	res    = (zig.buildArgs zigctx input ["check"])
 	_ = (zig.checkExit (res 0))
 

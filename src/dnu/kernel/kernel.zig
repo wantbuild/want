@@ -4,6 +4,8 @@ const faayn = @import("faayn");
 const ordered = @import("ordered");
 
 const cap = @import("svc").cap;
+const ecall = @import("svc").ecall;
+const ECallConfig = cap.ECallConfig;
 const CapHandler = @import("cap.zig").Service;
 const CapServer = @import("cap.zig").Server;
 const ComputeSlice = cap.ComputeSlice;
@@ -26,10 +28,14 @@ pub const Env = struct {
     /// entropy never runs on a weak capability secret.
     pub const Random = *const fn (buf: []u8) error{NoEntropy}!void;
     pub const Sleep = *const fn (cycles: u64) void;
+    /// Runner runs one scheduled environment for at most `max_cycles` and
+    /// returns how many it used.
+    pub const Runner = *const fn (vm: *VM, max_cycles: u64) u64;
 
     random: Random,
     allocator: std.mem.Allocator,
-    sleep: *const fn (cycles: u64) void,
+    sleep: Sleep,
+    runner: Runner,
 };
 
 /// Ctx is the context a kernel call runs in: the identity making the call and
@@ -104,14 +110,10 @@ pub const Kernel = struct {
         self.* = undefined;
     }
 
-    /// Runner runs one scheduled environment for at most `max_cycles` and
-    /// returns how many it used.
-    pub const Runner = *const fn (vm: *VM, max_cycles: u64) u64;
-
     /// run drives the round-robin schedule on `core_id` until it is empty, or
     /// until a full pass makes no progress: every remaining environment is
     /// parked and no capability request is waiting, so nothing can wake one.
-    pub fn run(self: *Kernel, core_id: u32, runner: Runner) !void {
+    pub fn run(self: *Kernel, core_id: u32) !void {
         if (core_id >= self.cores.len) return error.CoreNotFound;
         const core = &self.cores[core_id];
         var idle: usize = 0;
@@ -127,17 +129,10 @@ pub const Kernel = struct {
                 idle = 0;
                 continue;
             }
-            var worked = false;
-            // A parked environment is not run: it waits for a wake, which the
-            // capability service below may deliver.
-            if (env.isRunnable() and env.claim(core_id)) {
-                core.local.current_id = ent.iden;
-                const budget = self.config.round_cycles * @as(u64, ent.len) / Schedule.round_units;
-                const cycles = runner(&env.vm, budget);
-                env.cycles += cycles;
-                env.release(core_id, .{ .preempted = .{} });
-                worked = true;
-            }
+            // The slot belongs to this environment: run it, or spend it on
+            // whatever blocks it. When the budget is gone the core moves on.
+            const budget = self.config.round_cycles * @as(u64, ent.len) / Schedule.round_units;
+            var worked = self.advance(core_id, core, self.env.runner, ent.iden, env, budget).progress;
             // Serve one pending capability request, then wake whoever waits on
             // the reply lane: `tryProduce` advances the cursor but does not
             // itself wake a guest parked on it.
@@ -155,22 +150,21 @@ pub const Kernel = struct {
     /// runOnce runs the next scheduled environment on `core_id` once and
     /// returns. It is `run` bounded to a single entry, for a caller that drives
     /// the loop itself.
-    pub fn runOnce(self: *Kernel, core_id: u32, runner: Runner) !void {
+    pub fn runOnce(self: *Kernel, core_id: u32, runner: Env.Runner) !void {
         if (core_id >= self.cores.len) return error.CoreNotFound;
         const core = &self.cores[core_id];
         const slot = core.shared.sched.next(null) catch return;
         const ent = core.shared.sched.get(slot) orelse return;
         const env = self.envs.get(ent.iden) orelse return;
-        if (!env.isRunnable() or !env.claim(core_id)) return;
-        core.local.current_id = ent.iden;
         const budget = self.config.round_cycles * @as(u64, ent.len) / Schedule.round_units;
-        const cycles = runner(&env.vm, budget);
-        env.cycles += cycles;
-        env.release(core_id, .{ .preempted = .{} });
+        _ = self.advance(core_id, core, runner, ent.iden, env, budget);
     }
 
-    /// create makes a new environment with an empty guest and returns its identity.
-    pub fn create(self: *Kernel, ctx: *Ctx) !ID {
+    /// create makes a new environment with an empty guest and returns its
+    /// identity. When `config` is given, the new environment's ecalls are
+    /// forwarded to the caller over the queue the config names in the caller's
+    /// space; the config is rejected unless that whole region is mapped there.
+    pub fn create(self: *Kernel, ctx: *Ctx, config: ?ECallConfig) !ID {
         const id = self.nextID();
         const env = try self.a.create(VMEnv);
         errdefer self.a.destroy(env);
@@ -182,6 +176,7 @@ pub const Kernel = struct {
             },
         };
         errdefer env.vm.space.deinit();
+        if (config) |cfg| env.ecall = try self.attachEcall(ctx.identity, cfg);
         try self.envs.put(self.a, id, env);
         return id;
     }
@@ -378,6 +373,157 @@ pub const Kernel = struct {
         return self.cores[core_id].local.current_id;
     }
 
+    /// Advance is what one scheduling slot for an environment accomplished:
+    /// the cycles it used and whether anything moved.
+    const Advance = struct { used: u64 = 0, progress: bool = false };
+
+    /// advance spends up to `budget` cycles of `core_id`'s slot working for
+    /// `id`'s environment. A runnable environment is run; an environment
+    /// blocked on a forwarded ecall gets its queue serviced, and if the parent
+    /// that owes it an answer must run, the parent is run too -- recursively,
+    /// because the parent may itself be blocked on its own parent. The current
+    /// environment is the priority; when the budget is gone the caller moves on
+    /// to the next slot.
+    fn advance(self: *Kernel, core_id: u32, core: *Core, runner: Env.Runner, id: ID, env: *VMEnv, budget: u64) Advance {
+        if (budget == 0) return .{};
+        if (!env.isEcall()) {
+            if (self.runGuest(core_id, core, runner, id, env, budget)) |used| {
+                return .{ .used = used, .progress = true };
+            }
+            return .{};
+        }
+
+        // Blocked on a forwarded ecall: put its request on the lane or take
+        // its reply.
+        var result = Advance{ .progress = self.serviceEcall(env) != .blocked };
+        // If that unblocked it, run it with what is left of the slot.
+        if (self.runGuest(core_id, core, runner, id, env, budget)) |used| {
+            result.used += used;
+            result.progress = true;
+            return result;
+        }
+        // Otherwise run the parent that owes it an answer, on this slot.
+        const handler_id = env.ecallHandler() orelse return result;
+        const handler = self.envs.get(handler_id) orelse return result;
+        if (handler.isDone()) return result;
+        const sub = self.advance(core_id, core, runner, handler_id, handler, budget - @min(budget, result.used));
+        result.used += sub.used;
+        result.progress = result.progress or sub.progress;
+        // The parent may have answered while it ran. This must run even when
+        // `result.progress` is already true, so it is not folded into the `or`.
+        const after = self.serviceEcall(env);
+        result.progress = result.progress or after != .blocked;
+        const rest = budget - @min(budget, result.used);
+        if (self.runGuest(core_id, core, runner, id, env, rest)) |used| {
+            result.used += used;
+            result.progress = true;
+        }
+        return result;
+    }
+
+    /// runGuest runs `id`'s environment for up to `budget` cycles, or returns
+    /// null when it is not runnable. It is the one place a guest is entered.
+    fn runGuest(self: *Kernel, core_id: u32, core: *Core, runner: Env.Runner, id: ID, env: *VMEnv, budget: u64) ?u64 {
+        _ = self;
+        // A zero budget would arm the slice timer for "now", so it could fire
+        // while the kernel is still entering the guest -- before `mscratch`
+        // holds a kernel sp -- and fault the trap entry. Skip it; the
+        // environment keeps its status and runs on its next slot.
+        if (budget == 0) return null;
+        if (!env.isRunnable()) return null;
+        if (!env.claim(core_id)) return null;
+        core.local.current_id = id;
+        const used = runner(&env.vm, budget);
+        env.cycles += used;
+        env.release(core_id, .{ .preempted = .{} });
+        return used;
+    }
+
+    /// serviceEcall advances `env`'s side of its forwarded-ecall queue and, when
+    /// it just put a request on the lane, wakes the parent parked on the lane.
+    /// The produce advanced the cursor but does not itself wake a parked guest.
+    fn serviceEcall(self: *Kernel, env: *VMEnv) VMEnv.ECallProgress {
+        const progress = env.serviceEcall();
+        if (progress == .submitted) {
+            if (env.ecallRequestHead()) |head| self.wake(@intFromPtr(head), std.math.maxInt(u32));
+        }
+        return progress;
+    }
+
+    /// hasEcallHandler reports whether `id` forwards its ecalls to a parent
+    /// instead of handling them as faayn calls.
+    pub fn hasEcallHandler(self: *Kernel, id: ID) bool {
+        const env = self.envs.get(id) orelse return false;
+        return env.hasEcall();
+    }
+
+    /// captureEcall records the ecall `id` just trapped on so the scheduler can
+    /// put it on the queue. It does not advance the guest; the reply does.
+    pub fn captureEcall(self: *Kernel, id: ID) void {
+        const env = self.envs.get(id) orelse return;
+        env.captureEcall();
+    }
+
+    /// trap decodes a trap from user mode and either advances the guest or ends
+    /// it. The boot installs a thin forwarder around it, so the trap policy
+    /// lives here:
+    ///   - `cause == 8` is an environment call. A child whose ecalls are
+    ///     forwarded has the whole call captured for its parent to answer;
+    ///     otherwise the faayn futex ABI decodes it (x17 is the signed count).
+    ///   - a user counter read (`rdtime`, `rdcycle`, `rdinstret`) traps when
+    ///     the machine does not expose the user counters, so it is emulated
+    ///     rather than ending the guest; a runtime reads `time` at startup.
+    ///   - anything else ends the guest with the trap cause as its status.
+    pub fn trap(self: *Kernel, thread: *Thread, cause: u64, tval: u64) void {
+        const caller = self.currentOf(0);
+        if (cause != 8) {
+            if (cause == 2 and emulateCounter(thread, tval)) return;
+            self.exit(caller, cause);
+            return;
+        }
+        if (self.hasEcallHandler(caller)) {
+            self.captureEcall(caller);
+            return;
+        }
+        const raw: i64 = @bitCast(thread.regs[17]);
+        if (raw == 0) {
+            self.exit(caller, thread.regs[10]);
+        } else if (raw < 0) {
+            self.notify(caller, thread.regs[10], @intCast(-raw));
+            thread.pc += 4;
+        } else {
+            self.await(caller, @intCast(raw), thread.regs[10]);
+        }
+    }
+
+    /// emulateCounter handles a trapped `csrrs rd, <counter>, x0` by writing the
+    /// machine counter into `rd` and advancing past the instruction. It returns
+    /// false for anything else, so the caller ends the guest.
+    fn emulateCounter(thread: *Thread, tval: u64) bool {
+        const insn: u32 = @truncate(tval);
+        // SYSTEM opcode, CSRRS with rs1 == x0: the `rdcycle`/`rdtime`/
+        // `rdinstret` pseudo-instructions.
+        if ((insn & 0x7f) != 0x73) return false;
+        if (((insn >> 12) & 0x7) != 2) return false;
+        if (((insn >> 15) & 0x1f) != 0) return false;
+        const val: u64 = switch (insn >> 20) {
+            0xc00 => asm volatile ("csrr %[v], cycle"
+                : [v] "=r" (-> u64),
+            ),
+            0xc01 => asm volatile ("csrr %[v], time"
+                : [v] "=r" (-> u64),
+            ),
+            0xc02 => asm volatile ("csrr %[v], instret"
+                : [v] "=r" (-> u64),
+            ),
+            else => return false,
+        };
+        const rd = (insn >> 7) & 0x1f;
+        if (rd != 0) thread.regs[rd] = val;
+        thread.pc += 4;
+        return true;
+    }
+
     /// isWaiting reports whether `id` is parked on any address.
     pub fn isWaiting(self: *Kernel, id: ID) bool {
         return self.locks.containsIden(id);
@@ -424,6 +570,32 @@ pub const Kernel = struct {
         env.cap = server;
         env.cap_buf = buf;
         env.cap_addr = addr;
+    }
+
+    /// attachEcall builds the kernel's client view of the queue `config` names
+    /// in `caller`'s space. The queue lengths must be usable, `addr` must be
+    /// page-aligned, and the whole `ecall.pipeSize(...)` region must be mapped
+    /// in the caller and physically contiguous, so the kernel can address it as
+    /// one pipe. The caller runs the matching `serverLanes` over the same
+    /// memory. Any failure here fails the `create` that asked for it.
+    fn attachEcall(self: *Kernel, caller: ID, config: ECallConfig) !VMEnv.ECallState {
+        if (caller == 0) return error.NotMapped;
+        if (config.addr == 0) return error.NotMapped;
+        if (config.req_queue_len == 0 or config.resp_queue_len == 0) return error.NotMapped;
+        if (!std.mem.isAligned(config.addr, Space.PAGE_BYTES)) return error.NotMapped;
+        const lanes = ecall.clientLanes(config.req_queue_len, config.resp_queue_len);
+        const size = dev.Pipe.size(&lanes);
+        const parent = self.envs.get(caller) orelse return error.NotMapped;
+        const space = &parent.vm.space;
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        const head = space.loadPage(config.addr) catch return error.NotMapped;
+        var off: u64 = page_bytes;
+        while (off < size) : (off += page_bytes) {
+            const page = space.loadPage(config.addr + off) catch return error.NotMapped;
+            if (@intFromPtr(page) != @intFromPtr(head) + off) return error.NotMapped;
+        }
+        const phys: [*]u8 = @ptrCast(@alignCast(head));
+        return .{ .handler = caller, .base = phys, .lanes = lanes };
     }
 
     /// capAddr returns where `id`'s capability pipe is mapped, or null when it
@@ -524,6 +696,44 @@ const VMEnv = struct {
     cap_buf: ?[]align(4096) u8 = null,
     /// cap_addr is where `cap`'s pipe is mapped.
     cap_addr: ?u64 = null,
+    /// ecall is the environment's forwarded-ecall transport, or null when its
+    /// ecalls are handled as faayn calls instead of by a parent.
+    ecall: ?ECallState = null,
+
+    /// ECallState is the kernel's client side of one environment's forwarded
+    /// ecalls: `handler` is the parent that serves the queue, `base`/`lanes`
+    /// are the client view of the queue the parent mounted, and `next_id`
+    /// numbers the requests. Only one request is ever outstanding, so no table
+    /// is needed.
+    const ECallState = struct {
+        handler: ID,
+        base: [*]u8,
+        lanes: [2]dev.Pipe.LaneSpec,
+        next_id: u64 = 0,
+
+        /// lane views one of the two lanes over the parent's shared memory.
+        fn lane(self: *const ECallState, i: usize) dev.Pipe.Lane {
+            return dev.Pipe.laneAt(self.base, &self.lanes, i);
+        }
+    };
+
+    /// ECallProgress is what one non-blocking pass over the queue did.
+    pub const ECallProgress = enum {
+        /// Nothing could move: the request lane is full or the reply is not
+        /// there yet.
+        blocked,
+        /// The request is on the lane; the reply is still owed.
+        submitted,
+        /// The reply arrived and the guest was resumed.
+        answered,
+    };
+
+    /// ECallPending is a captured ecall waiting for room on the request lane:
+    /// the operation and the argument registers the trap carried.
+    const ECallPending = struct {
+        op: u64,
+        args: [ecall.max_args]u64,
+    };
 
     pub const Status = union(enum) {
         /// running means the guest is running on a particular core.
@@ -538,6 +748,13 @@ const VMEnv = struct {
         /// this memory is mounted in the guest.
         waiting: []const WatchAny,
         waiting_notified: []const WatchAny,
+
+        /// ecall_request is a captured forwarded ecall that is not on the
+        /// request lane yet, because the lane can be full.
+        ecall_request: ECallPending,
+        /// ecall_resp is a submitted forwarded ecall waiting for its reply; the
+        /// id is the one the reply must carry.
+        ecall_resp: u64,
     };
 
     fn lock(self: *VMEnv) void {
@@ -596,7 +813,7 @@ const VMEnv = struct {
         self.lock();
         defer self.unlock();
         return switch (self.status) {
-            .waiting, .done, .fault, .running => false,
+            .waiting, .done, .fault, .running, .ecall_request, .ecall_resp => false,
             .preempted, .waiting_notified => true,
         };
     }
@@ -608,6 +825,94 @@ const VMEnv = struct {
             .done, .fault => true,
             else => false,
         };
+    }
+
+    /// hasEcall reports whether this environment forwards its ecalls.
+    pub fn hasEcall(self: *VMEnv) bool {
+        self.lock();
+        defer self.unlock();
+        return self.ecall != null;
+    }
+
+    /// isEcall reports whether the environment is parked on a forwarded ecall,
+    /// either not yet on the lane or waiting for its reply.
+    pub fn isEcall(self: *VMEnv) bool {
+        self.lock();
+        defer self.unlock();
+        return switch (self.status) {
+            .ecall_request, .ecall_resp => true,
+            else => false,
+        };
+    }
+
+    /// captureEcall records the ecall the guest just trapped on. `a7` is the
+    /// operation and `a0..a5` are the argument registers; the guest is left on
+    /// the ecall so the reply can advance it.
+    pub fn captureEcall(self: *VMEnv) void {
+        self.lock();
+        defer self.unlock();
+        if (self.ecall == null) return;
+        const regs = self.vm.thread.regs;
+        self.status = .{ .ecall_request = .{
+            .op = regs[17],
+            .args = .{ regs[10], regs[11], regs[12], regs[13], regs[14], regs[15] },
+        } };
+    }
+
+    /// serviceEcall makes what progress it can on the forwarded ecall without
+    /// blocking: it submits a captured request, or takes a waiting reply and
+    /// resumes the guest. A full request lane or an empty reply lane leaves the
+    /// status where it was.
+    pub fn serviceEcall(self: *VMEnv) ECallProgress {
+        self.lock();
+        defer self.unlock();
+        const st = if (self.ecall) |*s| s else return .blocked;
+        switch (self.status) {
+            .ecall_request => |pending| {
+                const req_id = st.next_id +% 1;
+                var request = ecall.Request(ecall.max_args){
+                    .req_id = req_id,
+                    .call = .{ .op = pending.op, .args = pending.args },
+                };
+                if (!st.lane(ecall.request_lane).tryProduce(std.mem.asBytes(&request)))
+                    return .blocked;
+                st.next_id = req_id;
+                self.status = .{ .ecall_resp = req_id };
+                return .submitted;
+            },
+            .ecall_resp => |req_id| {
+                var response: ecall.Response = undefined;
+                if (st.lane(ecall.response_index).tryConsume(std.mem.asBytes(&response)) == null)
+                    return .blocked;
+                if (response.req_id != req_id) return .blocked;
+                const vals = response.body.slice();
+                for (vals, 0..) |v, i| {
+                    if (10 + i >= self.vm.thread.regs.len) break;
+                    self.vm.thread.regs[10 + i] = v;
+                }
+                self.vm.thread.pc += 4;
+                self.status = .{ .preempted = .{} };
+                return .answered;
+            },
+            else => return .blocked,
+        }
+    }
+
+    /// ecallHandler is the parent that serves this environment's ecalls, or
+    /// null when it has none.
+    pub fn ecallHandler(self: *VMEnv) ?ID {
+        self.lock();
+        defer self.unlock();
+        return if (self.ecall) |st| st.handler else null;
+    }
+
+    /// ecallRequestHead is the physical request-lane cursor, the word a parent
+    /// parks on to be woken when a request is posted, or null when the
+    /// environment has no handler.
+    pub fn ecallRequestHead(self: *VMEnv) ?*const u64 {
+        self.lock();
+        defer self.unlock();
+        return if (self.ecall) |*st| st.lane(ecall.request_lane).head else null;
     }
 
     pub fn wake(self: *VMEnv) void {

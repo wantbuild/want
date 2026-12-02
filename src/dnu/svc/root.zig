@@ -53,6 +53,24 @@ pub const SocketsServer = socket.Server;
 
 pub const AskProtocol = @import("ask.zig").AskProtocol;
 
+/// ecall is the syscall protocol: one request lane per ecall arity and one
+/// larger reply lane shared by all of them. `ECallService` is the trusted
+/// side's ecall table, and `ECallClient`/`ECallServer` the two ends of the
+/// transport.
+pub const ecall = @import("ecall.zig");
+pub const ECall = ecall.ECall;
+pub const ECall0 = ecall.ECall0;
+pub const ECall1 = ecall.ECall1;
+pub const ECall2 = ecall.ECall2;
+pub const ECall3 = ecall.ECall3;
+pub const ECall4 = ecall.ECall4;
+pub const ECall5 = ecall.ECall5;
+pub const ECall6 = ecall.ECall6;
+pub const ECallClient = ecall.Client;
+pub const ECallServer = ecall.Server;
+pub const ECallService = ecall.Service;
+pub const RespBody = ecall.RespBody;
+
 /// mach is the per-architecture thread state, so a service can hold a hart's
 /// registers without depending on a particular machine.
 pub const mach = @import("mach");

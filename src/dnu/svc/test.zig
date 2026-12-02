@@ -41,6 +41,9 @@ const TestSpace = struct {
     notified_waiter: u32 = 0,
     /// destroyed is whether `destroy` was asked for.
     destroyed: bool = false,
+    /// ecall_config is the last config `create` was handed, or null when the
+    /// request asked to inherit.
+    ecall_config: ?cap.ECallConfig = null,
 
     const vtable: cap.Service(mach.Thread).VTable = .{
         .mint_space = mint_space,
@@ -83,9 +86,10 @@ const TestSpace = struct {
         const reg = Space.Region.init(dst.start, count) catch return error.NotMounted;
         self.space.unmount(reg) catch |err| return cap.initSpace(err);
     }
-    fn create(ctx: ?*anyopaque, caller_id: cap.Identity) cap.Error!cap.Identity {
+    fn create(ctx: ?*anyopaque, caller_id: cap.Identity, config: ?cap.ECallConfig) cap.Error!cap.Identity {
         _ = caller_id;
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+        self.ecall_config = config;
         const next_id = self.next;
         self.next +%= 1;
         return next_id;
@@ -254,6 +258,155 @@ test "WireUnion tags an extern union with an enum" {
     try std.testing.expect(@typeInfo(time.Tag).@"enum".mode == .nonexhaustive);
     const unknown = U{ .tag = @fromBackingInt(@intCast(99)), .data = .{ .count = 0 } };
     try std.testing.expectEqual(@as(u32, 99), @backingInt(unknown.tag));
+}
+
+test "ecall has one variable request lane and a larger reply lane" {
+    const ecall = svc.ecall;
+
+    // A single request lane carries every arity, then the shared reply lane.
+    try std.testing.expectEqual(@as(usize, 2), ecall.lane_count);
+    try std.testing.expectEqual(@as(usize, 0), ecall.request_lane);
+    try std.testing.expectEqual(@as(usize, 1), ecall.response_index);
+
+    // The request lane is length-prefixed, so any arity fits it; every
+    // `Request(n)` is smaller than the reply, and the server recovers `n` from
+    // the element length.
+    const request = ecall.client_lanes[ecall.request_lane];
+    try std.testing.expectEqual(dev.Pipe.Direction.producer, request.direction);
+    try std.testing.expectEqual(ecall.request_element, request.element);
+    comptime var n: usize = 0;
+    inline while (n <= ecall.max_args) : (n += 1) {
+        try std.testing.expect(@sizeOf(ecall.Request(n)) <= @sizeOf(ecall.Request(ecall.max_args)));
+    }
+
+    // The reply lane is the odd one out, and its ring is larger because it
+    // carries every arity's answers.
+    const reply = ecall.client_lanes[ecall.response_index];
+    try std.testing.expectEqual(dev.Pipe.Direction.consumer, reply.direction);
+    try std.testing.expectEqual(@as(i32, @intCast(@sizeOf(ecall.Response))), reply.element);
+    try std.testing.expect(reply.size() > request.size());
+
+    // The two ends describe the same lanes with mirrored directions.
+    try std.testing.expectEqual(ecall.pipe_size, ecall.client_config.size());
+    try std.testing.expectEqual(ecall.pipe_size, ecall.server_config.size());
+    for (ecall.client_lanes, ecall.server_lanes) |c, s| {
+        try std.testing.expectEqual(c.size(), s.size());
+        try std.testing.expectEqual(c.element, s.element);
+        try std.testing.expect(c.direction != s.direction);
+    }
+}
+
+test "ecall client files replies out of order" {
+    const ecall = svc.ecall;
+    const io = std.Io.failing;
+    var queue_mem: [ecall.pipe_size]u8 align(4096) = @splat(0);
+    const q = try dev.Pipe.init(&queue_mem, &ecall.client_lanes);
+    var client = try ecall.Client.init(std.testing.allocator, &queue_mem);
+    defer client.deinit();
+
+    const a = try client.submit(io, 1, 11, .{100});
+    const b = try client.submit(io, 4, 22, .{ 1, 2, 3, 4 });
+
+    // The server answers the later request first, on the one shared lane.
+    const rb = ecall.Response{ .req_id = b, .body = ecall.RespBody.init(&.{ 9, 8, 7, 6 }) };
+    try q.lane(ecall.response_index).produce(io, std.mem.asBytes(&rb));
+    const ra = ecall.Response{ .req_id = a, .body = ecall.RespBody.init(&.{ 5, 4 }) };
+    try q.lane(ecall.response_index).produce(io, std.mem.asBytes(&ra));
+
+    const body_a = try client.await(io, a);
+    try std.testing.expectEqualSlices(u64, &.{ 5, 4 }, body_a.slice());
+    const body_b = try client.await(io, b);
+    try std.testing.expectEqualSlices(u64, &.{ 9, 8, 7, 6 }, body_b.slice());
+    try std.testing.expectEqual(@as(usize, 0), client.outstanding());
+    try std.testing.expectError(error.UnknownRequest, client.await(io, 999));
+}
+
+test "ecall server dispatches each arity to the service" {
+    const ecall = svc.ecall;
+    const io = std.Io.failing;
+
+    // The service table has one method per arity, and each is handed only the
+    // arguments its lane carried.
+    const Impl = struct {
+        fn ecall0(userdata: ?*anyopaque, io_: std.Io, req_id: u64, op: u64) ?ecall.RespBody {
+            _ = userdata;
+            _ = io_;
+            _ = req_id;
+            return ecall.RespBody.init(&.{op});
+        }
+        fn ecall1(userdata: ?*anyopaque, io_: std.Io, req_id: u64, op: u64, a0: u64) ?ecall.RespBody {
+            _ = userdata;
+            _ = io_;
+            _ = req_id;
+            return ecall.RespBody.init(&.{op + a0});
+        }
+        fn ecall2(userdata: ?*anyopaque, io_: std.Io, req_id: u64, op: u64, a0: u64, a1: u64) ?ecall.RespBody {
+            _ = userdata;
+            _ = io_;
+            _ = req_id;
+            return ecall.RespBody.init(&.{ a0, a1, op });
+        }
+        fn ecall3(userdata: ?*anyopaque, io_: std.Io, req_id: u64, op: u64, a0: u64, a1: u64, a2: u64) ?ecall.RespBody {
+            _ = userdata;
+            _ = io_;
+            _ = req_id;
+            return ecall.RespBody.init(&.{a0 + a1 + a2 + op});
+        }
+        fn ecall4(userdata: ?*anyopaque, io_: std.Io, req_id: u64, op: u64, a0: u64, a1: u64, a2: u64, a3: u64) ?ecall.RespBody {
+            _ = userdata;
+            _ = io_;
+            _ = req_id;
+            _ = op;
+            return ecall.RespBody.init(&.{ a0, a1, a2, a3 });
+        }
+        fn ecall5(userdata: ?*anyopaque, io_: std.Io, req_id: u64, op: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) ?ecall.RespBody {
+            _ = userdata;
+            _ = io_;
+            _ = req_id;
+            _ = op;
+            return ecall.RespBody.init(&.{ a0, a1, a2, a3, a4 });
+        }
+        fn ecall6(userdata: ?*anyopaque, io_: std.Io, req_id: u64, op: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) ?ecall.RespBody {
+            _ = userdata;
+            _ = io_;
+            _ = req_id;
+            _ = op;
+            return ecall.RespBody.init(&.{ a0, a1, a2, a3, a4, a5 });
+        }
+        const vtable = ecall.Service.VTable{
+            .ecall0 = ecall0,
+            .ecall1 = ecall1,
+            .ecall2 = ecall2,
+            .ecall3 = ecall3,
+            .ecall4 = ecall4,
+            .ecall5 = ecall5,
+            .ecall6 = ecall6,
+        };
+    };
+
+    var queue_mem: [ecall.pipe_size]u8 align(4096) = @splat(0);
+    var client = try ecall.Client.init(std.testing.allocator, &queue_mem);
+    defer client.deinit();
+    var server = try ecall.Server.init(&queue_mem, ecall.Service.init(null, &Impl.vtable));
+
+    const id0 = try client.submit(io, 0, 7, .{});
+    const id2 = try client.submit(io, 2, 1, .{ 3, 4 });
+    const id4 = try client.submit(io, 4, 0, .{ 5, 6, 7, 8 });
+
+    // serveReady drains whichever lane has a request, so one thread serves all
+    // three arities.
+    try std.testing.expect(try server.serveReady(io));
+    try std.testing.expect(try server.serveReady(io));
+    try std.testing.expect(try server.serveReady(io));
+    try std.testing.expect(!try server.serveReady(io));
+
+    const r0 = try client.await(io, id0);
+    try std.testing.expectEqualSlices(u64, &.{7}, r0.slice());
+    const r2 = try client.await(io, id2);
+    try std.testing.expectEqualSlices(u64, &.{ 3, 4, 1 }, r2.slice());
+    const r4 = try client.await(io, id4);
+    try std.testing.expectEqualSlices(u64, &.{ 5, 6, 7, 8 }, r4.slice());
+    try std.testing.expectEqual(@as(usize, 0), client.outstanding());
 }
 
 test "Asker client matches replies out of order" {
@@ -1008,6 +1161,8 @@ test "cap server create names a new identity with every identity permission" {
 
     const made = resp.body.create.payload;
     try testing.expectEqual(@as(cap.Identity, 1), made.id);
+    // A zero `addr` is the inherit case, so the service sees no override.
+    try testing.expect(h.ecall_config == null);
 
     // The token is sealed for the server's own identity, so the server that
     // made it is the one that can name it in a later `mount`; it grants all
@@ -1018,6 +1173,19 @@ test "cap server create names a new identity with every identity permission" {
     try testing.expect(opened.target.iden.exec);
     try testing.expect(opened.target.iden.mount);
     try testing.expect(opened.target.iden.unmount);
+
+    // A non-zero `addr` overrides: the service sees the whole config, and the
+    // wire needed no tag to carry it.
+    const config = cap.ECallConfig{ .addr = 0xdead_0000, .req_queue_len = 8, .resp_queue_len = 4 };
+    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
+        .req_id = 2,
+        .body = .{ .tag = .create, .data = .{ .create = config } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.OK, resp.body.create.err);
+    try testing.expectEqual(@as(cap.Identity, 2), resp.body.create.payload.id);
+    try testing.expectEqual(config, h.ecall_config.?);
 }
 
 test "cap server mounts memory into a newly created identity" {
@@ -1096,8 +1264,9 @@ test "cap server mounts memory into a newly created identity" {
             const reg = Space.Region.init(dst.start, count) catch return error.NotMounted;
             self.child.unmount(reg) catch |err| return cap.initSpace(err);
         }
-        fn create(ctx: ?*anyopaque, caller_id: cap.Identity) cap.Error!cap.Identity {
+        fn create(ctx: ?*anyopaque, caller_id: cap.Identity, config: ?cap.ECallConfig) cap.Error!cap.Identity {
             _ = caller_id;
+            _ = config;
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.child_id = self.next;
             self.next +%= 1;
