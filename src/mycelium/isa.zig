@@ -210,6 +210,15 @@ pub const I2 = packed struct(u30) {
         /// evaluates to case 1 of the Sum, carrying the panic payload; a
         /// normal return evaluates to case 0 with the callee's result.
         BRACE_APPLY,
+        /// CAST_DYN (static T: Type, value) => T
+        /// CAST_DYN reinterprets `value`'s bits as T and then `check`s the
+        /// result against T. Unlike CAST it imposes no static ref-layout
+        /// requirement: any Ref may be retyped, including Ref[Opaque] to
+        /// Ref[T] and casts whose Refs move offsets. The runtime check is
+        /// the only gate: if a Ref's blob does not re-post to its CID under
+        /// the target type, the machine faults (catchable by an enclosing
+        /// BRACE_APPLY). A cast whose target contains no Refs always passes.
+        CAST_DYN,
 
         // TODO: Add Lazy
         // LAZY (Out: Type, prog: AnyProg) -> Lazy[Out]

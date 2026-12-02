@@ -24,6 +24,8 @@ pub const Opaque = packed struct {
     pub fn sync(_: @This(), _: std.Io, _: std.mem.Allocator, _: stores.RO, _: stores.WO) !void {
         return error.CannotSyncOpaque;
     }
+
+    pub fn check(_: @This(), _: std.Io, _: std.mem.Allocator, _: stores.RO) !void {}
 };
 
 // Bit is the atomic mycelium Value: one bit, represented as a Zig bool.
@@ -76,6 +78,16 @@ pub fn Array(comptime T: type, n: comptime_int) type {
             }
         }
 
+        pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+            if (T == Bit) return;
+            const bs = comptime @bitSizeOf(T);
+            inline for (0..n) |i| {
+                const Raw = @Int(.unsigned, bs);
+                const bits: Raw = @truncate(self.slots >> @intCast(i * bs));
+                try check_value(T, io, alloc, src, @bitCast(bits));
+            }
+        }
+
         pub fn isValue() isValuePrivate {
             return .{};
         }
@@ -99,6 +111,7 @@ pub fn Run(comptime T: type) type {
 
     return struct {
         pub const elem = T;
+        pub const is_run = true;
 
         items: []align(1) const T,
 
@@ -117,6 +130,12 @@ pub fn Run(comptime T: type) type {
         pub fn sync(self: @This(), io: std.Io, a: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
             for (self.items) |item| {
                 try sync_value(T, io, a, src, dst, item);
+            }
+        }
+
+        pub fn check(self: @This(), io: std.Io, a: std.mem.Allocator, src: stores.RO) anyerror!void {
+            for (self.items) |item| {
+                try check_value(T, io, a, src, item);
             }
         }
 
@@ -163,6 +182,29 @@ pub fn Ref(comptime T: type) type {
             const val = try load(elem, io, src, self);
             try sync_value(elem, io, alloc, src, dst, val);
             try stores.copy(io, alloc, src, dst, self.cid, try storeKey(elem, io, dst));
+        }
+
+        /// check verifies that the blob this ref names re-posts to the same
+        /// CID under elem's store key, then recursively checks the loaded
+        /// value. Ref is the base case: composites only recurse into their
+        /// elements, so this is the one place actual verification happens.
+        pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+            if (comptime elem == Opaque) {
+                // An opaque blob has no element type to re-post under; the
+                // only verifiable property is presence in the store.
+                const cids = [_]stores.CID{self.cid};
+                if (!try src.exists(io, &cids)) return error.RefMissing;
+                return;
+            }
+            if (comptime isRunType(elem)) {
+                // A bare Ref[Run[T]] has no runtime length, so there is no
+                // blob to re-post; List handles the actual run data.
+                return;
+            }
+            const val = try strictLoad(elem, io, src, self);
+            const rehash = try post(elem, io, stores.Null.wo(), val);
+            if (rehash.cid != self.cid) return error.CheckCIDMismatch;
+            try check_value(elem, io, alloc, src, val);
         }
 
         pub fn isValue() isValuePrivate {
@@ -244,6 +286,20 @@ pub fn Sum(comptime _fields: []const type) type {
             }
         }
 
+        /// check first rejects an out-of-range tag, then checks only the
+        /// active case (the inactive bits are not part of the value).
+        pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+            if (self.tag >= _fields.len) return error.InvalidSumTag;
+            inline for (_fields, 0..) |T, i| {
+                if (self.tag == i) {
+                    if (comptime @bitSizeOf(T) == 0) continue;
+                    const Raw = @Int(.unsigned, @bitSizeOf(T));
+                    const val: T = @bitCast(@as(Raw, @truncate(self.data)));
+                    try check_value(T, io, alloc, src, val);
+                }
+            }
+        }
+
         pub fn isValue() isValuePrivate {}
     };
 }
@@ -294,6 +350,13 @@ pub fn Product(comptime _fields: []const type) type {
             }
         }
 
+        pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+            inline for (_fields, 0..) |T, i| {
+                const fname = comptime std.fmt.comptimePrint("{d}", .{i});
+                try check_value(T, io, alloc, src, @field(self.data, fname));
+            }
+        }
+
         pub fn isValue() isValuePrivate {
             return .{};
         }
@@ -335,6 +398,14 @@ pub fn Distinct(comptime base: type, comptime mark_fn: *const fn (std.Io, stores
             // content-addressed, so rebuilding it into `dst` matches whatever
             // the source store held.
             _ = try mark_fn(io, dst);
+        }
+
+        pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+            try check_value(base, io, alloc, src, self.inner);
+            // Rebuild the mark against a null store (pure content hash) and
+            // check it against the source store.
+            const mark_value = try mark_fn(io, stores.Null.wo());
+            try check_value(AnyValue, io, alloc, src, mark_value);
         }
 
         pub fn isValue() isValuePrivate {
@@ -379,6 +450,36 @@ pub fn List(comptime T: type) type {
                 .payload = .{ .list = lv },
             };
             try dval.sync(io, alloc, ro, dst);
+        }
+
+        /// check verifies the run blob this list names by re-posting it under
+        /// the Run[T] store key, then checks each decoded element.
+        pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+            const bits = comptime @bitSizeOf(T);
+            const total_bytes = (self.len * bits + 7) / 8;
+            const blob = try alloc.alloc(u8, total_bytes);
+            defer alloc.free(blob);
+            if (total_bytes != 0) {
+                const got = try src.get(io, self.ref.cid, blob);
+                if (got != @as(u32, @intCast(total_bytes))) return error.ShortRead;
+            }
+            const sk: stores.CID = try storeKey(Run(T), io, stores.Null.wo());
+            if (try stores.Null.wo().post(io, sk, blob) != self.ref.cid) return error.CheckCIDMismatch;
+            const Raw = @Int(.unsigned, bits);
+            var i: usize = 0;
+            while (i < self.len) : (i += 1) {
+                if (comptime bits == 0) {
+                    try check_value(T, io, alloc, src, std.mem.zeroes(T));
+                    continue;
+                }
+                var raw: Raw = 0;
+                const base = i * bits;
+                for (0..bits) |bit| {
+                    const b: Raw = (blob[(base + bit) / 8] >> @intCast((base + bit) % 8)) & 1;
+                    raw |= b << @intCast(bit);
+                }
+                try check_value(T, io, alloc, src, @bitCast(raw));
+            }
         }
 
         /// init posts `items` as a List without copying or allocating. It
@@ -520,6 +621,10 @@ pub fn Lazy(comptime T: type) type {
             try self.prog.sync(io, alloc, src, dst);
         }
 
+        pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+            try self.prog.check(io, alloc, src);
+        }
+
         pub fn isValue() isValuePrivate {
             return .{};
         }
@@ -552,6 +657,10 @@ pub fn Proc(comptime _in: type, comptime _out: type) type {
             try self.prog.sync(io, alloc, src, dst);
         }
 
+        pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+            try self.prog.check(io, alloc, src);
+        }
+
         pub fn isValue() isValuePrivate {
             return .{};
         }
@@ -582,6 +691,8 @@ pub fn Port(comptime _motor: type, comptime _sensor: type) type {
 
         pub fn sync(_: @This(), _: std.Io, _: std.mem.Allocator, _: stores.RO, _: stores.WO) anyerror!void {}
 
+        pub fn check(_: @This(), _: std.Io, _: std.mem.Allocator, _: stores.RO) anyerror!void {}
+
         pub fn isValue() isValuePrivate {
             return .{};
         }
@@ -607,6 +718,11 @@ pub const AnyLazy = packed struct {
     pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
         try self.prog.sync(io, alloc, src, dst);
         try self.out.sync(io, alloc, src, dst);
+    }
+
+    pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try self.prog.check(io, alloc, src);
+        try self.out.check(io, alloc, src);
     }
 
     pub fn isValue() isValuePrivate {
@@ -695,6 +811,24 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
         try stores.copy(io, alloc, src, dst, self.ref.cid, sk);
     }
 
+    /// check re-posts the whole program blob under its store key and verifies
+    /// the CID is unchanged, then checks the data AnyValue it carries.
+    pub fn check(self: AnyProg, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        const payload = try alloc.alloc(u8, self.payloadBytes());
+        defer alloc.free(payload);
+        if (payload.len != 0) {
+            const got = try src.get(io, self.ref.cid, payload);
+            if (got != @as(u32, @intCast(payload.len))) return error.ShortRead;
+        }
+        const sk: stores.CID = if (self.has_data) try progStoreKey(self.len, io, stores.Null.wo()) else 0;
+        if (try stores.Null.wo().post(io, sk, payload) != self.ref.cid) return error.CheckCIDMismatch;
+        if (self.has_data) {
+            var av: AnyValue = undefined;
+            @memcpy(asBytes(AnyValue, &av), payload[0..@import("mycelium.zig").ANY_VALUE_BYTES]);
+            try av.check(io, alloc, src);
+        }
+    }
+
     /// payloadBytes returns the size of the data that self.ref points to in bytes.
     pub fn payloadBytes(self: AnyProg) u32 {
         const data_bytes: u32 = if (self.has_data) @bitSizeOf(AnyValue) / 8 else 0;
@@ -776,6 +910,17 @@ pub const AnyType = packed struct {
         return self == Self();
     }
 
+    /// check re-posts the descriptor payload under its canonical store key
+    /// and verifies the CID is unchanged, then checks every child descriptor.
+    pub fn check(self: AnyType, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        if (self.isSelf()) return;
+        var x = try dyn.ManType.init(io, alloc, src, self);
+        defer x.deinit();
+        const cid2 = try x.x.post(io, stores.Null.wo());
+        if (cid2 != self.ref.cid) return error.CheckCIDMismatch;
+        try x.x.check(io, alloc, src);
+    }
+
     pub fn isValue() isValuePrivate {
         return .{};
     }
@@ -816,6 +961,16 @@ pub const AnyValue = packed struct {
         // value contains refs, else 0.
         const sk: stores.CID = if (try val.x.mtype.containsRefs(io, alloc, src)) self._type.ref.cid else 0;
         try stores.copy(io, alloc, src, dst, self.ref.cid, sk);
+    }
+
+    /// check checks the type descriptor, then treats the cell as a Ref[T]
+    /// where T is the described type: it re-posts the value blob under T's
+    /// store key and verifies the CID, then recursively checks the value.
+    pub fn check(self: AnyValue, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try self._type.check(io, alloc, src);
+        var x = try dyn.ManType.init(io, alloc, src, self._type);
+        defer x.deinit();
+        try dyn.checkBlob(io, alloc, src, x.x, self.ref.cid);
     }
 
     pub fn isValue() isValuePrivate {
@@ -1014,6 +1169,17 @@ pub fn load(T: type, io: std.Io, s: stores.RO, ref: Ref(T)) !T {
     return ret;
 }
 
+/// strictLoad is load, but verifies the store returned exactly T's byte width
+/// before trusting the value. check uses it so a short read becomes an error
+/// instead of hashing uninitialized bytes.
+fn strictLoad(T: type, io: std.Io, s: stores.RO, ref: Ref(T)) !T {
+    if (!isValue(T)) return error.NotAMyceliumValue;
+    var ret: T = undefined;
+    const n = try s.get(io, ref.cid, @as([]u8, asBytes(T, &ret)));
+    if (n != @as(u32, @intCast(byteSizeOf(T)))) return error.ShortRead;
+    return ret;
+}
+
 /// handles special cases like ints and void, which are no-ops when syncing.
 /// mostly calls into x.sync at compile time.
 pub fn sync_value(comptime T: type, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, x: T) anyerror!void {
@@ -1031,6 +1197,35 @@ pub fn sync_value(comptime T: type, io: std.Io, alloc: std.mem.Allocator, src: s
 inline fn hasSync(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(T, "sync"),
+        else => false,
+    };
+}
+
+/// check_value is the value-side entry point for check: it dispatches to
+/// x.check when the type defines one and treats raw ints/void/arrays as
+/// transparent, mirroring sync_value.
+pub fn check_value(comptime T: type, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, x: T) anyerror!void {
+    if (!isValue(T)) @compileError("check called on non-value");
+    if (hasCheck(T)) {
+        return try x.check(io, alloc, src);
+    }
+    switch (@typeInfo(T)) {
+        .int, .void => {},
+        .array => |a| inline for (0..a.len) |i| try check_value(a.child, io, alloc, src, x[i]),
+        else => {},
+    }
+}
+
+inline fn hasCheck(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(T, "check"),
+        else => false,
+    };
+}
+
+inline fn isRunType(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(T, "is_run") and T.is_run,
         else => false,
     };
 }

@@ -89,6 +89,7 @@ pub const load = values.load;
 pub const storeKey = values.storeKey;
 pub const isValue = values.isValue;
 pub const sync = values.sync_value;
+pub const check = values.check_value;
 pub const fingerprint = values.fingerprint;
 /// asBytes is std.mem.asBytes, but correct for packed structs: it sizes to
 /// the packed bit size (dropping trailing @sizeOf padding) and masks the high
@@ -121,6 +122,8 @@ pub const DynValue = dyn.Value;
 pub const DynType = dyn.Type;
 pub const ManagedType = dyn.ManType;
 pub const ManagedValue = dyn.ManValue;
+pub const checkBytes = dyn.checkBytes;
+pub const checkListItems = dyn.checkListItems;
 
 const ana = @import("analyze.zig");
 pub const Analyzer = ana.Lyzer;
@@ -130,7 +133,9 @@ pub const NodeInfo = ana.NodeInfo;
 pub const Cond = ana.Cond;
 pub const ProgCtx = ana.ProgCtx;
 pub const analyze = ana.analyze;
-pub const check = ana.check;
+/// checkProg runs the static analyzer's post-analysis validation over a
+/// program. The value-level check is exported as `check`.
+pub const checkProg = ana.check;
 // TODO: remove below here
 pub const checkReport = ana.checkReport;
 pub const CheckFail = ana.CheckFail;

@@ -103,6 +103,12 @@ pub const Ctx = struct {
         return myc.sync(T, io, self.alloc, src, try self.trusted.getwo(), x);
     }
 
+    /// check verifies a value's reference closure against the trusted Store
+    /// without copying anything.
+    pub fn check(self: *Ctx, io: std.Io, comptime T: type, x: T) !void {
+        return myc.check(T, io, self.alloc, try self.trusted.getro(), x);
+    }
+
     /// push syncs a value out of the trusted Store into `dst`.
     pub fn push(self: *Ctx, io: std.Io, dst: stores.WO, T: type, x: T) !void {
         return myc.sync(T, io, self.alloc, try self.trusted.getro(), dst, x);

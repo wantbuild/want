@@ -164,6 +164,35 @@ pub const Type = union(enum) {
         }
     }
 
+    /// check verifies every child descriptor of this type, recursively. The
+    /// descriptor payload itself is re-posted by the AnyType that wraps it
+    /// (values.AnyType.check), which owns the CID.
+    pub fn check(self: Type, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        switch (self) {
+            .sum, .product => |x| for (x) |at| try at.check(io, alloc, src),
+            .array => |a| try a.elem.check(io, alloc, src),
+            .run => |r| try r.elem.check(io, alloc, src),
+            .ref => |r| try r.elem.check(io, alloc, src),
+            .list => |l| try l.elem.check(io, alloc, src),
+            .lazy => |l| try l.out.check(io, alloc, src),
+            .proc => |p| {
+                try p.in.check(io, alloc, src);
+                try p.out.check(io, alloc, src);
+            },
+            .tree => |t| try t.node.check(io, alloc, src),
+            .port => |p| {
+                try p.motor.check(io, alloc, src);
+                try p.sensor.check(io, alloc, src);
+            },
+            .distinct => |d| {
+                try d.base.check(io, alloc, src);
+                try d.mark.check(io, alloc, src);
+            },
+            // leaf kinds have no child types
+            else => {},
+        }
+    }
+
     /// containsRefs reports whether a value of this type can reference blobs
     /// outside its own inline representation. It mirrors the comptime
     /// hasRefs(T) field scan: ref/list/any_* values carry a Ref field, and
@@ -314,6 +343,186 @@ pub const Value = struct {
             .any_lazy => |x| try x.sync(io, alloc, src, dst),
             .type_ => |x| try x.sync(io, alloc, src, dst),
             .bit, .port, .type2, .opaque_ => {},
+        }
+    }
+
+    /// check verifies every blob this value depends on, without copying. It
+    /// mirrors sync, except that Ref/list/any_* blobs are re-posted to a null
+    /// store and their CIDs compared, and an out-of-range Sum tag is an error.
+    pub fn check(self: Value, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        switch (self.payload) {
+            .ref => |x| try checkRef(io, alloc, src, self.mtype.ref, x),
+            .list => |x| try checkList(io, alloc, src, self.mtype.list, x),
+            .array => |x| try checkArray(io, alloc, src, self.mtype.array, x),
+            .sum => |x| try checkSum(io, alloc, src, self.mtype.sum, x),
+            .product => |x| try checkProduct(io, alloc, src, self.mtype.product, x),
+            .lazy, .proc, .any_prog => |x| try x.check(io, alloc, src),
+            .distinct, .tree => |inner| try inner.check(io, alloc, src),
+            .any_type => |x| try x.check(io, alloc, src),
+            .any_value => |x| try x.check(io, alloc, src),
+            .any_lazy => |x| try x.check(io, alloc, src),
+            .type_ => |x| try x.check(io, alloc, src),
+            .bit, .port, .type2, .opaque_ => {},
+        }
+    }
+
+    fn checkRef(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, ty: types.Ref, cid: stores.CID) !void {
+        if (ty.elem.type2.code == .RUN) return;
+        if (ty.elem.type2.code == .OPAQUE) {
+            const cids = [_]stores.CID{cid};
+            if (!try src.exists(io, &cids)) return error.RefMissing;
+            return;
+        }
+        var elem_ty = try ManType.init(io, alloc, src, ty.elem);
+        defer elem_ty.deinit();
+        try checkBlob(io, alloc, src, elem_ty.x, cid);
+    }
+
+    fn checkList(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, lt: types.List, list: List) anyerror!void {
+        var elem_ty = try ManType.init(io, alloc, src, lt.elem);
+        defer elem_ty.deinit();
+        const elem_bits = try elem_ty.x.sizeOf(io, alloc, src);
+        const total_bytes: usize = (@as(usize, list.len) * elem_bits + 7) / 8;
+        const blob = try alloc.alloc(u8, total_bytes);
+        defer alloc.free(blob);
+        if (total_bytes != 0) {
+            if (try src.get(io, list.ref.cid, blob) != @as(u32, @intCast(total_bytes))) return error.ShortRead;
+        }
+        const runType = Type{ .run = .{ .elem = lt.elem } };
+        const sk: stores.CID = if (try runType.containsRefs(io, alloc, src))
+            (try runType.toAnyType(io, stores.Null.wo())).ref.cid
+        else
+            0;
+        if (try stores.Null.wo().post(io, sk, blob) != list.ref.cid) return error.CheckCIDMismatch;
+        var i: usize = 0;
+        while (i < list.len) : (i += 1) {
+            if (elem_bits == 0) continue;
+            const elem = try sliceBits(alloc, blob, i * elem_bits, elem_bits);
+            defer alloc.free(elem);
+            try checkPayload(io, alloc, src, elem_ty.x, elem);
+        }
+    }
+
+    fn checkArray(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, a: types.Array, value: []const u8) anyerror!void {
+        var elem_ty = try ManType.init(io, alloc, src, a.elem);
+        defer elem_ty.deinit();
+        const elem_bits = try elem_ty.x.sizeOf(io, alloc, src);
+        if (elem_bits == 0) return;
+        if (!(try elem_ty.x.containsRefs(io, alloc, src))) return;
+        for (0..a.len) |i| {
+            const elem = try sliceBits(alloc, value, @as(usize, i) * elem_bits, elem_bits);
+            defer alloc.free(elem);
+            try checkPayload(io, alloc, src, elem_ty.x, elem);
+        }
+    }
+
+    fn checkSum(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, elems: Type.Sum, value: []const u8) anyerror!void {
+        var max_bits: usize = 0;
+        for (elems) |e| {
+            var e_ty = try ManType.init(io, alloc, src, e);
+            defer e_ty.deinit();
+            max_bits = @max(max_bits, try e_ty.x.sizeOf(io, alloc, src));
+        }
+        const tag_bits = tagBits(elems.len);
+        const tag: usize = if (tag_bits == 0) 0 else @intCast(readBits(value, max_bits, tag_bits));
+        if (tag >= elems.len) return error.InvalidSumTag;
+        var active_ty = try ManType.init(io, alloc, src, elems[tag]);
+        defer active_ty.deinit();
+        const bits = try active_ty.x.sizeOf(io, alloc, src);
+        const elem = try sliceBits(alloc, value, 0, bits);
+        defer alloc.free(elem);
+        try checkPayload(io, alloc, src, active_ty.x, elem);
+    }
+
+    fn checkProduct(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, elems: Type.Product, value: []const u8) anyerror!void {
+        var off: usize = 0;
+        for (elems) |e| {
+            var e_ty = try ManType.init(io, alloc, src, e);
+            defer e_ty.deinit();
+            const b = try e_ty.x.sizeOf(io, alloc, src);
+            const elem = try sliceBits(alloc, value, off, b);
+            defer alloc.free(elem);
+            try checkPayload(io, alloc, src, e_ty.x, elem);
+            off += b;
+        }
+    }
+
+    fn checkAnyValue(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, value: []const u8) anyerror!void {
+        const tight = comptime (@bitSizeOf(values.AnyValue) + 7) / 8;
+        var av: values.AnyValue = std.mem.zeroes(values.AnyValue);
+        @memcpy(std.mem.asBytes(&av)[0..@min(tight, value.len)], value[0..@min(tight, value.len)]);
+        try av.check(io, alloc, src);
+    }
+
+    fn checkAnyType(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, value: []const u8) anyerror!void {
+        const tight = comptime (@bitSizeOf(values.AnyType) + 7) / 8;
+        var at: values.AnyType = std.mem.zeroes(values.AnyType);
+        @memcpy(std.mem.asBytes(&at)[0..@min(tight, value.len)], value[0..@min(tight, value.len)]);
+        try at.check(io, alloc, src);
+    }
+
+    fn checkType2Payload(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, t2: types.Type2, value: []const u8) anyerror!void {
+        const tight = comptime (@bitSizeOf(values.AnyType) + 7) / 8;
+        if (value.len * 8 < t2.sizeOf()) return;
+        switch (t2.code) {
+            .BIT, .OPAQUE, .ANY, .TYPE2 => {},
+            .ARRAY, .REF, .RUN, .LIST, .LAZY, .TREE => try anyTypeFromBits(value, 0).check(io, alloc, src),
+            .PROC, .PORT => {
+                try anyTypeFromBits(value, 0).check(io, alloc, src);
+                try anyTypeFromBits(value, tight).check(io, alloc, src);
+            },
+            .DISTINCT => {
+                try anyTypeFromBits(value, 0).check(io, alloc, src);
+                const av_tight = comptime (@bitSizeOf(values.AnyValue) + 7) / 8;
+                var mark: values.AnyValue = std.mem.zeroes(values.AnyValue);
+                @memcpy(std.mem.asBytes(&mark)[0..av_tight], value[tight..][0..av_tight]);
+                try mark.check(io, alloc, src);
+            },
+            .SUM, .PRODUCT => {
+                var k: usize = 0;
+                while (k < t2.data) : (k += 1) try anyTypeFromBits(value, k * tight).check(io, alloc, src);
+            },
+        }
+    }
+
+    /// checkPayload checks a raw value payload of the erased type `ty`: the
+    /// element of an array, the active case of a sum, a product field. It is
+    /// the check counterpart of syncPayload.
+    fn checkPayload(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, ty: Type, value: []const u8) anyerror!void {
+        switch (ty) {
+            .ref => |r| {
+                const cid: stores.CID = readBits(value, 0, 256);
+                try checkRef(io, alloc, src, r, cid);
+            },
+            .list => |l| {
+                const cid: stores.CID = readBits(value, 0, 256);
+                const len: u32 = @intCast(readBits(value, 256, 32));
+                try checkList(io, alloc, src, l, .{ .ref = .{ .cid = cid }, .len = len });
+            },
+            .array => |a| try checkArray(io, alloc, src, a, value),
+            .sum => |elems| try checkSum(io, alloc, src, elems, value),
+            .product => |elems| try checkProduct(io, alloc, src, elems, value),
+            .any_value => try checkAnyValue(io, alloc, src, value),
+            .any_type => try checkAnyType(io, alloc, src, value),
+            .type2 => |t2| try checkType2Payload(io, alloc, src, t2, value),
+            .distinct => |d| {
+                var base_ty = try ManType.init(io, alloc, src, d.base);
+                defer base_ty.deinit();
+                try checkPayload(io, alloc, src, base_ty.x, value);
+            },
+            .lazy, .proc, .any_prog => {
+                const tight = comptime (@bitSizeOf(values.AnyProg) + 7) / 8;
+                var x: values.AnyProg = std.mem.zeroes(values.AnyProg);
+                @memcpy(std.mem.asBytes(&x)[0..@min(tight, value.len)], value[0..@min(tight, value.len)]);
+                try x.check(io, alloc, src);
+            },
+            .any_lazy => {
+                const tight = comptime (@bitSizeOf(values.AnyLazy) + 7) / 8;
+                var x: values.AnyLazy = std.mem.zeroes(values.AnyLazy);
+                @memcpy(std.mem.asBytes(&x)[0..@min(tight, value.len)], value[0..@min(tight, value.len)]);
+                try x.check(io, alloc, src);
+            },
+            else => {},
         }
     }
 
@@ -628,6 +837,10 @@ pub const ManType = struct {
     pub fn sync(self: ManType, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
         try self.x.sync(io, alloc, src, dst);
     }
+
+    pub fn check(self: ManType, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try self.x.check(io, alloc, src);
+    }
 };
 
 /// ManValue is a managed Value
@@ -707,6 +920,10 @@ pub const ManValue = struct {
         try self.x.sync(io, alloc, src, dst);
     }
 
+    pub fn check(self: ManValue, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try self.x.check(io, alloc, src);
+    }
+
     pub fn deinit(self: *ManValue) void {
         self.arena.deinit();
     }
@@ -731,6 +948,56 @@ fn loadAlloc(io: std.Io, s: stores.RO, alloc: std.mem.Allocator, cid: stores.CID
     const buf = try alloc.alloc(u8, n);
     @memcpy(buf, stack[0..n]);
     return buf;
+}
+
+/// checkBlob verifies a blob addressed by `cid` as a value of the dynamic
+/// type `ty`: it reads the blob, re-posts it to a null store under `ty`'s
+/// store key, and compares the resulting CID. It then checks the decoded
+/// payload. Opaque blobs can only be required present; Run has no length.
+pub fn checkBlob(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, ty: Type, cid: stores.CID) anyerror!void {
+    switch (ty) {
+        .opaque_ => {
+            const cids = [_]stores.CID{cid};
+            if (!try src.exists(io, &cids)) return error.RefMissing;
+            return;
+        },
+        .run => return,
+        else => {},
+    }
+    const bits = try ty.sizeOf(io, alloc, src);
+    const nbytes: usize = (@as(usize, bits) + 7) / 8;
+    const buf = try alloc.alloc(u8, nbytes);
+    defer alloc.free(buf);
+    if (nbytes != 0) {
+        if (try src.get(io, cid, buf) != @as(u32, @intCast(nbytes))) return error.ShortRead;
+    }
+    const sk: stores.CID = if (try ty.containsRefs(io, alloc, src))
+        (try ty.toAnyType(io, stores.Null.wo())).ref.cid
+    else
+        0;
+    if (try stores.Null.wo().post(io, sk, buf) != cid) return error.CheckCIDMismatch;
+    try Value.checkPayload(io, alloc, src, ty, buf);
+}
+
+/// checkBytes checks a raw, canonical value payload of the dynamic type `ty`
+/// (the value-side check, without an outer blob to re-post).
+pub fn checkBytes(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, ty: Type, value: []const u8) anyerror!void {
+    return Value.checkPayload(io, alloc, src, ty, value);
+}
+
+/// checkListItems checks each element of an in-memory run of `count` elements
+/// packed in `items`, without re-reading or re-posting an outer run blob. The
+/// VM uses it for a List value held in a pool (which may not be flushed).
+pub fn checkListItems(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, lt: types.List, items: []const u8, count: usize, elem_bits: usize) anyerror!void {
+    var elem_ty = try ManType.init(io, alloc, src, lt.elem);
+    defer elem_ty.deinit();
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        if (elem_bits == 0) continue;
+        const elem = try sliceBits(alloc, items, i * elem_bits, elem_bits);
+        defer alloc.free(elem);
+        try Value.checkPayload(io, alloc, src, elem_ty.x, elem);
+    }
 }
 
 // tagBits returns the number of tag bits needed to distinguish `n` sum cases.

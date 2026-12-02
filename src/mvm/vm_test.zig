@@ -587,3 +587,96 @@ test "brace_apply catches a panic after an IO suspension" {
         try myc.load(u32, std.testing.io, mem.ro(), .{ .cid = got.field(1).ref.cid }),
     );
 }
+
+/// ref32AnyType is the AnyType descriptor for Ref[u32].
+fn ref32AnyType(io: std.Io, wo: myc.WO) !myc.AnyType {
+    const bit_at = try myc.AnyType.initDyn(io, wo, .{ .bit = .{} });
+    const b32_at = try myc.AnyType.initDyn(io, wo, .{ .array = .{ .elem = bit_at, .len = 32 } });
+    return myc.AnyType.initDyn(io, wo, .{ .ref = .{ .elem = b32_at } });
+}
+
+/// castDynProc builds Proc[Ref[Opaque], Ref[u32]] whose body CAST_DYNs its
+/// input to Ref[u32], with the target descriptor in DATA.
+fn castDynProc(io: std.Io, wo: myc.WO, target_at: myc.AnyType) !myc.Proc(myc.Ref(myc.Opaque), myc.Ref(u32)) {
+    const alloc = std.testing.allocator;
+    var boxed = target_at;
+    const cid = try wo.post(io, 0, myc.asBytes(myc.AnyType, &boxed));
+    const any_type_at = try myc.AnyType.initDyn(io, wo, .{ .any_type = .{} });
+    const data = myc.AnyValue{ .ref = .{ .cid = cid }, ._type = any_type_at };
+
+    var b = myc.Builder.init(alloc);
+    defer b.deinit();
+    b.setData(data);
+    const ty = try b.data();
+    const v = try b.input();
+    _ = try b.castDyn(ty, v);
+    return b.flushProc(myc.Ref(myc.Opaque), myc.Ref(u32), io, wo);
+}
+
+test "CAST_DYN checks a valid opaque ref at runtime" {
+    const alloc = std.testing.allocator;
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+    const io = std.testing.io;
+
+    var tr = try Translator.init(io, alloc, mem.rw());
+    defer tr.deinit();
+    const domain = vmmod.Domain{ .translator = &tr };
+
+    const entry = try castDynProc(io, mem.wo(), try ref32AnyType(io, mem.wo()));
+    const pointee = try myc.post(u32, io, mem.wo(), 0x12345678);
+    const input = myc.Ref(myc.Opaque){ .cid = pointee.cid };
+
+    var machine = VM.init(domain, alloc, mem.rw());
+    defer machine.deinit();
+    try machine.setApply(myc.Ref(myc.Opaque), myc.Ref(u32), entry, input);
+    try machine.run(io, .{ .steps = 1000 });
+
+    try std.testing.expectEqual(vmmod.Status.HALT, machine.status);
+    const got = try machine.output(myc.Ref(u32));
+    try std.testing.expectEqual(pointee.cid, got.cid);
+}
+
+/// braceCastDynProc builds Proc[Ref[Opaque], Sum[Ref[u32], AnyValue]] whose
+/// DATA holds castDynProc; the body brace-applies it, so a failed CAST_DYN
+/// check becomes case 1.
+fn braceCastDynProc(io: std.Io, wo: myc.WO, target_at: myc.AnyType) !myc.Proc(myc.Ref(myc.Opaque), BraceOut(myc.Ref(u32))) {
+    const alloc = std.testing.allocator;
+    const inner = try castDynProc(io, wo, target_at);
+
+    var b = myc.Builder.init(alloc);
+    defer b.deinit();
+    const P = myc.Product(&.{myc.Proc(myc.Ref(myc.Opaque), myc.Ref(u32))});
+    const v: P = .{ .data = .{ .@"0" = inner } };
+    b.setData(try myc.AnyValue.init(P, io, wo, v));
+    const proc_node = try b.field(try b.data(), try b.sizeConst(0));
+    _ = try b.braceApply(proc_node, try b.input());
+    return b.flushProc(myc.Ref(myc.Opaque), BraceOut(myc.Ref(u32)), io, wo);
+}
+
+test "CAST_DYN failure faults catchably by brace_apply" {
+    const alloc = std.testing.allocator;
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+    const io = std.testing.io;
+
+    var tr = try Translator.init(io, alloc, mem.rw());
+    defer tr.deinit();
+    const domain = vmmod.Domain{ .translator = &tr };
+
+    const entry = try braceCastDynProc(io, mem.wo(), try ref32AnyType(io, mem.wo()));
+    // Post four bytes under a non-canonical key: re-posting them as a u32
+    // (key 0) yields a different CID, so the runtime check must fail.
+    const bad_cid = try mem.wo().post(io, stores.hash(0, "wrong key"), &[_]u8{ 1, 2, 3, 4 });
+    const input = myc.Ref(myc.Opaque){ .cid = bad_cid };
+
+    var machine = VM.init(domain, alloc, mem.rw());
+    defer machine.deinit();
+    try machine.setApply(myc.Ref(myc.Opaque), BraceOut(myc.Ref(u32)), entry, input);
+    try machine.run(io, .{ .steps = 1000 });
+
+    // The failed check faulted and the brace caught it: case 1, not HALT/FAULT.
+    try std.testing.expectEqual(vmmod.Status.HALT, machine.status);
+    const got = try machine.output(BraceOut(myc.Ref(u32)));
+    try std.testing.expectEqual(@as(u1, 1), got.tag);
+}

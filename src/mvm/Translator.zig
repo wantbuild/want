@@ -915,6 +915,16 @@ const Lowerer = struct {
             // CAST is bit-preserving but retypes the value; normalize the
             // representation when the target pool differs.
             .CAST => try self.lowerRetype(rel(abs, ix.arg1), self.info.nodes[abs].type_),
+            // CAST_DYN retypes the value the same way, then inserts a runtime
+            // check of the reinterpreted value against the target type. The
+            // check is a separate opcode so a failure faults the VM (and is
+            // therefore catchable by an enclosing BRACE_APPLY).
+            .CAST_DYN => {
+                const target = self.info.nodes[abs].type_;
+                try self.lowerRetype(rel(abs, ix.arg1), target);
+                const typeidx = try self.internType(target);
+                try self.emit(.{ .opcode = .check, .data = @bitCast(bc.IX.Check{ .typeidx = typeidx }) });
+            },
             .CONCAT => try self.lowerConcat(abs, ix),
             .EQ => try self.lowerEq(abs, ix),
             .MUX => try self.lowerMux(abs, ix),

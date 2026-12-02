@@ -509,6 +509,25 @@ fn runCastCheck(rw: stores.RW, a: std.mem.Allocator, in_at: mycelium.AnyType, ou
     try analyze.check(std.testing.io, a, rw, ctx, data, prog, infos);
 }
 
+/// runCastDynCheck is runCastCheck for CAST_DYN.
+fn runCastDynCheck(rw: stores.RW, a: std.mem.Allocator, in_at: mycelium.AnyType, out_at: mycelium.AnyType) !void {
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = in_at, .out = out_at } };
+    const data = try typeBoxData(rw, out_at);
+
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var b = mycelium.Builder.init(fba.allocator());
+    defer b.deinit();
+    const ty = try b.data();
+    const v = try b.input();
+    _ = try b.castDyn(ty, v);
+
+    const prog = try decodeProg(a, &b);
+    const infos = try a.alloc(analyze.NodeInfo, prog.len);
+    try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
+    try analyze.check(std.testing.io, a, rw, ctx, data, prog, infos);
+}
+
 test "analyze + check infers node info (table)" {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
@@ -1345,6 +1364,83 @@ test "CAST rejects a size mismatch" {
     try std.testing.expectError(error.CastSizeMismatch, runCastCheck(rw, a, bit_at, b16_at));
 }
 
+test "CAST_DYN accepts Ref[Opaque] -> Ref[u32] where CAST rejects it" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bit_at = try bitAnyType(rw);
+    const b32_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 32 } });
+    const opaque_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .opaque_ = .{} });
+    const ref32_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = b32_at } });
+    const ref_opaque_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = opaque_at } });
+
+    // Static CAST rejects the concrete pointee behind Opaque; CAST_DYN
+    // leaves it to the runtime check.
+    try std.testing.expectError(error.CastRefMismatch, runCastCheck(rw, a, ref_opaque_at, ref32_at));
+    try runCastDynCheck(rw, a, ref_opaque_at, ref32_at);
+}
+
+test "CAST_DYN accepts refs that move, unlike CAST" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bit_at = try bitAnyType(rw);
+    const b8_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 8 } });
+    const b32_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 32 } });
+    const ref_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = b32_at } });
+    const fields = [_]mycelium.AnyType{ ref_at, b8_at };
+    const src_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &fields });
+    const swapped_fields = [_]mycelium.AnyType{ b8_at, ref_at };
+    const moved_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &swapped_fields });
+
+    try std.testing.expectError(error.CastRefMismatch, runCastCheck(rw, a, src_at, moved_at));
+    try runCastDynCheck(rw, a, src_at, moved_at);
+}
+
+test "CAST_DYN rejects a size mismatch" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bit_at = try bitAnyType(rw);
+    const b16_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 16 } });
+    try std.testing.expectError(error.CastSizeMismatch, runCastDynCheck(rw, a, bit_at, b16_at));
+}
+
+test "CAST_DYN accepts AnyValue and AnyType targets" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const av_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_value = .{} });
+    const any_type_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_type = .{} });
+
+    // Static CAST refuses to forge these self-describing cells...
+    try std.testing.expectError(error.CastAnyValue, runCastCheck(rw, a, av_at, av_at));
+    try std.testing.expectError(error.CastAnyType, runCastCheck(rw, a, any_type_at, any_type_at));
+    // ...CAST_DYN leaves it to the runtime check.
+    try runCastDynCheck(rw, a, av_at, av_at);
+    try runCastDynCheck(rw, a, any_type_at, any_type_at);
+}
+
 test "analyzer rejects a value-exemplar type operand" {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
@@ -1385,4 +1481,131 @@ test "Sum.field returns each case's payload" {
     const U = mycelium.Sum(&.{ mycelium.Unit, u32 });
     try std.testing.expectEqual(@as(u32, 9), U.init(u32, 1, 9).field(1));
     _ = U.init(mycelium.Unit, 0, mycelium.Unit{ .data = .{} }).field(0);
+}
+
+/// CorruptRO is a read-only store view that flips the first byte of the blob
+/// named by `target`, simulating a store that returns bytes that do not hash
+/// to the CID they are addressed by.
+const CorruptRO = struct {
+    inner: stores.RO,
+    target: stores.CID,
+
+    fn get(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const n = try self.inner.get(io, cid, buf);
+        if (cid == self.target and buf.len > 0) buf[0] ^= 0xff;
+        return n;
+    }
+
+    fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        return self.inner.exists(io, cids);
+    }
+
+    fn ro(self: *@This()) stores.RO {
+        return .{ .ptr = self, .getFn = get, .hashFn = stores.hash, .existsFn = exists };
+    }
+};
+
+test "check accepts valid reference closures" {
+    const allocator = std.testing.allocator;
+    var src = stores.Mem.init(allocator);
+    defer src.deinit();
+    const io = std.testing.io;
+
+    const pointee = try values.post(u32, io, src.wo(), 42);
+    const elems = [_]u32{ 1, 2, 3 };
+    const list = try mycelium.List(u32).init(io, src.wo(), &elems);
+    const S = mycelium.Sum(&.{ u8, mycelium.Ref(u32) });
+    const P = mycelium.Product(&.{ u8, mycelium.Ref(u32) });
+    const u32_av = try mycelium.AnyValue.init(u32, io, src.wo(), 0);
+    const ref_at = try mycelium.AnyType.init(mycelium.RefType, io, src.wo(), mycelium.RefType{ .elem = u32_av._type });
+    const any_value = try mycelium.AnyValue.init(P, io, src.wo(), P{ .data = .{ .@"0" = 1, .@"1" = mycelium.Ref(u32){ .cid = pointee.cid } } });
+
+    const cases = .{
+        .{ .value = mycelium.Ref(u32){ .cid = pointee.cid } },
+        .{ .value = list },
+        .{ .value = S.init(mycelium.Ref(u32), 1, mycelium.Ref(u32){ .cid = pointee.cid }) },
+        .{ .value = P{ .data = .{ .@"0" = 1, .@"1" = mycelium.Ref(u32){ .cid = pointee.cid } } } },
+        .{ .value = ref_at },
+        .{ .value = any_value },
+    };
+    inline for (cases) |c| {
+        try mycelium.check(@TypeOf(c.value), io, allocator, src.ro(), c.value);
+    }
+}
+
+test "check rejects a tampered pointee blob" {
+    const allocator = std.testing.allocator;
+    var src = stores.Mem.init(allocator);
+    defer src.deinit();
+    const io = std.testing.io;
+
+    const pointee = try values.post(u32, io, src.wo(), 42);
+    const ref = mycelium.Ref(u32){ .cid = pointee.cid };
+    var corrupt = CorruptRO{ .inner = src.ro(), .target = pointee.cid };
+    try std.testing.expectError(error.CheckCIDMismatch, mycelium.check(mycelium.Ref(u32), io, allocator, corrupt.ro(), ref));
+}
+
+test "check rejects a missing pointee" {
+    const allocator = std.testing.allocator;
+    var src = stores.Mem.init(allocator);
+    defer src.deinit();
+    const io = std.testing.io;
+
+    const missing = mycelium.Ref(u32){ .cid = stores.hash(0, "not-here") };
+    try std.testing.expectError(error.BlobNotFound, mycelium.check(mycelium.Ref(u32), io, allocator, src.ro(), missing));
+}
+
+test "check rejects a tampered list run blob" {
+    const allocator = std.testing.allocator;
+    var src = stores.Mem.init(allocator);
+    defer src.deinit();
+    const io = std.testing.io;
+
+    const elems = [_]u32{ 1, 2, 3 };
+    const list = try mycelium.List(u32).init(io, src.wo(), &elems);
+    var corrupt = CorruptRO{ .inner = src.ro(), .target = list.ref.cid };
+    try std.testing.expectError(error.CheckCIDMismatch, mycelium.check(mycelium.List(u32), io, allocator, corrupt.ro(), list));
+}
+
+test "check rejects an out-of-range sum tag" {
+    const allocator = std.testing.allocator;
+    var src = stores.Mem.init(allocator);
+    defer src.deinit();
+    const io = std.testing.io;
+
+    const S = mycelium.Sum(&.{ u8, u8, u8 });
+    const v = S.init(u8, 3, 0);
+    try std.testing.expectEqual(@as(u2, 3), v.tag);
+    try std.testing.expectError(error.InvalidSumTag, mycelium.check(S, io, allocator, src.ro(), v));
+}
+
+test "check traverses AnyValue into its pointee" {
+    const allocator = std.testing.allocator;
+    var src = stores.Mem.init(allocator);
+    defer src.deinit();
+    const io = std.testing.io;
+
+    const pointee = try values.post(u32, io, src.wo(), 42);
+    const P = mycelium.Product(&.{mycelium.Ref(u32)});
+    const av = try mycelium.AnyValue.init(P, io, src.wo(), P{ .data = .{ .@"0" = mycelium.Ref(u32){ .cid = pointee.cid } } });
+    try mycelium.check(mycelium.AnyValue, io, allocator, src.ro(), av);
+
+    var corrupt = CorruptRO{ .inner = src.ro(), .target = pointee.cid };
+    try std.testing.expectError(error.CheckCIDMismatch, mycelium.check(mycelium.AnyValue, io, allocator, corrupt.ro(), av));
+}
+
+test "check requires an opaque blob to be present" {
+    const allocator = std.testing.allocator;
+    var src = stores.Mem.init(allocator);
+    defer src.deinit();
+    const io = std.testing.io;
+
+    const cid = try src.wo().post(io, 0, "opaque payload");
+    const present = values.Ref(values.Opaque){ .cid = cid };
+    try mycelium.check(values.Ref(values.Opaque), io, allocator, src.ro(), present);
+
+    const missing = values.Ref(values.Opaque){ .cid = stores.hash(0, "nope") };
+    try std.testing.expectError(error.RefMissing, mycelium.check(values.Ref(values.Opaque), io, allocator, src.ro(), missing));
 }

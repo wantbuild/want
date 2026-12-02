@@ -872,6 +872,8 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
             },
             // CAST's checks live in checkCast.
             .CAST => try checkCast(io, a, rw, data, prog, infos, i, inst.arg0, inst.arg1),
+            // CAST_DYN only requires matching size; the ref check is runtime.
+            .CAST_DYN => try checkCastDyn(io, a, rw, data, prog, infos, i, inst.arg0, inst.arg1),
             // MUX: the selector must be Array[Bit, n] and the table
             // must hold exactly 2^n entries.
             .MUX => {
@@ -1072,6 +1074,22 @@ fn checkCast(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValu
     if (ty == .any_lazy) return error.CastAnyLazy;
 
     if (!try castsRefCompatible(io, a, rw, val, ty)) return error.CastRefMismatch;
+}
+
+/// checkCastDyn validates CAST_DYN: the target must be a concrete type of the
+/// same bit width as the value. Unlike checkCast it imposes no ref-layout
+/// compatibility and does not reject AnyValue/AnyType/AnyLazy targets: the
+/// runtime check is the only gate, and the target's refs are what it
+/// verifies. A Ref[Opaque] may therefore be cast to Ref[T].
+fn checkCastDyn(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo, i: usize, arg0: u32, arg1: u32) !void {
+    const ty = try staticType(io, a, rw, data, prog, infos, try rel(i, arg0));
+    const val = try argType(infos, i, arg1);
+    const ts = knownSize(io, a, rw, ty) catch |e| switch (e) {
+        error.UnknownSize => return error.CastNotConcrete,
+        else => return e,
+    };
+    const vs = try knownSize(io, a, rw, val);
+    if (ts != vs) return error.CastSizeMismatch;
 }
 
 /// castsRefCompatible reports whether `src` can be cast to `dst` as far as
@@ -1408,6 +1426,9 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
         .i2 => |inst| switch (inst.op) {
             // CAST's result type is arg0's statically-resolved type descriptor.
             .CAST => try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg0)),
+            // CAST_DYN's result type is likewise arg0's descriptor; only the
+            // runtime ref check differs.
+            .CAST_DYN => try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg0)),
             .EQ => myc.DynType{ .bit = .{} },
             .MUX => blk: {
                 const t = try argType(infos, i, inst.arg0);
@@ -2033,6 +2054,9 @@ fn constBits(io: std.Io, a: std.mem.Allocator, rw: stores.RW, maybe_data: ?myc.A
             },
             // A cast value has the same bits as its source operand.
             .CAST => return constBits(io, a, rw, maybe_data, prog, abs - 1 - inst.arg1, out_bits),
+            // CAST_DYN is bit-preserving too, so a constant flows through it
+            // unchanged; the runtime check does not affect the bits.
+            .CAST_DYN => return constBits(io, a, rw, maybe_data, prog, abs - 1 - inst.arg1, out_bits),
             .FIELD => {
                 const prod_abs = abs - 1 - inst.arg0;
                 if (!isDataNode(prog[prod_abs])) return null;

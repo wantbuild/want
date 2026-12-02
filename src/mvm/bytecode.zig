@@ -201,6 +201,14 @@ pub const OpCode = enum(u8) {
     /// name the callee's declared output (case 0's type); out_typeidx indexes
     /// the Func's type table, for flushing a List result.
     brace_apply,
+
+    /// (x: T) => T
+    /// params: typeidx
+    /// pops x's canonical bytes, runs mycelium check on it against the
+    /// interned type T, and leaves it on the stack. A failed check fault the
+    /// VM with the offending value as an AnyValue, so an enclosing
+    /// BRACE_APPLY catches it like a PANIC.
+    check,
 };
 
 /// IX is the instruction format: a u64 payload plus the opcode, packed into
@@ -277,6 +285,8 @@ pub const IX = packed struct(u72) {
     pub const MapCollect = packed struct(u64) { back: i32, _reserved: u32 = 0 };
     /// ask: motor_bits/sensor_bits are the port's request/response widths.
     pub const Ask = packed struct(u64) { motor_bits: u32, sensor_bits: u32 };
+    /// check: typeidx indexes the Func's type table and names the target T.
+    pub const Check = packed struct(u64) { typeidx: u32, _reserved: u32 = 0 };
 
     /// A Span of bits or bytes, at most 2^24-1 units.
     pub const Span = packed struct(u48) { beg: u24, end: u24 };
@@ -371,6 +381,7 @@ pub const IX = packed struct(u72) {
                 vm.status = .FAULT;
             },
             .brace_apply => try doBraceApply(vm, func, pc, base, @bitCast(ix.data)),
+            .check => try doCheck(vm, func, @bitCast(ix.data)),
             .ask => {
                 const a: Ask = @bitCast(ix.data);
                 if (vm.stack.items.len < 2) return error.StackUnderflow;
@@ -853,6 +864,53 @@ pub const IX = packed struct(u72) {
         const slot = try vm.values.refs.create(vm.alloc, cid);
         errdefer vm.values.incrRC(Pool.Index(.REF){ .data = slot }, -1);
         try vm.push(slot);
+    }
+
+    /// doCheck verifies the top of stack as a value of the interned type T,
+    /// leaving it in place. A failed check moves the offending value into
+    /// vm.fault and faults, so BRACE_APPLY catches it like a PANIC.
+    fn doCheck(vm: *VM, func: *const Func, data: Check) !void {
+        if (data.typeidx >= func.types.len) return error.BadInstruction;
+        if (vm.stack.items.len == 0) return error.StackUnderflow;
+        const meta = func.metas[data.typeidx];
+        const at = func.types[data.typeidx];
+        const io = vm.run_io;
+        const raw = vm.stack.items[vm.stack.items.len - 1];
+
+        var mt = myc.ManagedType.init(io, vm.alloc, vm.store.ro(), at) catch return error.BadInstruction;
+        defer mt.deinit();
+
+        const nbytes = nbytesOf(meta.bits);
+        const buf = try vm.alloc.alloc(u8, @max(nbytes, 1));
+        defer vm.alloc.free(buf);
+        @memset(buf, 0);
+        try canonicalBytes(vm, meta, raw, buf[0..nbytes]);
+
+        const result = if (meta.code == .LIST) blk: {
+            const entry = vm.values.lists.get(raw);
+            break :blk myc.checkListItems(io, vm.alloc, vm.store.ro(), mt.x.list, entry.items.items, entry.count(), entry.elem_bits);
+        } else myc.checkBytes(io, vm.alloc, vm.store.ro(), mt.x, buf[0..nbytes]);
+
+        result catch {
+            const cid = try vm.store.post(io, meta.store_key, buf[0..nbytes]);
+            vm.fault = .{ .ref = .{ .cid = cid }, ._type = at };
+            vm.status = .FAULT;
+        };
+    }
+
+    /// canonicalBytes writes the canonical packed bytes of the value `raw`
+    /// (represented by `meta.code`) into buf. LIST values are materialized as
+    /// their {item_cid, len} cell without touching the store.
+    fn canonicalBytes(vm: *VM, meta: TypeMeta, raw: u32, buf: []u8) !void {
+        switch (meta.code) {
+            .LIST => {
+                const entry = vm.values.lists.get(raw);
+                const item_cid = try stores.Null.wo().post(vm.run_io, meta.list_run_key, entry.items.items);
+                @memcpy(buf[0 .. myc.REF_BITS / 8], std.mem.asBytes(&item_cid));
+                std.mem.writeInt(u32, buf[myc.REF_BITS / 8 ..][0..4], entry.count(), .little);
+            },
+            else => _ = try copyValueBytes(vm, meta.code, raw, buf),
+        }
     }
 
     /// doUnwrap pops an AnyValue cell or AnyType box and pushes the Ref to the

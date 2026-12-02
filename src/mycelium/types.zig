@@ -15,6 +15,7 @@ pub const ARRAY_TYPE_BITES = values.ANY_VALUE_BITS + values.SIZE_BITS;
 pub const Bit = packed struct {
     pub const mtype: dyn.Type = .{ .type2 = Type2.Bit };
     pub fn sync(_: @This(), _: std.Io, _: stores.RO, _: stores.WO) void {}
+    pub fn check(_: @This(), _: std.Io, _: std.mem.Allocator, _: stores.RO) anyerror!void {}
     pub fn isValue() isValuePrivate {}
 };
 
@@ -34,6 +35,10 @@ pub const Array = packed struct {
         try self.elem.sync(io, alloc, src, dst);
     }
 
+    pub fn check(self: Array, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try values.check_value(values.AnyType, io, alloc, src, self.elem);
+    }
+
     pub fn isValue() isValuePrivate {}
 };
 
@@ -45,6 +50,10 @@ pub const Run = packed struct {
 
     pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
         try self.elem.sync(io, alloc, src, dst);
+    }
+
+    pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try values.check_value(values.AnyType, io, alloc, src, self.elem);
     }
 
     pub fn isValue() isValuePrivate {}
@@ -60,6 +69,10 @@ pub const Ref = packed struct {
         try self.elem.sync(io, alloc, src, dst);
     }
 
+    pub fn check(self: Ref, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try values.check_value(values.AnyType, io, alloc, src, self.elem);
+    }
+
     pub fn isValue() isValuePrivate {}
 };
 
@@ -70,6 +83,10 @@ pub const List = packed struct {
 
     pub fn sync(self: List, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
         try self.elem.sync(io, alloc, src, dst);
+    }
+
+    pub fn check(self: List, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try values.check_value(values.AnyType, io, alloc, src, self.elem);
     }
 
     pub fn isValue() isValuePrivate {}
@@ -85,6 +102,10 @@ pub fn Sum(comptime n: u32) type {
             return .{ .fields = values.Array(values.AnyType, n).init(fields) };
         }
 
+        pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+            try self.fields.check(io, alloc, src);
+        }
+
         pub fn isValue() isValuePrivate {}
     };
 }
@@ -97,6 +118,10 @@ pub fn Product(comptime n: u32) type {
 
         pub fn init(fields: [n]values.AnyType) @This() {
             return .{ .fields = values.Array(values.AnyType, n).init(fields) };
+        }
+
+        pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+            try self.fields.check(io, alloc, src);
         }
 
         pub fn isValue() isValuePrivate {}
@@ -114,6 +139,10 @@ pub const Lazy = packed struct {
 
     pub fn sync(self: Lazy, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
         try self.out.sync(io, alloc, src, dst);
+    }
+
+    pub fn check(self: Lazy, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try values.check_value(values.AnyType, io, alloc, src, self.out);
     }
 
     pub fn isValue() isValuePrivate {}
@@ -134,6 +163,11 @@ pub const Proc = packed struct {
         try self.out.sync(io, alloc, src, dst);
     }
 
+    pub fn check(self: Proc, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try values.check_value(values.AnyType, io, alloc, src, self.in);
+        try values.check_value(values.AnyType, io, alloc, src, self.out);
+    }
+
     pub fn isValue() isValuePrivate {}
 };
 
@@ -144,6 +178,10 @@ pub const Tree = packed struct {
 
     pub fn sync(self: Tree, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
         try self.node.sync(io, alloc, src, dst);
+    }
+
+    pub fn check(self: Tree, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try values.check_value(values.AnyType, io, alloc, src, self.node);
     }
 
     pub fn isValue() isValuePrivate {}
@@ -158,6 +196,11 @@ pub const Port = packed struct {
     pub fn sync(self: Port, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
         try self.motor.sync(io, alloc, src, dst);
         try self.sensor.sync(io, alloc, src, dst);
+    }
+
+    pub fn check(self: Port, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try values.check_value(values.AnyType, io, alloc, src, self.motor);
+        try values.check_value(values.AnyType, io, alloc, src, self.sensor);
     }
 
     pub fn isValue() isValuePrivate {}
@@ -176,6 +219,11 @@ pub const Distinct = packed struct {
     pub fn sync(self: Distinct, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
         try self.base.sync(io, alloc, src, dst);
         try self.mark.sync(io, alloc, src, dst);
+    }
+
+    pub fn check(self: Distinct, io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+        try values.check_value(values.AnyType, io, alloc, src, self.base);
+        try values.check_value(values.AnyValue, io, alloc, src, self.mark);
     }
 
     pub fn isValue() isValuePrivate {}

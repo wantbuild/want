@@ -190,6 +190,18 @@ pub fn cast(self: *@This(), ty: u32, val: u32) !Node {
     return self.len() - 1;
 }
 
+/// castDyn reinterprets `val` as the type named by the statically-resolved
+/// type descriptor `ty` and inserts a runtime check of the result. See
+/// I2.op.CAST_DYN.
+pub fn castDyn(self: *@This(), ty: u32, val: u32) !Node {
+    const e_ty = try self.ensureNear(ty);
+    const e_val = try self.ensureNear(val);
+    const r_ty = try self.rel8(e_ty);
+    const r_val = try self.rel8(e_val);
+    try self.emit(I{ .i2 = I2{ .op = .CAST_DYN, .arg0 = r_ty, .arg1 = r_val } });
+    return self.len() - 1;
+}
+
 fn emitSpecial(self: *@This(), s: I0.Special) !void {
     try self.emit(I{ .i0 = I0{ .class = .SPECIAL, .payload = .{ .special = s } } });
 }
