@@ -1,0 +1,14 @@
+.{
+    .name = .faayn,
+    .fingerprint = 0x4e28ca6169da3eed,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "faayn.zig",
+        "amd64.zig",
+        "arm64.zig",
+        "riscv.zig",
+    },
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.0",
+}

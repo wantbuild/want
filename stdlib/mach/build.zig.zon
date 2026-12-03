@@ -1,0 +1,15 @@
+.{
+    .name = .mach,
+    .fingerprint = 0xaca480dbc648921a,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "mach.zig",
+        "elf.zig",
+        "amd64.zig",
+        "arm64.zig",
+        "riscv64.zig",
+    },
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.0",
+}

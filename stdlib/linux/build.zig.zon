@@ -1,0 +1,10 @@
+.{
+    .name = .linux,
+    .fingerprint = 0x9211474fc4b8bdea,
+    .paths = .{ "build.zig", "build.zig.zon", "linux.zig", "linux.sp", "linuxemu" },
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .dnu = .{ .path = "../dnu" },
+    },
+}

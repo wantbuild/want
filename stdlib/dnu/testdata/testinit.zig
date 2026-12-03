@@ -1,0 +1,606 @@
+//! testinit is the first userspace process and is the payload given in the boot
+//! `Config`. It expects a capability service, a slice of `Cap.Token` in a0/a1,
+//! and the scenario region and scratch region the boot mapped in a2/a3/a4.
+//!
+//! Once in userspace it is the root: it reads the scenario descriptor the host
+//! placed at the start of the scenario region, loads the scenario ELF that
+//! follows it, and runs one environment per role. It also hosts the kernel's
+//! peers for the scenario: today the DynMem service, whose server runs here and
+//! mints straight over the scratch memory it already holds.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const svc = @import("dnu/svc");
+const cap = svc.cap;
+const ecall = svc.ecall;
+const mem = svc.mem;
+const time = svc.time;
+const bytestream = svc.bytestream;
+const dev = user.dev;
+const user = @import("dnu/user");
+const plan_mod = @import("dnu/plan");
+
+pub const std_options: std.Options = .{
+    .page_size_min = 4096,
+    .page_size_max = 4096,
+};
+
+/// page_bytes is the page size the scenario segments are rounded to.
+const page_bytes: u64 = 4096;
+/// slot_bits is the schedule width `testinit` and its children share. The boot
+/// gives `testinit` slot 0, so it schedules child `i` at slot `i + 1`: eight
+/// slots, seven children.
+const slot_bits: u5 = 3;
+/// max_envs bounds the environments one scenario may run.
+const max_envs: usize = 7;
+/// scenario_va is where the boot maps the host's scenario blob. It is test
+/// information, so it lives here in the testinit ELF rather than in the
+/// `boot.InitConfig` the boot hands over.
+const scenario_va: u64 = 0x6_0000_0000;
+/// mem_va is where testinit maps the `memory` capability the boot granted; the
+/// child stacks, service pipes, and heaps are carved from this window.
+const mem_va: u64 = 0x7_0000_0000;
+/// mem_pipe_va is where a scenario's DynMem pipe is mapped in each child.
+const mem_pipe_va: u64 = 0x1_0000_4000;
+
+/// server_pool backs the small maps the hosted service servers own. `testinit`
+/// has no heap of its own -- it is the one that would hand one out -- so its own
+/// bookkeeping comes from a fixed buffer.
+var server_pool: [32 * 1024]u8 align(16) = undefined;
+
+/// ElfHeader is the leading ELF64 file header, from the file start.
+const ElfHeader = extern struct {
+    ident: [16]u8,
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+};
+
+/// ProgramHeader is one ELF64 program header; `e_phentsize` is its stride.
+const ProgramHeader = extern struct {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+};
+
+const pt_load: u32 = 1;
+const em_riscv: u16 = 243;
+/// em_expected is the ELF machine the scenario must carry for this target.
+const em_expected: u16 = switch (builtin.cpu.arch) {
+    .riscv64 => em_riscv,
+    .x86_64 => 0x3e,
+    else => @compileError("testinit: no ELF machine for " ++ @tagName(builtin.cpu.arch)),
+};
+
+/// MemService is the DynMem `Service` `testinit` hosts. It owns no staging
+/// space: the pages it hands out are the scratch pages `testinit` already
+/// mapped, so it mints over their addresses directly. The capability it mints
+/// is sealed for `testinit`, so it reseals it for the client with `transfer`:
+/// the client's own capability server is the one that must open it.
+const MemService = struct {
+    caps: *cap.Client,
+    io: std.Io,
+    /// child is the identity the minted capabilities are resealed for.
+    child: cap.Identity,
+    /// next and limit bound the scratch run this service hands out.
+    next: u64,
+    limit: u64,
+
+    fn service(self: *MemService) mem.Service {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+
+    const vtable = mem.Service.VTable{ .alloc = allocFn, .free = freeFn };
+
+    fn allocFn(ctx: *anyopaque, io: std.Io, pages: u64) anyerror!cap.Cap.Token {
+        _ = io;
+        const self: *MemService = @ptrCast(@alignCast(ctx));
+        const bytes = std.math.mul(u64, pages, page_bytes) catch return error.OutOfMemory;
+        const at = self.next;
+        if (at + bytes > self.limit) return error.OutOfMemory;
+        self.next = at + bytes;
+        // The client sees memory it never wrote before, so clear it.
+        @memset(@as([*]u8, @ptrFromInt(at))[0..@intCast(bytes)], 0);
+        const mine = try self.caps.mint_space(self.io, at, bytes);
+        return self.caps.transfer(self.io, mine, self.child);
+    }
+
+    /// free has nothing to do: the scratch is a bump region, and a released
+    /// capability only stops naming pages it already owned.
+    fn freeFn(ctx: *anyopaque, io: std.Io, tok: cap.Cap.Token) void {
+        _ = ctx;
+        _ = io;
+        _ = tok;
+    }
+};
+
+/// pipeLen is the scratch length a service pipe needs: `size` bytes rounded up
+/// to a power-of-two number of pages, because a capability names a
+/// power-of-two run.
+fn pipeLen(comptime size: usize) u64 {
+    const pages = (size + page_bytes - 1) / page_bytes;
+    var pow: u64 = 1;
+    while (pow < pages) pow <<= 1;
+    return pow * page_bytes;
+}
+
+const mem_pipe_len = pipeLen(mem.Client.pipe_config.size());
+const time_pipe_len = pipeLen(time.Client.pipe_config.size());
+const console_pipe_len = pipeLen(bytestream.pipe_config.size());
+/// The exact sizes the pipe views need; the scratch mapping is rounded up to a
+/// power-of-two run for the capability, but `dev.Pipe.init` wants the footprint.
+const mem_pipe_size = mem.Client.pipe_config.size();
+const time_pipe_size = time.Client.pipe_config.size();
+const console_pipe_size = bytestream.pipe_config.size();
+/// uart is the real serial device the boot mapped in. Only the console server
+/// writes it; the kernel is not told about it. The riscv64 machine memory-maps
+/// it, and the amd64 machine exposes it on the 16550 I/O ports.
+const uart_addr: usize = if (builtin.cpu.arch == .riscv64) 0x1000_0000 else 0x3f8;
+const uart = dev.UART.initAt(@ptrFromInt(uart_addr));
+
+/// ecall_req_len and ecall_resp_len size the forwarded-ecall queues `testinit`
+/// hosts for each child when `flag_ecall` is set.
+const ecall_req_len: u32 = 8;
+const ecall_resp_len: u32 = 8;
+const ecall_pipe_size = ecall.pipeSize(ecall_req_len, ecall_resp_len);
+const ecall_pipe_len = pipeLen(ecall_pipe_size);
+
+/// EcallService is the parent's side of one child's forwarded ecalls. The
+/// child does not know its ecalls are forwarded, so an `ecall` with `a7 == 0`
+/// is its EXIT: the parent records the status in the child's `a0` and destroys
+/// it. Every other operation is answered with `op + a0`.
+const EcallService = struct {
+    caps: *cap.Client,
+    io: std.Io,
+    child: cap.Identity = 0,
+    child_cap: cap.Cap.Token = @splat(0),
+    /// done is set once the child's EXIT ecall has been seen, so the parent
+    /// stops waiting on it.
+    done: bool = false,
+
+    const vtable = ecall.Service.VTable{
+        .ecall0 = ecall0,
+        .ecall1 = ecall1,
+        .ecall2 = ecall2,
+        .ecall3 = ecall3,
+        .ecall4 = ecall4,
+        .ecall5 = ecall5,
+        .ecall6 = ecall6,
+    };
+
+    fn service(self: *EcallService) ecall.Service {
+        return .init(self, &vtable);
+    }
+
+    fn ecall0(ctx: ?*anyopaque, io: std.Io, req_id: u64, op: u64) ?ecall.RespBody {
+        _ = ctx;
+        _ = io;
+        _ = req_id;
+        return ecall.RespBody.init(&.{op});
+    }
+    fn ecall1(ctx: ?*anyopaque, io: std.Io, req_id: u64, op: u64, a0: u64) ?ecall.RespBody {
+        _ = ctx;
+        _ = io;
+        _ = req_id;
+        return ecall.RespBody.init(&.{op +% a0});
+    }
+    fn ecall2(ctx: ?*anyopaque, io: std.Io, req_id: u64, op: u64, a0: u64, a1: u64) ?ecall.RespBody {
+        _ = ctx;
+        _ = io;
+        _ = req_id;
+        _ = a1;
+        return ecall.RespBody.init(&.{op +% a0});
+    }
+    fn ecall3(ctx: ?*anyopaque, io: std.Io, req_id: u64, op: u64, a0: u64, a1: u64, a2: u64) ?ecall.RespBody {
+        _ = ctx;
+        _ = io;
+        _ = req_id;
+        _ = a1;
+        _ = a2;
+        return ecall.RespBody.init(&.{op +% a0});
+    }
+    fn ecall4(ctx: ?*anyopaque, io: std.Io, req_id: u64, op: u64, a0: u64, a1: u64, a2: u64, a3: u64) ?ecall.RespBody {
+        _ = req_id;
+        _ = a1;
+        _ = a2;
+        _ = a3;
+        _ = io;
+        const self: *EcallService = @ptrCast(@alignCast(ctx.?));
+        // The kernel enforces no semantics; `a7 == 0` is the guest's EXIT, so
+        // the parent owns termination.
+        if (op == 0) {
+            self.done = true;
+            var state: svc.Thread = .{};
+            state.setRet(a0);
+            self.caps.setState(self.io, self.child_cap, state) catch {};
+            self.caps.destroy(self.io, self.child_cap) catch {};
+            return null;
+        }
+        return ecall.RespBody.init(&.{op +% a0});
+    }
+    fn ecall5(ctx: ?*anyopaque, io: std.Io, req_id: u64, op: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) ?ecall.RespBody {
+        _ = ctx;
+        _ = io;
+        _ = req_id;
+        _ = a1;
+        _ = a2;
+        _ = a3;
+        _ = a4;
+        return ecall.RespBody.init(&.{op +% a0});
+    }
+    fn ecall6(ctx: ?*anyopaque, io: std.Io, req_id: u64, op: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) ?ecall.RespBody {
+        _ = io;
+        _ = req_id;
+        _ = a1;
+        _ = a2;
+        _ = a3;
+        _ = a4;
+        _ = a5;
+        const self: *EcallService = @ptrCast(@alignCast(ctx.?));
+        // The kernel always sends the widest window, so this is the arity a
+        // forwarded child's ecalls arrive as. `a7 == 0` is the guest's EXIT, so
+        // the parent owns termination.
+        if (op == 0) {
+            self.done = true;
+            var state: svc.Thread = .{};
+            state.setRet(a0);
+            self.caps.setState(self.io, self.child_cap, state) catch {};
+            self.caps.destroy(self.io, self.child_cap) catch {};
+            return null;
+        }
+        return ecall.RespBody.init(&.{op +% a0});
+    }
+};
+
+fn main(init: user.Init) !void {
+    const boot_cfg = init.boot orelse user.exit(0xee);
+    const caps = init.caps orelse user.exit(0xee);
+    // The boot named where the capability pipe is; every child gets its own at
+    // the same address, so this is also the address to hand each child.
+    const caps_queue = boot_cfg.cap_queue.slice();
+
+    // Map the memory capability the boot granted. The child stacks, service
+    // pipes, and heaps are carved from this window.
+    const me = caps.whoami(init.io) catch user.exit(0xa1);
+    const scratch_len = caps.mount(init.io, me.cap, .{ .start = mem_va, .log_size = 0 }, boot_cfg.memory, std.math.maxInt(u64)) catch user.exit(0xa1);
+    const scratch_va = mem_va;
+
+    const p: *const plan_mod.Plan = @ptrFromInt(scenario_va);
+    if (p.magic != plan_mod.magic) user.exit(0xb0);
+    const elf_base = scenario_va + plan_mod.blob_off;
+    const eh: *const ElfHeader = @ptrFromInt(elf_base);
+    if (eh.e_machine != em_expected) user.exit(0xb1);
+    const n: usize = @intCast(p.num_envs);
+    if (n == 0 or n > max_envs) user.exit(0xb3);
+
+    var fba = std.heap.FixedBufferAllocator.init(&server_pool);
+
+    const mem_on = p.flags & plan_mod.Plan.flag_mem != 0;
+    const time_on = p.flags & plan_mod.Plan.flag_time != 0;
+    const console_on = p.flags & plan_mod.Plan.flag_console != 0;
+    const shared_on = p.flags & plan_mod.Plan.flag_shared != 0;
+    const ecall_on = p.flags & plan_mod.Plan.flag_ecall != 0;
+
+    // Scratch layout: one stack per environment, then the shared page, then one
+    // DynMem pipe and one clock pipe per environment, then one forwarded-ecall
+    // queue per environment, then one heap per environment.
+    const stack_len = p.stack_pages * page_bytes;
+    var at = std.mem.alignForward(u64, scratch_va + n * stack_len, page_bytes);
+    const shared_phys = at;
+    if (shared_on) at += page_bytes;
+    const mem_pipes_at = std.mem.alignForward(u64, at, page_bytes);
+    if (mem_on) at = mem_pipes_at + n * mem_pipe_len;
+    const time_pipes_at = std.mem.alignForward(u64, at, page_bytes);
+    if (time_on) at = time_pipes_at + n * time_pipe_len;
+    const console_pipes_at = std.mem.alignForward(u64, at, page_bytes);
+    if (console_on) at = console_pipes_at + n * console_pipe_len;
+    const ecall_pipes_at = std.mem.alignForward(u64, at, page_bytes);
+    if (ecall_on) at = ecall_pipes_at + n * ecall_pipe_len;
+    const heaps_at = std.mem.alignForward(u64, at, page_bytes);
+    const scratch_end = scratch_va + scratch_len;
+    if (heaps_at >= scratch_end) user.exit(0xb2);
+    // Every environment gets an equal share of the scratch that is left. The
+    // boot sizes the scratch, so a large program (a hosted Linux image, say)
+    // gets a large heap and a small scenario still gets a usable one.
+    const heap_len = std.mem.alignBackward(u64, (scratch_end - heaps_at) / n, page_bytes);
+    if (heap_len < page_bytes) user.exit(0xb2);
+
+    var idens: [max_envs]cap.Cap.Token = undefined;
+    var services: [max_envs]MemService = undefined;
+    var servers: [max_envs]mem.Server = undefined;
+    var clocks: [max_envs]time.Server = undefined;
+    var clock_services: [max_envs]time.Clock = undefined;
+    var consoles: [max_envs]dev.Pipe = undefined;
+    var ecall_lanes: [max_envs][2]dev.Pipe.LaneSpec = undefined;
+    var ecall_services: [max_envs]EcallService = undefined;
+    var ecall_servers: [max_envs]ecall.Server = undefined;
+
+    // Carve each child's share out of our own slice. The boot scheduled us
+    // over the whole round; `mint_compute` hands back a capability for that
+    // slice, and each `split_compute` peels an equal part off its end, leaving
+    // us the front. Children therefore keep a later phase than we do, which is
+    // the order the round-robin visits.
+    const part_shift: u5 = @intCast(32 - @as(u6, slot_bits));
+    const part_len: u32 = @as(u32, 1) << part_shift;
+    var rest = caps.mint_compute(init.io) catch user.exit(0xa5);
+    var rest_len: u32 = std.math.maxInt(u32);
+    for (0..n) |i| {
+        // A forwarded-ecall queue lives in our own space and the kernel reaches
+        // it there; the child never sees it. Build our server side first, then
+        // name the queue in the create so the kernel can attach it.
+        var config: ?cap.ECallConfig = null;
+        if (ecall_on) {
+            const pipe_at = ecall_pipes_at + i * ecall_pipe_len;
+            ecall_lanes[i] = ecall.serverLanes(ecall_req_len, ecall_resp_len);
+            const pipe = dev.Pipe.init(@as([*]u8, @ptrFromInt(pipe_at))[0..ecall_pipe_size], &ecall_lanes[i]) catch user.exit(0xb4);
+            ecall_services[i] = .{ .caps = caps, .io = init.io };
+            ecall_servers[i] = ecall.Server.initOn(pipe, ecall_services[i].service());
+            config = .{ .addr = pipe_at, .req_queue_len = ecall_req_len, .resp_queue_len = ecall_resp_len };
+        }
+        const child = caps.create(init.io, config) catch user.exit(0xa2);
+        idens[i] = child.cap;
+        if (ecall_on) {
+            ecall_services[i].child = child.id;
+            ecall_services[i].child_cap = child.cap;
+        }
+
+        // Map each loadable segment from the scenario region. `p_offset` and
+        // `p_vaddr` are congruent modulo a page, so the page run that holds the
+        // segment in the file is the page run that holds it in memory.
+        for (0..eh.e_phnum) |j| {
+            const ph: *const ProgramHeader = @ptrFromInt(elf_base + eh.e_phoff + j * eh.e_phentsize);
+            if (ph.p_type != pt_load) continue;
+            // The mapping covers the whole in-memory extent (`p_memsz`), not
+            // just the bytes the file holds: a `.bss` tail has no file bytes
+            // but still occupies pages. The scenario blob is zero-padded, so
+            // the span past `p_filesz` reads as the zeroes the guest expects.
+            const first = std.mem.alignBackward(u64, ph.p_offset, page_bytes);
+            const last = std.mem.alignForward(u64, ph.p_offset + ph.p_memsz, page_bytes);
+            const len = ceilPow2((last - first) / page_bytes) * page_bytes;
+            const tok = caps.mint_space(init.io, elf_base + first, len) catch user.exit(0xa3);
+            // Map only the segment's own bytes, not the capability's rounded
+            // width: a mount refuses to clobber, and the rounding would cover
+            // the next segment's first page.
+            _ = caps.mount(init.io, child.cap, .{
+                .start = @intCast(std.mem.alignBackward(u64, ph.p_vaddr, page_bytes)),
+                .log_size = @intCast(std.math.log2_int(u64, len)),
+            }, tok, last - first) catch user.exit(0xa3);
+        }
+
+        // A private stack at the same virtual address in every environment.
+        const stack_tok = caps.mint_space(init.io, scratch_va + i * stack_len, stack_len) catch user.exit(0xa3);
+        _ = caps.mount(init.io, child.cap, .{
+            .start = @intCast(p.stack_top - stack_len),
+            .log_size = @intCast(std.math.log2_int(u64, stack_len)),
+        }, stack_tok, stack_len) catch user.exit(0xa3);
+
+        if (shared_on) {
+            const shared_tok = caps.mint_space(init.io, shared_phys, page_bytes) catch user.exit(0xa3);
+            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.shared_addr), .log_size = 12 }, shared_tok, page_bytes) catch user.exit(0xa3);
+        }
+
+        // The DynMem pipe is one buffer both ends write: mapped into the child
+        // at the fixed address, and driven from here at its scratch address.
+        if (mem_on) {
+            const pipe_at = mem_pipes_at + i * mem_pipe_len;
+            const pipe_tok = caps.mint_space(init.io, pipe_at, mem_pipe_len) catch user.exit(0xa3);
+            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(mem_pipe_va), .log_size = 0 }, pipe_tok, mem_pipe_len) catch user.exit(0xa3);
+            const buf = @as([*]u8, @ptrFromInt(pipe_at))[0..mem_pipe_size];
+            services[i] = .{
+                .caps = caps,
+                .io = init.io,
+                .child = child.id,
+                .next = heaps_at + i * heap_len,
+                .limit = heaps_at + (i + 1) * heap_len,
+            };
+            servers[i] = mem.Server.init(fba.allocator(), services[i].service(), buf) catch user.exit(0xa7);
+        }
+
+        // The clock pipe is the same shape: mapped into the child at the
+        // address the scenario uses, driven here at its scratch address.
+        if (time_on) {
+            const pipe_at = time_pipes_at + i * time_pipe_len;
+            const pipe_tok = caps.mint_space(init.io, pipe_at, time_pipe_len) catch user.exit(0xa3);
+            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.time_pipe), .log_size = 0 }, pipe_tok, time_pipe_len) catch user.exit(0xa3);
+            clock_services[i] = time.Clock.init(0);
+            clocks[i] = time.Server.init(@as([*]u8, @ptrFromInt(pipe_at))[0..time_pipe_size], clock_services[i].service()) catch user.exit(0xa7);
+        }
+
+        // The console is a one-way byte lane; the UART is the sink, and only
+        // this process writes it.
+        if (console_on) {
+            const pipe_at = console_pipes_at + i * console_pipe_len;
+            const pipe_tok = caps.mint_space(init.io, pipe_at, console_pipe_len) catch user.exit(0xa3);
+            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.console_pipe), .log_size = 0 }, pipe_tok, console_pipe_len) catch user.exit(0xa3);
+            consoles[i] = dev.Pipe.init(@as([*]u8, @ptrFromInt(pipe_at))[0..console_pipe_size], &bytestream.source_lanes) catch user.exit(0xa7);
+        }
+
+        // The child's environment is a `Config` at the top of its stack: the
+        // parent names every address the child may use and points the last
+        // register at it. The child names nothing of its own.
+        const cfg_span = 256;
+        const cfg_va = p.stack_top - cfg_span;
+        const cfg: *user.Config = @ptrFromInt(scratch_va + (i + 1) * stack_len - cfg_span);
+        cfg.* = .{
+            .caps_queue = caps_queue,
+            .mem_queue = if (mem_on) @as([*]const u8, @ptrFromInt(mem_pipe_va))[0..mem.Client.pipe_config.size()] else null,
+            .time_queue = if (time_on) @as([*]const u8, @ptrFromInt(p.time_pipe))[0..time.Client.pipe_config.size()] else null,
+            .console_queue = if (console_on) @as([*]const u8, @ptrFromInt(p.console_pipe))[0..bytestream.pipe_config.size()] else null,
+        };
+
+        var state: svc.Thread = .{};
+        svc.mach.setEntry(&state, eh.e_entry, cfg_va, cfg_va, p.roles[i], 0);
+        caps.setState(init.io, child.cap, state) catch user.exit(0xa4);
+
+        const parts = caps.split_compute(init.io, rest, rest_len - part_len) catch user.exit(0xa5);
+        caps.schedSet(init.io, parts[1], child.cap) catch user.exit(0xa6);
+        rest = parts[0];
+        rest_len -= part_len;
+    }
+
+    // Run the scripted host writes once, before waiting. A word written before
+    // a fiber parks still reads as changed when it does, so the wake is not
+    // lost.
+    if (shared_on) for (0..p.num_actions) |k| {
+        const action = p.actions[k];
+        if (action.kind != plan_mod.action_write) continue;
+        const cell: *volatile u32 = @ptrFromInt(shared_phys + action.offset);
+        cell.* = @intCast(action.value);
+        user.notify(shared_phys + action.offset, std.math.maxInt(u32));
+    };
+
+    // Start a `waitFor` for every child, so a halt arrives as a reply rather
+    // than a poll. The watches below are the reply lane's head and each DynMem
+    // request lane's head: the kernel wakes this env when any of them changes,
+    // and it then serves the pipe or claims the terminal reply.
+    const wait_mask = p.wait_mask;
+    var wait_ids: [max_envs]u64 = undefined;
+    var remaining: usize = 0;
+    for (0..n) |i| {
+        if (wait_mask & (@as(u32, 1) << @intCast(i)) == 0) continue;
+        wait_ids[i] = caps.submitWaitFor(init.io, idens[i]) catch user.exit(0xa9);
+        remaining += 1;
+    }
+
+    // A forwarded-ecall child is not awaited: its EXIT is an ecall the parent
+    // answers by destroying it, so it leaves through `ecall_remaining`.
+    var ecall_remaining: usize = if (ecall_on) n else 0;
+
+    var done: [max_envs]bool = @splat(false);
+    while (remaining > 0 or ecall_remaining > 0) {
+        // Drain anything already available before parking, so the beliefs are
+        // fresh and no reply is missed between the check and the wait.
+        for (0..n) |i| {
+            if (wait_mask & (@as(u32, 1) << @intCast(i)) == 0) continue;
+            if (!done[i] and caps.tryWaitFor(wait_ids[i]) != null) {
+                done[i] = true;
+                remaining -= 1;
+            }
+        }
+        if (remaining == 0 and ecall_remaining == 0) break;
+        if (mem_on) for (0..n) |i| {
+            if (done[i]) continue;
+            while (servers[i].pipe.lane(0).peek() != null) servers[i].serveOne(init.io) catch break;
+        };
+        if (time_on) for (0..n) |i| {
+            if (done[i]) continue;
+            if (clocks[i].pipe.lane(0).peek() != null) clocks[i].serveOne(init.io) catch {};
+            if (clocks[i].earliest()) |deadline| clocks[i].advance(init.io, deadline) catch {};
+        };
+        if (ecall_on) for (0..n) |i| {
+            if (ecall_services[i].done) continue;
+            while (ecall_servers[i].serveReady(init.io) catch false) {}
+            if (ecall_services[i].done) ecall_remaining -= 1;
+        };
+
+        // Watch the reply lane and every pending service lane. `kinds` records
+        // which service each watch belongs to, so the changed index routes back
+        // to the pipe that has work.
+        var watches: [8]user.WatchAny = undefined;
+        var kinds: [8]u8 = undefined;
+        var owners: [8]u8 = undefined;
+        var count: usize = 0;
+        watches[count] = user.Watch64.init(@ptrFromInt(@intFromPtr(caps.replyWake())), caps.replyWake().*).any();
+        kinds[count] = 0;
+        owners[count] = 0;
+        count += 1;
+        if (mem_on) for (0..n) |i| {
+            if (done[i]) continue;
+            if (count == watches.len) user.exit(0xbf);
+            const head = servers[i].pipe.lane(0).head;
+            watches[count] = user.Watch64.init(@ptrFromInt(@intFromPtr(head)), head.*).any();
+            kinds[count] = 1;
+            owners[count] = @intCast(i);
+            count += 1;
+        };
+        if (time_on) for (0..n) |i| {
+            if (done[i]) continue;
+            if (count == watches.len) user.exit(0xbf);
+            const head = clocks[i].pipe.lane(0).head;
+            watches[count] = user.Watch64.init(@ptrFromInt(@intFromPtr(head)), head.*).any();
+            kinds[count] = 2;
+            owners[count] = @intCast(i);
+            count += 1;
+        };
+        if (console_on) for (0..n) |i| {
+            if (done[i]) continue;
+            if (count == watches.len) user.exit(0xbf);
+            const head = consoles[i].lane(0).head;
+            watches[count] = user.Watch64.init(@ptrFromInt(@intFromPtr(head)), head.*).any();
+            kinds[count] = 3;
+            owners[count] = @intCast(i);
+            count += 1;
+        };
+        if (ecall_on) for (0..n) |i| {
+            if (ecall_services[i].done) continue;
+            if (count == watches.len) user.exit(0xbf);
+            const head = ecall_servers[i].pipe.lane(0).head;
+            watches[count] = user.Watch64.init(@ptrFromInt(@intFromPtr(head)), head.*).any();
+            kinds[count] = 4;
+            owners[count] = @intCast(i);
+            count += 1;
+        };
+        const changed = user.await(watches[0..count]);
+        if (changed == 0) continue;
+        const i = owners[changed];
+        switch (kinds[changed]) {
+            1 => if (servers[i].pipe.lane(0).peek() != null) servers[i].serveOne(init.io) catch {},
+            2 => {
+                if (clocks[i].pipe.lane(0).peek() != null) clocks[i].serveOne(init.io) catch {};
+                if (clocks[i].earliest()) |deadline| clocks[i].advance(init.io, deadline) catch {};
+            },
+            3 => {
+                var buf: [bytestream.max_chunk]u8 = undefined;
+                while (consoles[i].lane(0).peek() != null) {
+                    const len = consoles[i].lane(0).consume(init.io, &buf) catch break;
+                    uart.write(buf[0..len]);
+                }
+            },
+            4 => {
+                if (!ecall_services[i].done) {
+                    while (ecall_servers[i].serveReady(init.io) catch false) {}
+                    if (ecall_services[i].done) ecall_remaining -= 1;
+                }
+            },
+            else => {},
+        }
+    }
+
+    // The children wrote their console output before they halted, so drain the
+    // rings once more before exiting; nothing may be left behind.
+    if (console_on) for (0..n) |i| {
+        var buf: [bytestream.max_chunk]u8 = undefined;
+        while (consoles[i].lane(0).peek() != null) {
+            const len = consoles[i].lane(0).consume(init.io, &buf) catch break;
+            uart.write(buf[0..len]);
+        }
+    };
+
+    user.exit(0);
+}
+
+/// ceilPow2 rounds `v` up to the next power of two, at least one.
+fn ceilPow2(v: u64) u64 {
+    var p: u64 = 1;
+    while (p < v) p <<= 1;
+    return p;
+}
+
+comptime {
+    user.entrypointBoot(&main);
+}

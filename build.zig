@@ -1,5 +1,5 @@
 const std = @import("std");
-const dnu_build = @import("src/dnu/build.zig");
+const dnu_build = @import("src/dnu_steps.zig");
 
 pub fn build(b: *std.Build) void {
     // Standard target options allow the person running `zig build` to choose
@@ -99,11 +99,9 @@ pub fn build(b: *std.Build) void {
         },
     });
     // `mach` is the per-architecture machine state: the hart registers and the
-    // page-table entry layout. It is target-agnostic, so each compilation unit
-    // that imports it resolves it for that unit's target.
-    const mach_mod = b.addModule("mach", .{
-        .root_source_file = b.path("src/mach/mach.zig"),
-    });
+    // page-table entry layout. It is a package (stdlib/mach/build.zig); the dnu
+    // package re-exports it as `dnu/mach`, and the mach tests read the source
+    // directly below.
     const wantfs_mod = b.addModule("wantfs", .{
         .root_source_file = b.path("src/wantfs/wantfs.zig"),
         .target = target,
@@ -742,7 +740,7 @@ pub fn build(b: *std.Build) void {
     // interpreter with no host dependencies, so the artifact needs nothing
     // else.
     const mach_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/mach/mach.zig"),
+        .root_source_file = b.path("stdlib/mach/mach.zig"),
         .target = b.graph.host,
     });
     const mach_tests = b.addTest(.{
@@ -1015,10 +1013,10 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Check that the project compiles");
 
     // The dnu build targets: the guest-side modules, the bare-metal guests
-    // they embed, the boot path, the benches, and the tests. src/dnu/build.zig
+    // they embed, the boot path, the benches, and the tests. stdlib/dnu/build.zig
     // owns them and hangs the dnu tests off the aggregate and check steps, so
     // nothing needs to be handed back.
-    dnu_build.add(b, target, optimize, zio_module, ordered_module, mach_mod, test_step, test_fast_step, check_step);
+    dnu_build.add(b, target, optimize, zio_module, test_step, test_fast_step, check_step);
 
     // Entry points: the two installed executables.
     const check_exes = [_]struct { name: []const u8, module: *std.Build.Module }{

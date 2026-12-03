@@ -1,0 +1,465 @@
+//! Thread is one task in an emulated Linux process.
+//!
+//! A Linux process is a shared address space plus one or more tasks. This
+//! emulator runs each task as its own dnu environment, so a thread owns the
+//! environment (`id`/`cap`), the forwarded-ecall queue the kernel writes its
+//! ecalls to, and the Linux thread id the guest sees. The address space and
+//! everything process-wide live in `Process`, which every thread points at.
+//!
+//! Every syscall goes through the thread's `linux.Service`: the table maps a
+//! syscall number to a handler whose signature is that syscall's, so the
+//! handler reads real arguments. The trivial syscalls share `ok`/`noent`/
+//! `enosys`/`einval`/`arg0`; the rest call a `Process` method that owns the
+//! address space. The ecall transport (`transport`) is separate: it decodes
+//! the kernel's forwarded register window and hands it to `dispatch`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const svc = @import("dnu/svc");
+const dev = @import("dnu/dev");
+const linux = @import("linux");
+const Process = @import("Process.zig");
+
+const caps = svc.cap;
+const ecall = svc.ecall;
+const E = linux.Errno;
+const errno = linux.errno;
+
+pub const Thread = @This();
+
+/// process is the address space and process this thread runs in.
+process: *Process,
+/// id and cap name this thread's dnu environment.
+id: caps.Identity = 0,
+cap: caps.Cap.Token = @splat(0),
+/// tid is the Linux thread id the guest sees.
+tid: u64 = 0,
+/// lanes is the queue layout; the pipe holds a slice of it, so it must outlive
+/// the pipe and be address-stable.
+lanes: [2]dev.Pipe.LaneSpec = undefined,
+/// server is this thread's view of its forwarded-ecall queue.
+server: ecall.Server = undefined,
+/// queue is the host mapping of the queue memory.
+queue: []u8 = &.{},
+/// exited is set once the task has left, so the loop stops draining it.
+exited: bool = false,
+/// exit_status is the value it left in a0.
+exit_status: u64 = 0,
+/// req is the ecall being handled, and blocked_req is the request a parked
+/// syscall will answer later (0 when none is pending).
+req: u64 = 0,
+blocked_req: u64 = 0,
+
+/// init builds the thread over `process` and its queue memory.
+pub fn init(self: *Thread, process: *Process, queue: []u8) void {
+    self.* = .{ .process = process, .queue = queue };
+    const cfg = process.linux.config;
+    self.lanes = ecall.serverLanes(cfg.req_queue_len, cfg.resp_queue_len);
+    const pipe = dev.Pipe.init(queue, &self.lanes) catch unreachable;
+    self.server = ecall.Server.initOn(pipe, self.transport());
+}
+
+/// service is the thread's Linux syscall table.
+pub fn service(self: *Thread) linux.Service {
+    return .init(self, &vtable);
+}
+
+/// transport is the ecall `Service` the kernel forwards this thread's ecalls
+/// to: it decodes the register window and hands it to `dispatch`.
+fn transport(self: *Thread) ecall.Service {
+    return .init(self, &ecall_vtable);
+}
+
+const ecall_vtable = ecall.Service.VTable{
+    .ecall0 = call0,
+    .ecall1 = call1,
+    .ecall2 = call2,
+    .ecall3 = call3,
+    .ecall4 = call4,
+    .ecall5 = call5,
+    .ecall6 = call6,
+};
+
+/// The kernel always forwards the widest register window, so `call6` is the
+/// one that runs; every arity shares the same decoder.
+fn call0(ud: ?*anyopaque, io: std.Io, id: u64, op: u64) ?ecall.RespBody {
+    return call6(ud, io, id, op, 0, 0, 0, 0, 0, 0);
+}
+fn call1(ud: ?*anyopaque, io: std.Io, id: u64, op: u64, a0: u64) ?ecall.RespBody {
+    return call6(ud, io, id, op, a0, 0, 0, 0, 0, 0);
+}
+fn call2(ud: ?*anyopaque, io: std.Io, id: u64, op: u64, a0: u64, a1: u64) ?ecall.RespBody {
+    return call6(ud, io, id, op, a0, a1, 0, 0, 0, 0);
+}
+fn call3(ud: ?*anyopaque, io: std.Io, id: u64, op: u64, a0: u64, a1: u64, a2: u64) ?ecall.RespBody {
+    return call6(ud, io, id, op, a0, a1, a2, 0, 0, 0);
+}
+fn call4(ud: ?*anyopaque, io: std.Io, id: u64, op: u64, a0: u64, a1: u64, a2: u64, a3: u64) ?ecall.RespBody {
+    return call6(ud, io, id, op, a0, a1, a2, a3, 0, 0);
+}
+fn call5(ud: ?*anyopaque, io: std.Io, id: u64, op: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) ?ecall.RespBody {
+    return call6(ud, io, id, op, a0, a1, a2, a3, a4, 0);
+}
+fn call6(userdata: ?*anyopaque, io: std.Io, req_id: u64, op: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) ?ecall.RespBody {
+    _ = io;
+    const self = threadOf(userdata);
+    self.req = req_id;
+    return switch (self.service().call(op, .{ a0, a1, a2, a3, a4, a5 })) {
+        .value => |v| ecall.RespBody.init(&.{v}),
+        .parked => null,
+    };
+}
+
+/// reply answers a syscall this thread deferred.
+pub fn reply(self: *Thread, io: std.Io, req_id: u64, value: u64) void {
+    self.server.reply(io, req_id, ecall.RespBody.init(&.{value})) catch {};
+    self.blocked_req = 0;
+}
+
+fn threadOf(ctx: ?*anyopaque) *Thread {
+    return @ptrCast(@alignCast(ctx.?));
+}
+
+/// dispatch maps a syscall number to its vtable method. An unknown number is
+/// `ENOSYS`.
+const vtable = linux.Service.VTable{
+    .write = write,
+    .writev = writev,
+    .read = ok3,
+    .readv = ok3,
+    .close = ok1,
+    .lseek = ok3,
+    .openat = noent4,
+    .faccessat = noent4,
+    .chdir = noent1,
+    .fchdir = noent1,
+    .readlinkat = noent4,
+    .fstatat = noent4,
+    .fstat = noent2,
+    .getdents64 = noent3,
+    .getcwd = getcwd,
+    .fcntl = ok3,
+    .ioctl = einval3,
+    .dup = arg0_1,
+    .dup3 = arg0_3,
+    .pipe2 = enosys2,
+    .mmap = mmap,
+    .munmap = ok2,
+    .mprotect = mprotect,
+    .mremap = enosys5,
+    .msync = ok3,
+    .mlock = ok2,
+    .madvise = ok3,
+    .brk = brk,
+    .futex = futex,
+    .nanosleep = nanosleep,
+    .clock_nanosleep = clock_nanosleep,
+    .clock_gettime = clock_gettime,
+    .clock_getres = clock_getres,
+    .sched_getaffinity = sched_getaffinity,
+    .sched_setaffinity = ok3,
+    .sched_yield = ok0,
+    .getpid = getpid,
+    .getppid = ok0,
+    .gettid = gettid0,
+    .getuid = ok0,
+    .geteuid = ok0,
+    .getgid = ok0,
+    .getegid = ok0,
+    .set_tid_address = gettid1,
+    .arch_prctl = archPrctl,
+    .set_robust_list = ok2,
+    .get_robust_list = ok3,
+    .rt_sigaction = ok4,
+    .rt_sigprocmask = ok4,
+    .sigaltstack = ok2,
+    .rt_sigreturn = ok0,
+    .rt_sigsuspend = ok2,
+    .kill = ok2,
+    .tkill = ok2,
+    .tgkill = ok3,
+    .prctl = ok5,
+    .setpgid = ok2,
+    .getpgid = ok1,
+    .getsid = ok1,
+    .setsid = ok0,
+    .prlimit64 = prlimit64,
+    .getrandom = getrandom,
+    .riscv_hwprobe = ok5,
+    .uname = uname,
+    .sysinfo = sysinfo,
+    .clone = clone,
+    .execve = noent3,
+    .execveat = noent5,
+    .exit = exit,
+    .exit_group = exit_group,
+};
+
+fn ok0(ctx: ?*anyopaque) linux.Result {
+    _ = ctx;
+    return .{ .value = 0 };
+}
+
+/// archPrctl handles `arch_prctl`, which on x86_64 carries the TLS base the
+/// guest sets with `ARCH_SET_FS`. Other commands (and every other machine) are
+/// refused.
+fn archPrctl(ctx: ?*anyopaque, code: u64, addr: u64) linux.Result {
+    if (builtin.cpu.arch == .x86_64) {
+        const t: *Thread = @ptrCast(@alignCast(ctx.?));
+        // ARCH_SET_FS = 0x1002, ARCH_GET_FS = 0x1003.
+        switch (code) {
+            0x1002 => {
+                var state = t.process.linux.caps.getState(t.process.linux.io, t.cap) catch return .{ .value = errno(E.FAULT) };
+                state.fs_base = addr;
+                t.process.linux.caps.setState(t.process.linux.io, t.cap, state) catch return .{ .value = errno(E.FAULT) };
+                return .{ .value = 0 };
+            },
+            0x1003 => {
+                const state = t.process.linux.caps.getState(t.process.linux.io, t.cap) catch return .{ .value = errno(E.FAULT) };
+                t.process.writeInt(u64, addr, state.fs_base) catch return .{ .value = errno(E.FAULT) };
+                return .{ .value = 0 };
+            },
+            else => return .{ .value = errno(E.INVAL) },
+        }
+    }
+    return .{ .value = errno(E.NOSYS) };
+}
+
+fn ok1(ctx: ?*anyopaque, a0: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    return .{ .value = 0 };
+}
+
+fn ok2(ctx: ?*anyopaque, a0: u64, a1: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    return .{ .value = 0 };
+}
+
+fn ok3(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    _ = a2;
+    return .{ .value = 0 };
+}
+
+fn ok4(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    _ = a2;
+    _ = a3;
+    return .{ .value = 0 };
+}
+
+fn ok5(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    _ = a2;
+    _ = a3;
+    _ = a4;
+    return .{ .value = 0 };
+}
+
+fn noent1(ctx: ?*anyopaque, a0: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    return .{ .value = errno(E.NOENT) };
+}
+
+fn noent2(ctx: ?*anyopaque, a0: u64, a1: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    return .{ .value = errno(E.NOENT) };
+}
+
+fn noent3(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    _ = a2;
+    return .{ .value = errno(E.NOENT) };
+}
+
+fn noent4(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    _ = a2;
+    _ = a3;
+    return .{ .value = errno(E.NOENT) };
+}
+
+fn noent5(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    _ = a2;
+    _ = a3;
+    _ = a4;
+    return .{ .value = errno(E.NOENT) };
+}
+
+fn enosys2(ctx: ?*anyopaque, a0: u64, a1: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    return .{ .value = errno(E.NOSYS) };
+}
+
+fn enosys5(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    _ = a2;
+    _ = a3;
+    _ = a4;
+    return .{ .value = errno(E.NOSYS) };
+}
+
+fn einval3(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    _ = a2;
+    return .{ .value = errno(E.INVAL) };
+}
+
+fn arg0_1(ctx: ?*anyopaque, a0: u64) linux.Result {
+    _ = ctx;
+    return .{ .value = a0 };
+}
+
+fn arg0_3(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) linux.Result {
+    _ = ctx;
+    _ = a1;
+    _ = a2;
+    return .{ .value = a0 };
+}
+
+fn getpid(ctx: ?*anyopaque) linux.Result {
+    return .{ .value = threadOf(ctx).process.root.tid };
+}
+
+fn gettid0(ctx: ?*anyopaque) linux.Result {
+    return .{ .value = threadOf(ctx).tid };
+}
+
+fn gettid1(ctx: ?*anyopaque, a0: u64) linux.Result {
+    _ = a0;
+    return .{ .value = threadOf(ctx).tid };
+}
+
+fn write(ctx: ?*anyopaque, fd: u64, buf: u64, len: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysWrite(fd, buf, len));
+}
+
+fn writev(ctx: ?*anyopaque, fd: u64, iov: u64, cnt: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysWritev(fd, iov, cnt));
+}
+
+fn getcwd(ctx: ?*anyopaque, buf: u64, size: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysGetcwd(buf, size));
+}
+
+fn mmap(ctx: ?*anyopaque, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) linux.Result {
+    const t = threadOf(ctx);
+    _ = fd;
+    _ = off;
+    return Process.result(t.process.sysMmap(addr, len, prot, flags));
+}
+
+fn mprotect(ctx: ?*anyopaque, addr: u64, len: u64, prot: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysMprotect(addr, len, prot));
+}
+
+fn brk(ctx: ?*anyopaque, addr: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysBrk(addr));
+}
+
+fn futex(ctx: ?*anyopaque, addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) linux.Result {
+    const t = threadOf(ctx);
+    _ = timeout;
+    _ = addr2;
+    _ = val3;
+    return Process.result(t.process.sysFutex(t, addr, op, val));
+}
+
+fn nanosleep(ctx: ?*anyopaque, req: u64, rem: u64) linux.Result {
+    const t = threadOf(ctx);
+    _ = rem;
+    return Process.result(t.process.sysNanosleep(req));
+}
+
+fn clock_nanosleep(ctx: ?*anyopaque, clockid: u64, flags: u64, req: u64, rem: u64) linux.Result {
+    const t = threadOf(ctx);
+    _ = clockid;
+    _ = flags;
+    _ = rem;
+    return Process.result(t.process.sysNanosleep(req));
+}
+
+fn clock_gettime(ctx: ?*anyopaque, clockid: u64, tp: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysClockGettime(clockid, tp));
+}
+
+fn clock_getres(ctx: ?*anyopaque, clockid: u64, tp: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysClockGetres(clockid, tp));
+}
+
+fn sched_getaffinity(ctx: ?*anyopaque, pid: u64, size: u64, mask: u64) linux.Result {
+    const t = threadOf(ctx);
+    _ = pid;
+    return Process.result(t.process.sysSchedGetaffinity(size, mask));
+}
+
+fn prlimit64(ctx: ?*anyopaque, pid: u64, resource: u64, new: u64, old: u64) linux.Result {
+    const t = threadOf(ctx);
+    _ = pid;
+    _ = resource;
+    _ = new;
+    return Process.result(t.process.sysPrlimit64(old));
+}
+
+fn getrandom(ctx: ?*anyopaque, buf: u64, len: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    _ = flags;
+    return Process.result(t.process.sysGetrandom(buf, len));
+}
+
+fn uname(ctx: ?*anyopaque, buf: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysUname(buf));
+}
+
+fn sysinfo(ctx: ?*anyopaque, buf: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysSysinfo(buf));
+}
+
+fn clone(ctx: ?*anyopaque, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysClone(t, flags, stack, ptid, ctid, tls));
+}
+
+fn exit(ctx: ?*anyopaque, status: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysExit(t, false, status));
+}
+
+fn exit_group(ctx: ?*anyopaque, status: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysExit(t, true, status));
+}

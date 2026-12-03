@@ -1,0 +1,30 @@
+.{
+    .name = .dnu,
+    .fingerprint = 0x6b8e7974df2c4729,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "dnu.zig",
+        "init.zig",
+        "plan.zig",
+        "boot",
+        "dev",
+        "kernel",
+        "svc",
+        "user",
+        "test.zig",
+        "testdata",
+        "console_bench.zig",
+        "health_bench.zig",
+    },
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .mach = .{ .path = "../mach" },
+        .faayn = .{ .path = "../faayn" },
+        .ordered = .{
+            .url = "git+https://github.com/CogitatorTech/ordered#v0.3.1",
+            .hash = "ordered-0.3.1-Gy41sLuaAgAXViYYrL307WTMx5Jg3iukiVAOlQvATkZe",
+        },
+    },
+}
