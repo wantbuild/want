@@ -408,6 +408,29 @@ pub fn Space(comptime mode: Mode) type {
             self.root = null;
         }
 
+        /// forEachPage calls `visit(ctx, va, hw)` for every mapped page. It
+        /// reads the page table the Space already holds, so a caller can act on
+        /// each mapping without keeping a parallel list of mounts.
+        pub fn forEachPage(self: *Self, ctx: anytype, comptime visit: fn (@TypeOf(ctx), Addr, u64) void) void {
+            const root = self.root orelse return;
+            self.walkPages(root, table_levels - 1, 0, ctx, visit);
+        }
+
+        /// walkPages visits the leaf entries of `table`, which covers virtual
+        /// addresses starting at `base` at page-table `level`.
+        fn walkPages(self: *Self, table: *const Table, level: usize, base: Addr, ctx: anytype, comptime visit: fn (@TypeOf(ctx), Addr, u64) void) void {
+            for (table, 0..) |pte, i| {
+                if (pte.v == 0) continue;
+                const shift: u6 = @intCast(page_log_bytes + vpn_bits * level);
+                const addr = base + (@as(Addr, i) << shift);
+                if (pte.leaf()) {
+                    visit(ctx, addr, pte.paddr());
+                } else if (level > 0) {
+                    self.walkPages(@ptrFromInt(pte.paddr()), level - 1, addr, ctx, visit);
+                }
+            }
+        }
+
         /// loadPage returns the already-mapped page containing `addr`.
         pub fn loadPage(self: *Self, addr: Addr) Error!*Page {
             const pte = try self.walk(addr);

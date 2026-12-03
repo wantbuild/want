@@ -35,9 +35,40 @@ fn testKernel(a: std.mem.Allocator) !Kernel {
     return testKernelN(a, 1);
 }
 
+/// block_buf backs every control block the tests hand to `create`: the kernel
+/// no longer allocates one, so the test does. It is reset for each kernel, and
+/// the lock makes the concurrent create test safe.
+var block_buf: [256 * @as(usize, @intCast(Space.PAGE_BYTES))]u8 align(Space.PAGE_BYTES) = undefined;
+var block_fba: std.heap.FixedBufferAllocator = undefined;
+var block_mu: std.atomic.Mutex = .unlocked;
+
+/// resetBlocks points the block pool at the whole buffer, a fresh arena for one
+/// kernel's environments.
+fn resetBlocks() void {
+    block_fba = std.heap.FixedBufferAllocator.init(&block_buf);
+}
+
+/// testBlock allocates one page for an environment's state.
+fn testBlock() !u64 {
+    while (!block_mu.tryLock()) {}
+    defer block_mu.unlock();
+    const bytes = try block_fba.allocator().alignedAlloc(u8, .fromByteUnits(Space.PAGE_BYTES), Space.PAGE_BYTES);
+    return @intFromPtr(bytes.ptr);
+}
+
+/// testCreate is `create` with a page from the test block pool. `create`
+/// requires the page to be referenced exactly once, so the pool takes that one
+/// reference first.
+fn testCreate(k: *Kernel, parent: kernel.ID, config: ?svc.cap.ECallConfig) !kernel.ID {
+    const block = try testBlock();
+    try k.reserve(block);
+    return k.create(parent, block, config);
+}
+
 /// testKernelN is `testKernel` with a chosen core count, for the concurrency
 /// tests below.
 fn testKernelN(a: std.mem.Allocator, num_cores: u32) !Kernel {
+    resetBlocks();
     return Kernel.init(.{
         .random = testRandom,
         .allocator = a,
@@ -55,12 +86,11 @@ fn testKernelN(a: std.mem.Allocator, num_cores: u32) !Kernel {
 }
 
 /// testMount and testUnmount are the kernel-side hooks; the host tests drive
-/// guest mapping through `Space`, so these are no-ops that satisfy `Env`.
-fn testMount(space: ?*Space, at: u64, hw: u64, bytes: u64) anyerror!void {
+/// guest mapping through `Space`, and the kernel addresses memory directly.
+fn testMount(space: ?*Space, hw: u64, bytes: u64) anyerror!u64 {
     _ = space;
-    _ = at;
-    _ = hw;
     _ = bytes;
+    return hw;
 }
 
 /// testUnmount is the inverse of `testMount`; see there.
@@ -85,7 +115,7 @@ test "create, schedule, read back, and unschedule an identity" {
     var k = try testKernel(testing.allocator);
     defer k.deinit();
 
-    const id = try k.create(ctx(), null);
+    const id = try testCreate(&k, ctx(), null);
     try testing.expect(id != 0);
 
     const slice: svc.cap.ComputeSlice = .{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } };
@@ -104,7 +134,7 @@ test "create, schedule, read back, and unschedule an identity" {
 test "a slice shorter than slot_min_cycles is refused" {
     var k = try testKernel(testing.allocator);
     defer k.deinit();
-    const id = try k.create(ctx(), null);
+    const id = try testCreate(&k, ctx(), null);
     // round_cycles * 2^24 / 2^32 = 390 < 1000.
     try testing.expectError(error.SliceTooShort, k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 24 } }, id));
 }
@@ -112,7 +142,7 @@ test "a slice shorter than slot_min_cycles is refused" {
 test "mount maps a page and mintSpace resolves it" {
     var k = try testKernel(testing.allocator);
     defer k.deinit();
-    const id = try k.create(ctx(), null);
+    const id = try testCreate(&k, ctx(), null);
 
     var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
     const va: u64 = 0x1_0000_0000;
@@ -123,10 +153,77 @@ test "mount maps a page and mintSpace resolves it" {
     try testing.expectEqual(@as(u64, Space.PAGE_BYTES), prefix.bytes());
 }
 
+test "destroy removes an identity and releases its page references" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+    const id = try testCreate(&k, ctx(), null);
+
+    var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    const va: u64 = 0x1_0000_0000;
+    try k.mount(id, va, @intFromPtr(&page), Space.PAGE_BYTES);
+    try testing.expectEqual(@as(u32, 1), k.refcounts.countOf(@intFromPtr(&page)));
+
+    k.exit(id, 0x77);
+    const block = try k.destroy(id);
+    try testing.expectEqual(@as(u64, Space.PAGE_BYTES), block.bytes());
+    // The environment is gone: nothing answers for the identity any more.
+    try testing.expect(!k.isHalted(id));
+    try testing.expectError(error.NotMapped, k.getState(id));
+    try testing.expectError(error.EnvNotFound, k.mount(id, va, @intFromPtr(&page), Space.PAGE_BYTES));
+    // Destroy released the mount's reference.
+    try testing.expectEqual(@as(u32, 0), k.refcounts.countOf(@intFromPtr(&page)));
+}
+
+test "a control block page is kernel-owned and cannot be mounted" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+    const parent = try testCreate(&k, ctx(), null);
+
+    // A page mounted twice is shared, so `create` refuses it: taking it would
+    // mean unmapping it from every environment first.
+    var shared: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    const shared_va: u64 = 0x1_0000_0000;
+    try k.mount(parent, shared_va, @intFromPtr(&shared), Space.PAGE_BYTES);
+    try k.mount(parent, shared_va + Space.PAGE_BYTES, @intFromPtr(&shared), Space.PAGE_BYTES);
+    try testing.expectError(error.NotMapped, k.create(parent, @intFromPtr(&shared), null));
+    try testing.expectEqual(@as(u32, 2), k.refcounts.countOf(@intFromPtr(&shared)));
+
+    // A page referenced exactly once can become a control block.
+    var block: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    const block_va: u64 = 0x2_0000_0000;
+    try k.mount(parent, block_va, @intFromPtr(&block), Space.PAGE_BYTES);
+    const child = try k.create(parent, @intFromPtr(&block), null);
+    try testing.expect(child != 0);
+    try testing.expectEqual(std.math.maxInt(u32), k.refcounts.countOf(@intFromPtr(&block)));
+    // A capability naming the page is still valid, but it cannot be mounted.
+    try testing.expectError(error.NotMapped, k.mount(parent, 0x3_0000_0000, @intFromPtr(&block), Space.PAGE_BYTES));
+    // Destroying the child hands the page back as free.
+    _ = try k.destroy(child);
+    try testing.expectEqual(@as(u32, 0), k.refcounts.countOf(@intFromPtr(&block)));
+}
+
+test "spaceRefcount reports a frame's mounts" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+    const parent = try testCreate(&k, ctx(), null);
+
+    var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    const hw = @intFromPtr(&page);
+    const frame: svc.cap.MemPrefix = .{ .start = @intCast(hw), .log_size = Space.PAGE_LOG_BYTES };
+    try testing.expectEqual(@as(u32, 0), try k.spaceRefcount(frame));
+
+    const va: u64 = 0x1_0000_0000;
+    try k.mount(parent, va, hw, Space.PAGE_BYTES);
+    try testing.expectEqual(@as(u32, 1), try k.spaceRefcount(frame));
+
+    try k.unmount(parent, va, Space.PAGE_BYTES);
+    try testing.expectEqual(@as(u32, 0), try k.spaceRefcount(frame));
+}
+
 test "exit halts the env and leaves its status in a0" {
     var k = try testKernel(testing.allocator);
     defer k.deinit();
-    const id = try k.create(ctx(), null);
+    const id = try testCreate(&k, ctx(), null);
 
     try testing.expect(!k.isHalted(id));
     k.exit(id, 0x42);
@@ -134,10 +231,27 @@ test "exit halts the env and leaves its status in a0" {
     try testing.expectEqual(@as(u64, 0x42), (try k.getState(id)).ret());
 }
 
+test "waitFor reports a live status and Destroyed once the identity is gone" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+    const parent = try testCreate(&k, ctx(), null);
+    const child = try testCreate(&k, parent, null);
+
+    // Not halted yet: the server holds the request.
+    try testing.expectEqual(@as(?u64, null), try k.waitFor(parent, child));
+
+    k.exit(child, 0x11);
+    try testing.expectEqual(@as(u64, 0x11), (try k.waitFor(parent, child)).?);
+
+    // Once destroyed there is no status left to report.
+    _ = try k.destroy(child);
+    try testing.expectError(error.Destroyed, k.waitFor(parent, child));
+}
+
 test "await parks on a watched word and notify wakes it" {
     var k = try testKernel(testing.allocator);
     defer k.deinit();
-    const id = try k.create(ctx(), null);
+    const id = try testCreate(&k, ctx(), null);
 
     var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
     const base: u64 = 0x1_0000_2000;
@@ -161,7 +275,7 @@ test "await parks on a watched word and notify wakes it" {
 test "getState/setState round-trip through the env mutex" {
     var k = try testKernel(testing.allocator);
     defer k.deinit();
-    const id = try k.create(ctx(), null);
+    const id = try testCreate(&k, ctx(), null);
 
     var state: Thread = .{};
     state.setPC(0xdead_beef);
@@ -272,7 +386,7 @@ test "a forwarded ecall is answered by the parent and resumes the child" {
 
     // The parent owns the queue; the kernel requires it mapped in the parent
     // and physically contiguous, which an aligned host buffer gives it.
-    const parent = try k.create(ctx(), null);
+    const parent = try testCreate(&k, ctx(), null);
 
     const req_len: u32 = 4;
     const resp_len: u32 = 4;
@@ -294,7 +408,7 @@ test "a forwarded ecall is answered by the parent and resumes the child" {
     test_ecall_server = &server;
     defer test_ecall_server = null;
 
-    const child = try k.create(parent, .{
+    const child = try testCreate(&k, parent, .{
         .addr = queue_va,
         .req_queue_len = req_len,
         .resp_queue_len = resp_len,
@@ -322,16 +436,16 @@ test "a forwarded ecall is answered by the parent and resumes the child" {
 test "create rejects a bad forwarded-ecall queue" {
     var k = try testKernel(testing.allocator);
     defer k.deinit();
-    const parent = try k.create(ctx(), null);
+    const parent = try testCreate(&k, ctx(), null);
 
     // An address the parent never mapped.
-    try testing.expectError(error.NotMapped, k.create(parent, .{
+    try testing.expectError(error.NotMapped, testCreate(&k, parent, .{
         .addr = 0xdead_0000,
         .req_queue_len = 4,
         .resp_queue_len = 4,
     }));
     // Queue lengths that name no queue.
-    try testing.expectError(error.NotMapped, k.create(parent, .{
+    try testing.expectError(error.NotMapped, testCreate(&k, parent, .{
         .addr = 0x1_0000_0000,
         .req_queue_len = 0,
         .resp_queue_len = 4,
@@ -353,7 +467,7 @@ test "many threads create and schedule environments" {
     const Worker = struct {
         fn run(kern: *Kernel, first: u32, count: u32, cores: u32) void {
             for (0..count) |i| {
-                const id = kern.create(0, null) catch return;
+                const id = testCreate(kern, 0, null) catch return;
                 const c = (first + @as(u32, @intCast(i))) % cores;
                 kern.schedSet(.{
                     .core = c,

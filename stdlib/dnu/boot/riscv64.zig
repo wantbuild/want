@@ -152,13 +152,12 @@ const VM = @typeInfo(@typeInfo(RunnerFn).@"fn".param_types[1].?).pointer.child;
 
 /// mount maps `bytes` of hardware starting at `hw` into `space` at `at`.
 /// mount and unmount are the kernel-side memory hooks. In machine mode the
-/// kernel addresses hardware directly, so there is nothing to do; the guest
+/// kernel addresses hardware directly, so there is nothing to map; the guest
 /// mappings are `Space.mount`/`unmount`.
-fn mount(space: ?*mach.Space, at: u64, hw: u64, bytes: u64) anyerror!void {
+fn mount(space: ?*mach.Space, hw: u64, bytes: u64) anyerror!u64 {
     _ = space;
-    _ = at;
-    _ = hw;
     _ = bytes;
+    return hw;
 }
 
 /// unmount is the inverse of `mount`; see there.

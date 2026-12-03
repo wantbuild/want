@@ -27,6 +27,18 @@ fn waitForStub(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) 
     return 0;
 }
 
+/// blockToken seals a one-page memory capability for `iden`, the shape the
+/// capability service requires a `create` to carry.
+fn blockToken(secret: *[32]u8, iden: cap.Identity, prefix: cap.MemPrefix) cap.Cap.Token {
+    const c: cap.Cap = .{ .target = .{ .shared = .{
+        .prefix = prefix,
+        .read = true,
+        .write = true,
+        .execute = false,
+    } }, .tag = .mem };
+    return c.encrypt(&cap.deriveKey(secret, iden));
+}
+
 const TestSpace = struct {
     space: *Space,
     next: cap.Identity = 1,
@@ -42,6 +54,10 @@ const TestSpace = struct {
     notified_waiter: u32 = 0,
     /// destroyed is whether `destroy` was asked for.
     destroyed: bool = false,
+    /// frame_refcount is the value `space_refcount` reports.
+    frame_refcount: u32 = 1,
+    /// block is the last control block `create` was handed.
+    block: cap.MemPrefix = .{ .start = 0, .log_size = Space.PAGE_LOG_BYTES },
     /// ecall_config is the last config `create` was handed, or null when the
     /// request asked to inherit.
     ecall_config: ?cap.ECallConfig = null,
@@ -60,6 +76,7 @@ const TestSpace = struct {
         .waitFor = waitForStub,
         .setState = setState,
         .destroy = destroy,
+        .space_refcount = space_refcount,
         .schedSet = schedSet,
         .schedGet = schedGet,
         .schedUnset = schedUnset,
@@ -105,9 +122,10 @@ const TestSpace = struct {
         }
         self.space.unmount(dst.start, dst.bytes()) catch |err| return cap.initSpace(err);
     }
-    fn create(ctx: ?*anyopaque, caller_id: cap.Identity, config: ?cap.ECallConfig) cap.Error!cap.Identity {
+    fn create(ctx: ?*anyopaque, caller_id: cap.Identity, control_block: cap.MemPrefix, config: ?cap.ECallConfig) cap.Error!cap.Identity {
         _ = caller_id;
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+        self.block = control_block;
         self.ecall_config = config;
         const next_id = self.next;
         self.next +%= 1;
@@ -123,12 +141,19 @@ const TestSpace = struct {
         if (target != caller_id) return error.NotMapped;
         self.state = state;
     }
-    fn destroy(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!void {
+    fn destroy(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!cap.MemPrefix {
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         if (target != caller_id) return error.NotMapped;
         self.scheduled = false;
         self.space.unmapAll();
         self.destroyed = true;
+        return self.block;
+    }
+    fn space_refcount(ctx: ?*anyopaque, caller_id: cap.Identity, frame: cap.MemPrefix) cap.Error!u32 {
+        _ = caller_id;
+        _ = frame;
+        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+        return self.frame_refcount;
     }
     fn schedSet(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, slice: cap.ComputeSlice) cap.Error!void {
         _ = caller_id;
@@ -1262,6 +1287,69 @@ test "cap token is authenticated and deterministic, not ECB" {
     }
 }
 
+test "cap server reports a frame refcount and gates it on permission" {
+    const a = std.testing.allocator;
+    var space = Space.init(a);
+    defer space.deinit();
+
+    var buf: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
+    var secret: [32]u8 = @splat(17);
+    var h = TestSpace{ .space = &space, .frame_refcount = 3 };
+    var server = try cap.Server(mach.Thread).init(&secret, 5, &buf, h.handler());
+    const q = try cap.serverPipe(&buf);
+    const io = std.Io.failing;
+    var resp: cap.Response = undefined;
+
+    // A frame capability that carries the refcount permission.
+    const frame = cap.Cap{ .target = .{ .shared = .{
+        .prefix = .{ .start = 0x4000, .log_size = 12 },
+        .read = true,
+        .write = false,
+        .execute = false,
+        .refcount = true,
+    } }, .tag = .mem };
+    const frame_tok = frame.encrypt(&cap.deriveKey(server.secret, 5));
+    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
+        .req_id = 1,
+        .body = .{ .tag = .space_refcount, .data = .{ .space_refcount = .{ .frame = frame_tok } } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.OK, resp.body.space_refcount.err);
+    try testing.expectEqual(@as(u32, 3), resp.body.space_refcount.payload);
+
+    // Without the permission bit the same frame is refused.
+    var no_perm: cap.Cap = frame;
+    no_perm.target.shared.refcount = false;
+    const no_perm_tok = no_perm.encrypt(&cap.deriveKey(server.secret, 5));
+    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
+        .req_id = 2,
+        .body = .{ .tag = .space_refcount, .data = .{ .space_refcount = .{ .frame = no_perm_tok } } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.PermissionDenied, resp.body.space_refcount.err);
+
+    // A capability that does not name memory is rejected outright.
+    const iden = cap.Cap{ .target = .{ .iden = .{
+        .id = 5,
+        .exec = false,
+        .mount = false,
+        .unmount = false,
+        .get_state = false,
+        .set_state = false,
+        .destroy = false,
+    } }, .tag = .iden };
+    const iden_tok = iden.encrypt(&cap.deriveKey(server.secret, 5));
+    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
+        .req_id = 3,
+        .body = .{ .tag = .space_refcount, .data = .{ .space_refcount = .{ .frame = iden_tok } } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.CapDecryptFailed, resp.body.space_refcount.err);
+}
+
 test "cap server mints hardware spans and mounts them as one mount" {
     const a = std.testing.allocator;
     var space = Space.init(a);
@@ -1439,7 +1527,10 @@ test "cap server create names a new identity with every identity permission" {
 
     try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
         .req_id = 1,
-        .body = .{ .tag = .create, .data = .{ .create = .{} } },
+        .body = .{ .tag = .create, .data = .{ .create = .{
+            .control_block = blockToken(&secret, 5, .{ .start = 0x3_0000_0000, .log_size = Space.PAGE_LOG_BYTES }),
+            .ecall = .{},
+        } } },
     }));
     try server.serveOne(io);
     var resp: cap.Response = undefined;
@@ -1466,7 +1557,10 @@ test "cap server create names a new identity with every identity permission" {
     const config = cap.ECallConfig{ .addr = 0xdead_0000, .req_queue_len = 8, .resp_queue_len = 4 };
     try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
         .req_id = 2,
-        .body = .{ .tag = .create, .data = .{ .create = config } },
+        .body = .{ .tag = .create, .data = .{ .create = .{
+            .control_block = blockToken(&secret, 5, .{ .start = 0x4_0000_0000, .log_size = Space.PAGE_LOG_BYTES }),
+            .ecall = config,
+        } } },
     }));
     try server.serveOne(io);
     _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
@@ -1501,6 +1595,7 @@ test "cap server mounts memory into a newly created identity" {
         src: *Space,
         child: *Space,
         child_id: cap.Identity = 0,
+        block: cap.MemPrefix = .{ .start = 0, .log_size = Space.PAGE_LOG_BYTES },
         next: cap.Identity = 100,
         state: mach.Thread = .{},
         scheduled: bool = false,
@@ -1508,6 +1603,8 @@ test "cap server mounts memory into a newly created identity" {
         notified: u64 = 0,
         notified_waiter: u32 = 0,
         destroyed: bool = false,
+        /// frame_refcount is the value `space_refcount` reports.
+        frame_refcount: u32 = 1,
 
         const vtable: cap.Service(mach.Thread).VTable = .{
             .mint_space = mint_space,
@@ -1518,6 +1615,7 @@ test "cap server mounts memory into a newly created identity" {
             .waitFor = waitForStub,
             .setState = setState,
             .destroy = destroy,
+            .space_refcount = space_refcount,
             .schedSet = schedSet,
             .schedGet = schedGet,
             .schedUnset = schedUnset,
@@ -1547,10 +1645,11 @@ test "cap server mounts memory into a newly created identity" {
             if (target != self.child_id) return error.NotMounted;
             self.child.unmount(dst.start, dst.bytes()) catch |err| return cap.initSpace(err);
         }
-        fn create(ctx: ?*anyopaque, caller_id: cap.Identity, config: ?cap.ECallConfig) cap.Error!cap.Identity {
+        fn create(ctx: ?*anyopaque, caller_id: cap.Identity, control_block: cap.MemPrefix, config: ?cap.ECallConfig) cap.Error!cap.Identity {
             _ = caller_id;
             _ = config;
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.block = control_block;
             self.child_id = self.next;
             self.next +%= 1;
             return self.child_id;
@@ -1567,13 +1666,20 @@ test "cap server mounts memory into a newly created identity" {
             if (target != self.child_id) return error.NotMapped;
             self.state = state;
         }
-        fn destroy(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!void {
+        fn destroy(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!cap.MemPrefix {
             _ = caller_id;
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (target != self.child_id) return error.NotMapped;
             self.scheduled = false;
             self.child.unmapAll();
             self.destroyed = true;
+            return self.block;
+        }
+        fn space_refcount(ctx: ?*anyopaque, caller_id: cap.Identity, frame: cap.MemPrefix) cap.Error!u32 {
+            _ = caller_id;
+            _ = frame;
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.frame_refcount;
         }
         fn schedSet(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, slice: cap.ComputeSlice) cap.Error!void {
             _ = caller_id;
@@ -1624,7 +1730,10 @@ test "cap server mounts memory into a newly created identity" {
     // 1. Create the new identity, and get a capability that names it.
     try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
         .req_id = 1,
-        .body = .{ .tag = .create, .data = .{ .create = .{} } },
+        .body = .{ .tag = .create, .data = .{ .create = .{
+            .control_block = blockToken(&secret, 5, .{ .start = 0x5_0000_0000, .log_size = Space.PAGE_LOG_BYTES }),
+            .ecall = .{},
+        } } },
     }));
     try server.serveOne(io);
     _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
@@ -1789,6 +1898,10 @@ test "cap server reads and destroys an identity only with permission" {
     _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
     try testing.expectEqual(cap.WireError.OK, resp.body.destroy.err);
     try testing.expect(h.destroyed);
+    // The reply names the control block page so the caller can reclaim it.
+    const returned = try cap.Cap.decrypt(&cap.deriveKey(server.secret, 5), resp.body.destroy.payload);
+    try testing.expectEqual(cap.Cap.Type.mem, returned.tag);
+    try testing.expectEqual(h.block, returned.target.shared.prefix);
     // Destroy unscheduled the identity and dropped its whole address space.
     try testing.expect(!h.scheduled);
     try testing.expect(!space.isMapped(mapped_at));

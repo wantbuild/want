@@ -391,7 +391,10 @@ fn createThread(self: *Process) SyscallError!*Thread {
         .req_queue_len = cfg.req_queue_len,
         .resp_queue_len = cfg.resp_queue_len,
     };
-    const child = self.linux.caps.create(self.linux.io, config) catch return error.NoMemory;
+    // The new environment's state lives in a page of our memory; the kernel
+    // takes the page over, so it is never mapped into the child.
+    const block = try self.allocRun(page_bytes);
+    const child = self.linux.caps.create(self.linux.io, block.tok, config) catch return error.NoMemory;
     t.id = child.id;
     t.cap = child.cap;
     t.tid = self.next_tid;
@@ -488,7 +491,7 @@ fn finish(self: *Process, t: *Thread, status: u64) void {
     for (&self.waiters) |*w| {
         if (w.thread == t) w.* = .{};
     }
-    self.linux.caps.destroy(self.linux.io, t.cap) catch {};
+    _ = self.linux.caps.destroy(self.linux.io, t.cap) catch {};
 }
 
 // -- syscalls ----------------------------------------------------------

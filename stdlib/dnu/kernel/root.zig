@@ -14,7 +14,7 @@ pub const Kernel = kernel.Kernel;
 pub const ID = kernel.ID;
 pub const Env = kernel.Env;
 pub const Ctx = kernel.Ctx;
-pub const LockedAllocator = kernel.LockedAllocator;
+pub const LockedAllocator = @import("LockedAllocator.zig").LockedAllocator;
 
 const mach = @import("dnu/mach");
 /// Space is the target's page table: the runner installs its root in `satp` or

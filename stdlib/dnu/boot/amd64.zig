@@ -184,14 +184,13 @@ export fn apMain(core: u32) callconv(.c) noreturn {
 const RunnerFn = @typeInfo(kernel_mod.Env.Runner).pointer.child;
 const VM = @typeInfo(@typeInfo(RunnerFn).@"fn".param_types[1].?).pointer.child;
 
-/// mount maps `bytes` of hardware starting at `hw` into `space` at `at`. A
-/// kernel pool address is offset by `kernel_vma`; a device address is already
-/// physical.
-fn mount(space: ?*mach.Space, at: u64, hw: u64, bytes: u64) anyerror!void {
+/// mount returns the kernel address that names the same bytes as `hw`. The
+/// kernel pool is reached through its high-half alias; a device address is
+/// already physical and stays as it is.
+fn mount(space: ?*mach.Space, hw: u64, bytes: u64) anyerror!u64 {
     _ = space;
-    _ = at;
-    _ = hw;
     _ = bytes;
+    return if (hw >= mach.amd64.kernel_vma) hw else hw + mach.amd64.kernel_vma;
 }
 
 /// unmount is the inverse of `mount`; see there.

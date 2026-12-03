@@ -43,11 +43,11 @@ pub const Env = struct {
     /// was scheduled on; the machine layer selects per-core state from it.
     pub const Runner = *const fn (ctx: Ctx, vm: *VM, max_cycles: u64) u64;
     /// Mount makes `bytes` of hardware memory starting at `hw` reachable to
-    /// the kernel itself, for the environment whose `space` is given (or null
-    /// when there is none). It is not the guest mapping: that is `Space`'s own
-    /// `mount`. A machine whose kernel already addresses physical
-    /// memory (machine mode, or an identity map) makes this a no-op.
-    pub const Mount = *const fn (space: ?*Space, at: u64, hw: HWAddr, bytes: u64) anyerror!void;
+    /// the kernel itself and returns the kernel address that names it.
+    /// `space`, when given, is the environment the mapping belongs to; memory
+    /// the kernel owns alone passes null. It is not the guest mapping: that is
+    /// `Space`'s own `mount`.
+    pub const Mount = *const fn (space: ?*Space, hw: HWAddr, bytes: u64) anyerror!u64;
     /// Unmount is the inverse of `Mount` for `[at, at + len)`.
     pub const Unmount = *const fn (space: ?*Space, at: u64, len: u64) anyerror!void;
     /// Resolve turns a kernel address into the hardware address of the same
@@ -98,58 +98,6 @@ const Spin = struct {
     }
 };
 
-/// LockedAllocator serializes access to an inner allocator. A bare-metal
-/// allocator such as a `FixedBufferAllocator` is not thread-safe, and the
-/// kernel shares one allocator across every core. Store it at a stable
-/// address: the `Allocator` `allocator()` returns points back at it.
-pub const LockedAllocator = struct {
-    inner: std.mem.Allocator,
-    mu: Spin = .{},
-
-    pub fn init(inner: std.mem.Allocator) LockedAllocator {
-        return .{ .inner = inner };
-    }
-
-    pub fn allocator(self: *LockedAllocator) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    const vtable = std.mem.Allocator.VTable{
-        .alloc = alloc,
-        .resize = resize,
-        .remap = remap,
-        .free = free,
-    };
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
-        self.mu.lock();
-        defer self.mu.unlock();
-        return self.inner.rawAlloc(len, alignment, ret_addr);
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
-        self.mu.lock();
-        defer self.mu.unlock();
-        return self.inner.rawResize(memory, alignment, new_len, ret_addr);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
-        self.mu.lock();
-        defer self.mu.unlock();
-        return self.inner.rawRemap(memory, alignment, new_len, ret_addr);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
-        self.mu.lock();
-        defer self.mu.unlock();
-        self.inner.rawFree(memory, alignment, ret_addr);
-    }
-};
-
 pub const Kernel = struct {
     env: Env,
     config: Config,
@@ -158,23 +106,21 @@ pub const Kernel = struct {
 
     last_id: std.atomic.Value(ID) = .init(0),
     /// envs maps every live identity to its environment.
-    envs: std.AutoHashMapUnmanaged(ID, *VMEnv) = .empty,
+    envs: std.AutoHashMapUnmanaged(ID, *align(Space.PAGE_BYTES) VMEnv) = .empty,
     /// locks indexes parked environments by the address they wait on.
     locks: Locks,
-    /// timers maps a hardware address to the timer installed there.
-    timers: std.AutoHashMapUnmanaged(HWAddr, *dev.Timer) = .empty,
+    /// refcounts counts the live mounts of each hardware page. Every `mount`
+    /// takes a page reference and every `unmount` drops one, so `unmapAll` and
+    /// `destroy` release exactly what an environment held. The kernel needs the
+    /// count to know when a hardware page has no user left before it hands a
+    /// control block back or frees it.
+    refcounts: Refcounts,
     /// cores is one scheduler per core.
     cores: []Core,
-    /// envs_mu guards `envs`. Environments are never removed until `deinit`,
-    /// so a pointer returned under the lock stays valid after it is released.
+    /// envs_mu guards `envs`. Environments are removed by `destroy`, so a
+    /// pointer returned by `lookup` is only valid while the caller's operation
+    /// holds the environment lock and the identity has not been destroyed.
     envs_mu: Spin = .{},
-    /// servers lists every capability service. `exit` scans it for `waitFor`
-    /// replies instead of walking `envs` under the envs lock: a serving core
-    /// takes a server's lock before an envs lock, so `exit` must not hold
-    /// envs while taking a server.
-    servers: std.ArrayListUnmanaged(*CapServer) = .empty,
-    /// servers_mu guards `servers`.
-    servers_mu: Spin = .{},
     /// shutdown is set once the root environment exits, or by the boot, so
     /// every core's run loop returns.
     shutdown: std.atomic.Value(bool) = .init(false),
@@ -208,6 +154,7 @@ pub const Kernel = struct {
             .config = config,
             .cores = cores,
             .locks = .init(a),
+            .refcounts = .init(a),
         };
     }
 
@@ -216,12 +163,10 @@ pub const Kernel = struct {
         while (it.next()) |env| {
             if (env.*.cap_buf) |buf| self.a.free(buf);
             env.*.vm.space.deinit();
-            self.a.destroy(env.*);
         }
-        self.servers.deinit(self.a);
+        self.refcounts.deinit();
         self.envs.deinit(self.a);
         self.locks.deinit();
-        self.timers.deinit(self.a);
         for (self.cores) |*core| core.shared.sched.deinit();
         self.a.free(self.cores);
         std.crypto.secureZero(u8, self.secret);
@@ -296,13 +241,34 @@ pub const Kernel = struct {
     }
 
     /// create makes a new environment with an empty guest and returns its
-    /// identity. When `config` is given, the new environment's ecalls are
-    /// forwarded to the caller over the queue the config names in the caller's
-    /// space; the config is rejected unless that whole region is mapped there.
-    pub fn create(self: *Kernel, caller: ID, config: ?ECallConfig) !ID {
+    /// identity. `block` is the hardware address of the single page the
+    /// caller has set aside for the environment's state; the kernel never
+    /// allocates one. The page must be page-aligned and referenced exactly
+    /// once, so the creator is its only user and the kernel can take it over
+    /// without unmapping it from anyone else. When `config` is given, the new
+    /// environment's ecalls are forwarded to the caller over the queue the
+    /// config names in the caller's space; the config is rejected unless that
+    /// whole region is mapped there.
+    pub fn create(self: *Kernel, caller: ID, block: HWAddr, config: ?ECallConfig) !ID {
+        if ((block & (Space.PAGE_BYTES - 1)) != 0) return error.NotMapped;
+        try self.refcounts.takeControl(block);
+        errdefer self.refcounts.cancelControl(block);
+        const kva = try self.env.mount(null, block, Space.PAGE_BYTES);
+        const env: *align(Space.PAGE_BYTES) VMEnv = @ptrFromInt(kva);
+        return self.initEnv(caller, env, config);
+    }
+
+    /// reserve takes the single mount reference `create` requires on a page the
+    /// kernel is about to claim. The boot uses it for the root, whose control
+    /// block page exists before any environment does and so is never mounted.
+    pub fn reserve(self: *Kernel, block: HWAddr) !void {
+        if ((block & (Space.PAGE_BYTES - 1)) != 0) return error.NotMapped;
+        try self.refcounts.acquire(block);
+    }
+
+    /// initEnv fills in `env` in place and records it under a fresh identity.
+    fn initEnv(self: *Kernel, caller: ID, env: *align(Space.PAGE_BYTES) VMEnv, config: ?ECallConfig) !ID {
         const id = self.nextID();
-        const env = try self.a.create(VMEnv);
-        errdefer self.a.destroy(env);
         env.* = .{
             .parent = caller,
             .vm = .{
@@ -360,16 +326,18 @@ pub const Kernel = struct {
 
     /// mount maps the hardware pages named by `hw` at `at` in `id`'s address
     /// space. It goes through the `Space` abstraction and never touches the
-    /// root pointer itself. The environment is locked while its space changes.
+    /// root pointer itself. The environment is locked while its space changes,
+    /// and every page it maps takes a reference in the kernel's refcounts.
     pub fn mount(self: *Kernel, id: ID, at: u64, hw: HWAddr, bytes: u64) !void {
         const env = self.lookup(id) orelse return error.EnvNotFound;
-        try env.mount(at, hw, bytes);
+        try env.mount(&self.refcounts, at, hw, bytes);
     }
 
-    /// unmount drops the mappings for `[at, at + len)` in `id`'s address space.
+    /// unmount drops the mappings for `[at, at + len)` in `id`'s address space
+    /// and releases the kernel's reference on each page it covered.
     pub fn unmount(self: *Kernel, id: ID, at: u64, len: u64) !void {
         const env = self.lookup(id) orelse return error.EnvNotFound;
-        try env.unmount(at, len);
+        try env.unmount(&self.refcounts, at, len);
     }
 
     /// mintSpace resolves `[addr, addr + len)` in `caller_id`'s own space to
@@ -421,17 +389,64 @@ pub const Kernel = struct {
         env.setState(state);
     }
 
-    /// destroy drops every mapping `target` names. It refuses while the
-    /// environment is in user mode.
-    pub fn destroy(self: *Kernel, target: ID) cap.Error!void {
-        const env = self.lookup(target) orelse return error.NotMapped;
-        env.unmapAll() catch return error.NotMapped;
+    /// waitFor reports `target`'s status if it has already halted, or null so
+    /// the capability server holds the request until `target` exits. A target
+    /// that is already gone is `Destroyed`: the creator must wait before it
+    /// destroys, and a destroyed identity has no status left to report.
+    pub fn waitFor(self: *Kernel, caller: ID, target: ID) cap.Error!?u64 {
+        _ = caller;
+        const env = self.lookup(target) orelse return error.Destroyed;
+        return env.waitFor();
     }
 
-    /// lookup returns the environment named by `id`, or null. It takes the envs
-    /// lock and releases it before returning: environments are never removed
-    /// until `deinit`, so the pointer stays valid.
-    fn lookup(self: *Kernel, id: ID) ?*VMEnv {
+    /// destroy drops every mapping `target` names, releases its page
+    /// references, detaches its capability server, unschedules it, and removes
+    /// it from the environment table. It refuses while the environment is in
+    /// user mode. It returns the hardware page the environment's state lived
+    /// in, so the capability service can reseal it for the caller; the kernel
+    /// is done with the identity after this returns.
+    pub fn destroy(self: *Kernel, target: ID) cap.Error!cap.MemPrefix {
+        const env = self.lookup(target) orelse return error.NotMapped;
+        env.unmapAll(&self.refcounts) catch return error.NotMapped;
+        self.unschedule(target);
+        if (env.cap_buf) |buf| self.a.free(buf);
+        env.vm.space.deinit();
+        self.envs_mu.lock();
+        _ = self.envs.remove(target);
+        self.envs_mu.unlock();
+        // The environment lives in its control block; translate its kernel
+        // address back to the hardware page the capability names.
+        const hw = self.env.resolve(null, @intFromPtr(env)) catch @intFromPtr(env);
+        self.refcounts.releaseControl(hw);
+        return pagePrefix(hw);
+    }
+
+    /// spaceRefcount reports how many mounts the hardware frame named by
+    /// `frame` carries. `control` (MaxU32) means the kernel holds the page as
+    /// an environment's control block, so it cannot be mounted; a free page is
+    /// zero. The frame is a page-sized prefix, so all of it shares one count.
+    pub fn spaceRefcount(self: *Kernel, frame: cap.MemPrefix) cap.Error!u32 {
+        if (frame.log_size != Space.PAGE_LOG_BYTES) return error.NotMapped;
+        return self.refcounts.countOf(@intCast(frame.start));
+    }
+
+    /// unschedule removes `id` from every core's schedule, so a removed
+    /// environment is never looked up by a run loop again.
+    fn unschedule(self: *Kernel, id: ID) void {
+        for (self.cores) |*core| {
+            core.lock();
+            defer core.unlock();
+            while (core.shared.sched.sliceOf(id)) |ts| {
+                core.shared.sched.unset(ts, id) catch break;
+            }
+        }
+    }
+
+    /// lookup returns the environment named by `id`, or null. Environments are
+    /// removed by `destroy`, so a pointer is only valid while the caller's
+    /// operation holds the environment lock and the identity has not been
+    /// destroyed.
+    fn lookup(self: *Kernel, id: ID) ?*align(Space.PAGE_BYTES) VMEnv {
         self.envs_mu.lock();
         defer self.envs_mu.unlock();
         return self.envs.get(id);
@@ -487,20 +502,16 @@ pub const Kernel = struct {
     /// exit records that `caller` stopped with `status`.
     pub fn exit(self: *Kernel, caller: ID, status: u64) void {
         const env = self.lookup(caller) orelse return;
-        env.setStatus(.{ .done = .{} });
-        // Leave the status in a0 so `getState` (and `waitFor`) can read it back,
-        // whether the hart exited cleanly or on a trap.
-        env.vm.thread.setRet(status);
-        // Answer anyone holding a `waitFor` on this identity. A waiter fields
-        // its request on its own capability server, so every server is asked;
-        // one that answers has a reply its lane must be woken for, because the
-        // answer was produced without blocking. The server list is stable: a
-        // server is appended once and never removed before `deinit`.
-        self.servers_mu.lock();
-        defer self.servers_mu.unlock();
-        for (self.servers.items) |server| {
-            if (server.halted(caller, status)) {
-                self.wake(self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32));
+        env.finish(status);
+        // The creator is the one that calls `waitFor`, and its server holds the
+        // pending request. Answer it directly. A waiter that is not the parent
+        // is not supported; it sees `Destroyed` if the identity is gone and
+        // must wait before destroying.
+        if (self.lookup(env.parent)) |parent| {
+            if (parent.cap) |*server| {
+                if (server.halted(caller, status)) {
+                    self.wake(self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32));
+                }
             }
         }
         // The root environment (parent 0) exiting ends the run.
@@ -717,14 +728,11 @@ pub const Kernel = struct {
         const buf = try self.a.alignedAlloc(u8, .fromByteUnits(page), roundUp(size, page));
         errdefer self.a.free(buf);
         @memset(buf, 0);
-        try env.vm.space.mount(addr, @intFromPtr(buf.ptr), buf.len);
+        try env.mount(&self.refcounts, addr, @intFromPtr(buf.ptr), buf.len);
         const server = try CapServer.init(self.secret, id, buf[0..size], CapHandler.service(self));
         env.cap = server;
         env.cap_buf = buf;
         env.cap_addr = addr;
-        self.servers_mu.lock();
-        defer self.servers_mu.unlock();
-        try self.servers.append(self.a, &env.cap.?);
     }
 
     /// attachEcall builds the kernel's client view of the queue `config` names
@@ -749,7 +757,7 @@ pub const Kernel = struct {
             const hw = space.resolve(config.addr + off) catch return error.NotMapped;
             if (hw != head + off) return error.NotMapped;
         }
-        const phys: [*]u8 = @ptrFromInt(head);
+        const phys: [*]u8 = @ptrFromInt(try self.env.mount(null, head, size));
         return .{ .handler = caller, .base = phys, .lanes = lanes };
     }
 
@@ -844,6 +852,12 @@ const WatchAny = @import("dnu/faayn").WatchAny;
 
 /// VMEnv is one running environment: a guest and the bookkeeping around it.
 const VMEnv = struct {
+    // The control block is a single page by construction; the kernel stores
+    // the whole environment in it, so it must fit.
+    comptime {
+        if (@sizeOf(@This()) > Space.PAGE_BYTES) @compileError("VMEnv must fit in a control block page");
+    }
+
     parent: ID,
     mu: Spin = .{},
     vm: VM,
@@ -983,10 +997,36 @@ const VMEnv = struct {
     pub fn isDone(self: *VMEnv) bool {
         self.lock();
         defer self.unlock();
+        return self.isDoneLocked();
+    }
+
+    /// isDoneLocked reports whether the environment has halted. The caller must
+    /// hold the environment lock.
+    fn isDoneLocked(self: *VMEnv) bool {
         return switch (self.status) {
             .done, .fault => true,
             else => false,
         };
+    }
+
+    /// finish marks the environment halted and leaves `status` in a0. The two
+    /// happen under one lock so a concurrent `waitFor` sees a consistent state.
+    pub fn finish(self: *VMEnv, status: u64) void {
+        self.lock();
+        defer self.unlock();
+        self.status = .{ .done = .{} };
+        self.vm.thread.setRet(status);
+    }
+
+    /// waitFor reports the exit status if the environment has halted, or null
+    /// while it is still running. The creator is the one that waits, so its
+    /// server is answered directly by `exit`; a missing environment is the
+    /// caller's `Destroyed`.
+    pub fn waitFor(self: *VMEnv) ?u64 {
+        self.lock();
+        defer self.unlock();
+        if (self.isDoneLocked()) return self.vm.thread.ret();
+        return null;
     }
 
     /// hasEcall reports whether this environment forwards its ecalls.
@@ -1128,30 +1168,52 @@ const VMEnv = struct {
     /// pages rather than copying them. It holds the environment lock while its
     /// address space changes, and refuses while the environment is in user
     /// mode: a running guest has already loaded the page table, so a mapping
-    /// change would neither take effect nor be safe.
-    pub fn mount(self: *VMEnv, at: u64, hw: HWAddr, bytes: u64) !void {
+    /// change would neither take effect nor be safe. Every mapped page takes a
+    /// reference in `refs`.
+    pub fn mount(self: *VMEnv, refs: *Refcounts, at: u64, hw: HWAddr, bytes: u64) !void {
         self.lock();
         defer self.unlock();
         if (self.isRunningLocked()) return error.Busy;
+        const count = bytes >> Space.PAGE_LOG_BYTES;
+        var acquired: u64 = 0;
+        errdefer {
+            while (acquired > 0) {
+                acquired -= 1;
+                refs.release(hw + acquired * Space.PAGE_BYTES);
+            }
+        }
+        while (acquired < count) : (acquired += 1) {
+            try refs.acquire(hw + acquired * Space.PAGE_BYTES);
+        }
         try self.vm.space.mount(at, hw, bytes);
     }
 
     /// unmount drops the mappings for `[at, at + len)`. It holds the
     /// environment lock while its address space changes, and refuses while the
-    /// environment is in user mode for the same reason as `mount`.
-    pub fn unmount(self: *VMEnv, at: u64, len: u64) !void {
+    /// environment is in user mode for the same reason as `mount`. Each page it
+    /// releases drops one reference in `refs`.
+    pub fn unmount(self: *VMEnv, refs: *Refcounts, at: u64, len: u64) !void {
         self.lock();
         defer self.unlock();
         if (self.isRunningLocked()) return error.Busy;
+        const count = len >> Space.PAGE_LOG_BYTES;
+        var i: u64 = 0;
+        while (i < count) : (i += 1) {
+            const hw = self.vm.space.resolve(at + i * Space.PAGE_BYTES) catch continue;
+            refs.release(hw);
+        }
         try self.vm.space.unmount(at, len);
     }
 
     /// unmapAll drops every mapping in the address space, or refuses while the
-    /// environment is in user mode.
-    pub fn unmapAll(self: *VMEnv) !void {
+    /// environment is in user mode. It walks the page table the Space already
+    /// holds and releases every reference the environment had, so a destroyed
+    /// environment leaves the refcounts clean without a parallel mount list.
+    pub fn unmapAll(self: *VMEnv, refs: *Refcounts) !void {
         self.lock();
         defer self.unlock();
         if (self.isRunningLocked()) return error.Busy;
+        self.vm.space.forEachPage(refs, releaseRef);
         self.vm.space.unmapAll();
     }
 
@@ -1166,6 +1228,122 @@ const VMEnv = struct {
 };
 
 pub const VM = struct { thread: Thread, space: Space };
+
+/// Refcounts counts the live mounts of each hardware page. The key is the
+/// page's `MemPrefix`: a start address and a page-sized span, so any two
+/// mounts of the same page share an entry no matter which capability named it.
+/// An entry of `control` (MaxU32) means the kernel holds the page as an
+/// environment's control block: it is the page's only user and it can never be
+/// mounted again. Any other value is the number of live mounts, and a page with
+/// no entry is free.
+const Refcounts = struct {
+    /// mu guards the whole count table.
+    mu: Spin = .{},
+    /// counts maps each mounted hardware page to its reference count.
+    counts: Tree,
+
+    /// control marks a page the kernel owns as a control block. It is a mount
+    /// count a real mount can never reach, so it doubles as "not mountable".
+    pub const control: u32 = std.math.maxInt(u32);
+
+    const Tree = ordered.BTreeMap(cap.MemPrefix, u32, prefixLess, 8);
+
+    /// init returns an empty count table backed by `a`.
+    pub fn init(a: std.mem.Allocator) Refcounts {
+        return .{ .counts = Tree.init(a) };
+    }
+
+    /// prefixLess orders prefixes by their packed word, which orders by start
+    /// address first and span second.
+    fn prefixLess(a: cap.MemPrefix, b: cap.MemPrefix) std.math.Order {
+        return std.math.order(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
+    }
+
+    /// acquire takes one mount reference on `hw`. A control block page is the
+    /// kernel's alone, so mounting it is refused.
+    pub fn acquire(self: *Refcounts, hw: HWAddr) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = pagePrefix(hw);
+        if (self.counts.getPtr(key)) |count| {
+            if (count.* == control) return error.NotMapped;
+            count.* +%= 1;
+            return;
+        }
+        try self.counts.put(key, 1);
+    }
+
+    /// release drops one mount reference on the hardware page at `hw`,
+    /// forgetting the page once no reference is left. A control block reference
+    /// belongs to the kernel, not to an unmount, so it is left in place.
+    pub fn release(self: *Refcounts, hw: HWAddr) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = pagePrefix(hw);
+        const count = self.counts.getPtr(key) orelse return;
+        if (count.* == control) return;
+        if (count.* > 1) {
+            count.* -= 1;
+        } else {
+            _ = self.counts.remove(key);
+        }
+    }
+
+    /// takeControl claims `hw` as a control block. The page must be mounted
+    /// exactly once, so the kernel knows the creator is its only other user; a
+    /// shared page would have to be unmapped from every environment first.
+    pub fn takeControl(self: *Refcounts, hw: HWAddr) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = pagePrefix(hw);
+        const count = self.counts.getPtr(key) orelse return error.NotMapped;
+        if (count.* != 1) return error.NotMapped;
+        count.* = control;
+    }
+
+    /// cancelControl restores the single creator mount after a `create` failed,
+    /// so the creator can unmount the page normally.
+    pub fn cancelControl(self: *Refcounts, hw: HWAddr) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = pagePrefix(hw);
+        const count = self.counts.getPtr(key) orelse return;
+        if (count.* == control) count.* = 1;
+    }
+
+    /// releaseControl returns a control block page to the free state once the
+    /// kernel is done with it.
+    pub fn releaseControl(self: *Refcounts, hw: HWAddr) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = pagePrefix(hw);
+        const count = self.counts.getPtr(key) orelse return;
+        if (count.* == control) _ = self.counts.remove(key);
+    }
+
+    /// countOf reports how many references the hardware page at `hw` holds.
+    pub fn countOf(self: *Refcounts, hw: HWAddr) u32 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return if (self.counts.get(pagePrefix(hw))) |count| count.* else 0;
+    }
+
+    pub fn deinit(self: *Refcounts) void {
+        self.counts.deinit();
+    }
+};
+
+/// pagePrefix names the single hardware page at `hw` as a `MemPrefix`.
+fn pagePrefix(hw: HWAddr) cap.MemPrefix {
+    return .{ .start = @intCast(hw), .log_size = Space.PAGE_LOG_BYTES };
+}
+
+/// releaseRef is the `forEachPage` visitor that drops one page's reference. It
+/// is how `unmapAll` releases the references an environment held without a
+/// separate mount list.
+fn releaseRef(refs: *Refcounts, _: u64, hw: u64) void {
+    refs.release(hw);
+}
 
 const Locks = struct {
     /// mu guards the whole park index.
@@ -1263,9 +1441,6 @@ const Locks = struct {
         self.locked.deinit();
     }
 };
-
-/// Timers is the per-address timer registry.
-pub const Timers = struct {};
 
 /// readWatch decodes watch `i` of the set at guest address `ptr`. The watch
 /// layout is fixed and mirrors `faayn.WatchAny`: a tagged address then the

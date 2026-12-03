@@ -93,7 +93,9 @@ pub const Cap = packed struct(u128) {
             read: bool,
             write: bool,
             execute: bool,
-            _pad: u59 = 0,
+            /// refcount allows reading the frame's mount reference count.
+            refcount: bool = false,
+            _pad: u58 = 0,
         },
         /// iden names a principal rather than a range. A packed union's fields
         /// all have to be the backing width, so the identity is padded out to
@@ -223,6 +225,8 @@ pub const Tag = enum(u32) {
     waitFor,
     /// destroy removes an identity.
     destroy,
+    /// space_refcount reports how many mounts a frame carries.
+    space_refcount,
     /// A tag the peer invented: the server rejects it rather than trapping.
     _,
 };
@@ -294,7 +298,14 @@ fn Protocol(comptime Thread: type) type {
             },
             /// create carries the child's ecall queues as `ECallConfig`; its
             /// `addr` is the discriminator and 0 means inherit.
-            create: ECallConfig,
+            create: extern struct {
+                /// control_block should be a pointer to a single page.
+                /// it will be unmapped from all memory except for the kernels.
+                /// The kernel will store all additional state associated with the VM environment
+                /// in this block.
+                control_block: Cap.Token,
+                ecall: ECallConfig,
+            },
             setState: extern struct {
                 /// iden names the identity whose thread state is set.
                 iden: Cap.Token,
@@ -329,6 +340,12 @@ fn Protocol(comptime Thread: type) type {
                 /// iden names the identity to destroy.
                 iden: Cap.Token,
             },
+            /// space_refcount names the frame whose mount reference count is
+            /// asked for.
+            space_refcount: extern struct {
+                /// frame is a memory capability naming the frame.
+                frame: Cap.Token,
+            },
         }, Tag);
 
         pub const RespBody = extern union {
@@ -350,7 +367,10 @@ fn Protocol(comptime Thread: type) type {
             pub const SchedUnset = svc.Fallible(Cap.Token, WireError);
             pub const GetState = svc.Fallible(Thread, WireError);
             pub const WaitFor = svc.Fallible(u64, WireError);
-            pub const Destroy = svc.Fallible(void, WireError);
+            pub const Destroy = svc.Fallible(Cap.Token, WireError);
+            /// SpaceRefcount reports how many mounts a frame carries. `control`
+            /// (MaxU32) means the kernel owns it as a control block.
+            pub const SpaceRefcount = svc.Fallible(u32, WireError);
 
             whoami: IdentityCap,
             mint_space: MintSpace,
@@ -368,6 +388,7 @@ fn Protocol(comptime Thread: type) type {
             getState: GetState,
             waitFor: WaitFor,
             destroy: Destroy,
+            space_refcount: SpaceRefcount,
         };
 
         pub const proto = svc.AskProtocol(@This().ReqBody, @This().RespBody, false);
@@ -427,6 +448,9 @@ pub const Error = error{
     NotScheduled,
     /// A timeslice split was asked for at an offset outside the slice.
     BadSlice,
+    /// `waitFor` named an identity that has been destroyed, so its exit status
+    /// is gone. A creator must wait before it destroys.
+    Destroyed,
     /// The capability does not grant the permission the operation needs.
     PermissionDenied,
 };
@@ -443,6 +467,7 @@ pub const WireError = enum(u8) {
     NotScheduled = 7,
     PermissionDenied = 8,
     BadSlice = 9,
+    Destroyed = 10,
     _,
 
     /// asError turns a wire code into the client's error set.
@@ -457,6 +482,7 @@ pub const WireError = enum(u8) {
             .NotScheduled => error.NotScheduled,
             .PermissionDenied => error.PermissionDenied,
             .BadSlice => error.BadSlice,
+            .Destroyed => error.Destroyed,
             // Including a code this build does not know.
             else => error.CapDecryptFailed,
         };
@@ -474,6 +500,7 @@ pub const WireError = enum(u8) {
             error.NotScheduled => .NotScheduled,
             error.PermissionDenied => .PermissionDenied,
             error.BadSlice => .BadSlice,
+            error.Destroyed => .Destroyed,
         };
     }
 
@@ -716,23 +743,48 @@ pub const Client = struct {
     /// permission: run it, mount into it, unmount from it, read and install
     /// its thread state, and destroy it.
     ///
+    /// `control_block` names a single page that the kernel will use to hold the
+    /// new environment's state. The caller mints the page from its own space
+    /// and unmaps it before the create, so no guest address space can reach the
+    /// kernel's state. `destroy` hands back a capability naming the page.
+    ///
     /// `config`, when given, replaces the child's ecall queues; null inherits
     /// the caller's. The two are one wire payload: a null config is sent as an
     /// `ECallConfig` whose `addr` is zero, which is what the server reads as
     /// "inherit".
-    pub fn create(self: *Client, io: std.Io, config: ?ECallConfig) SendError!IdentityCap {
-        const r = try self.transport.ask(io, .{ .tag = .create, .data = .{ .create = config orelse .{} } });
+    pub fn create(self: *Client, io: std.Io, control_block: Cap.Token, config: ?ECallConfig) SendError!IdentityCap {
+        const r = try self.transport.ask(io, .{ .tag = .create, .data = .{ .create = .{
+            .control_block = control_block,
+            .ecall = config orelse .{},
+        } } });
         try r.create.err.asError();
         return r.create.payload;
     }
 
-    /// destroy removes the identity named by `iden` and everything it names.
-    pub fn destroy(self: *Client, io: std.Io, iden: Cap.Token) SendError!void {
+    /// destroy removes the identity named by `iden` and everything it names,
+    /// and returns a capability naming the page that held its state. The
+    /// kernel has dropped the environment's mappings, so the caller owns the
+    /// page again.
+    pub fn destroy(self: *Client, io: std.Io, iden: Cap.Token) SendError!Cap.Token {
         const r = try self.transport.ask(io, .{
             .tag = .destroy,
             .data = .{ .destroy = .{ .iden = iden } },
         });
         try r.destroy.err.asError();
+        return r.destroy.payload;
+    }
+
+    /// space_refcount reports how many mounts the frame named by `frame`
+    /// carries. The frame capability must grant `refcount`. The special value
+    /// MaxU32 means the kernel holds the frame as an environment's control
+    /// block, so it is not mountable.
+    pub fn space_refcount(self: *Client, io: std.Io, frame: Cap.Token) SendError!u32 {
+        const r = try self.transport.ask(io, .{
+            .tag = .space_refcount,
+            .data = .{ .space_refcount = .{ .frame = frame } },
+        });
+        try r.space_refcount.err.asError();
+        return r.space_refcount.payload;
     }
 
     /// transfer reseals `tok` for `dest` and returns the new token.
@@ -769,10 +821,12 @@ pub fn Service(comptime Thread: type) type {
             /// unmount drops the mount named by `dst` from `target`'s space.
             unmount: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, dst: MemPrefix) Error!void,
             /// create makes one new identity for `id`, the identity the request
-            /// came in under. `config` is the child's ecall queues, or null to
-            /// inherit the caller's; the server has already turned the wire's
-            /// `addr == 0` into null.
-            create: *const fn (ctx: ?*anyopaque, caller_id: Identity, config: ?ECallConfig) Error!Identity,
+            /// came in under. `control_block` names the single page the kernel
+            /// will store the new environment in; the server has already turned
+            /// the sealed token into the hardware prefix behind it. `config` is
+            /// the child's ecall queues, or null to inherit the caller's; the
+            /// server has already turned the wire's `addr == 0` into null.
+            create: *const fn (ctx: ?*anyopaque, caller_id: Identity, control_block: MemPrefix, config: ?ECallConfig) Error!Identity,
             /// getState reads the hart state of `target`'s thread.
             getState: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity) Error!Thread,
             /// waitFor reports the status of `target`'s thread if it has
@@ -781,8 +835,14 @@ pub fn Service(comptime Thread: type) type {
             waitFor: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity) Error!?u64,
             /// setState installs the hart state of `target`'s thread.
             setState: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, state: Thread) Error!void,
-            /// destroy removes `target` and everything it names.
-            destroy: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity) Error!void,
+            /// destroy removes `target` and everything it names, and returns
+            /// the hardware page that held its state so the server can hand a
+            /// capability for it back to the caller.
+            destroy: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity) Error!MemPrefix,
+            /// space_refcount reports how many mounts the frame named by
+            /// `frame` carries. `control` (MaxU32) means the kernel owns it as
+            /// an environment's control block.
+            space_refcount: *const fn (ctx: ?*anyopaque, caller_id: Identity, frame: MemPrefix) Error!u32,
             /// schedSet puts `target`'s thread in `slice`.
             schedSet: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, slice: ComputeSlice) Error!void,
             /// schedGet reads the identity scheduled at `slice`, or null
@@ -812,8 +872,8 @@ pub fn Service(comptime Thread: type) type {
         pub fn unmount(self: Self, caller_id: Identity, target: Identity, dst: MemPrefix) Error!void {
             return self.vtable.unmount(self.ctx, caller_id, target, dst);
         }
-        pub fn create(self: Self, caller_id: Identity, config: ?ECallConfig) Error!Identity {
-            return self.vtable.create(self.ctx, caller_id, config);
+        pub fn create(self: Self, caller_id: Identity, control_block: MemPrefix, config: ?ECallConfig) Error!Identity {
+            return self.vtable.create(self.ctx, caller_id, control_block, config);
         }
         pub fn getState(self: Self, caller_id: Identity, target: Identity) Error!Thread {
             return self.vtable.getState(self.ctx, caller_id, target);
@@ -824,8 +884,11 @@ pub fn Service(comptime Thread: type) type {
         pub fn setState(self: Self, caller_id: Identity, target: Identity, state: Thread) Error!void {
             return self.vtable.setState(self.ctx, caller_id, target, state);
         }
-        pub fn destroy(self: Self, caller_id: Identity, target: Identity) Error!void {
+        pub fn destroy(self: Self, caller_id: Identity, target: Identity) Error!MemPrefix {
             return self.vtable.destroy(self.ctx, caller_id, target);
+        }
+        pub fn space_refcount(self: Self, caller_id: Identity, frame: MemPrefix) Error!u32 {
+            return self.vtable.space_refcount(self.ctx, caller_id, frame);
         }
         pub fn schedSet(self: Self, caller_id: Identity, target: Identity, slice: ComputeSlice) Error!void {
             return self.vtable.schedSet(self.ctx, caller_id, target, slice);
@@ -1013,6 +1076,7 @@ pub fn Server(comptime Thread: type) type {
                             .read = true,
                             .write = true,
                             .execute = false,
+                            .refcount = true,
                         } },
                         .tag = .mem,
                     };
@@ -1068,10 +1132,16 @@ pub fn Server(comptime Thread: type) type {
                     return .{ .transfer = .{ .payload = cap.encrypt(&deriveKey(self.secret, t.dest)), .err = .OK } };
                 },
                 .create => {
+                    // The control block is the page the kernel keeps the new
+                    // environment in. It is sealed for this server's identity,
+                    // so the server opens it and speaks in hardware addresses.
+                    const c = req.data.create;
+                    const block = Cap.decrypt(&deriveKey(self.secret, self.id), c.control_block) catch return error.CapDecryptFailed;
+                    if (block.tag != .mem) return error.CapDecryptFailed;
                     // The wire has no tag: a zero `addr` is what "inherit"
                     // looks like, so the service only sees the override.
-                    const config: ?ECallConfig = if (req.data.create.addr == 0) null else req.data.create;
-                    const new_id = try self.service.create(self.id, config);
+                    const config: ?ECallConfig = if (c.ecall.addr == 0) null else c.ecall;
+                    const new_id = try self.service.create(self.id, block.target.shared.prefix, config);
                     return .{ .create = .{ .payload = .{
                         .id = new_id,
                         .cap = self.identityCap(new_id),
@@ -1144,8 +1214,25 @@ pub fn Server(comptime Thread: type) type {
                     const iden = Cap.decrypt(&deriveKey(self.secret, self.id), m.iden) catch return error.CapDecryptFailed;
                     if (iden.tag != .iden) return error.CapDecryptFailed;
                     if (!iden.target.iden.destroy) return error.PermissionDenied;
-                    try self.service.destroy(self.id, iden.target.iden.id);
-                    return .{ .destroy = .{ .payload = {}, .err = .OK } };
+                    // The kernel returns the page the environment lived in; the
+                    // server reseals it as a memory capability for the caller.
+                    const prefix = try self.service.destroy(self.id, iden.target.iden.id);
+                    const cap: Cap = .{ .target = .{ .shared = .{
+                        .prefix = prefix,
+                        .read = true,
+                        .write = true,
+                        .execute = false,
+                        .refcount = true,
+                    } }, .tag = .mem };
+                    return .{ .destroy = .{ .payload = cap.encrypt(&deriveKey(self.secret, self.id)), .err = .OK } };
+                },
+                .space_refcount => {
+                    const m = req.data.space_refcount;
+                    const frame = Cap.decrypt(&deriveKey(self.secret, self.id), m.frame) catch return error.CapDecryptFailed;
+                    if (frame.tag != .mem) return error.CapDecryptFailed;
+                    if (!frame.target.shared.refcount) return error.PermissionDenied;
+                    const count = try self.service.space_refcount(self.id, frame.target.shared.prefix);
+                    return .{ .space_refcount = .{ .payload = count, .err = .OK } };
                 },
                 else => return error.CapDecryptFailed,
             }
@@ -1165,7 +1252,8 @@ pub fn Server(comptime Thread: type) type {
                 .unmount => .{ .unmount = .{ .payload = {}, .err = wire } },
                 .transfer => .{ .transfer = .{ .payload = @splat(0), .err = wire } },
                 .create => .{ .create = .{ .payload = .{ .id = 0, .cap = @splat(0) }, .err = wire } },
-                .destroy => .{ .destroy = .{ .payload = {}, .err = wire } },
+                .destroy => .{ .destroy = .{ .payload = @splat(0), .err = wire } },
+                .space_refcount => .{ .space_refcount = .{ .payload = 0, .err = wire } },
                 .setState => .{ .setState = .{ .payload = {}, .err = wire } },
                 .sched_set => .{ .sched_set = .{ .payload = {}, .err = wire } },
                 .sched_get => .{ .sched_get = .{ .payload = 0, .err = wire } },

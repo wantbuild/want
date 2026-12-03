@@ -76,12 +76,15 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
     arena = config.arena;
     cursor = 0;
 
-    const id = try k.create(0, null);
-
     // Copy the ELF into the arena, then map each segment where it belongs.
     var segments: [8]elf.Segment = undefined;
     const loaded = try elf.loadInto(config.arena, config.image, &segments);
     cursor = loaded.used;
+
+    // The root environment's state lives in a page the boot sets aside for it.
+    const block = try allocSpan(page_bytes);
+    try k.reserve(@intFromPtr(block.ptr));
+    const id = try k.create(0, @intFromPtr(block.ptr), null);
     for (loaded.segments) |seg| {
         try k.mount(id, seg.at, seg.start, seg.bytes);
     }

@@ -19,6 +19,7 @@ pub const Service = struct {
         .waitFor = wait_for,
         .setState = set_state,
         .destroy = destroy,
+        .space_refcount = space_refcount,
         .schedSet = sched_set,
         .schedGet = sched_get,
         .schedUnset = sched_unset,
@@ -52,9 +53,9 @@ pub const Service = struct {
         kernelOf(ctx).unmount(target, dst.start, dst.bytes()) catch |err| return cap.initSpace(err);
     }
 
-    fn create(ctx: ?*anyopaque, caller_id: ID, config: ?cap.ECallConfig) cap.Error!ID {
+    fn create(ctx: ?*anyopaque, caller_id: ID, control_block: cap.MemPrefix, config: ?cap.ECallConfig) cap.Error!ID {
         const k = kernelOf(ctx);
-        const id = k.create(caller_id, config) catch return error.NotMapped;
+        const id = k.create(caller_id, @intCast(control_block.start), config) catch return error.NotMapped;
         // Every environment gets the capability service, at the address its
         // creator uses, so a child can manage its own memory and children.
         if (k.capAddr(caller_id)) |addr| {
@@ -67,20 +68,23 @@ pub const Service = struct {
         return kernelOf(ctx).getState(target);
     }
 
-    /// wait_for reports the status when `target` has already halted, or null to
-    /// tell the capability server to hold the request until it does.
-    fn wait_for(ctx: ?*anyopaque, _: ID, target: ID) cap.Error!?u64 {
-        const k = kernelOf(ctx);
-        if (!k.isHalted(target)) return null;
-        return (k.getState(target) catch return null).ret();
+    /// wait_for reports the status when `target` has already halted, or records
+    /// the caller as a waiter and returns null to tell the capability server to
+    /// hold the request until it does.
+    fn wait_for(ctx: ?*anyopaque, caller_id: ID, target: ID) cap.Error!?u64 {
+        return kernelOf(ctx).waitFor(caller_id, target);
     }
 
     fn set_state(ctx: ?*anyopaque, _: ID, target: ID, state: root.Thread) cap.Error!void {
         return kernelOf(ctx).setState(target, state);
     }
 
-    fn destroy(ctx: ?*anyopaque, _: ID, target: ID) cap.Error!void {
+    fn destroy(ctx: ?*anyopaque, _: ID, target: ID) cap.Error!cap.MemPrefix {
         return kernelOf(ctx).destroy(target);
+    }
+
+    fn space_refcount(ctx: ?*anyopaque, _: ID, frame: cap.MemPrefix) cap.Error!u32 {
+        return kernelOf(ctx).spaceRefcount(frame);
     }
 
     fn sched_set(ctx: ?*anyopaque, _: ID, target: ID, slice: cap.ComputeSlice) cap.Error!void {

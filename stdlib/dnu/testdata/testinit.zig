@@ -99,6 +99,9 @@ const MemService = struct {
     io: std.Io,
     /// child is the identity the minted capabilities are resealed for.
     child: cap.Identity,
+    /// parent_cap names `testinit`'s own space, so the service can drop its
+    /// mapping once the client owns the pages.
+    parent_cap: cap.Cap.Token,
     /// next and limit bound the scratch run this service hands out.
     next: u64,
     limit: u64,
@@ -119,7 +122,14 @@ const MemService = struct {
         // The client sees memory it never wrote before, so clear it.
         @memset(@as([*]u8, @ptrFromInt(at))[0..@intCast(bytes)], 0);
         const mine = try self.caps.mint_space(self.io, at, bytes);
-        return self.caps.transfer(self.io, mine, self.child);
+        const tok = try self.caps.transfer(self.io, mine, self.child);
+        // The client is the page's only user now. Drop the scratch mapping so
+        // a page it later hands to `create` is exclusive to its environment.
+        self.caps.unmount(self.io, self.parent_cap, .{
+            .start = @intCast(at),
+            .log_size = @intCast(std.math.log2_int(u64, bytes)),
+        }) catch {};
+        return tok;
     }
 
     /// free has nothing to do: the scratch is a bump region, and a released
@@ -161,6 +171,15 @@ const ecall_req_len: u32 = 8;
 const ecall_resp_len: u32 = 8;
 const ecall_pipe_size = ecall.pipeSize(ecall_req_len, ecall_resp_len);
 const ecall_pipe_len = pipeLen(ecall_pipe_size);
+
+/// reportStatus prints one scenario environment's exit status in the format
+/// the host checks. A child that a parent destroys leaves `envs`, so the boot
+/// can no longer report it; the parent prints it here instead.
+fn reportStatus(status: u64) void {
+    var buf: [32]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "env status = 0x{x}\n", .{status}) catch return;
+    uart.write(s);
+}
 
 /// EcallService is the parent's side of one child's forwarded ecalls. The
 /// child does not know its ecalls are forwarded, so an `ecall` with `a7 == 0`
@@ -227,10 +246,11 @@ const EcallService = struct {
         // the parent owns termination.
         if (op == 0) {
             self.done = true;
+            reportStatus(a0);
             var state: svc.Thread = .{};
             state.setRet(a0);
             self.caps.setState(self.io, self.child_cap, state) catch {};
-            self.caps.destroy(self.io, self.child_cap) catch {};
+            _ = self.caps.destroy(self.io, self.child_cap) catch {};
             return null;
         }
         return ecall.RespBody.init(&.{op +% a0});
@@ -259,10 +279,11 @@ const EcallService = struct {
         // the parent owns termination.
         if (op == 0) {
             self.done = true;
+            reportStatus(a0);
             var state: svc.Thread = .{};
             state.setRet(a0);
             self.caps.setState(self.io, self.child_cap, state) catch {};
-            self.caps.destroy(self.io, self.child_cap) catch {};
+            _ = self.caps.destroy(self.io, self.child_cap) catch {};
             return null;
         }
         return ecall.RespBody.init(&.{op +% a0});
@@ -313,6 +334,11 @@ fn main(init: user.Init) !void {
     if (console_on) at = console_pipes_at + n * console_pipe_len;
     const ecall_pipes_at = std.mem.alignForward(u64, at, page_bytes);
     if (ecall_on) at = ecall_pipes_at + n * ecall_pipe_len;
+    // One page per environment is the control block the kernel stores the
+    // environment's own state in. We mint it and then unmap it, so the kernel
+    // is the page's only user.
+    const blocks_at = std.mem.alignForward(u64, at, page_bytes);
+    at = blocks_at + n * page_bytes;
     const heaps_at = std.mem.alignForward(u64, at, page_bytes);
     const scratch_end = scratch_va + scratch_len;
     if (heaps_at >= scratch_end) user.exit(0xb2);
@@ -364,7 +390,13 @@ fn main(init: user.Init) !void {
             ecall_servers[i] = ecall.Server.initOn(pipe, ecall_services[i].service());
             config = .{ .addr = pipe_at, .req_queue_len = ecall_req_len, .resp_queue_len = ecall_resp_len };
         }
-        const child = caps.create(init.io, config) catch user.exit(0xa2);
+        const block_at = blocks_at + i * page_bytes;
+        const block_tok = caps.mint_space(init.io, block_at, page_bytes) catch user.exit(0xa2);
+        const child = caps.create(init.io, block_tok, config) catch user.exit(0xa2);
+        // The kernel now owns the page as its control block; drop our own
+        // mapping so nothing here can reach the environment state. The
+        // kernel's reference is not the mount's, so this does not free it.
+        caps.unmount(init.io, me.cap, .{ .start = @intCast(block_at), .log_size = 12 }) catch {};
         idens[i] = child.cap;
         if (ecall_on) {
             ecall_services[i].child = child.id;
@@ -417,6 +449,7 @@ fn main(init: user.Init) !void {
                 .caps = caps,
                 .io = init.io,
                 .child = child.id,
+                .parent_cap = me.cap,
                 .next = heaps_at + i * heap_len,
                 .limit = heaps_at + (i + 1) * heap_len,
             };
