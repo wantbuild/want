@@ -33,6 +33,8 @@ const page_bytes: u64 = 4096;
 const slot_bits: u5 = 3;
 /// max_envs bounds the environments one scenario may run.
 const max_envs: usize = 7;
+/// max_cores bounds the cores a scenario spreads across.
+const max_cores: usize = 8;
 /// scenario_va is where the boot maps the host's scenario blob. It is test
 /// information, so it lives here in the testinit ELF rather than in the
 /// `boot.InitConfig` the boot hands over.
@@ -330,15 +332,25 @@ fn main(init: user.Init) !void {
     var ecall_services: [max_envs]EcallService = undefined;
     var ecall_servers: [max_envs]ecall.Server = undefined;
 
-    // Carve each child's share out of our own slice. The boot scheduled us
-    // over the whole round; `mint_compute` hands back a capability for that
-    // slice, and each `split_compute` peels an equal part off its end, leaving
-    // us the front. Children therefore keep a later phase than we do, which is
-    // the order the round-robin visits.
+    // Give each core a remaining slice. Core 0 is the one the boot scheduled us
+    // on, so `mint_compute` hands back its slice; the rest come from the core
+    // capabilities the boot minted. Each `split_compute` peels an equal part
+    // off a core's end, leaving us the front, so children keep a later phase
+    // and are assigned to cores in turn.
     const part_shift: u5 = @intCast(32 - @as(u6, slot_bits));
     const part_len: u32 = @as(u32, 1) << part_shift;
-    var rest = caps.mint_compute(init.io) catch user.exit(0xa5);
-    var rest_len: u32 = std.math.maxInt(u32);
+    var ncores: usize = @intCast(boot_cfg.cores.len);
+    if (ncores == 0) ncores = 1;
+    if (ncores > max_cores) ncores = max_cores;
+    var rest: [max_cores]cap.Cap.Token = undefined;
+    var rest_len: [max_cores]u32 = undefined;
+    for (0..ncores) |c| {
+        rest[c] = if (c == 0)
+            caps.mint_compute(init.io) catch user.exit(0xa5)
+        else
+            boot_cfg.cores.slice()[c];
+        rest_len[c] = std.math.maxInt(u32);
+    }
     for (0..n) |i| {
         // A forwarded-ecall queue lives in our own space and the kernel reaches
         // it there; the child never sees it. Build our server side first, then
@@ -447,10 +459,11 @@ fn main(init: user.Init) !void {
         svc.mach.setEntry(&state, eh.e_entry, cfg_va, cfg_va, p.roles[i], 0);
         caps.setState(init.io, child.cap, state) catch user.exit(0xa4);
 
-        const parts = caps.split_compute(init.io, rest, rest_len - part_len) catch user.exit(0xa5);
+        const c = i % ncores;
+        const parts = caps.split_compute(init.io, rest[c], rest_len[c] - part_len) catch user.exit(0xa5);
         caps.schedSet(init.io, parts[1], child.cap) catch user.exit(0xa6);
-        rest = parts[0];
-        rest_len -= part_len;
+        rest[c] = parts[0];
+        rest_len[c] -= part_len;
     }
 
     // Run the scripted host writes once, before waiting. A word written before

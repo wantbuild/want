@@ -59,6 +59,9 @@ pub const Config = struct {
     /// units, and slot_min_cycles is the shortest a timeslice may be.
     round_cycles: u64,
     slot_min_cycles: u32,
+    /// cores is how many hardware threads to bring up. The first process gets
+    /// one full-core time-slice capability per core.
+    cores: u32 = 1,
     /// scenario_addr, scenario_max, and scenario_va describe an optional blob
     /// the host loaded with QEMU's `-device loader`. It is host data, not boot
     /// logic: the boot maps it and tells the first process where it is.
@@ -73,8 +76,7 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
     arena = config.arena;
     cursor = 0;
 
-    var ctx: root.Ctx = .{ .identity = 0, .deadline = 0 };
-    const id = try k.create(&ctx, null);
+    const id = try k.create(0, null);
 
     // Copy the ELF into the arena, then map each segment where it belongs.
     var segments: [8]elf.Segment = undefined;
@@ -114,14 +116,6 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
         } },
         .tag = .mem,
     };
-    const core_cap: cap.Cap = .{
-        .target = .{ .time = .{
-            .slice = cap.ComputeSlice.all(0),
-            .read = true,
-            .write = true,
-        } },
-        .tag = .time,
-    };
     const uart_cap: cap.Cap = .{
         .target = .{ .shared = .{
             .prefix = prefix(config.uart_addr, config.uart_pages * page_bytes),
@@ -139,13 +133,25 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
     const cfg: *InitConfig = @ptrFromInt(@intFromPtr(stack.ptr) + stack_len - cfg_span);
     const tokens_va: [*]cap.Cap.Token = @ptrFromInt(cfg_va + @sizeOf(InitConfig));
     const tokens_phys: [*]cap.Cap.Token = @ptrFromInt(@intFromPtr(cfg) + @sizeOf(InitConfig));
-    tokens_phys[0] = k.mint(core_cap, id);
-    tokens_phys[1] = k.mint(uart_cap, id);
+    // One full-core time slice per core, then the UART.
+    var core_i: u32 = 0;
+    while (core_i < config.cores) : (core_i += 1) {
+        const core_cap: cap.Cap = .{
+            .target = .{ .time = .{
+                .slice = cap.ComputeSlice.all(core_i),
+                .read = true,
+                .write = true,
+            } },
+            .tag = .time,
+        };
+        tokens_phys[core_i] = k.mint(core_cap, id);
+    }
+    tokens_phys[config.cores] = k.mint(uart_cap, id);
     cfg.* = .{
         .cap_queue = Slice(u8).init(@as([*]u8, @ptrFromInt(config.caps_addr))[0..cap.Client.pipe_config.size()]),
         .memory = k.mint(memory_cap, id),
-        .cores = Slice(cap.Cap.Token).init(tokens_va[0..1]),
-        .uarts = Slice(cap.Cap.Token).init(tokens_va[1..2]),
+        .cores = Slice(cap.Cap.Token).init(tokens_va[0..config.cores]),
+        .uarts = Slice(cap.Cap.Token).init(tokens_va[config.cores .. config.cores + 1]),
         .timers = Slice(cap.Cap.Token).empty(),
     };
 

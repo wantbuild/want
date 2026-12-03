@@ -595,7 +595,13 @@ pub const timer_irq: u64 = (1 << 63) | 7;
 /// clint is the QEMU `virt` machine's timer: `mtime` counts, `mtimecmp` is the
 /// per-hart deadline for hart 0.
 const clint_mtime: *volatile u64 = @ptrFromInt(0x0200_BFF8);
-const clint_mtimecmp: *volatile u64 = @ptrFromInt(0x0200_4000);
+/// clint_mtimecmp_base is hart 0's `mtimecmp`; hart `i`'s is `base + i*8`.
+const clint_mtimecmp_base: usize = 0x0200_4000;
+
+/// mtimecmp returns the running hart's `mtimecmp` register.
+fn mtimecmp() *volatile u64 {
+    return @ptrFromInt(clint_mtimecmp_base + hartId() * 8);
+}
 
 /// Hart is the per-core state the trap path needs. The naked entry and trap
 /// functions read it through `active` by fixed offset, so the field order is
@@ -618,14 +624,27 @@ pub const Hart = extern struct {
     tval: u64,
 };
 
-/// active is the address of the running hart, set by `run`.
-export var active: usize = 0;
+/// max_harts bounds the per-hart trap table. The boot must not start more.
+pub const max_harts = 8;
+
+/// trap_harts maps a hart id to its running `Hart`. The naked trap entry reads
+/// it by `mhartid` because no register survives `mret`.
+export var trap_harts: [max_harts]?*Hart = @splat(null);
+
+/// hartId reads `mhartid`. It is only meaningful on riscv64.
+fn hartId() usize {
+    return asm volatile ("csrr %[v], mhartid"
+        : [v] "=r" (-> usize),
+    );
+}
 
 /// install programs the per-hart, run-once machine state: the trap vector, the
 /// non-timer handler, and a PMP entry that lets user mode reach the whole
 /// address space (without one QEMU denies every U-mode access).
 pub fn install(hart: *Hart, handler: ?TrapHandler) void {
     hart.handler = if (handler) |h| @intFromPtr(h) else 0;
+    const id = hartId();
+    if (id < max_harts) trap_harts[id] = hart;
     asm volatile ("csrw mtvec, %[v]"
         :
         : [v] "r" (@intFromPtr(&trapEntry)),
@@ -643,7 +662,6 @@ pub fn install(hart: *Hart, handler: ?TrapHandler) void {
 /// the slice runs on the `mtime` clock.
 pub fn run(hart: *Hart, thread: *Thread, space: anytype, ticks: u64) void {
     const S = @TypeOf(space.*);
-    active = @intFromPtr(hart);
     hart.current = @intFromPtr(thread);
     // satp: the space's format with the root table's physical page number, or
     // bare mode when the space has no root yet.
@@ -653,7 +671,7 @@ pub fn run(hart: *Hart, thread: *Thread, space: anytype, ticks: u64) void {
         0;
     // Arm the timer and enable the machine timer interrupt before entering
     // user mode.
-    clint_mtimecmp.* = clint_mtime.* + ticks;
+    mtimecmp().* = clint_mtime.* + ticks;
     asm volatile ("csrs mie, %[mtie]"
         :
         : [mtie] "r" (@as(u64, 1 << 7)),
@@ -697,8 +715,11 @@ pub fn run(hart: *Hart, thread: *Thread, space: anytype, ticks: u64) void {
 /// `mret`s to `hart.resume_pc`.
 fn enterUser() callconv(.naked) void {
     asm volatile (
-        \\ la t0, active
-        \\ ld t0, 0(t0)
+        \\ csrr t0, mhartid
+        \\ la t1, trap_harts
+        \\ slli t0, t0, 3
+        \\ add t1, t1, t0
+        \\ ld t0, 0(t1)
         \\ sd ra, 0(t0)
         \\ sd ra, 24(t0)
         \\ sd s0, 32(t0)
@@ -802,8 +823,11 @@ fn trapEntry() align(4) callconv(.naked) noreturn {
         \\ sd x31, 248(sp)
         \\ csrr t0, mscratch
         \\ sd t0, 16(sp)
-        \\ la t0, active
-        \\ ld t0, 0(t0)
+        \\ csrr t0, mhartid
+        \\ la t1, trap_harts
+        \\ slli t0, t0, 3
+        \\ add t1, t1, t0
+        \\ ld t0, 0(t1)
         \\ mv a0, t0
         \\ mv a1, sp
         \\ csrr a2, mcause
@@ -812,8 +836,11 @@ fn trapEntry() align(4) callconv(.naked) noreturn {
         \\ csrr a5, minstret
         \\ call trapMain
         \\ addi sp, sp, 256
-        \\ la t0, active
-        \\ ld t0, 0(t0)
+        \\ csrr t0, mhartid
+        \\ la t1, trap_harts
+        \\ slli t0, t0, 3
+        \\ add t1, t1, t0
+        \\ ld t0, 0(t1)
         \\ ld ra, 24(t0)
         \\ ld s0, 32(t0)
         \\ ld s1, 40(t0)
@@ -847,7 +874,7 @@ fn trapMain(hart: *Hart, frame: *[32]u64, cause: u64, epc: u64, cycle: u64, inst
     hart.tval = asm volatile ("csrr %[v], mtval"
         : [v] "=r" (-> u64),
     );
-    clint_mtimecmp.* = ~@as(u64, 0);
+    mtimecmp().* = ~@as(u64, 0);
     if (cause != timer_irq and hart.handler != 0) {
         const handler: TrapHandler = @ptrFromInt(hart.handler);
         handler(hart, thread, cause, hart.tval);

@@ -54,10 +54,10 @@ _start:
 
     lgdt amd64_gdt_desc
 
-    /* Zero the four static page tables (16 KiB = 4096 dwords). */
+    /* Zero the five static page tables (20 KiB = 5120 dwords). */
     xorl %eax, %eax
     movl $amd64_boot_pml4, %edi
-    movl $4096, %ecx
+    movl $5120, %ecx
     rep stosl
 
     /* PML4[0] -> low PDPT; PDPT[0] -> the 2 MiB-page PD. */
@@ -87,6 +87,15 @@ _start:
     incl %ecx
     cmpl $512, %ecx
     jne 1b
+
+    /* PML4[0] PDPT_lo[3] -> a PD that maps the local APIC's 2 MiB page
+     * uncached, so the kernel can reach it without a second PML4. */
+    movl $amd64_boot_lapic_pd, %eax
+    orl $0x3, %eax
+    movl %eax, amd64_boot_pdpt_lo + 3 * 8
+    movl $0xFEE00093, %eax
+    movl %eax, amd64_boot_lapic_pd + 503 * 8
+    movl $0, amd64_boot_lapic_pd + 503 * 8 + 4
 
     /* Enable PAE and the SSE state long mode's compiler output needs. */
     movl %cr4, %eax
@@ -148,11 +157,89 @@ amd64_boot_pdpt_hi:
     .space 4096
 amd64_boot_pd:
     .space 4096
+amd64_boot_lapic_pd:
+    .space 4096
 
 .align 16
 amd64_boot_stack:
     .space 16384
 amd64_boot_stack_top:
+
+/* AP bring-up trampoline. `bootMain` copies it to physical 0x8000 and sends
+ * SIPIs. It starts in 16-bit real mode, builds a flat GDT, enters long mode
+ * with the kernel's boot PML4, reads its APIC id, and calls `apMain`. */
+.section .boot.data, "aw", @progbits
+.align 16
+.global ap_trampoline_start
+ap_trampoline_start:
+.code16
+    cli
+    xorw %ax, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    data32 lgdt (ap_gdt_desc - ap_trampoline_start + 0x8000)
+    movl %cr0, %eax
+    orl $1, %eax
+    movl %eax, %cr0
+    data32 ljmpl $0x08, $(ap_protected - ap_trampoline_start + 0x8000)
+.code32
+ap_protected:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl $0x8000, %esp
+    movl %cr4, %eax
+    orl $0x620, %eax
+    movl %eax, %cr4
+    movl $amd64_boot_pml4, %eax
+    movl %eax, %cr3
+    movl $0xC0000080, %ecx
+    rdmsr
+    orl $0x100, %eax
+    wrmsr
+    movl %cr0, %eax
+    orl $0x80000000, %eax
+    movl %eax, %cr0
+    ljmpl $0x18, $(ap_long - ap_trampoline_start + 0x8000)
+.code64
+ap_long:
+    movl $1, %eax
+    cpuid
+    shrl $24, %ebx
+    /* Park an AP with no hart slot; keep 8 in sync with max_harts. */
+    cmpl $8, %ebx
+    jae ap_park
+    movl %ebx, %edi
+    movl %ebx, %ecx
+    incq %rcx
+    shlq $16, %rcx
+    movabs $ap_stacks, %rax
+    addq %rcx, %rax
+    movq %rax, %rsp
+    movabs $apMain, %rax
+    callq *%rax
+1:
+    hlt
+    jmp 1b
+ap_park:
+    hlt
+    jmp ap_park
+
+.align 16
+ap_gdt:
+    .quad 0
+    .quad 0x00CF9A000000FFFF
+    .quad 0x00CF92000000FFFF
+    .quad 0x00AF9A000000FFFF
+    .quad 0x00AF92000000FFFF
+ap_gdt_end:
+ap_gdt_desc:
+    .word ap_gdt_end - ap_gdt - 1
+    .long ap_gdt - ap_trampoline_start + 0x8000
+.global ap_trampoline_end
+ap_trampoline_end:
 
 .section .bss, "aw", @nobits
 .align 16

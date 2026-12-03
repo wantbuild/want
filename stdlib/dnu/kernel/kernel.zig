@@ -29,9 +29,19 @@ pub const Env = struct {
     /// entropy never runs on a weak capability secret.
     pub const Random = *const fn (buf: []u8) error{NoEntropy}!void;
     pub const Sleep = *const fn (cycles: u64) void;
+    /// Idle parks `core_id` until the kernel has work for it. A boot with no
+    /// inter-processor interrupt to wake it spins; one with `wfi`/`hlt` and an
+    /// IPI can actually sleep. It must return when work arrives or the kernel
+    /// shuts down.
+    pub const Idle = *const fn (core_id: u32) void;
+    /// WakeCore interrupts `core_id` so a sleeping run loop rechecks for work.
+    /// A boot with no inter-processor interrupt makes it a no-op; the core then
+    /// relies on its idle loop polling.
+    pub const WakeCore = *const fn (core_id: u32) void;
     /// Runner runs one scheduled environment for at most `max_cycles` and
-    /// returns how many it used.
-    pub const Runner = *const fn (vm: *VM, max_cycles: u64) u64;
+    /// returns how many it used. `ctx` names the environment and the core it
+    /// was scheduled on; the machine layer selects per-core state from it.
+    pub const Runner = *const fn (ctx: Ctx, vm: *VM, max_cycles: u64) u64;
     /// Mount makes `bytes` of hardware memory starting at `hw` reachable to
     /// the kernel itself, for the environment whose `space` is given (or null
     /// when there is none). It is not the guest mapping: that is `Space`'s own
@@ -48,6 +58,8 @@ pub const Env = struct {
     random: Random,
     allocator: std.mem.Allocator,
     sleep: Sleep,
+    idle: Idle,
+    wake_core: WakeCore,
     runner: Runner,
     /// mount, unmount, and resolve are the machine's *kernel-side* memory
     /// operations, supplied by the boot. Guest address-space management is on
@@ -58,11 +70,84 @@ pub const Env = struct {
     resolve: Resolve,
 };
 
-/// Ctx is the context a kernel call runs in: the identity making the call and
-/// the cycle deadline it must finish by. Identity 0 is the kernel.
+/// Ctx is the context a kernel entry runs in. It is only built where every
+/// field is known: the per-core run loop defines one before entering a guest,
+/// and the trap path reads it back from the core. Identity 0 is the kernel.
 pub const Ctx = struct {
+    /// identity is the environment making the call.
     identity: ID,
-    deadline: u64,
+    /// core is the hardware thread running it.
+    core: u32,
+};
+
+/// Spin is a spinlock built on `std.atomic.Mutex`. It keeps the acquire and
+/// release pattern in one place; the kernel has several independent locks.
+const Spin = struct {
+    mu: std.atomic.Mutex = .unlocked,
+
+    fn lock(self: *Spin) void {
+        while (!self.mu.tryLock()) {}
+    }
+
+    fn tryLock(self: *Spin) bool {
+        return self.mu.tryLock();
+    }
+
+    fn unlock(self: *Spin) void {
+        self.mu.unlock();
+    }
+};
+
+/// LockedAllocator serializes access to an inner allocator. A bare-metal
+/// allocator such as a `FixedBufferAllocator` is not thread-safe, and the
+/// kernel shares one allocator across every core. Store it at a stable
+/// address: the `Allocator` `allocator()` returns points back at it.
+pub const LockedAllocator = struct {
+    inner: std.mem.Allocator,
+    mu: Spin = .{},
+
+    pub fn init(inner: std.mem.Allocator) LockedAllocator {
+        return .{ .inner = inner };
+    }
+
+    pub fn allocator(self: *LockedAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = std.mem.Allocator.VTable{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.inner.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.inner.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.inner.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.inner.rawFree(memory, alignment, ret_addr);
+    }
 };
 
 pub const Kernel = struct {
@@ -80,6 +165,19 @@ pub const Kernel = struct {
     timers: std.AutoHashMapUnmanaged(HWAddr, *dev.Timer) = .empty,
     /// cores is one scheduler per core.
     cores: []Core,
+    /// envs_mu guards `envs`. Environments are never removed until `deinit`,
+    /// so a pointer returned under the lock stays valid after it is released.
+    envs_mu: Spin = .{},
+    /// servers lists every capability service. `exit` scans it for `waitFor`
+    /// replies instead of walking `envs` under the envs lock: a serving core
+    /// takes a server's lock before an envs lock, so `exit` must not hold
+    /// envs while taking a server.
+    servers: std.ArrayListUnmanaged(*CapServer) = .empty,
+    /// servers_mu guards `servers`.
+    servers_mu: Spin = .{},
+    /// shutdown is set once the root environment exits, or by the boot, so
+    /// every core's run loop returns.
+    shutdown: std.atomic.Value(bool) = .init(false),
 
     pub const Config = struct {
         /// round_cycles is how long a full round of a core runs, in the
@@ -102,7 +200,7 @@ pub const Kernel = struct {
         errdefer a.destroy(secret);
         try env.random(secret);
         const cores = try a.alloc(Core, num_cores);
-        for (cores) |*core| core.* = .{ .shared = .{ .mu = .unlocked, .sched = Schedule.init(a) }, .local = .{ .pos = 0 } };
+        for (cores) |*core| core.* = .{ .shared = .{ .mu = .{}, .sched = Schedule.init(a) }, .local = .{ .pos = 0 } };
         return .{
             .env = env,
             .a = a,
@@ -120,6 +218,7 @@ pub const Kernel = struct {
             env.*.vm.space.deinit();
             self.a.destroy(env.*);
         }
+        self.servers.deinit(self.a);
         self.envs.deinit(self.a);
         self.locks.deinit();
         self.timers.deinit(self.a);
@@ -130,22 +229,27 @@ pub const Kernel = struct {
         self.* = undefined;
     }
 
-    /// run drives the round-robin schedule on `core_id` until it is empty, or
-    /// until a full pass makes no progress: every remaining environment is
-    /// parked and no capability request is waiting, so nothing can wake one.
+    /// run drives the round-robin schedule on `core_id` until the kernel shuts
+    /// down. When there is no runnable work it idles the core; another core
+    /// that makes work for it is responsible for waking it.
     pub fn run(self: *Kernel, core_id: u32) !void {
         if (core_id >= self.cores.len) return error.CoreNotFound;
         const core = &self.cores[core_id];
         var idle: usize = 0;
-        while (!core.schedIsEmpty()) {
-            const slot = try core.shared.sched.next(core.local.pos);
+        while (!self.shutdown.load(.acquire)) {
+            const next = core.nextSlot(core.local.pos) orelse {
+                self.env.idle(core_id);
+                idle = 0;
+                continue;
+            };
+            const slot = next.slot;
+            const ent = next.ent;
             core.local.pos = slot;
-            const ent = core.shared.sched.get(slot) orelse continue;
-            const env = self.envs.get(ent.iden) orelse continue;
+            const env = self.lookup(ent.iden) orelse continue;
             // A done environment leaves the schedule, so `run` ends when the
             // last one does.
             if (env.isDone()) {
-                core.shared.sched.unset(.{ .phase = slot, .len = ent.len }, ent.iden) catch {};
+                core.unset(.{ .phase = slot, .len = ent.len }, ent.iden) catch {};
                 idle = 0;
                 continue;
             }
@@ -163,8 +267,20 @@ pub const Kernel = struct {
                 }
             }
             if (worked) idle = 0 else idle += 1;
-            if (idle > self.envs.count()) break;
+            // A full pass with no progress means every remaining environment is
+            // parked; sleep until another core wakes us.
+            if (idle > self.envCount()) {
+                self.env.idle(core_id);
+                idle = 0;
+            }
         }
+    }
+
+    /// requestShutdown tells every core's run loop to return. The root
+    /// environment's exit does it automatically; a boot may also do it.
+    pub fn requestShutdown(self: *Kernel) void {
+        self.shutdown.store(true, .release);
+        self.wakeAll();
     }
 
     /// runOnce runs the next scheduled environment on `core_id` once and
@@ -173,30 +289,31 @@ pub const Kernel = struct {
     pub fn runOnce(self: *Kernel, core_id: u32, runner: Env.Runner) !void {
         if (core_id >= self.cores.len) return error.CoreNotFound;
         const core = &self.cores[core_id];
-        const slot = core.shared.sched.next(null) catch return;
-        const ent = core.shared.sched.get(slot) orelse return;
-        const env = self.envs.get(ent.iden) orelse return;
-        const budget = self.config.round_cycles * @as(u64, ent.len) / Schedule.round_units;
-        _ = self.advance(core_id, core, runner, ent.iden, env, budget);
+        const next = core.nextSlot(null) orelse return;
+        const env = self.lookup(next.ent.iden) orelse return;
+        const budget = self.config.round_cycles * @as(u64, next.ent.len) / Schedule.round_units;
+        _ = self.advance(core_id, core, runner, next.ent.iden, env, budget);
     }
 
     /// create makes a new environment with an empty guest and returns its
     /// identity. When `config` is given, the new environment's ecalls are
     /// forwarded to the caller over the queue the config names in the caller's
     /// space; the config is rejected unless that whole region is mapped there.
-    pub fn create(self: *Kernel, ctx: *Ctx, config: ?ECallConfig) !ID {
+    pub fn create(self: *Kernel, caller: ID, config: ?ECallConfig) !ID {
         const id = self.nextID();
         const env = try self.a.create(VMEnv);
         errdefer self.a.destroy(env);
         env.* = .{
-            .parent = ctx.identity,
+            .parent = caller,
             .vm = .{
                 .thread = .{},
                 .space = Space.init(self.a),
             },
         };
         errdefer env.vm.space.deinit();
-        if (config) |cfg| env.ecall = try self.attachEcall(ctx.identity, cfg);
+        if (config) |cfg| env.ecall = try self.attachEcall(caller, cfg);
+        self.envs_mu.lock();
+        defer self.envs_mu.unlock();
         try self.envs.put(self.a, id, env);
         return id;
     }
@@ -212,7 +329,9 @@ pub const Kernel = struct {
         if (slice.core >= self.cores.len) return error.CoreNotFound;
         const budget = self.config.round_cycles * @as(u64, slice.slice.len) / Schedule.round_units;
         if (budget < self.config.slot_min_cycles) return error.SliceTooShort;
-        return (&self.cores[slice.core]).set(slice.slice, id);
+        try (&self.cores[slice.core]).set(slice.slice, id);
+        // A sleeping core must be told it has work again.
+        self.wakeCore(slice.core);
     }
 
     /// schedGet reads the first identity scheduled in `slice`, or null.
@@ -243,13 +362,13 @@ pub const Kernel = struct {
     /// space. It goes through the `Space` abstraction and never touches the
     /// root pointer itself. The environment is locked while its space changes.
     pub fn mount(self: *Kernel, id: ID, at: u64, hw: HWAddr, bytes: u64) !void {
-        const env = self.envs.get(id) orelse return error.EnvNotFound;
+        const env = self.lookup(id) orelse return error.EnvNotFound;
         try env.mount(at, hw, bytes);
     }
 
     /// unmount drops the mappings for `[at, at + len)` in `id`'s address space.
     pub fn unmount(self: *Kernel, id: ID, at: u64, len: u64) !void {
-        const env = self.envs.get(id) orelse return error.EnvNotFound;
+        const env = self.lookup(id) orelse return error.EnvNotFound;
         try env.unmount(at, len);
     }
 
@@ -262,7 +381,7 @@ pub const Kernel = struct {
     /// the pages must be physically contiguous and the span a power of two.
     pub fn mintSpace(self: *Kernel, caller_id: ID, addr: u64, len: u64) cap.Error!cap.MemPrefix {
         if (len == 0) return error.CapDecryptFailed;
-        const env = self.envs.get(caller_id) orelse return error.NotMapped;
+        const env = self.lookup(caller_id) orelse return error.NotMapped;
         if (!env.mu.tryLock()) return error.NotMapped;
         defer env.mu.unlock();
         const space = &env.vm.space;
@@ -292,24 +411,37 @@ pub const Kernel = struct {
 
     /// getState reads `target`'s hart state.
     pub fn getState(self: *Kernel, target: ID) cap.Error!Thread {
-        const env = self.envs.get(target) orelse return error.NotMapped;
+        const env = self.lookup(target) orelse return error.NotMapped;
         return env.getState();
     }
 
     /// setState installs `target`'s hart state.
     pub fn setState(self: *Kernel, target: ID, state: Thread) cap.Error!void {
-        const env = self.envs.get(target) orelse return error.NotMapped;
+        const env = self.lookup(target) orelse return error.NotMapped;
         env.setState(state);
     }
 
-    /// destroy drops every mapping `target` names.
+    /// destroy drops every mapping `target` names. It refuses while the
+    /// environment is in user mode.
     pub fn destroy(self: *Kernel, target: ID) cap.Error!void {
-        const env = self.envs.get(target) orelse return error.NotMapped;
-        env.unmapAll();
+        const env = self.lookup(target) orelse return error.NotMapped;
+        env.unmapAll() catch return error.NotMapped;
     }
 
-    fn getEnv(self: *Kernel, id: ID) !*VMEnv {
-        return self.envs.get(id) orelse error.EnvNotFound;
+    /// lookup returns the environment named by `id`, or null. It takes the envs
+    /// lock and releases it before returning: environments are never removed
+    /// until `deinit`, so the pointer stays valid.
+    fn lookup(self: *Kernel, id: ID) ?*VMEnv {
+        self.envs_mu.lock();
+        defer self.envs_mu.unlock();
+        return self.envs.get(id);
+    }
+
+    /// envCount is how many environments are live.
+    fn envCount(self: *Kernel) usize {
+        self.envs_mu.lock();
+        defer self.envs_mu.unlock();
+        return self.envs.count();
     }
 
     /// await handles an AWAIT. The watch set lives in guest memory; the kernel
@@ -319,7 +451,7 @@ pub const Kernel = struct {
     /// sleeps out the rest of the timeslice; the guest resumes on its next
     /// scheduling, with `wake` having wired the changed index into a0.
     pub fn await(self: *Kernel, caller: ID, len: u64, ptr: u64) void {
-        const env = self.envs.get(caller) orelse return;
+        const env = self.lookup(caller) orelse return;
         const space = &env.vm.space;
         const n: u64 = @min(len, self.config.await_max);
 
@@ -354,7 +486,7 @@ pub const Kernel = struct {
 
     /// exit records that `caller` stopped with `status`.
     pub fn exit(self: *Kernel, caller: ID, status: u64) void {
-        const env = self.envs.get(caller) orelse return;
+        const env = self.lookup(caller) orelse return;
         env.setStatus(.{ .done = .{} });
         // Leave the status in a0 so `getState` (and `waitFor`) can read it back,
         // whether the hart exited cleanly or on a trap.
@@ -362,19 +494,22 @@ pub const Kernel = struct {
         // Answer anyone holding a `waitFor` on this identity. A waiter fields
         // its request on its own capability server, so every server is asked;
         // one that answers has a reply its lane must be woken for, because the
-        // answer was produced without blocking.
-        var it = self.envs.valueIterator();
-        while (it.next()) |env_ptr| {
-            const server = if (env_ptr.*.cap) |*s| s else continue;
+        // answer was produced without blocking. The server list is stable: a
+        // server is appended once and never removed before `deinit`.
+        self.servers_mu.lock();
+        defer self.servers_mu.unlock();
+        for (self.servers.items) |server| {
             if (server.halted(caller, status)) {
                 self.wake(self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32));
             }
         }
+        // The root environment (parent 0) exiting ends the run.
+        if (env.parent == 0) self.requestShutdown();
     }
 
     /// notify wakes at most `num_waiter` waiters at the guest address `addr`.
     pub fn notify(self: *Kernel, caller: ID, addr: u64, num_waiter: u32) void {
-        const env = self.envs.get(caller) orelse return;
+        const env = self.lookup(caller) orelse return;
         const va = addr & ~@as(u64, 3);
         const phys = env.vm.space.resolve(va) catch va;
         self.wake(phys, num_waiter);
@@ -390,7 +525,7 @@ pub const Kernel = struct {
     /// idle. It is how an ecall re-enters the kernel as the right caller.
     pub fn currentOf(self: *Kernel, core_id: u32) ID {
         if (core_id >= self.cores.len) return 0;
-        return self.cores[core_id].local.current_id;
+        return self.cores[core_id].local.ctx.identity;
     }
 
     /// Advance is what one scheduling slot for an environment accomplished:
@@ -424,7 +559,7 @@ pub const Kernel = struct {
         }
         // Otherwise run the parent that owes it an answer, on this slot.
         const handler_id = env.ecallHandler() orelse return result;
-        const handler = self.envs.get(handler_id) orelse return result;
+        const handler = self.lookup(handler_id) orelse return result;
         if (handler.isDone()) return result;
         const sub = self.advance(core_id, core, runner, handler_id, handler, budget - @min(budget, result.used));
         result.used += sub.used;
@@ -452,8 +587,8 @@ pub const Kernel = struct {
         if (budget == 0) return null;
         if (!env.isRunnable()) return null;
         if (!env.claim(core_id)) return null;
-        core.local.current_id = id;
-        const used = runner(&env.vm, budget);
+        core.local.ctx = .{ .identity = id, .core = core_id };
+        const used = runner(core.local.ctx, &env.vm, budget);
         env.cycles += used;
         env.release(core_id, .{ .preempted = .{} });
         return used;
@@ -473,14 +608,14 @@ pub const Kernel = struct {
     /// hasEcallHandler reports whether `id` forwards its ecalls to a parent
     /// instead of handling them as faayn calls.
     pub fn hasEcallHandler(self: *Kernel, id: ID) bool {
-        const env = self.envs.get(id) orelse return false;
+        const env = self.lookup(id) orelse return false;
         return env.hasEcall();
     }
 
     /// captureEcall records the ecall `id` just trapped on so the scheduler can
     /// put it on the queue. It does not advance the guest; the reply does.
     pub fn captureEcall(self: *Kernel, id: ID) void {
-        const env = self.envs.get(id) orelse return;
+        const env = self.lookup(id) orelse return;
         env.captureEcall();
     }
 
@@ -494,8 +629,8 @@ pub const Kernel = struct {
     ///     the machine does not expose the user counters, so it is emulated
     ///     rather than ending the guest; a runtime reads `time` at startup.
     ///   - anything else ends the guest with the trap cause as its status.
-    pub fn trap(self: *Kernel, thread: *Thread, cause: u64, tval: u64) void {
-        const caller = self.currentOf(0);
+    pub fn trap(self: *Kernel, core_id: u32, thread: *Thread, cause: u64, tval: u64) void {
+        const caller = self.currentOf(core_id);
         if (cause != mach.ecall_cause) {
             if (cause == mach.counter_cause and mach.emulateCounter(thread, tval)) return;
             self.exit(caller, cause);
@@ -524,7 +659,7 @@ pub const Kernel = struct {
     /// isHalted reports whether `id` has exited. A missing identity is not
     /// halted: there is no environment that could have stopped.
     pub fn isHalted(self: *Kernel, id: ID) bool {
-        const env = self.envs.get(id) orelse return false;
+        const env = self.lookup(id) orelse return false;
         return env.isDone();
     }
 
@@ -541,11 +676,32 @@ pub const Kernel = struct {
     /// without walking every `Env`. The address is physical, so a wake that
     /// names a shared page reaches a guest that parked on its virtual alias.
     fn wake(self: *Kernel, addr: HWAddr, at_most: u32) void {
+        self.envs_mu.lock();
+        self.wakeLocked(addr, at_most);
+        self.envs_mu.unlock();
+        // The woken environments may be parked on a sleeping core.
+        self.wakeAll();
+    }
+
+    /// wakeLocked is `wake` with the envs lock already held.
+    fn wakeLocked(self: *Kernel, addr: HWAddr, at_most: u32) void {
         var remaining = at_most;
         while (remaining > 0) : (remaining -= 1) {
             const waiter = self.locks.popAt(addr) orelse break;
             if (self.envs.get(waiter)) |env| env.wake();
         }
+    }
+
+    /// wakeCore interrupts `core_id`; a boot with no IPI makes it a no-op.
+    fn wakeCore(self: *Kernel, core_id: u32) void {
+        self.env.wake_core(core_id);
+    }
+
+    /// wakeAll interrupts every core. A waiter woken here may be scheduled on
+    /// any core, so without a reverse index the safe move is to kick them all.
+    fn wakeAll(self: *Kernel) void {
+        var core_id: u32 = 0;
+        while (core_id < self.cores.len) : (core_id += 1) self.env.wake_core(core_id);
     }
 
     /// attachCapServer creates the capability service for `id`, maps its pipe
@@ -554,7 +710,7 @@ pub const Kernel = struct {
     /// may be mounted wherever it likes. The pipe's own pages are mapped, not
     /// copied, because both ends write it.
     pub fn attachCapServer(self: *Kernel, id: ID, addr: u64) !void {
-        const env = self.envs.get(id) orelse return error.EnvNotFound;
+        const env = self.lookup(id) orelse return error.EnvNotFound;
         if (env.cap != null) return;
         const size = CapServer.pipe_config.size();
         const page: usize = @intCast(Space.PAGE_BYTES);
@@ -566,6 +722,9 @@ pub const Kernel = struct {
         env.cap = server;
         env.cap_buf = buf;
         env.cap_addr = addr;
+        self.servers_mu.lock();
+        defer self.servers_mu.unlock();
+        try self.servers.append(self.a, &env.cap.?);
     }
 
     /// attachEcall builds the kernel's client view of the queue `config` names
@@ -581,7 +740,7 @@ pub const Kernel = struct {
         if (!std.mem.isAligned(config.addr, Space.PAGE_BYTES)) return error.NotMapped;
         const lanes = ecall.clientLanes(config.req_queue_len, config.resp_queue_len);
         const size = dev.Pipe.size(&lanes);
-        const parent = self.envs.get(caller) orelse return error.NotMapped;
+        const parent = self.lookup(caller) orelse return error.NotMapped;
         const space = &parent.vm.space;
         const page_bytes: u64 = Space.PAGE_BYTES;
         const head = space.resolve(config.addr) catch return error.NotMapped;
@@ -597,13 +756,13 @@ pub const Kernel = struct {
     /// capAddr returns where `id`'s capability pipe is mapped, or null when it
     /// has none.
     pub fn capAddr(self: *Kernel, id: ID) ?u64 {
-        const env = self.envs.get(id) orelse return null;
+        const env = self.lookup(id) orelse return null;
         return env.cap_addr;
     }
 
     /// capServer returns the capability service attached to `id`, or null.
     pub fn capServer(self: *Kernel, id: ID) ?*CapServer {
-        const env = self.envs.get(id) orelse return null;
+        const env = self.lookup(id) orelse return null;
         if (env.cap) |*server| return server;
         return null;
     }
@@ -623,8 +782,8 @@ const CoreID = u32;
 /// Core is per-core state.
 const Core = struct {
     shared: struct {
-        /// mutex guards the whole shared state.
-        mu: std.atomic.Mutex,
+        /// mu guards the whole shared state.
+        mu: Spin,
         sched: Schedule,
     } align(CACHE_LINE_BYTES),
 
@@ -633,19 +792,26 @@ const Core = struct {
     local: struct {
         /// pos is private core state.
         pos: Schedule.TimeSlot = 0,
-        /// current_id is the running ID, used to reenter the kernel
-        /// during ecalls as the correct caller.
-        current_id: ID = 0,
+        /// ctx is the context of the environment this core put in user mode,
+        /// used to reenter the kernel during ecalls as the correct caller.
+        ctx: Ctx = .{ .identity = 0, .core = 0 },
     },
 
-    pub fn schedIsEmpty(self: *Core) bool {
+    /// nextSlot returns the next scheduled span after `last` together with its
+    /// entry, under the core lock so a concurrent `set`/`unset` cannot race the
+    /// read. It returns null when the schedule is empty.
+    pub const Slot = struct { slot: Schedule.TimeSlot, ent: Schedule.Entry };
+
+    pub fn nextSlot(self: *Core, last: ?Schedule.TimeSlot) ?Slot {
         self.lock();
         defer self.unlock();
-        return self.shared.sched.isEmpty();
+        const slot = self.shared.sched.next(last) catch return null;
+        const ent = self.shared.sched.get(slot) orelse return null;
+        return .{ .slot = slot, .ent = ent };
     }
 
     fn lock(self: *Core) void {
-        while (!self.shared.mu.tryLock()) {}
+        self.shared.mu.lock();
     }
 
     fn unlock(self: *Core) void {
@@ -679,7 +845,7 @@ const WatchAny = @import("dnu/faayn").WatchAny;
 /// VMEnv is one running environment: a guest and the bookkeeping around it.
 const VMEnv = struct {
     parent: ID,
-    mu: std.atomic.Mutex = .unlocked,
+    mu: Spin = .{},
     vm: VM,
     /// cycles is how much compute the environment has used.
     cycles: u64 = 0,
@@ -754,7 +920,7 @@ const VMEnv = struct {
     };
 
     fn lock(self: *VMEnv) void {
-        while (!self.mu.tryLock()) {}
+        self.mu.lock();
     }
 
     fn unlock(self: *VMEnv) void {
@@ -960,32 +1126,50 @@ const VMEnv = struct {
 
     /// mount maps `bytes` of hardware starting at `hw` at `at`, reusing the
     /// pages rather than copying them. It holds the environment lock while its
-    /// address space changes.
+    /// address space changes, and refuses while the environment is in user
+    /// mode: a running guest has already loaded the page table, so a mapping
+    /// change would neither take effect nor be safe.
     pub fn mount(self: *VMEnv, at: u64, hw: HWAddr, bytes: u64) !void {
         self.lock();
         defer self.unlock();
+        if (self.isRunningLocked()) return error.Busy;
         try self.vm.space.mount(at, hw, bytes);
     }
 
     /// unmount drops the mappings for `[at, at + len)`. It holds the
-    /// environment lock while its address space changes.
+    /// environment lock while its address space changes, and refuses while the
+    /// environment is in user mode for the same reason as `mount`.
     pub fn unmount(self: *VMEnv, at: u64, len: u64) !void {
         self.lock();
         defer self.unlock();
+        if (self.isRunningLocked()) return error.Busy;
         try self.vm.space.unmount(at, len);
     }
 
-    /// unmapAll drops every mapping in the address space.
-    pub fn unmapAll(self: *VMEnv) void {
+    /// unmapAll drops every mapping in the address space, or refuses while the
+    /// environment is in user mode.
+    pub fn unmapAll(self: *VMEnv) !void {
         self.lock();
         defer self.unlock();
+        if (self.isRunningLocked()) return error.Busy;
         self.vm.space.unmapAll();
+    }
+
+    /// isRunningLocked reports whether the environment is in user mode. The
+    /// caller must hold the environment lock.
+    fn isRunningLocked(self: *VMEnv) bool {
+        return switch (self.status) {
+            .running => true,
+            else => false,
+        };
     }
 };
 
 pub const VM = struct { thread: Thread, space: Space };
 
 const Locks = struct {
+    /// mu guards the whole park index.
+    mu: Spin = .{},
     /// locked holds every parked `(addr, id)`. The belief is not stored: it is
     /// read back from the guest's own watch set when the env is woken.
     locked: Tree,
@@ -1002,6 +1186,8 @@ const Locks = struct {
     pub fn add(self: *Locks, a: std.mem.Allocator, id: ID, addr: HWAddr, belief: u32) !void {
         _ = a;
         _ = belief;
+        self.mu.lock();
+        defer self.mu.unlock();
         try self.locked.put(.{ .addr = addr, .id = id }, {});
     }
 
@@ -1023,6 +1209,8 @@ const Locks = struct {
 
     /// drop removes `id` from every address it is parked on.
     pub fn drop(self: *Locks, a: std.mem.Allocator, id: ID) void {
+        self.mu.lock();
+        defer self.mu.unlock();
         var doomed: std.ArrayListUnmanaged(Key) = .empty;
         defer doomed.deinit(a);
         var it = self.locked.iterator() catch return;
@@ -1038,6 +1226,8 @@ const Locks = struct {
     /// is. The tree is ordered by address, so the scan stops at the first
     /// address past `addr`.
     pub fn popAt(self: *Locks, addr: HWAddr) ?ID {
+        self.mu.lock();
+        defer self.mu.unlock();
         var found: ?Key = null;
         var it = self.locked.iterator() catch return null;
         defer it.deinit();
@@ -1058,6 +1248,8 @@ const Locks = struct {
 
     /// containsIden reports whether `id` is parked anywhere.
     pub fn containsIden(self: *Locks, id: ID) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
         var it = self.locked.iterator() catch return false;
         defer it.deinit();
         while (true) {

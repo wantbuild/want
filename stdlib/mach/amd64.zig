@@ -589,13 +589,10 @@ pub const Frame = extern struct {
     rflags: u64,
 };
 
-/// amd64_active is the address of the running Hart, read by the naked stubs
-/// through the exported `amd64_active` symbol.
-export var amd64_active: usize = 0;
-/// amd64_scratch_user_rsp and amd64_scratch_hw are the words the naked stubs
-/// use to pass state to Zig; they are exported because the stubs name them.
-export var amd64_scratch_user_rsp: u64 = 0;
-export var amd64_scratch_hw: u64 = 0;
+/// gs_base_msr is `IA32_GS_BASE`. The kernel keeps the running `Hart` address
+/// there, so every hart's naked stubs read their own state as `%gs:offset`
+/// instead of a single global.
+const gs_base_msr: u32 = 0xC0000101;
 
 /// Hart is the per-core state the trap path needs. The field order is
 /// load-bearing: the naked stubs read it by fixed offset.
@@ -615,10 +612,12 @@ pub const Hart = extern struct {
     /// cause and tval are the last trap's vector and fault address.
     cause: u64 = 0,
     tval: u64 = 0,
-    /// scratch_user_rsp is unused; the stub uses the global of that name.
+    /// scratch_user_rsp is where the stub parks the user rsp across a trap.
     scratch_user_rsp: u64 = 0,
     /// kregs parks rbx, rbp, r12, r13, r14, r15 across a guest run.
     kregs: [6]u64 = @splat(0),
+    /// hw is the hardware exception frame pointer parked by a fault stub.
+    hw: u64 = 0,
 };
 
 comptime {
@@ -632,6 +631,7 @@ comptime {
     std.debug.assert(@offsetOf(Hart, "tval") == 56);
     std.debug.assert(@offsetOf(Hart, "scratch_user_rsp") == 64);
     std.debug.assert(@offsetOf(Hart, "kregs") == 72);
+    std.debug.assert(@offsetOf(Hart, "hw") == 120);
     std.debug.assert(@offsetOf(Frame, "rip") == 128);
     std.debug.assert(@offsetOf(Frame, "rflags") == 136);
     std.debug.assert(@offsetOf(Thread, "fs_base") == 144);
@@ -669,13 +669,19 @@ fn loadDescriptor(comptime insn: []const u8, limit: u16, base: u64) void {
         : .{ .memory = true });
 }
 
-var gdt: [8]u64 align(16) = @splat(0);
-var tss: Tss align(16) = @splat(0);
+/// max_harts bounds the per-hart GDT, TSS, and trap stack.
+pub const max_harts = 8;
+
+/// gdts, tsses, and trap_stacks are per-hart: a TSS descriptor names its own
+/// TSS, and rsp0 names its own trap stack, so hardware exceptions from
+/// different harts never share a stack. The IDT is shared.
+var gdts: [max_harts][8]u64 align(16) = @splat(@splat(0));
+var tsses: [max_harts]Tss align(16) = @splat(@splat(0));
+var trap_stacks: [max_harts][16 * 1024]u8 align(16) = undefined;
 var idt: [256]IdtEntry align(16) = @splat(.{ .offset_low = 0, .selector = 0, .ist = 0, .kind = 0, .offset_mid = 0, .offset_high = 0, .zero = 0 });
-var trap_stack: [16 * 1024]u8 align(16) = undefined;
 
 /// setTssDescriptor writes the two GDT slots a 64-bit TSS descriptor occupies.
-pub fn setTssDescriptor(index: usize, base: u64, limit: u16) void {
+pub fn setTssDescriptor(gdt: *[8]u64, index: usize, base: u64, limit: u16) void {
     const low: u64 = (@as(u64, limit) & 0xffff) |
         ((base & 0x00ff_ffff) << 16) |
         (@as(u64, 0x89) << 40) |
@@ -716,23 +722,35 @@ fn rdmsr(msr: u32) u64 {
 
 /// install programs the per-hart, run-once machine state: the GDT, IDT, TSS,
 /// and the `syscall` MSRs. `root` is the kernel's own page table.
-pub fn install(hart: *Hart, root: *Table, handler: ?TrapHandler) void {
+pub fn install(hart: *Hart, core: u32, root: *Table, handler: ?TrapHandler) void {
     setKernelBase(kernel_vma);
     setKernelRoot(root);
     hart.handler = if (handler) |h| @intFromPtr(h) else 0;
     hart.kernel_cr3 = @intFromPtr(root);
 
     // GDT: null, kernel code, kernel data, user data, user code, TSS.
+    const gdt = &gdts[core];
+    const tss = &tsses[core];
     gdt[0] = 0;
     gdt[1] = 0x00af_9a00_0000_ffff; // kernel code 0x08
     gdt[2] = 0x00af_9200_0000_ffff; // kernel data 0x10
     gdt[3] = 0x00af_f200_0000_ffff; // user data 0x18
     gdt[4] = 0x00af_fa00_0000_ffff; // user code 0x20
-    std.mem.writeInt(u64, tss[4..12], @intFromPtr(&trap_stack) + trap_stack.len, .little);
+    const trap_stack = &trap_stacks[core];
+    std.mem.writeInt(u64, tss[4..12], @intFromPtr(trap_stack) + trap_stack.len, .little);
     std.mem.writeInt(u16, tss[102..104], 104, .little);
-    setTssDescriptor(5, @intFromPtr(&tss), @sizeOf(Tss) - 1);
+    setTssDescriptor(gdt, 5, @intFromPtr(tss), @sizeOf(Tss) - 1);
 
-    loadDescriptor("lgdt", @sizeOf(@TypeOf(gdt)) - 1, @intFromPtr(&gdt));
+    loadDescriptor("lgdt", @sizeOf([8]u64) - 1, @intFromPtr(gdt));
+    // Reload CS from the new GDT: an AP arrives with the trampoline's CS, which
+    // is no longer the code selector in this table.
+    asm volatile (
+        \\ leaq 1f(%%rip), %%rax
+        \\ pushq $0x08
+        \\ pushq %%rax
+        \\ lretq
+        \\ 1:
+        ::: .{ .rax = true, .memory = true });
     asm volatile ("ltr %[s]" : : [s] "r" (@as(u16, 0x28)), : .{ .memory = true });
 
     idtSet(14, @intFromPtr(&amd64_page_fault_entry), 0);
@@ -744,12 +762,15 @@ pub fn install(hart: *Hart, root: *Table, handler: ?TrapHandler) void {
     wrmsr(0xC0000081, (@as(u64, 0x10) << 48) | (@as(u64, 0x08) << 32)); // STAR
     wrmsr(0xC0000082, @intFromPtr(&amd64_syscall_entry)); // LSTAR
     wrmsr(0xC0000084, 0x600); // SFMASK: clear IF and DF
+    // The running Hart lives in GS base so the naked stubs find it even if a
+    // fault arrives before the first `run` enters a guest.
+    wrmsr(gs_base_msr, @intFromPtr(hart));
 }
 
 /// run enters `thread` in ring 3 with the page table `space`, and returns when
 /// the guest traps.
 pub fn run(hart: *Hart, thread: *Thread, space: anytype) void {
-    amd64_active = @intFromPtr(hart);
+    wrmsr(gs_base_msr, @intFromPtr(hart));
     hart.current = @intFromPtr(thread);
     hart.user_cr3 = if (space.root) |root| (@intFromPtr(root) - kernel_base) else 0;
     asm volatile ("call *%[f]"
@@ -761,7 +782,7 @@ pub fn run(hart: *Hart, thread: *Thread, space: anytype) void {
 /// trapMain copies the trap frame into the running Thread, invokes the handler,
 /// and returns to the kernel. The naked stubs call it by name.
 fn trapMain(frame: *Frame, cause: u64, tval: u64) callconv(.c) noreturn {
-    const hart: *Hart = @ptrFromInt(amd64_active);
+    const hart: *Hart = @ptrFromInt(rdmsr(gs_base_msr));
     // The trap arrived with the guest CR3 active. Switch to the kernel's own
     // table before touching physical memory: the kernel dereferences the
     // frames `resolve` returns through its identity map, which the guest table
@@ -775,7 +796,7 @@ fn trapMain(frame: *Frame, cause: u64, tval: u64) callconv(.c) noreturn {
     thread.rip = frame.rip;
     thread.rflags = frame.rflags;
     thread.fs_base = rdmsr(0xC0000100);
-    thread.regs[Thread.rsp] = amd64_scratch_user_rsp;
+    thread.regs[Thread.rsp] = hart.scratch_user_rsp;
     hart.cause = cause;
     hart.tval = tval;
     if (hart.handler != 0) {
@@ -794,20 +815,19 @@ fn trapMain(frame: *Frame, cause: u64, tval: u64) callconv(.c) noreturn {
 /// mode. `amd64_resume` jumps back to the instruction after the call in `run`.
 fn amd64_enter() callconv(.naked) void {
     asm volatile (
-        \\ movq amd64_active(%%rip), %%rdi
         \\ movq (%%rsp), %%rax
-        \\ movq %%rax, 8(%%rdi)
+        \\ movq %%rax, %%gs:8
         \\ leaq 8(%%rsp), %%rax
-        \\ movq %%rax, 0(%%rdi)
-        \\ movq %%rbx, 72(%%rdi)
-        \\ movq %%rbp, 80(%%rdi)
-        \\ movq %%r12, 88(%%rdi)
-        \\ movq %%r13, 96(%%rdi)
-        \\ movq %%r14, 104(%%rdi)
-        \\ movq %%r15, 112(%%rdi)
-        \\ movq 24(%%rdi), %%rax
+        \\ movq %%rax, %%gs:0
+        \\ movq %%rbx, %%gs:72
+        \\ movq %%rbp, %%gs:80
+        \\ movq %%r12, %%gs:88
+        \\ movq %%r13, %%gs:96
+        \\ movq %%r14, %%gs:104
+        \\ movq %%r15, %%gs:112
+        \\ movq %%gs:24, %%rax
         \\ movq %%rax, %%cr3
-        \\ movq 32(%%rdi), %%rdi
+        \\ movq %%gs:32, %%rdi
         \\ movq 144(%%rdi), %%rax
         \\ movq %%rax, %%rdx
         \\ shrq $32, %%rdx
@@ -838,9 +858,8 @@ fn amd64_enter() callconv(.naked) void {
 /// user rsp and moves to the kernel stack first.
 fn amd64_syscall_entry() callconv(.naked) void {
     asm volatile (
-        \\ movq %%rsp, amd64_scratch_user_rsp(%%rip)
-        \\ movq amd64_active(%%rip), %%rsp
-        \\ movq 0(%%rsp), %%rsp
+        \\ movq %%rsp, %%gs:64
+        \\ movq %%gs:0, %%rsp
         \\ andq $-16, %%rsp
         \\ pushq %%r11
         \\ pushq %%rcx
@@ -874,7 +893,7 @@ fn amd64_syscall_entry() callconv(.naked) void {
 /// rsp points at the error code.
 fn excStubAsm(comptime vector: u64) []const u8 {
     return std.fmt.comptimePrint(
-        \\ movq %%rsp, amd64_scratch_hw(%%rip)
+        \\ movq %%rsp, %%gs:120
         \\ pushq %%r15
         \\ pushq %%r14
         \\ pushq %%r13
@@ -891,9 +910,9 @@ fn excStubAsm(comptime vector: u64) []const u8 {
         \\ pushq %%rdx
         \\ pushq $0
         \\ pushq %%rax
-        \\ movq amd64_scratch_hw(%%rip), %%rax
+        \\ movq %%gs:120, %%rax
         \\ movq 32(%%rax), %%rcx
-        \\ movq %%rcx, amd64_scratch_user_rsp(%%rip)
+        \\ movq %%rcx, %%gs:64
         \\ pushq 8(%%rax)
         \\ pushq 24(%%rax)
         \\ movq %%rsp, %%rdi
@@ -917,17 +936,16 @@ fn amd64_general_protection_entry() callconv(.naked) void {
 /// back into `run`.
 fn amd64_resume() callconv(.naked) noreturn {
     asm volatile (
-        \\ movq amd64_active(%%rip), %%rax
-        \\ movq 16(%%rax), %%rcx
+        \\ movq %%gs:16, %%rcx
         \\ movq %%rcx, %%cr3
-        \\ movq 72(%%rax), %%rbx
-        \\ movq 80(%%rax), %%rbp
-        \\ movq 88(%%rax), %%r12
-        \\ movq 96(%%rax), %%r13
-        \\ movq 104(%%rax), %%r14
-        \\ movq 112(%%rax), %%r15
-        \\ movq 0(%%rax), %%rsp
-        \\ movq 8(%%rax), %%rcx
+        \\ movq %%gs:72, %%rbx
+        \\ movq %%gs:80, %%rbp
+        \\ movq %%gs:88, %%r12
+        \\ movq %%gs:96, %%r13
+        \\ movq %%gs:104, %%r14
+        \\ movq %%gs:112, %%r15
+        \\ movq %%gs:0, %%rsp
+        \\ movq %%gs:8, %%rcx
         \\ jmp *%%rcx
     );
 }

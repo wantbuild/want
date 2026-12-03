@@ -50,8 +50,33 @@ const scratch_va: u64 = 0x7_0000_0000;
 /// the userspace pages.
 var pool: [8 << 20]u8 align(4096) = undefined;
 
-/// hart is the kernel's per-core machine state.
-var hart: mach.riscv64.Hart = undefined;
+/// fba_state backs the kernel's allocator. A `FixedBufferAllocator` is not
+/// thread-safe, so `locked_alloc` serializes every core's allocation; both are
+/// global so their addresses stay stable for the kernel's lifetime.
+var fba_state: std.heap.FixedBufferAllocator = undefined;
+var locked_alloc: kernel_mod.LockedAllocator = undefined;
+
+/// max_cores bounds the harts this boot starts, matching the machine's
+/// per-hart trap table.
+const max_cores: u32 = mach.riscv64.max_harts;
+/// stack_bytes is each hart's boot and kernel stack.
+const stack_bytes: usize = 64 * 1024;
+
+/// stacks holds one stack per hart. Every hart starts at the same entry as
+/// hart 0, so each needs its own stack before it can park.
+export var stacks: [max_cores][stack_bytes]u8 align(16) = undefined;
+
+/// harts is the per-hart machine state, indexed by hart id (== core id).
+var harts: [max_cores]mach.riscv64.Hart = undefined;
+
+/// boot_ready is set once hart 0 has initialized the kernel and installed its
+/// own trap vector; a secondary waits on it before installing and running.
+var boot_ready: std.atomic.Value(bool) = .init(false);
+
+/// core_wake is set by `wakeCore` for a core with nothing to do. `idle` polls
+/// it instead of using `wfi`: the trap vector assumes user-mode traps, so a
+/// machine interrupt during kernel idle would corrupt the parked context.
+var core_wake: [max_cores]std.atomic.Value(bool) = @splat(.init(false));
 
 /// kernel is the one kernel this boot runs.
 var kernel: kernel_mod.Kernel = undefined;
@@ -108,10 +133,22 @@ fn sleep(cycles: u64) void {
     while (i < cycles) : (i += 1) std.atomic.spinLoopHint();
 }
 
+/// idle parks a core with nothing to do until another core wakes it. It polls
+/// rather than `wfi`: the trap vector assumes user-mode traps, so a machine
+/// interrupt during kernel idle would corrupt the parked context.
+fn idle(core_id: u32) void {
+    while (!core_wake[core_id].swap(false, .acquire)) std.atomic.spinLoopHint();
+}
+
+/// wakeCore posts a wake for `core_id`, so its idle loop rechecks for work.
+fn wakeCore(core_id: u32) void {
+    if (core_id < max_cores) core_wake[core_id].store(true, .release);
+}
+
 /// VM is the kernel's guest type, derived from its public `Runner` so the
 /// boot need not name it.
 const RunnerFn = @typeInfo(kernel_mod.Env.Runner).pointer.child;
-const VM = @typeInfo(@typeInfo(RunnerFn).@"fn".param_types[0].?).pointer.child;
+const VM = @typeInfo(@typeInfo(RunnerFn).@"fn".param_types[1].?).pointer.child;
 
 /// mount maps `bytes` of hardware starting at `hw` into `space` at `at`.
 /// mount and unmount are the kernel-side memory hooks. In machine mode the
@@ -138,24 +175,33 @@ fn resolve(space: ?*mach.Space, va: u64) anyerror!u64 {
     return va;
 }
 
-/// runner enters the guest for one slice through the riscv64 runner.
-fn runner(vm: *VM, max_cycles: u64) u64 {
+/// runner enters the guest for one slice through the riscv64 runner, on the
+/// hart named by `ctx.core`.
+fn runner(ctx: kernel_mod.Ctx, vm: *VM, max_cycles: u64) u64 {
     const thread = &vm.thread;
     const before = thread.cycle;
-    mach.riscv64.run(&hart, thread, &vm.space, max_cycles);
+    mach.riscv64.run(&harts[ctx.core], thread, &vm.space, max_cycles);
     return thread.cycle - before;
 }
 
 /// _start is the image entry, pinned to the start of RAM because QEMU's
-/// `-bios none -kernel` jumps there rather than to the ELF entry.
+/// `-bios none -kernel` jumps there rather than to the ELF entry. Every hart
+/// lands here; hart 0 boots the kernel and the rest park until it is ready.
 export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
     asm volatile (
-        \\ la sp, __stack_top
+        \\ csrr a0, mhartid
+        \\ la t0, stacks
+        \\ slli t1, a0, 16
+        \\ add t0, t0, t1
+        \\ li t1, 65536
+        \\ add t0, t0, t1
+        \\ mv sp, t0
         \\ call bootMain
     );
 }
 
-export fn bootMain() callconv(.c) noreturn {
+export fn bootMain(hartid: u64) callconv(.c) noreturn {
+    if (hartid != 0) secondaryMain(@intCast(hartid));
     uart.write("dnu init: riscv64 qemu virt\n");
 
     // The descriptor the host placed in RAM with QEMU's `-device loader`. It
@@ -169,6 +215,7 @@ export fn bootMain() callconv(.c) noreturn {
     }
     const image = @as([*]const u8, @ptrFromInt(bp.program_at))[0..@intCast(bp.program_len)];
     const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..@intCast(bp.program_at - arena_start)];
+    const ncores: u32 = @min(if (bp.cores == 0) 1 else bp.cores, max_cores);
     const config = Config{
         .image = image,
         .arena = arena,
@@ -182,19 +229,23 @@ export fn bootMain() callconv(.c) noreturn {
         .scenario_addr = scenario_addr,
         .scenario_max = scenario_max,
         .scenario_va = scenario_va,
+        .cores = ncores,
     };
 
-    var fba = std.heap.FixedBufferAllocator.init(&pool);
-    const a = fba.allocator();
+    fba_state = std.heap.FixedBufferAllocator.init(&pool);
+    locked_alloc = .init(fba_state.allocator());
+    const a = locked_alloc.allocator();
     kernel = kernel_mod.Kernel.init(.{
         .random = randomFill,
         .allocator = a,
         .sleep = sleep,
+        .idle = &idle,
+        .wake_core = &wakeCore,
         .runner = &runner,
         .mount = &mount,
         .unmount = &unmount,
         .resolve = &resolve,
-    }, 1, .{
+    }, ncores, .{
         .round_cycles = config.round_cycles,
         .slot_min_cycles = config.slot_min_cycles,
     }) catch {
@@ -202,7 +253,10 @@ export fn bootMain() callconv(.c) noreturn {
         test_finisher.* = finisher_fail;
         unreachable;
     };
-    mach.riscv64.install(&hart, ecall);
+    mach.riscv64.install(&harts[0], ecall);
+    // Release the secondaries, then run hart 0's own schedule. They may reach
+    // `kernel.run` before `launch` schedules ID 1; they idle until it does.
+    boot_ready.store(true, .release);
 
     const status = launch(&kernel, config) catch unreachable;
 
@@ -221,11 +275,25 @@ export fn bootMain() callconv(.c) noreturn {
     unreachable;
 }
 
+/// secondaryMain is a non-zero hart: it waits for hart 0's kernel to be ready,
+/// installs its own trap vector, and drives the run loop until shutdown.
+fn secondaryMain(core_id: u32) noreturn {
+    if (core_id >= max_cores) {
+        while (true) asm volatile ("wfi");
+    }
+    while (!boot_ready.load(.acquire)) std.atomic.spinLoopHint();
+    mach.riscv64.install(&harts[core_id], ecall);
+    kernel.run(core_id) catch {};
+    while (true) asm volatile ("wfi");
+}
+
 /// ecall is the machine trap handler: it forwards the trap to the kernel, which
-/// owns the decoding and the policy.
+/// owns the decoding and the policy. The hart's pointer names its core, so the
+/// kernel re-enters as the right caller.
 pub fn ecall(hart_ptr: *mach.riscv64.Hart, thread: *mach.riscv64.Thread, cause: u64, tval: u64) void {
-    _ = hart_ptr;
-    kernel.trap(thread, cause, tval);
+    const base: usize = @intFromPtr(&harts[0]);
+    const core: u32 = @intCast((@intFromPtr(hart_ptr) - base) / @sizeOf(mach.riscv64.Hart));
+    kernel.trap(core, thread, cause, tval);
 }
 
 /// putHex writes `value` in hexadecimal with a `0x` prefix.

@@ -864,6 +864,9 @@ pub fn Server(comptime Thread: type) type {
         pipe: dev.Pipe,
         secret: *[32]u8,
         id: Identity,
+        /// mu serializes the pipe and `pending_wait`: the owner serves requests
+        /// on its core while another core's `exit` calls `halted`.
+        mu: std.atomic.Mutex = .unlocked,
         /// asker synchronizes access to the pipe. It holds no context of its own,
         /// so it can be built in `init` even though the Server is returned by value.
         asker: P.proto.Server,
@@ -888,6 +891,14 @@ pub fn Server(comptime Thread: type) type {
             return dev.Pipe.init(queue_mem, &P.server_lanes);
         }
 
+        fn lock(self: *@This()) void {
+            while (!self.mu.tryLock()) {}
+        }
+
+        fn unlock(self: *@This()) void {
+            self.mu.unlock();
+        }
+
         /// init returns a Server for the pipe in `queue_mem`. Every operation that
         /// needs the environment's address space or identities goes to `handler`.
         pub fn init(secret: *[32]u8, id: Identity, queue_mem: []const u8, service: Service(Thread)) dev.Pipe.InitError!@This() {
@@ -909,6 +920,8 @@ pub fn Server(comptime Thread: type) type {
         /// served one. It is the cooperative driver's entry: a request just
         /// consumed leaves the reply lane with room, so the reply never waits.
         pub fn serveOneNB(self: *@This()) bool {
+            self.lock();
+            defer self.unlock();
             _ = self.drainNotify();
             var request: P.Request = undefined;
             if (self.pipe.lane(self.asker.base).tryConsume(std.mem.asBytes(&request)) == null) return false;
@@ -923,6 +936,8 @@ pub fn Server(comptime Thread: type) type {
         /// fields its `waitFor` on its own capability server, so the kernel asks
         /// every server, not just the target's.
         pub fn halted(self: *@This(), target: Identity, status: u64) bool {
+            self.lock();
+            defer self.unlock();
             var answered = false;
             var i: usize = 0;
             while (i < self.pending_wait_len) {
@@ -1206,6 +1221,8 @@ pub fn initSpace(e: anyerror) Error {
         error.PageNotMapped, error.OutOfBounds, error.BadAddress => error.NotMapped,
         error.PageAlreadyMapped => error.AlreadyMapped,
         error.NotMounted => error.NotMounted,
+        // A target in user mode cannot take a mapping change.
+        error.Busy => error.NotMapped,
         else => error.CapDecryptFailed,
     };
 }

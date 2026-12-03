@@ -104,4 +104,6 @@ pub const BootPlan = extern struct {
     /// scratch_bytes is how much of the arena the first process may carve
     /// child stacks, service buffers, and heaps from.
     scratch_bytes: u64 = 0,
+    /// cores is how many harts the boot should bring up. Zero means one.
+    cores: u32 = 1,
 };

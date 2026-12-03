@@ -42,8 +42,37 @@ const scenario_va: u64 = 0x6_0000_0000;
 /// the userspace pages.
 var pool: [8 << 20]u8 align(4096) = undefined;
 
-/// hart is the kernel's per-core machine state.
-var hart: mach.amd64.Hart = .{};
+/// fba_state backs the kernel's allocator. A `FixedBufferAllocator` is not
+/// thread-safe, so `locked_alloc` serializes every core's allocation; both are
+/// global so their addresses stay stable for the kernel's lifetime.
+var fba_state: std.heap.FixedBufferAllocator = undefined;
+var locked_alloc: kernel_mod.LockedAllocator = undefined;
+
+/// max_cores bounds the harts this boot starts, matching the machine's
+/// per-hart tables.
+const max_cores: u32 = mach.amd64.max_harts;
+/// stack_bytes is each hart's kernel stack.
+const stack_bytes: usize = 64 * 1024;
+
+/// harts is the per-hart machine state, indexed by core id (== APIC id).
+var harts: [max_cores]mach.amd64.Hart = @splat(.{});
+
+/// ap_stacks is one kernel stack per hart. The AP trampoline picks its own by
+/// APIC id before calling `apMain`.
+export var ap_stacks: [max_cores][stack_bytes]u8 align(16) = undefined;
+
+/// boot_ready is set once hart 0 has initialized the kernel and installed its
+/// own trap vector, so an AP knows the shared kernel is usable.
+var boot_ready: std.atomic.Value(bool) = .init(false);
+
+/// core_wake is set by `wakeCore` for a core with nothing to do. `idle` polls
+/// it instead of `hlt`: no interrupt wakes a halted core yet.
+var core_wake: [max_cores]std.atomic.Value(bool) = @splat(.init(false));
+
+/// ap_trampoline_start and ap_trampoline_end bracket the AP bring-up blob in
+/// `amd64_entry.S`; `copyTrampoline` moves it to physical 0x8000.
+extern var ap_trampoline_start: u8;
+extern var ap_trampoline_end: u8;
 
 /// kernel is the one kernel this boot runs.
 var kernel: kernel_mod.Kernel = undefined;
@@ -81,10 +110,79 @@ fn sleep(cycles: u64) void {
     while (i < cycles) : (i += 1) std.atomic.spinLoopHint();
 }
 
+/// idle parks a core with nothing to do until another core wakes it. It polls
+/// rather than `hlt`: no interrupt wakes a halted core yet.
+fn idle(core_id: u32) void {
+    while (!core_wake[core_id].swap(false, .acquire)) asm volatile ("pause");
+}
+
+/// wakeCore posts a wake for `core_id`, so its idle loop rechecks for work.
+fn wakeCore(core_id: u32) void {
+    if (core_id < max_cores) core_wake[core_id].store(true, .release);
+}
+
+/// lapic_base is the local APIC's MMIO page, mapped uncached by the boot.
+const lapic_base: usize = 0xFEE0_0000;
+
+fn lapicWrite(off: usize, value: u32) void {
+    const p: *volatile u32 = @ptrFromInt(lapic_base + off);
+    p.* = value;
+}
+
+/// lapicWait spins until the ICR's delivery-status bit clears.
+fn lapicWait() void {
+    const icr: *volatile u32 = @ptrFromInt(lapic_base + 0x300);
+    var spins: usize = 0;
+    while (icr.* & (1 << 12) != 0 and spins < 1_000_000) : (spins += 1) {
+        asm volatile ("pause");
+    }
+}
+
+/// sendIpi broadcasts an IPI to every AP but this hart; `bits` carries the
+/// level/trigger flags. Destination shorthand 0b11 excludes the sender.
+fn sendIpi(mode: u32, vector: u32, bits: u32) void {
+    lapicWrite(0x300, (mode << 8) | bits | (0b11 << 18) | vector);
+    lapicWait();
+}
+
+/// copyTrampoline places the AP trampoline at physical 0x8000, where the SIPI
+/// vector points.
+fn copyTrampoline() void {
+    const len = @intFromPtr(&ap_trampoline_end) - @intFromPtr(&ap_trampoline_start);
+    const src = @as([*]const u8, @ptrFromInt(@intFromPtr(&ap_trampoline_start)))[0..len];
+    const dst: [*]u8 = @ptrFromInt(0x8000);
+    @memcpy(dst[0..len], src);
+}
+
+/// startAps runs the INIT-SIPI-SIPI sequence that starts every AP in the
+/// trampoline at 0x8000.
+fn startAps() void {
+    sendIpi(0b101, 0, 1 << 14); // INIT, level assert
+    sleep(10_000_000);
+    sendIpi(0b101, 0, (1 << 14) | (1 << 15)); // INIT, level deassert
+    sleep(1_000_000);
+    var round: usize = 0;
+    while (round < 2) : (round += 1) {
+        sendIpi(0b110, 0x08, 0); // SIPI to page 0x8000
+        sleep(1_000_000);
+    }
+}
+
+/// apMain is the AP trampoline's 64-bit target: it installs its own trap vector
+/// and drives the run loop until shutdown. It is called by the trampoline, so
+/// it must be exported under that name.
+export fn apMain(core: u32) callconv(.c) noreturn {
+    if (core >= max_cores) halt();
+    mach.amd64.install(&harts[core], core, &amd64_boot_pml4, ecall);
+    while (!boot_ready.load(.acquire)) asm volatile ("pause");
+    kernel.run(core) catch {};
+    halt();
+}
+
 /// VM is the kernel's guest type, derived from its public `Runner` so the boot
 /// need not name it.
 const RunnerFn = @typeInfo(kernel_mod.Env.Runner).pointer.child;
-const VM = @typeInfo(@typeInfo(RunnerFn).@"fn".param_types[0].?).pointer.child;
+const VM = @typeInfo(@typeInfo(RunnerFn).@"fn".param_types[1].?).pointer.child;
 
 /// mount maps `bytes` of hardware starting at `hw` into `space` at `at`. A
 /// kernel pool address is offset by `kernel_vma`; a device address is already
@@ -111,10 +209,11 @@ fn resolve(space: ?*mach.Space, va: u64) anyerror!u64 {
     return if (va >= mach.amd64.kernel_vma) va - mach.amd64.kernel_vma else va;
 }
 
-/// runner enters the guest for one slice through the amd64 runner.
-fn runner(vm: *VM, max_cycles: u64) u64 {
+/// runner enters the guest for one slice through the amd64 runner, on the hart
+/// named by `ctx.core`.
+fn runner(ctx: kernel_mod.Ctx, vm: *VM, max_cycles: u64) u64 {
     _ = max_cycles;
-    mach.amd64.run(&hart, &vm.thread, &vm.space);
+    mach.amd64.run(&harts[ctx.core], &vm.thread, &vm.space);
     return 1;
 }
 
@@ -130,6 +229,7 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
     }
     const image = @as([*]const u8, @ptrFromInt(bp.program_at))[0..@intCast(bp.program_len)];
     const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..@intCast(bp.program_at - arena_start)];
+    const ncores: u32 = @min(if (bp.cores == 0) 1 else bp.cores, max_cores);
     const config = Config{
         .image = image,
         .arena = arena,
@@ -143,19 +243,23 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
         .scenario_addr = scenario_addr,
         .scenario_max = scenario_max,
         .scenario_va = scenario_va,
+        .cores = ncores,
     };
 
-    var fba = std.heap.FixedBufferAllocator.init(&pool);
-    const a = fba.allocator();
+    fba_state = std.heap.FixedBufferAllocator.init(&pool);
+    locked_alloc = .init(fba_state.allocator());
+    const a = locked_alloc.allocator();
     kernel = kernel_mod.Kernel.init(.{
         .random = randomFill,
         .allocator = a,
         .sleep = sleep,
+        .idle = &idle,
+        .wake_core = &wakeCore,
         .runner = &runner,
         .mount = &mount,
         .unmount = &unmount,
         .resolve = &resolve,
-    }, 1, .{
+    }, ncores, .{
         .round_cycles = config.round_cycles,
         .slot_min_cycles = config.slot_min_cycles,
     }) catch {
@@ -163,8 +267,15 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
         halt();
     };
     serialWrite("dnu init: kernel up\n");
-    mach.amd64.install(&hart, &amd64_boot_pml4, ecall);
+    mach.amd64.install(&harts[0], 0, &amd64_boot_pml4, ecall);
     serialWrite("dnu init: installed\n");
+    // Release the APs, then run hart 0's own schedule. They may reach
+    // `kernel.run` before `launch` schedules ID 1; they idle until it does.
+    boot_ready.store(true, .release);
+    if (ncores > 1) {
+        copyTrampoline();
+        startAps();
+    }
 
     const status = launch(&kernel, config) catch |err| {
         serialWrite("dnu init: launch failed: ");
@@ -188,8 +299,9 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
 /// ecall is the machine trap handler: it forwards the trap to the kernel, which
 /// owns the decoding and the policy.
 pub fn ecall(hart_ptr: *mach.amd64.Hart, thread: *mach.Thread, cause: u64, tval: u64) void {
-    _ = hart_ptr;
-    kernel.trap(thread, cause, tval);
+    const base: usize = @intFromPtr(&harts[0]);
+    const core: u32 = @intCast((@intFromPtr(hart_ptr) - base) / @sizeOf(mach.amd64.Hart));
+    kernel.trap(core, thread, cause, tval);
 }
 
 /// poweroff asks QEMU's ACPI PM to enter S5, which ends the emulator cleanly.

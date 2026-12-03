@@ -115,12 +115,18 @@ fn boot(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, plan: pla
 /// bootSized is `boot` with an explicit PID 1 scratch size, for a scenario
 /// that needs more than the default.
 fn bootSized(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, plan: plan_mod.Plan, scratch_bytes: u64) ![]u8 {
-    return bootSerial(a, io, arch, elf, plan, scratch_bytes, null);
+    return bootSerial(a, io, arch, elf, plan, scratch_bytes, 1, null);
 }
 
-/// bootSerial is `bootSized` with an explicit serial target, so a hanging guest
-/// can be inspected in a file.
-fn bootSerial(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, plan: plan_mod.Plan, scratch_bytes: u64, serial: ?[]const u8) ![]u8 {
+/// bootCores is `bootSized` with an explicit hart count, so a test can bring
+/// up secondary cores.
+fn bootCores(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, plan: plan_mod.Plan, scratch_bytes: u64, cores: u32) ![]u8 {
+    return bootSerial(a, io, arch, elf, plan, scratch_bytes, cores, null);
+}
+
+/// bootSerial is `bootSized` with an explicit hart count and serial target, so
+/// a hanging guest can be inspected in a file.
+fn bootSerial(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, plan: plan_mod.Plan, scratch_bytes: u64, cores: u32, serial: ?[]const u8) ![]u8 {
     const scenario = try scenarioBlob(a, elf, plan);
     defer a.free(scenario);
 
@@ -146,6 +152,7 @@ fn bootSerial(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, pla
         .scenario = scenario,
         .scratch_bytes = scratch_bytes,
         .serial = serial_arg,
+        .cores = cores,
         .arch = switch (arch) {
             .riscv64 => .riscv64,
             .amd64 => .amd64,
@@ -250,6 +257,25 @@ fn checkBoth(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: 
     if (!ran) return error.SkipZigTest;
 }
 
+/// checkBothCores is `checkBoth` with `cores` harts brought online, so a test
+/// can exercise secondary-core bringup and cross-core wake.
+fn checkBothCores(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: plan_mod.Plan, cores: u32, needles: []const []const u8) !void {
+    var ran = false;
+    for (archs) |arch| {
+        if (!hasQemu(io, arch)) continue;
+        const out = try bootCores(a, io, arch, prog(arch, name), plan, boot_mod.default_scratch, cores);
+        defer a.free(out);
+        ran = true;
+        for (needles) |needle| {
+            if (std.mem.indexOf(u8, out, needle) == null) {
+                std.debug.print("checkBothCores arch={s} missing \"{s}\":\n{s}\n", .{ @tagName(arch), needle, out });
+            }
+            try std.testing.expect(std.mem.indexOf(u8, out, needle) != null);
+        }
+    }
+    if (!ran) return error.SkipZigTest;
+}
+
 /// pageFaultStatus is the kernel's exit status for a page fault on `arch`:
 /// riscv reports a store page fault (15), amd64 reports #PF (14).
 fn pageFaultStatus(arch: Arch) u64 {
@@ -343,6 +369,16 @@ test "prog1: two environments synchronize on a shared page" {
 
     // Role 0 waits for the cell; role 1 writes it and notifies.
     try checkBoth(a, io, "prog1", twoEnv(0, 1), null, &.{ "env status = 0xfeed" });
+}
+
+test "prog1: two environments synchronize with a second hart online" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The scenario schedules both environments on core 0 under one core, and
+    // on cores 0 and 1 under two; the two-core case exercises secondary bringup
+    // and cross-core notify/wake.
+    try checkBothCores(a, io, "prog1", twoEnv(0, 1), 2, &.{ "env status = 0xfeed" });
 }
 
 test "prog2: the std.Io futex pair synchronizes two environments" {

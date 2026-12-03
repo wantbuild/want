@@ -23,16 +23,32 @@ fn testSleep(cycles: u64) void {
     _ = cycles;
 }
 
+fn testIdle(core_id: u32) void {
+    _ = core_id;
+}
+
+fn testWakeCore(core_id: u32) void {
+    _ = core_id;
+}
+
 fn testKernel(a: std.mem.Allocator) !Kernel {
+    return testKernelN(a, 1);
+}
+
+/// testKernelN is `testKernel` with a chosen core count, for the concurrency
+/// tests below.
+fn testKernelN(a: std.mem.Allocator, num_cores: u32) !Kernel {
     return Kernel.init(.{
         .random = testRandom,
         .allocator = a,
         .sleep = testSleep,
+        .idle = &testIdle,
+        .wake_core = &testWakeCore,
         .runner = testEcallRunner,
         .mount = &testMount,
         .unmount = &testUnmount,
         .resolve = &testResolve,
-    }, 1, .{
+    }, num_cores, .{
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
     });
@@ -61,10 +77,8 @@ fn testResolve(space: ?*Space, va: u64) anyerror!u64 {
 }
 
 /// test_ctx is the kernel-side caller every create uses in these tests.
-var test_ctx: kernel.Ctx = .{ .identity = 0, .deadline = 0 };
-
-fn ctx() *kernel.Ctx {
-    return &test_ctx;
+fn ctx() kernel.ID {
+    return 0;
 }
 
 test "create, schedule, read back, and unschedule an identity" {
@@ -165,11 +179,12 @@ var test_ecall_server: ?*svc.ecall.Server = null;
 /// VM is the kernel's guest type, derived from its public `Runner` so the test
 /// need not name a private declaration.
 const RunnerFn = @typeInfo(kernel.Env.Runner).pointer.child;
-const VM = @typeInfo(@typeInfo(RunnerFn).@"fn".param_types[0].?).pointer.child;
+const VM = @typeInfo(@typeInfo(RunnerFn).@"fn".param_types[1].?).pointer.child;
 
 /// testEcallRunner stands in for a guest: the parent it runs is really running
 /// its ecall server, so a forwarded request is answered here.
-fn testEcallRunner(vm: *VM, max_cycles: u64) u64 {
+fn testEcallRunner(context: kernel.Ctx, vm: *VM, max_cycles: u64) u64 {
+    _ = context;
     _ = vm;
     _ = max_cycles;
     if (test_ecall_server) |server| {
@@ -279,8 +294,7 @@ test "a forwarded ecall is answered by the parent and resumes the child" {
     test_ecall_server = &server;
     defer test_ecall_server = null;
 
-    var pctx = kernel.Ctx{ .identity = parent, .deadline = 0 };
-    const child = try k.create(&pctx, .{
+    const child = try k.create(parent, .{
         .addr = queue_va,
         .req_queue_len = req_len,
         .resp_queue_len = resp_len,
@@ -309,18 +323,58 @@ test "create rejects a bad forwarded-ecall queue" {
     var k = try testKernel(testing.allocator);
     defer k.deinit();
     const parent = try k.create(ctx(), null);
-    var pctx = kernel.Ctx{ .identity = parent, .deadline = 0 };
 
     // An address the parent never mapped.
-    try testing.expectError(error.NotMapped, k.create(&pctx, .{
+    try testing.expectError(error.NotMapped, k.create(parent, .{
         .addr = 0xdead_0000,
         .req_queue_len = 4,
         .resp_queue_len = 4,
     }));
     // Queue lengths that name no queue.
-    try testing.expectError(error.NotMapped, k.create(&pctx, .{
+    try testing.expectError(error.NotMapped, k.create(parent, .{
         .addr = 0x1_0000_0000,
         .req_queue_len = 0,
         .resp_queue_len = 4,
     }));
+}
+
+// testConcurrentCreate exercises the envs, allocator, and per-core schedule
+// locks from several host threads at once. IDs are issued atomically, so the
+// live count is exact no matter how the threads interleave.
+test "many threads create and schedule environments" {
+    const num_cores: u32 = 4;
+    const num_threads: usize = 4;
+    const per_thread: usize = 32;
+    const total: u32 = @intCast(num_threads * per_thread);
+
+    var k = try testKernelN(testing.allocator, num_cores);
+    defer k.deinit();
+
+    const Worker = struct {
+        fn run(kern: *Kernel, first: u32, count: u32, cores: u32) void {
+            for (0..count) |i| {
+                const id = kern.create(0, null) catch return;
+                const c = (first + @as(u32, @intCast(i))) % cores;
+                kern.schedSet(.{
+                    .core = c,
+                    .slice = .{ .phase = c * (1 << 29), .len = 1 << 28 },
+                }, id) catch {};
+            }
+        }
+    };
+
+    var threads: [num_threads]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{ &k, @as(u32, @intCast(i)), @as(u32, @intCast(per_thread)), num_cores });
+    }
+    for (&threads) |t| t.join();
+
+    // IDs are dense from 1: every one was created, and none past the count.
+    var live: u32 = 0;
+    var id: u32 = 1;
+    while (k.getState(id)) |_| : (id += 1) {
+        live += 1;
+    } else |_| {}
+    try testing.expectEqual(total, live);
+    try testing.expectError(error.NotMapped, k.getState(total + 1));
 }

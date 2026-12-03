@@ -89,6 +89,8 @@ pub const Options = struct {
     /// serial is QEMU's `-serial` target. It defaults to `stdio`; a caller that
     /// wants the output in a file (to inspect a hang) names one.
     serial: ?[]const u8 = null,
+    /// cores is QEMU's `-smp` count and how many harts the boot brings up.
+    cores: u32 = 1,
     /// arch selects the QEMU machine and the fixed addresses the boot reads.
     arch: Arch = .riscv64,
 };
@@ -135,6 +137,7 @@ pub const BootImage = struct {
             .program_at = program_at,
             .program_len = program.len,
             .scratch_bytes = scratch_bytes,
+            .cores = if (options.cores == 0) 1 else options.cores,
         };
 
         return .{
@@ -201,6 +204,12 @@ pub const BootImage = struct {
         try argv.append(a, kernel_path);
         try argv.append(a, "-m");
         try argv.append(a, ram);
+        if (self.plan.cores > 1) {
+            const smp = try std.fmt.allocPrint(a, "{d}", .{self.plan.cores});
+            errdefer a.free(smp);
+            try argv.append(a, "-smp");
+            try argv.append(a, smp);
+        }
         try argv.append(a, "-device");
         try argv.append(a, plan_loader);
         try argv.append(a, "-device");
