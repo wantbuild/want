@@ -39,6 +39,12 @@ pub const cache = @import("cache.zig");
 /// Cache keeps capabilities mounted in one space, least recently used first.
 pub const MappedCache = cache.Cache;
 
+pub const blobcache = @import("blobcache.zig");
+/// BlobClient and BlobServer are the two ends of the content-addressed blob
+/// service: a `Service` store behind a pipe.
+pub const BlobClient = blobcache.Client;
+pub const BlobServer = blobcache.Server;
+
 /// bytestream is the one-way byte stream service: a `Sink` writes bytes into a
 /// lane and a `Source` reads them out. The console is built on it.
 pub const bytestream = @import("bytestream.zig");

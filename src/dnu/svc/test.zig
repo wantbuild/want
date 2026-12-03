@@ -13,6 +13,7 @@ const cap = @import("cap.zig");
 const mach = @import("mach");
 const health = @import("health.zig");
 const socket = @import("socket.zig");
+const blobcache = @import("blobcache.zig");
 const testing = std.testing;
 
 /// TestSpace is a capability handler over a raw `Space`: enough to test
@@ -647,6 +648,258 @@ test "socket server works through capabilities, not addresses" {
     try server.serveOne(io);
     _ = try q_recv(io, &queue, &resp);
     try testing.expectEqual(socket.WireError.NoHandle, resp.body.net.status);
+}
+
+/// BlobStore is a minimal in-memory `blobcache.Service`: it hashes each blob
+/// with BLAKE3 and keeps it under its CID.
+const BlobStore = struct {
+    a: std.mem.Allocator,
+    blobs: std.AutoHashMap(blobcache.CID, []u8),
+
+    fn init(a: std.mem.Allocator) BlobStore {
+        return .{ .a = a, .blobs = std.AutoHashMap(blobcache.CID, []u8).init(a) };
+    }
+
+    fn deinit(self: *BlobStore) void {
+        var it = self.blobs.valueIterator();
+        while (it.next()) |blob| self.a.free(blob.*);
+        self.blobs.deinit();
+    }
+
+    fn service(self: *BlobStore) blobcache.Service {
+        return .init(self, &vtable);
+    }
+
+    const vtable = blobcache.Service.VTable{ .post = post, .get = get, .exists = exists };
+
+    fn post(userdata: ?*anyopaque, io: std.Io, algo: blobcache.Algo, data: []const u8) anyerror!blobcache.CID {
+        _ = io;
+        if (algo != .BLAKE3_256) return error.BadAlgo;
+        const self: *BlobStore = @ptrCast(@alignCast(userdata.?));
+        var cid: blobcache.CID = undefined;
+        std.crypto.hash.Blake3.hash(data, &cid, .{});
+        const gop = try self.blobs.getOrPut(cid);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = self.a.dupe(u8, data) catch |err| {
+                _ = self.blobs.remove(cid);
+                return err;
+            };
+        }
+        return cid;
+    }
+
+    fn get(userdata: ?*anyopaque, io: std.Io, cid: blobcache.CID, dst: []u8) anyerror!usize {
+        _ = io;
+        const self: *BlobStore = @ptrCast(@alignCast(userdata.?));
+        const blob = self.blobs.get(cid) orelse return error.BlobNotFound;
+        if (blob.len > dst.len) return error.ShortBuffer;
+        @memcpy(dst[0..blob.len], blob);
+        return blob.len;
+    }
+
+    fn exists(userdata: ?*anyopaque, io: std.Io, cids: []const blobcache.CID) anyerror!blobcache.Bitmap {
+        _ = io;
+        const self: *BlobStore = @ptrCast(@alignCast(userdata.?));
+        var bitmap: blobcache.Bitmap = @splat(0);
+        for (cids, 0..) |cid, i| {
+            if (self.blobs.contains(cid)) bitmap[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+        }
+        return bitmap;
+    }
+};
+
+/// blobSend posts one request on a blobcache pipe.
+fn blobSend(io: std.Io, queue_mem: []const u8, req_id: u64, body: blobcache.ReqBody) !void {
+    const q = try dev.Pipe.init(queue_mem, &blobcache.proto.client_lanes);
+    const request = blobcache.Request{ .req_id = req_id, .body = body };
+    try q.lane(0).produce(io, std.mem.asBytes(&request));
+}
+
+/// blobRecv takes one response off a blobcache pipe.
+fn blobRecv(io: std.Io, queue_mem: []const u8, resp: *blobcache.Response) !void {
+    const q = try dev.Pipe.init(queue_mem, &blobcache.proto.server_lanes);
+    _ = try q.lane(1).consume(io, std.mem.asBytes(resp));
+}
+
+test "blobcache stores and fetches blobs through capabilities" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var secret: [32]u8 = @splat(3);
+    const caller_id: cap.Identity = 1;
+    const blob_id: cap.Identity = 7;
+
+    // The caller's four pages (a capability names a power-of-two run): the
+    // post source, the get destination, and an array of CIDs.
+    var caller_space = Space.init(a);
+    defer caller_space.deinit();
+    const buf = try a.alignedAlloc(u8, .of(Space.Page), 4 * Space.PAGE_BYTES);
+    defer a.free(buf);
+    @memset(buf, 0);
+    const caller_at: u64 = 0x1_0000_0000;
+    try caller_space.mapPagesAt(caller_at, std.mem.bytesAsSlice(Space.Page, buf));
+
+    // The service's own space: only the mounts live in it.
+    var blob_space = Space.init(a);
+    defer blob_space.deinit();
+
+    // Two capability servers share the secret: one mints over the caller's
+    // space, the other mounts into the service's.
+    var caller_queue: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
+    var caller_h = TestSpace{ .space = &caller_space };
+    var caller_server = try cap.Server(mach.Thread).init(&secret, caller_id, &caller_queue, caller_h.handler());
+    var caller_thread: CapThread = .{};
+    try caller_thread.start(&caller_server, &caller_queue, io);
+    defer caller_thread.join();
+    var caller_pipe = try dev.Pipe.init(&caller_queue, &cap.client_lanes);
+    var caller_ask = try cap.proto.Client.initOn(a, caller_pipe, cap.ask_base);
+    defer caller_ask.deinit();
+    var caller_caps = cap.Client.init(caller_ask.service(), caller_pipe.lane(cap.notify_lane));
+
+    var blob_queue: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
+    var blob_h = TestSpace{ .space = &blob_space };
+    var blob_cap_server = try cap.Server(mach.Thread).init(&secret, blob_id, &blob_queue, blob_h.handler());
+    var blob_thread: CapThread = .{};
+    try blob_thread.start(&blob_cap_server, &blob_queue, io);
+    defer blob_thread.join();
+    var blob_pipe = try dev.Pipe.init(&blob_queue, &cap.client_lanes);
+    var blob_ask = try cap.proto.Client.initOn(a, blob_pipe, cap.ask_base);
+    defer blob_ask.deinit();
+    var blob_caps = cap.Client.init(blob_ask.service(), blob_pipe.lane(cap.notify_lane));
+
+    // The store and the blobcache server over it.
+    var store = BlobStore.init(a);
+    defer store.deinit();
+    var queue: [blobcache.pipe_size]u8 align(4096) = @splat(0);
+    var server = try blobcache.Server.init(a, store.service(), &blob_caps, &blob_space, .{}, &queue);
+    defer server.deinit(io);
+
+    // One capability over all four pages, sealed for the blob service.
+    const mine = try caller_caps.mint_space(io, caller_at, 4 * Space.PAGE_BYTES);
+    const tok = try caller_caps.transfer(io, mine, blob_id);
+    var resp: blobcache.Response = undefined;
+
+    // identify tells a client which identity to transfer to.
+    try blobSend(io, &queue, 1, .{ .tag = .identify, .data = .{ .identify = {} } });
+    try server.serveOne(io);
+    try blobRecv(io, &queue, &resp);
+    try testing.expectEqual(blob_id, resp.body.identify);
+
+    // post: the service reads "hello world" out of the capability's pages.
+    const hello = "hello world";
+    @memcpy(buf[0..hello.len], hello);
+    try blobSend(io, &queue, 2, .{ .tag = .post, .data = .{ .post = .{
+        .buf = tok,
+        .offset = 0,
+        .len = hello.len,
+        .algo = .BLAKE3_256,
+    } } });
+    try server.serveOne(io);
+    try blobRecv(io, &queue, &resp);
+    try testing.expectEqual(blobcache.WireError.OK, resp.body.post.err);
+    var want: blobcache.CID = undefined;
+    std.crypto.hash.Blake3.hash(hello, &want, .{});
+    try testing.expectEqualSlices(u8, &want, &resp.body.post.payload);
+    const cid = resp.body.post.payload;
+
+    // The mount is reused by the next request.
+    const mounts = server.mount_cache.mounts;
+
+    // get: the blob is copied into the destination page.
+    try blobSend(io, &queue, 3, .{ .tag = .get, .data = .{ .get = .{
+        .cid = cid,
+        .dst = tok,
+        .offset = Space.PAGE_BYTES,
+        .len = hello.len,
+    } } });
+    try server.serveOne(io);
+    try blobRecv(io, &queue, &resp);
+    try testing.expectEqual(blobcache.WireError.OK, resp.body.get.err);
+    try testing.expectEqual(@as(u32, hello.len), resp.body.get.payload);
+    try testing.expectEqualStrings(hello, buf[Space.PAGE_BYTES..][0..hello.len]);
+    try testing.expectEqual(mounts, server.mount_cache.mounts);
+
+    // exists: the array names the present CID, an absent one, and the present
+    // one again.
+    const cids = [3]blobcache.CID{ cid, @splat(0), cid };
+    const cids_bytes = std.mem.toBytes(cids);
+    @memcpy(buf[2 * Space.PAGE_BYTES ..][0..cids_bytes.len], &cids_bytes);
+    try blobSend(io, &queue, 4, .{ .tag = .exists, .data = .{ .exists = .{
+        .cids = tok,
+        .offset = 2 * Space.PAGE_BYTES,
+        .len = cids.len,
+    } } });
+    try server.serveOne(io);
+    try blobRecv(io, &queue, &resp);
+    try testing.expectEqual(blobcache.WireError.OK, resp.body.exists.err);
+    var want_bitmap: blobcache.Bitmap = @splat(0);
+    want_bitmap[0] = 0b0000_0101;
+    try testing.expectEqualSlices(u8, &want_bitmap, &resp.body.exists.payload);
+    try testing.expectEqual(mounts, server.mount_cache.mounts);
+
+    // get for a CID the store does not have is reported as missing.
+    var missing = cid;
+    missing[0] ^= 0xff;
+    try blobSend(io, &queue, 5, .{ .tag = .get, .data = .{ .get = .{
+        .cid = missing,
+        .dst = tok,
+        .offset = Space.PAGE_BYTES,
+        .len = hello.len,
+    } } });
+    try server.serveOne(io);
+    try blobRecv(io, &queue, &resp);
+    try testing.expectEqual(blobcache.WireError.NotFound, resp.body.get.err);
+
+    // A window past the capability is refused.
+    try blobSend(io, &queue, 6, .{ .tag = .post, .data = .{ .post = .{
+        .buf = tok,
+        .offset = 4 * Space.PAGE_BYTES,
+        .len = 1,
+        .algo = .BLAKE3_256,
+    } } });
+    try server.serveOne(io);
+    try blobRecv(io, &queue, &resp);
+    try testing.expectEqual(blobcache.WireError.OutOfBounds, resp.body.post.err);
+
+    // A token this service cannot open is refused.
+    var forged = tok;
+    forged[0] ^= 1;
+    try blobSend(io, &queue, 7, .{ .tag = .post, .data = .{ .post = .{
+        .buf = forged,
+        .offset = 0,
+        .len = hello.len,
+        .algo = .BLAKE3_256,
+    } } });
+    try server.serveOne(io);
+    try blobRecv(io, &queue, &resp);
+    try testing.expectEqual(blobcache.WireError.CapRejected, resp.body.post.err);
+
+    // A full bitmap of CIDs is allowed: exactly `max_exists` is the boundary.
+    var many: [blobcache.max_exists]blobcache.CID = @splat(@splat(0));
+    many[0] = cid;
+    const many_bytes = std.mem.toBytes(many);
+    @memcpy(buf[0..many_bytes.len], &many_bytes);
+    try blobSend(io, &queue, 8, .{ .tag = .exists, .data = .{ .exists = .{
+        .cids = tok,
+        .offset = 0,
+        .len = many.len,
+    } } });
+    try server.serveOne(io);
+    try blobRecv(io, &queue, &resp);
+    try testing.expectEqual(blobcache.WireError.OK, resp.body.exists.err);
+    try testing.expectEqual(@as(u8, 1), resp.body.exists.payload[0]);
+
+    // One more than the bitmap can name is refused before mounting.
+    try blobSend(io, &queue, 9, .{ .tag = .exists, .data = .{ .exists = .{
+        .cids = tok,
+        .offset = 0,
+        .len = blobcache.max_exists + 1,
+    } } });
+    try server.serveOne(io);
+    try blobRecv(io, &queue, &resp);
+    try testing.expectEqual(blobcache.WireError.TooLarge, resp.body.exists.err);
+
+    // Nothing new was mounted for the rejected requests.
+    try testing.expectEqual(mounts, server.mount_cache.mounts);
 }
 
 test "cache keeps the least recently used mounts and drops the rest" {
