@@ -10,7 +10,6 @@ const std = @import("std");
 pub fn add(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.Optimize,
     zio: *std.Build.Module,
     test_step: *std.Build.Step,
     test_fast_step: *std.Build.Step,
@@ -363,46 +362,60 @@ pub fn add(
         .target = amd64_user_target,
     });
 
-    // health_bench measures a heartbeat round trip over the health protocol's
-    // pipe. It is its own module so it can import the service and device
-    // modules directly. Run it with `zig build health-bench`.
-    const health_bench_mod = b.addModule("health_bench", .{
-        .root_source_file = b.path("stdlib/dnu/health_bench.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "dnu/svc", .module = svc },
-            .{ .name = "dnu/dev", .module = dev },
-            .{ .name = "zio", .module = zio },
-        },
-    });
-    const health_bench_exe = b.addExecutable(.{
-        .name = "health-bench",
-        .root_module = health_bench_mod,
-    });
-    const health_bench_step = b.step("health-bench", "Run the health heartbeat benchmark");
-    health_bench_step.dependOn(&b.addRunArtifact(health_bench_exe).step);
-
-    // console_bench measures console write throughput: one chunk produced and
-    // consumed per iteration, with the reader XORing what it takes. Like
-    // health_bench it imports the service and device modules directly. Run it
-    // with `zig build console-bench`.
-    const console_bench_mod = b.addModule("console_bench", .{
-        .root_source_file = b.path("stdlib/dnu/console_bench.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "dnu/svc", .module = svc },
-            .{ .name = "dnu/dev", .module = dev },
-            .{ .name = "zio", .module = zio },
-        },
-    });
-    const console_bench_exe = b.addExecutable(.{
-        .name = "console-bench",
-        .root_module = console_bench_mod,
-    });
-    const console_bench_step = b.step("console-bench", "Run the console write benchmark");
-    console_bench_step.dependOn(&b.addRunArtifact(console_bench_exe).step);
+    // The dnu benchmarks: each `stdlib/dnu/bench/*.zig` becomes an executable
+    // and one run under `dnu-bench`, so adding a benchmark is just adding a
+    // file. A benchmark imports the service and device layers directly. Each
+    // also keeps its own `<stem>-bench` step for running it alone. Benchmarks
+    // always build ReleaseFast: a Debug build measures safety checks and
+    // unoptimized copies, not the code under test.
+    const bench_dir = "stdlib/dnu/bench";
+    b.dependOnDirectoryContents(b.path(bench_dir));
+    const bench_io = b.graph.io;
+    const bench_handle = b.root.openDir(bench_io, bench_dir, .{ .iterate = true }) catch |err|
+        std.debug.panic("build: cannot open {s}: {s}", .{ bench_dir, @errorName(err) });
+    defer bench_handle.close(bench_io);
+    var bench_stems: std.ArrayList([]const u8) = .empty;
+    defer bench_stems.deinit(b.allocator);
+    var bench_walker = bench_handle.walk(b.allocator) catch |err|
+        std.debug.panic("build: cannot walk {s}: {s}", .{ bench_dir, @errorName(err) });
+    defer bench_walker.deinit();
+    while (bench_walker.next(bench_io) catch |err|
+        std.debug.panic("build: cannot walk {s}: {s}", .{ bench_dir, @errorName(err) })) |entry|
+    {
+        if (entry.kind != .file) continue;
+        if (std.mem.indexOfAny(u8, entry.path, "/\\") != null) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const stem = entry.path[0 .. entry.path.len - ".zig".len];
+        bench_stems.append(b.allocator, b.allocator.dupe(u8, stem) catch @panic("OOM")) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, bench_stems.items, {}, guestLessThan);
+    const dnu_bench_step = b.step("dnu-bench", "Run the dnu benchmarks");
+    for (bench_stems.items) |stem| {
+        const bench_mod = b.addModule(b.fmt("bench_{s}", .{stem}), .{
+            .root_source_file = b.path(b.pathJoin(&.{ bench_dir, b.fmt("{s}.zig", .{stem}) })),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "dnu/svc", .module = svc },
+                .{ .name = "dnu/dev", .module = dev },
+                .{ .name = "zio", .module = zio },
+            },
+        });
+        const bench_exe = b.addExecutable(.{
+            .name = b.fmt("{s}-bench", .{stem}),
+            .root_module = bench_mod,
+        });
+        const bench_step = b.step(b.fmt("{s}-bench", .{stem}), b.fmt("Run the {s} benchmark", .{stem}));
+        bench_step.dependOn(&b.addRunArtifact(bench_exe).step);
+        dnu_bench_step.dependOn(&b.addRunArtifact(bench_exe).step);
+        // `check` type-checks every first-party executable, so the benchmarks
+        // ride along as check-only duplicates, like the test roots below.
+        const bench_check = b.addExecutable(.{
+            .name = b.fmt("{s}-bench-check", .{stem}),
+            .root_module = bench_mod,
+        });
+        check_step.dependOn(&bench_check.step);
+    }
 
     // The device module is a compilation unit of its own, so its layout tests
     // run as their own binary.

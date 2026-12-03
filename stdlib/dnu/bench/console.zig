@@ -1,4 +1,4 @@
-//! console_bench measures console write throughput: how many bytes per second a
+//! console measures console write throughput: how many bytes per second a
 //! guest can put through a console pipe and a reader can take out.
 //!
 //! The console is a one-way byte stream, so there is no round trip to time. The
@@ -12,9 +12,10 @@
 //! benchmark keeps, so the bytes are genuinely read and cannot be optimized
 //! away.
 //!
-//! Run with `zig build console-bench -Doptimize=ReleaseFast`. A Debug build is
-//! dominated by safety checks and unoptimized memory copies, so use a release
-//! mode for meaningful numbers.
+//! Run with `zig build dnu-bench` (or `zig build console-bench` for just this
+//! one). The benchmark always builds ReleaseFast, regardless of the top-level
+//! `-Doptimize`, so the numbers measure the code under test rather than Debug
+//! safety checks and unoptimized memory copies.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,4 +1,4 @@
-//! health_bench measures how long a heartbeat round trip takes over the health
+//! health measures how long a heartbeat round trip takes over the health
 //! protocol's pipe, and the raw pipe round trip it is built on.
 //!
 //! A heartbeat is one full exchange: the client sends a ping, the server answers
@@ -6,9 +6,10 @@
 //! thread over the same pipe memory, so the number is the protocol's cost with
 //! no scheduling in between.
 //!
-//! Run with `zig build health-bench -Doptimize=ReleaseFast`. A Debug build is
-//! dominated by safety checks and unoptimized memory copies, so use a release
-//! mode for meaningful numbers.
+//! Run with `zig build dnu-bench` (or `zig build health-bench` for just this
+//! one). The benchmark always builds ReleaseFast, regardless of the top-level
+//! `-Doptimize`, so the numbers measure the code under test rather than Debug
+//! safety checks and unoptimized memory copies.
 
 const std = @import("std");
 const builtin = @import("builtin");

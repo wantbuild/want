@@ -1016,7 +1016,7 @@ pub fn build(b: *std.Build) void {
     // they embed, the boot path, the benches, and the tests. stdlib/dnu/build.zig
     // owns them and hangs the dnu tests off the aggregate and check steps, so
     // nothing needs to be handed back.
-    dnu_build.add(b, target, optimize, zio_module, test_step, test_fast_step, check_step);
+    dnu_build.add(b, target, zio_module, test_step, test_fast_step, check_step);
 
     // Entry points: the two installed executables.
     const check_exes = [_]struct { name: []const u8, module: *std.Build.Module }{
