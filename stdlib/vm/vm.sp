@@ -201,3 +201,50 @@ initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc2872
 
 	(out 2)
 }
+
+/// MountKind names the service a mounted queue speaks.
+.MountKind = (#TaggedUnion {
+	.fs  = Unit
+	.net = Unit
+})
+
+/// Mount is one service queue the host maps into the guest at `addr` for `len`
+/// bytes. An `.fs` mount also carries the read-only tree it serves.
+.Mount = (#Struct {
+	.addr  = B64
+	.len   = B64
+	.kind  = MountKind
+	.lower = (#Sum Unit build.FS)
+})
+
+/// AMD64UTask and RISCV64UTask are the vm.<arch>_u inputs: an ELF to run as the
+/// dnu root process, an opaque config blob for that ELF, and the service queues
+/// to map into it. The host never interprets the config.
+.AMD64UTask = (#Struct {
+	.program = build.FS
+	.config  = String
+	.mounts  = (#List Mount)
+})
+
+.RISCV64UTask = (#Struct {
+	.program = build.FS
+	.config  = String
+	.mounts  = (#List Mount)
+})
+
+/// amd64_u boots the ELF named by `task` as the dnu root process under QEMU,
+/// serves the task's queues from the want process, and returns its VmResult.
+.amd64_u = \(jc: build.JobCtx, budget: build.Cost, task: AMD64UTask) VmResult {
+	(#unwrap VmResult (build.await
+		jc
+		(build.spawn jc budget (build.SmallString "vm.amd64_u") (#anyValue task))
+		))
+}
+
+/// riscv64_u is the riscv64 twin of amd64_u.
+.riscv64_u = \(jc: build.JobCtx, budget: build.Cost, task: RISCV64UTask) VmResult {
+	(#unwrap VmResult (build.await
+		jc
+		(build.spawn jc budget (build.SmallString "vm.riscv64_u") (#anyValue task))
+		))
+}

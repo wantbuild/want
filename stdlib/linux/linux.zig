@@ -172,6 +172,10 @@ pub const Service = struct {
         read: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
         /// `readv` (3 args).
         readv: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `pread64` (4 args).
+        pread: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `pwrite64` (4 args).
+        pwrite: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
         /// `close` (1 args).
         close: *const fn (ctx: ?*anyopaque, a0: u64) Result,
         /// `lseek` (3 args).
@@ -204,6 +208,14 @@ pub const Service = struct {
         dup3: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
         /// `pipe2` (2 args).
         pipe2: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `eventfd2` (2 args).
+        eventfd2: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `epoll_create1` (1 args).
+        epoll_create1: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `epoll_ctl` (4 args).
+        epoll_ctl: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `epoll_pwait` (6 args).
+        epoll_pwait: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) Result,
         /// `mmap` (6 args).
         mmap: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) Result,
         /// `munmap` (2 args).
@@ -328,6 +340,12 @@ pub const Service = struct {
             @backingInt(SYS.writev) => self.vtable.writev(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.read) => self.vtable.read(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.readv) => self.vtable.readv(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.eventfd2) => self.vtable.eventfd2(self.userdata, args[0], args[1]),
+            @backingInt(SYS.epoll_create1) => self.vtable.epoll_create1(self.userdata, args[0]),
+            @backingInt(SYS.epoll_ctl) => self.vtable.epoll_ctl(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.epoll_pwait) => self.vtable.epoll_pwait(self.userdata, args[0], args[1], args[2], args[3], args[4], args[5]),
+            @backingInt(SYS.pread64) => self.vtable.pread(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.pwrite64) => self.vtable.pwrite(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.close) => self.vtable.close(self.userdata, args[0]),
             @backingInt(SYS.lseek) => self.vtable.lseek(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.openat) => self.vtable.openat(self.userdata, args[0], args[1], args[2], args[3]),

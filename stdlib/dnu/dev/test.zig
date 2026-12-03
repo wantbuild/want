@@ -225,17 +225,18 @@ test "regions are whole pages and cursors split head from tail" {
     try testing.expectEqual(specs.len, buffers);
 }
 
-test "Pipe.init requires exactly the lane footprint" {
+test "Pipe.init requires at least the lane footprint" {
     const lanes = [_]dev.Pipe.LaneSpec{
         .{ .direction = .producer, .log_size = 8, .element = 4 },
         .{ .direction = .consumer, .log_size = 8, .element = -4 },
     };
     const need = comptime dev.Pipe.size(&lanes);
 
-    // One byte too many or too few is rejected.
+    // Too small is rejected; a larger buffer is accepted (the extra bytes are
+    // unused, so a host can size a shared queue generously).
     var buf: [need + 8]u8 align(4096) = @splat(0);
-    try std.testing.expectError(error.BadStorageSize, dev.Pipe.init(buf[0 .. need + 1], &lanes));
     try std.testing.expectError(error.BadStorageSize, dev.Pipe.init(buf[0 .. need - 1], &lanes));
+    _ = try dev.Pipe.init(buf[0 .. need + 8], &lanes);
 
     // The exact footprint is accepted, whether it is a mutable buffer or a
     // read-only view of a device mapping.

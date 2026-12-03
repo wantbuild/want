@@ -19,14 +19,16 @@ const req_queue_len: u32 = 16;
 const resp_queue_len: u32 = 16;
 
 fn main(init: user.Init) !void {
+    var stderr = init.stderr;
     var linux = linuxemu.Linux.init(
         init.caps orelse user.exit(0xee),
         init.io,
         init.alloc,
-        init.stderr,
+        if (stderr) |*w| w else null,
+        init.fs,
         .{ .req_queue_len = req_queue_len, .resp_queue_len = resp_queue_len },
     );
-    linux.run(go_guest.elf);
+    linux.run(go_guest.elf, &.{"linuxprog"}, &.{"GOMAXPROCS=1"});
 }
 
 comptime {

@@ -32,7 +32,7 @@ pub const Plan = extern struct {
     /// here, wherever its physical pages happen to be.
     stack_top: u64 = 0x2_0000_0000,
     /// stack_pages is the size of each environment's stack, in pages.
-    stack_pages: u64 = 16,
+    stack_pages: u64 = 64,
     /// time_pipe is where `flag_time` maps the clock pipe. A scenario that also
     /// maps the DynMem pipe uses an address above it, because the clock pipe is
     /// several pages.

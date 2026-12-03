@@ -1,6 +1,8 @@
 build = (#import "build")
 ns    = (#import "core:ns")
 host  = (#import "host")
+vm    = (#import "vm")
+str   = (#import "core:strings")
 
 /// Overlay is the payload of an overlay mount: the read-only lower layer and
 /// the writable upper layer, each itself a mount source. They are carried as
@@ -319,4 +321,83 @@ host  = (#import "host")
 /// single-file FS.
 .fileAtPath = \(jc: build.JobCtx, root: build.FS, path: String) build.FS {
 	(build.fileAt jc root path)
+}
+
+// -- usermode sandbox ------------------------------------------------------
+//
+// The usermode sandbox boots the linuxemu payload as PID 1 under dnu and serves
+// one filesystem from want; linuxemu reads its guest through that filesystem
+// and runs it. The config blob below carries the guest path, argv, and env; the
+// service queue sits at a fixed page-aligned offset in the boot's scenario
+// region.
+
+// configMagic identifies the blob for linuxemu's main.zig, which checks it.
+configMagic   = (B32 1481454163)
+configVersion = (B32 1)
+// queueOff and queueLen place and size the service queue in the boot's scenario
+// region (8 MiB). The offset is page aligned and well clear of the config text.
+queueOff = (B32 1048576)
+queueLen = (B32 65536)
+// queueAddr<arch> is the queue's guest physical address: the arch's scenario
+// base (0x0300_0000 on amd64, 0x8110_0000 on riscv64) plus queueOff.
+queueAddrAmd64   = (B64 51380224)
+queueAddrRiscv64 = (B64 2166358016)
+
+nulJoinFrom = \(parts: (#List String), i: B32, acc: String) String {
+	(#match (#eq i (#listlen parts)) {
+		1 => acc,
+		0 => (#apply self ((#Product (#List String) B32 String) {parts, (#add i 1), (str.appendByte (#concat acc (parts i)) (Byte 0))})),
+	})
+}
+
+nulJoin = \(parts: (#List String)) String {
+	(nulJoinFrom parts 0 "")
+}
+
+/// configHeader is the 48-byte little-endian linuxemu config header, built one
+/// u32 at a time: magic, version, then guest path / argv / env offsets and
+/// lengths, then the queue offset, length, and the (unused) net queue.
+configHeader = \(guest_off: B32, guest_len: B32, argv_off: B32, argv_len: B32, env_off: B32, env_len: B32) String {
+	z = (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 "" configMagic) configVersion) guest_off) guest_len) argv_off) argv_len) env_off) env_len) queueOff) queueLen) (B32 0)) (B32 0))
+	z
+}
+
+/// sandboxConfig builds the linuxemu sandbox config: the header, then the guest
+/// path, argv, and env.
+.sandboxConfig = \(guest: String, argv: (#List String), env: (#List String)) String {
+	guest_b   = guest
+	argv_b    = (nulJoin argv)
+	env_b     = (nulJoin env)
+	guest_off = (B32 48)
+	argv_off  = (#add guest_off (str.len guest_b))
+	env_off   = (#add argv_off (str.len argv_b))
+	(#concat (configHeader guest_off (str.len guest_b) argv_off (str.len argv_b) env_off (str.len env_b)) (#concat (#concat guest_b argv_b) env_b))
+}
+
+/// sandbox assembles the vm.<arch>_u task: the prebuilt `payload` as PID 1, the
+/// config blob, and one filesystem whose read-only tree holds the guest ELF at
+/// `/app`. `queue_addr` is the queue's guest physical address.
+.sandbox = \(jc: build.JobCtx, arch: String, queue_addr: B64, payload: build.FS, guest: String, elf: build.FS, argv: (#List String), env: (#List String)) AnyValue {
+	prog   = (build.fileAt jc payload (#concat "bin/linuxemu-" arch))
+	rootfs = (build.fsAssemble jc [(build.ent "app" elf)])
+	cfg    = (sandboxConfig guest argv env)
+	task   = (#cast vm.AMD64UTask {
+		.program = prog
+		.config  = cfg
+		.mounts  = [
+			{.addr = queue_addr .len = (B64 65536) .kind = {.fs = {}} .lower = (vm.some rootfs)},
+		]
+	})
+
+	(#anyValue task)
+}
+
+/// amd64_u runs the usermode sandbox for an amd64 guest.
+.amd64_u = \(jc: build.JobCtx, budget: build.Cost, payload: build.FS, guest: String, elf: build.FS, argv: (#List String), env: (#List String)) vm.VmResult {
+	(vm.amd64_u jc budget (sandbox jc "amd64" queueAddrAmd64 payload guest elf argv env))
+}
+
+/// riscv64_u runs the usermode sandbox for a riscv64 guest.
+.riscv64_u = \(jc: build.JobCtx, budget: build.Cost, payload: build.FS, guest: String, elf: build.FS, argv: (#List String), env: (#List String)) vm.VmResult {
+	(vm.riscv64_u jc budget (sandbox jc "riscv64" queueAddrRiscv64 payload guest elf argv env))
 }

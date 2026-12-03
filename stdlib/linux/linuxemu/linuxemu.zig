@@ -27,7 +27,9 @@
 
 const std = @import("std");
 const user = @import("dnu/user");
-const cap = @import("dnu/svc").cap;
+const svc = @import("dnu/svc");
+const cap = svc.cap;
+const fs = svc.fs;
 
 /// Process is the one emulated process, and Thread is one task in it.
 pub const Process = @import("Process.zig");
@@ -64,7 +66,10 @@ pub const Linux = struct {
     /// capability over a slice of this allocator's memory.
     alloc: std.mem.Allocator,
     /// console is where the guest's stdout and stderr go; null discards them.
-    console: ?std.Io.Writer,
+    console: ?*std.Io.Writer,
+    /// fs is the filesystem service client the guest's file syscalls go to, or
+    /// null when no filesystem was mounted (paths then answer `ENOENT`).
+    fs: ?*fs.Client = null,
     /// config is the environment configuration the emulator was given.
     config: Config,
     /// root is the emulated process (`Process.root` is its main thread, the one
@@ -82,7 +87,8 @@ pub const Linux = struct {
         caps: *cap.Client,
         io: std.Io,
         alloc: std.mem.Allocator,
-        console: ?std.Io.Writer,
+        console: ?*std.Io.Writer,
+        fs_client: ?*fs.Client,
         config: Config,
     ) Linux {
         return .{
@@ -90,16 +96,24 @@ pub const Linux = struct {
             .io = io,
             .alloc = alloc,
             .console = console,
+            .fs = fs_client,
             .config = config,
         };
     }
 
-    /// run spawns the root process, loads `image`, and services the guest's
-    /// ecalls until the process exits, then exits with its status. It does not
-    /// return.
-    pub fn run(self: *Linux, image: []const u8) noreturn {
+    /// runCapture spawns the root process, loads `image`, and services the
+    /// guest's ecalls until it exits, returning the guest's status. `argv` and
+    /// `env` are laid out on the guest's initial stack. It is `run` without the
+    /// exit, so a caller can flush a captured console first.
+    pub fn runCapture(self: *Linux, image: []const u8, argv: []const []const u8, env: []const []const u8) !u64 {
         self.root = Process.init(self);
-        const status = self.root.?.run(image) catch user.exit(0xfd);
+        return self.root.?.run(image, argv, env);
+    }
+
+    /// run is `runCapture` followed by exiting with the guest's status. It does
+    /// not return.
+    pub fn run(self: *Linux, image: []const u8, argv: []const []const u8, env: []const []const u8) noreturn {
+        const status = self.runCapture(image, argv, env) catch user.exit(0xfd);
         user.exit(status);
     }
 };

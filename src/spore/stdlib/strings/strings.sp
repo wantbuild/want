@@ -219,6 +219,35 @@ trimTrail = \(s: String, i: B32, n: B32, last: B32) B32 {
 	})
 }
 
+/// appendByte appends one byte to s.
+.appendByte = \(s: String, b: Byte) String {
+	(#concat s (#list [b]))
+}
+
+appendBytesFrom = \(s: String, bytes: (#Array Byte 8), i: B32, n: B32) String {
+	(#match (#eq i n) {
+		1 => s,
+		0 => (#apply self ((#Product String (#Array Byte 8) B32 B32) {(#concat s (#list [(bytes i)])), bytes, (#add i 1), n})),
+	})
+}
+
+/// appendB64 appends the 8 little-endian bytes of v to s.
+.appendB64 = \(s: String, v: B64) String {
+	(appendBytesFrom s (#cast (#Array Byte 8) v) 0 8)
+}
+
+appendB32From = \(s: String, bytes: (#Array Byte 4), i: B32, n: B32) String {
+	(#match (#eq i n) {
+		1 => s,
+		0 => (#apply self ((#Product String (#Array Byte 4) B32 B32) {(#concat s (#list [(bytes i)])), bytes, (#add i 1), n})),
+	})
+}
+
+/// appendB32 appends the 4 little-endian bytes of v to s.
+.appendB32 = \(s: String, v: B32) String {
+	(appendB32From s (#cast (#Array Byte 4) v) 0 4)
+}
+
 /// trimSpace trims leading and trailing ASCII whitespace.
 .trimSpace = \(s: String) String {
 	start = (trimLead s 0 (len s))

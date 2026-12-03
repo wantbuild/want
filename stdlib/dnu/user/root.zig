@@ -15,6 +15,7 @@ const time = svc.time;
 const socket = svc.socket;
 const bytestream = svc.bytestream;
 const boot = @import("dnu/boot");
+const fs = svc.fs;
 
 /// ECall and the watch types are the ABI: they live in the faayn module, so
 /// the guest wrappers and the host decoder share one definition.
@@ -69,6 +70,9 @@ pub const Init = struct {
     /// pipe for it. Its buffers must be memory the program owns: it grants them
     /// to the service through the same capability client the heap uses.
     socket: ?*socket.Client = null,
+    /// fs is the filesystem service client, when `Config.fs_queue` named a pipe
+    /// for it.
+    fs: ?*fs.Client = null,
     /// stderr is the console writer, when `Config.console_queue` named a pipe
     /// for it: buffered, and the same sink `io.lockStderr` logs into. It is null
     /// when the program has no console, in which case logging is discarded.
@@ -104,6 +108,8 @@ pub const Config = struct {
     time_queue: ?[]const u8 = null,
     /// socket_queue is the queue memory of the socket service pipe.
     socket_queue: ?[]const u8 = null,
+    /// fs_queue is the queue memory of the filesystem service pipe.
+    fs_queue: ?[]const u8 = null,
     /// console_queue is the queue memory of the console's bytestream lane.
     console_queue: ?[]const u8 = null,
 };
@@ -138,6 +144,7 @@ const Services = struct {
     io: std.Io = undefined,
     alloc: std.mem.Allocator = std.mem.Allocator.failing,
     sock: ?*socket.Client = null,
+    fs: ?*fs.Client = null,
 
     caps_ask: caps.proto.FixedClient(8) = undefined,
     caps_client: caps.Client = undefined,
@@ -150,6 +157,7 @@ const Services = struct {
 
     socket_ask: socket.proto.FixedClient(4) = undefined,
     socket_client: socket.Client = undefined,
+    fs_client: fs.Client = undefined,
 
     /// console_pipe is the bytestream lane's memory, and console_sink is the
     /// writing end over it. The sink owns its own output buffer; `Init.stderr`
@@ -204,6 +212,10 @@ const Services = struct {
             self.socket_ask = socket.proto.FixedClient(4).init(queue_mem) catch unreachable;
             self.socket_client = .init(self.socket_ask.service(), &self.caps_client);
             self.sock = &self.socket_client;
+        }
+        if (config.fs_queue) |queue_mem| {
+            self.fs_client = fs.Client.init(queue_mem) catch unreachable;
+            self.fs = &self.fs_client;
         }
     }
 
@@ -273,6 +285,7 @@ fn entryFor(comptime main: *const Main, comptime is_boot: bool) type {
                     .io = services.io,
                     .alloc = services.alloc,
                     .socket = services.sock,
+                    .fs = services.fs,
                     .stderr = services.io_state.stderrWriter(),
                     .caps = if (config.caps_queue != null) &services.caps_client else null,
                 }) catch |err| exit(@intFromError(err));

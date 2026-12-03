@@ -133,3 +133,17 @@
  hi
 `) "hi")
 })
+
+(#test "appendB32 and appendB64 append little-endian bytes" \() Unit {
+	b64 = (appendB64 "" (B64 1))
+
+	(#check (len b64) 8)
+	(#check (b64 0) (B8 1))
+	(#check (b64 1) (B8 0))
+
+	b32 = (appendB32 "" (B32 258))
+
+	(#check (len b32) 4)
+	(#check (b32 0) (B8 2))
+	(#check (b32 1) (B8 1))
+})

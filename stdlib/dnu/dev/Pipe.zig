@@ -43,14 +43,15 @@ pub const InitError = error{
 };
 
 /// init views `queue_mem` as a pipe configured with `lanes`. The buffer must be
-/// exactly the footprint the lane configuration needs -- no more, no less --
-/// and page aligned, so every region starts on a page boundary.
+/// at least the footprint the lane configuration needs -- a larger buffer is
+/// accepted (its extra bytes are unused, so a host can size a shared queue
+/// generously) -- and page aligned, so every region starts on a page boundary.
 ///
 /// The slice is `const` so a caller can hand over a read-only view of a device
 /// mapping; the pipe writes its cursors and buffers through it, so the memory
 /// behind the view must be writable.
 pub fn init(queue_mem: []const u8, lanes: []const LaneSpec) InitError!Pipe {
-    if (queue_mem.len != size(lanes)) return error.BadStorageSize;
+    if (queue_mem.len < size(lanes)) return error.BadStorageSize;
     if (!std.mem.isAligned(@intFromPtr(queue_mem.ptr), PAGE_BYTES)) return error.MisalignedStorage;
     return .{ .base = @constCast(queue_mem.ptr), .lanes = lanes };
 }

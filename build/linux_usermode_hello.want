@@ -1,0 +1,47 @@
+// linux_usermode_hello is the container-light usermode sandbox smoke: it builds
+// the linuxemu payload and a tiny static Linux guest from source, boots the
+// guest as the dnu root under QEMU, and checks it exits zero. Unlike
+// linux_usermode_smoke it needs no Go toolchain, so it exercises the sandbox
+// driver, linuxemu, and the filesystem service on their own.
+build = (#import "want:build")
+paths = (#import "want:build/paths")
+zig   = (#import "want:lang/zig")
+vm    = (#import "want:vm")
+linux = (#import "want:linux")
+
+// vmBudget bounds the guest: the sandbox needs only a small RAM for linuxemu
+// and the guest, not the host's whole memory.
+vmBudget = (build.Cost {
+	.memory  = 536870912
+	.cpu     = 1000000
+	.timeout = 300
+})
+
+checkExit = \(code: B8) Unit {
+	(#match (#eq code (B8 0)) {
+		0 => (#panic (#anyValue (String "linux_usermode_hello: the guest exited non-zero"))),
+		1 => {},
+	})
+}
+
+.input = [
+	(paths.unit "build.zig"),
+	(paths.unit "build.zig.zon"),
+	(paths.prefix "src/"),
+	(paths.prefix "stdlib/"),
+	(paths.prefix "vendor/"),
+	(paths.prefix "./zig-pkg/"),
+]
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc     = ctx.jobs
+	zigctx = (zig.new jc (build.budget jc) zig.x86_64_linux zig.LATEST)
+	pkgfs  = (build.pickRoot jc ctx.input "build/zig-pkg")
+	zigctx = (zig.withPkgfs zigctx pkgfs)
+	payload = (zig.build zigctx ctx.input "x86_64-linux-musl")
+	guest   = (build.fileAt jc payload "bin/linux-guest-amd64")
+	vres    = (linux.amd64_u jc vmBudget payload "/app" guest [] [])
+	_       = (checkExit (vres 0))
+
+	(vm.outputTree vres)
+}

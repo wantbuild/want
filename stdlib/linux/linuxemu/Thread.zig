@@ -125,18 +125,24 @@ fn threadOf(ctx: ?*anyopaque) *Thread {
 const vtable = linux.Service.VTable{
     .write = write,
     .writev = writev,
-    .read = ok3,
+    .read = read,
     .readv = ok3,
-    .close = ok1,
-    .lseek = ok3,
-    .openat = noent4,
-    .faccessat = noent4,
-    .chdir = noent1,
+    .pread = pread,
+    .pwrite = pwrite,
+    .eventfd2 = syntheticFd2,
+    .epoll_create1 = epollCreate1,
+    .epoll_ctl = ok4,
+    .epoll_pwait = ok6,
+    .close = close,
+    .lseek = lseek,
+    .openat = openat,
+    .faccessat = faccessat,
+    .chdir = chdir,
     .fchdir = noent1,
-    .readlinkat = noent4,
-    .fstatat = noent4,
-    .fstat = noent2,
-    .getdents64 = noent3,
+    .readlinkat = readlinkat,
+    .fstatat = newfstatat,
+    .fstat = fstat,
+    .getdents64 = getdents64,
     .getcwd = getcwd,
     .fcntl = ok3,
     .ioctl = einval3,
@@ -365,9 +371,98 @@ fn writev(ctx: ?*anyopaque, fd: u64, iov: u64, cnt: u64) linux.Result {
     return Process.result(t.process.sysWritev(fd, iov, cnt));
 }
 
+fn syntheticFd2(ctx: ?*anyopaque, a0: u64, a1: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    // eventfd is only used as the netpoller's wakeup handle; a synthetic
+    // descriptor is enough since the emulator never polls.
+    return .{ .value = 0x100001 };
+}
+
+fn epollCreate1(ctx: ?*anyopaque, flags: u64) linux.Result {
+    _ = ctx;
+    _ = flags;
+    // A synthetic epoll descriptor. The emulator has no real pollable fds, so
+    // epoll_wait always reports no events; Go only needs a valid descriptor to
+    // initialize its netpoller at startup.
+    return .{ .value = 0x100000 };
+}
+
+fn ok6(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    _ = a2;
+    _ = a3;
+    _ = a4;
+    _ = a5;
+    return .{ .value = 0 };
+}
+
+fn pread(ctx: ?*anyopaque, fd: u64, buf: u64, len: u64, off: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysPread(fd, buf, len, off));
+}
+
+fn pwrite(ctx: ?*anyopaque, fd: u64, buf: u64, len: u64, off: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysPwrite(fd, buf, len, off));
+}
+
 fn getcwd(ctx: ?*anyopaque, buf: u64, size: u64) linux.Result {
     const t = threadOf(ctx);
     return Process.result(t.process.sysGetcwd(buf, size));
+}
+
+fn read(ctx: ?*anyopaque, fd: u64, buf: u64, len: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysRead(fd, buf, len));
+}
+
+fn close(ctx: ?*anyopaque, fd: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysClose(fd));
+}
+
+fn lseek(ctx: ?*anyopaque, fd: u64, off: u64, whence: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysLseek(fd, off, whence));
+}
+
+fn openat(ctx: ?*anyopaque, dirfd: u64, path: u64, flags: u64, mode: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysOpenat(dirfd, path, flags, mode));
+}
+
+fn faccessat(ctx: ?*anyopaque, dirfd: u64, path: u64, mode: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFaccessat(dirfd, path, mode, flags));
+}
+
+fn chdir(ctx: ?*anyopaque, path: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysChdir(path));
+}
+
+fn readlinkat(ctx: ?*anyopaque, dirfd: u64, path: u64, buf: u64, len: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysReadlinkat(dirfd, path, buf, len));
+}
+
+fn newfstatat(ctx: ?*anyopaque, dirfd: u64, path: u64, stat: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysNewfstatat(dirfd, path, stat, flags));
+}
+
+fn fstat(ctx: ?*anyopaque, fd: u64, stat: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFstat(fd, stat));
+}
+
+fn getdents64(ctx: ?*anyopaque, fd: u64, buf: u64, len: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysGetdents64(fd, buf, len));
 }
 
 fn mmap(ctx: ?*anyopaque, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) linux.Result {

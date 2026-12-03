@@ -1136,3 +1136,188 @@ test "vm.arm64 boots a real guest under emulation" {
     job.cancel();
     _ = job.await() catch {};
 }
+
+// ---------------------------------------------------------------------------
+// vm.amd64_u (the QEMU/dnu usermode sandbox)
+// ---------------------------------------------------------------------------
+//
+// These drive the real executor and a real QEMU boot. They use the linuxemu
+// payload and the guest ELFs that `zig build binaries` installs under
+// zig-out/bin/, so they need no container or network. They skip when those or
+// QEMU are absent.
+
+/// usermodeElf imports the installed ELF at zig-out/bin/`name` as a flat
+/// segment, or returns null when it is not present.
+fn usermodeElf(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, name: []const u8) !?wantfs.Segment {
+    const rel = try std.fmt.allocPrint(alloc, "zig-out/bin/{s}", .{name});
+    defer alloc.free(rel);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.Io.Dir.cwd().realPathFile(io, rel, &buf) catch return null;
+    return try wantfs.importPath(io, alloc, wo, buf[0..n]);
+}
+
+/// sandboxConfig builds the linuxemu config blob for guest path `guest_path`:
+/// the 48-byte header, then the path. The service queue sits at 0x100000 into
+/// the 8 MiB scenario region.
+fn sandboxConfig(alloc: std.mem.Allocator, guest_path: []const u8, argv: []const []const u8, env: []const []const u8) ![]u8 {
+    const Config = extern struct {
+        magic: u32,
+        version: u32,
+        guest_path_off: u32,
+        guest_path_len: u32,
+        argv_off: u32,
+        argv_len: u32,
+        env_off: u32,
+        env_len: u32,
+        fs_queue_off: u32,
+        fs_queue_len: u32,
+        net_queue_off: u32,
+        net_queue_len: u32,
+    };
+    const queue_off: u32 = 0x100000;
+    const queue_len: u32 = 65536;
+    const header_len: u32 = @sizeOf(Config);
+    const path_len: u32 = @intCast(guest_path.len);
+    var argv_buf: std.ArrayList(u8) = .empty;
+    defer argv_buf.deinit(alloc);
+    for (argv) |a| {
+        try argv_buf.appendSlice(alloc, a);
+        try argv_buf.append(alloc, 0);
+    }
+    var env_buf: std.ArrayList(u8) = .empty;
+    defer env_buf.deinit(alloc);
+    for (env) |e| {
+        try env_buf.appendSlice(alloc, e);
+        try env_buf.append(alloc, 0);
+    }
+    const argv_off: u32 = header_len + path_len;
+    const env_off: u32 = argv_off + @as(u32, @intCast(argv_buf.items.len));
+    const header = Config{
+        .magic = 0x584e4253,
+        .version = 1,
+        .guest_path_off = header_len,
+        .guest_path_len = path_len,
+        .argv_off = argv_off,
+        .argv_len = @intCast(argv_buf.items.len),
+        .env_off = env_off,
+        .env_len = @intCast(env_buf.items.len),
+        .fs_queue_off = queue_off,
+        .fs_queue_len = queue_len,
+        .net_queue_off = 0,
+        .net_queue_len = 0,
+    };
+    var cfg: std.ArrayList(u8) = .empty;
+    errdefer cfg.deinit(alloc);
+    try cfg.appendSlice(alloc, std.mem.asBytes(&header));
+    try cfg.appendSlice(alloc, guest_path);
+    try cfg.appendSlice(alloc, argv_buf.items);
+    try cfg.appendSlice(alloc, env_buf.items);
+    return cfg.toOwnedSlice(alloc);
+}
+
+/// runUsermodeGuest runs `guest_name` (a flat ELF under zig-out/bin/) as `/app`
+/// under the linuxemu sandbox and returns its VmResult, or null when the ELFs
+/// or QEMU are absent (so the test skips). The guest's files are one fs mount
+/// whose lower tree holds the ELF.
+fn runUsermodeGuest(system: *System, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, tmp: std.Io.Dir, guest_name: []const u8, env: []const []const u8) !?vm.VmResult {
+    const program = (try usermodeElf(io, alloc, wo, "linuxemu-amd64")) orelse return null;
+    defer program.deinit(alloc);
+    const guest = (try usermodeElf(io, alloc, wo, guest_name)) orelse return null;
+    defer guest.deinit(alloc);
+    if (!hasQemu(io)) return null;
+
+    try tmp.createDirPath(io, "rootfs");
+    const guest_bytes = try readFlatSegment(io, alloc, ro, guest);
+    defer alloc.free(guest_bytes);
+    try tmp.writeFile(io, .{ .sub_path = "rootfs/app", .data = guest_bytes });
+    const rootfs = try importTmpFile(io, alloc, wo, tmp, "rootfs");
+    defer rootfs.deinit(alloc);
+
+    const cfg = try sandboxConfig(alloc, "/app", &.{}, env);
+    defer alloc.free(cfg);
+
+    const vtask = vm.AMD64UTask{
+        .program = program,
+        .config = cfg,
+        .mounts = &.{.{
+            .addr = 0x0300_0000 + 0x100000,
+            .len = 65536,
+            .kind = .{ .fs = {} },
+            .lower = rootfs,
+        }},
+    };
+    const task = sys.Task{
+        .op_name = try myccanon.SmallString.init(vm.OP_AMD64_U),
+        .input = try exec_root.task_marshaller.makeAnyValue(vm.AMD64UTask, io, wo, vtask),
+    };
+
+    const spawned = try system.spawnWithBudget(ro, task, .{
+        .memory = 512 << 20,
+        .cpu = sys.cpu_per_core,
+        .timeout = 120,
+    });
+    const res = spawned[1].await() catch |err| switch (err) {
+        error.Canceled => return null,
+        else => return err,
+    };
+    const ok = switch (res) {
+        .ok => |ok| ok,
+        .err => |val| {
+            const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+            const fail = exec_root.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, ro, val) catch return error.UnexpectedFailure;
+            std.debug.print("vm.amd64_u failed: {s}\n", .{fail.code});
+            return error.UnexpectedFailure;
+        },
+    };
+    return try exec_root.task_marshaller.unwrapAnyValue(vm.VmResult, io, alloc, ro, ok.value);
+}
+
+test "vm.amd64_u boots the linuxemu sandbox" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+    const rw = system.store.rw();
+
+    const vres = (try runUsermodeGuest(&system, io, alloc, rw.ro(), rw.wo(), tmp.dir, "linux-guest-amd64", &.{})) orelse return error.SkipZigTest;
+    switch (vres.output) {
+        .virtiofs => |seg| seg.deinit(alloc),
+        else => {},
+    }
+    try std.testing.expectEqual(@as(u8, 0), vres.exit_code);
+}
+
+test "vm.amd64_u runs a Go guest and captures its output" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+    const rw = system.store.rw();
+    const ro = rw.ro();
+
+    // GODEBUG=asyncpreemptoff=1 disables the signal-based preemption the
+    // emulator does not deliver; the Go runtime otherwise spins in sysmon and
+    // eventually panics.
+    const vres = (try runUsermodeGuest(&system, io, alloc, ro, rw.wo(), tmp.dir, "gosmoke-amd64", &.{"GODEBUG=asyncpreemptoff=1"})) orelse return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u8, 0), vres.exit_code);
+
+    const seg = switch (vres.output) {
+        .virtiofs => |s| s,
+        .none => return error.MissingOutput,
+        .block => return error.UnexpectedBlockOutput,
+    };
+    defer seg.deinit(alloc);
+    const out = try wantfs.readFileAlloc(io, alloc, ro, seg, "out/result.txt");
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("sum=999000\n", out);
+}

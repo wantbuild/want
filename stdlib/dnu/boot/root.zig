@@ -93,6 +93,12 @@ pub const Options = struct {
     cores: u32 = 1,
     /// arch selects the QEMU machine and the fixed addresses the boot reads.
     arch: Arch = .riscv64,
+    /// shared_ram is the host path of a file to back guest RAM with
+    /// (`memory-backend-file,share=on`), or null for QEMU's anonymous RAM. A
+    /// usermode sandbox that serves the guest's service queues from the want
+    /// process names one: the host maps the same file, so the queues are
+    /// shared live between the two.
+    shared_ram: ?[]const u8 = null,
 };
 
 /// BootImage is the assembled image: the bytes, where each goes, and the
@@ -112,6 +118,8 @@ pub const BootImage = struct {
     serial: ?[]const u8,
     /// arch selects the QEMU machine and the loader addresses.
     arch: Arch,
+    /// shared_ram is the host path backing guest RAM, or null.
+    shared_ram: ?[]const u8,
 
     /// createBootImage lays `program` at the top of a `ram_bytes` machine,
     /// builds the descriptor for `options.scratch_bytes`, and returns the
@@ -148,6 +156,7 @@ pub const BootImage = struct {
             .ram_bytes = options.ram_bytes,
             .serial = options.serial,
             .arch = options.arch,
+            .shared_ram = options.shared_ram,
         };
     }
 
@@ -192,6 +201,14 @@ pub const BootImage = struct {
         var argv: std.ArrayList([]const u8) = .empty;
         errdefer argv.deinit(a);
         try argv.append(a, qemu);
+        // Guest RAM is a shared file: the host has already created and sized
+        // it, and QEMU maps it MAP_SHARED. QEMU wires a memory backend to the
+        // machine with `-numa node,memdev=` (the same way the vm executor's
+        // vhost-user devices do), not `-machine memory-backend=`.
+        if (self.shared_ram) |path| {
+            try argv.append(a, "-object");
+            try argv.append(a, try std.fmt.allocPrint(a, "memory-backend-file,id=dnurm,size={d},mem-path={s},share=on", .{ self.ram_bytes, path }));
+        }
         try argv.append(a, "-machine");
         try argv.append(a, if (self.arch == .riscv64) "virt" else "pc");
         try argv.append(a, "-cpu");
@@ -209,6 +226,10 @@ pub const BootImage = struct {
             errdefer a.free(smp);
             try argv.append(a, "-smp");
             try argv.append(a, smp);
+        }
+        if (self.shared_ram != null) {
+            try argv.append(a, "-numa");
+            try argv.append(a, "node,memdev=dnurm");
         }
         try argv.append(a, "-device");
         try argv.append(a, plan_loader);

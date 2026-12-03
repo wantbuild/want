@@ -52,6 +52,8 @@ pub const ByteSink = bytestream.Sink;
 pub const ByteSource = bytestream.Source;
 
 pub const socket = @import("socket.zig");
+/// fs is the POSIX-shaped filesystem service.
+pub const fs = @import("fs.zig");
 /// SocketsClient and SocketsServer are the two ends of the socket service. The
 /// plural names are deliberate: one pipe carries any number of sockets.
 pub const SocketsClient = socket.Client;

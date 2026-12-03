@@ -34,6 +34,8 @@ const mmap_base: u64 = 0x7f00_0000_0000;
 const max_regions = 192;
 const max_threads = 16;
 const max_waiters = 64;
+/// max_args bounds the guest's argv and envp lists.
+const max_args = 32;
 
 /// The Linux ABI lives in `linux`: the syscall numbers, the constants an ecall
 /// carries, and the `Service` this process implements. Aliasing them keeps the
@@ -139,6 +141,10 @@ now_nanos: u64 = 0,
 /// rand is the `getrandom` stream's state; a fixed seed is enough because
 /// the guest only needs values it did not choose.
 rand: u64 = 0x9e37_79b9_7f4a_7c15,
+/// argv and env are the guest's argument and environment strings. `run`
+/// sets them and `buildStack` lays them out on the initial stack.
+argv: []const []const u8 = &.{},
+env: []const []const u8 = &.{},
 
 /// init returns a process that runs on `linux`. It does not spawn the root
 /// thread or touch the address space; `run` does.
@@ -322,8 +328,17 @@ pub fn buildStack(self: *Process) SyscallError!u64 {
     const seed = [16]u8{ 0x5a, 0xa5, 0x37, 0x9e, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc };
     try self.write(rand_va, &seed);
 
-    const execfn = try self.pushBytes(&sp, "linuxprog");
-    const envstr = try self.pushBytes(&sp, "GOMAXPROCS=1");
+    if (self.argv.len > max_args or self.env.len > max_args) return error.Bad;
+    var env_vas: [max_args]u64 = undefined;
+    var argv_vas: [max_args]u64 = undefined;
+    var execfn: u64 = undefined;
+    {
+        var i: usize = 0;
+        while (i < self.env.len) : (i += 1) env_vas[i] = try self.pushBytes(&sp, self.env[i]);
+        i = 0;
+        while (i < self.argv.len) : (i += 1) argv_vas[i] = try self.pushBytes(&sp, self.argv[i]);
+        execfn = if (self.argv.len > 0) argv_vas[0] else try self.pushBytes(&sp, "linuxprog");
+    }
 
     const aux = [_][2]u64{
         .{ AT.PHDR, self.phdr },
@@ -347,8 +362,9 @@ pub fn buildStack(self: *Process) SyscallError!u64 {
     // argc, argv[], NULL, envp[], NULL, auxv[]. The auxv follows the envp
     // NULL immediately: Linux leaves no gap, and a runtime that walks the
     // stack by counting words (Go does) would misread a pad word.
-    const argc: u64 = 1;
-    const ptr_bytes = (1 + argc + 1 + 1 + 1) * 8;
+    const argc: u64 = @intCast(if (self.argv.len > 0) self.argv.len else 1);
+    const envc: u64 = @intCast(self.env.len);
+    const ptr_bytes = (1 + argc + 1 + envc + 1) * 8;
     const total = ptr_bytes + @sizeOf(@TypeOf(aux));
     sp -= total;
     sp &= ~@as(u64, 15);
@@ -357,12 +373,21 @@ pub fn buildStack(self: *Process) SyscallError!u64 {
     var at = base;
     try self.writeInt(u64, at, argc);
     at += 8;
-    try self.writeInt(u64, at, execfn);
-    at += 8;
+    if (self.argv.len > 0) {
+        for (argv_vas[0..self.argv.len]) |p| {
+            try self.writeInt(u64, at, p);
+            at += 8;
+        }
+    } else {
+        try self.writeInt(u64, at, execfn);
+        at += 8;
+    }
     try self.writeInt(u64, at, 0);
     at += 8;
-    try self.writeInt(u64, at, envstr);
-    at += 8;
+    for (env_vas[0..self.env.len]) |p| {
+        try self.writeInt(u64, at, p);
+        at += 8;
+    }
     try self.writeInt(u64, at, 0);
     at += 8;
     for (aux) |pair| {
@@ -497,20 +522,34 @@ fn finish(self: *Process, t: *Thread, status: u64) void {
 // -- syscalls ----------------------------------------------------------
 
 pub fn sysWrite(self: *Process, fd: u64, buf: u64, len: u64) SyscallError!Result {
-    if (fd != 1 and fd != 2) return .{ .value = errno(E.BADF) };
     if (len == 0) return .{ .value = 0 };
-    var chunk: [512]u8 = undefined;
+    if (fd <= 2) {
+        if (fd == 0) return .{ .value = errno(E.BADF) };
+        var chunk: [512]u8 = undefined;
+        var done: u64 = 0;
+        while (done < len) {
+            const n: usize = @intCast(@min(len - done, chunk.len));
+            try self.read(buf + done, chunk[0..n]);
+            if (self.linux.console) |w| {
+                w.writeAll(chunk[0..n]) catch {};
+                w.flush() catch {};
+            }
+            done += n;
+        }
+        return .{ .value = len };
+    }
+    const f = self.linux.fs orelse return .{ .value = errno(E.BADF) };
+    var chunk: [svc.fs.data_max]u8 = undefined;
     var done: u64 = 0;
     while (done < len) {
         const n: usize = @intCast(@min(len - done, chunk.len));
         try self.read(buf + done, chunk[0..n]);
-        if (self.linux.console) |*w| {
-            w.writeAll(chunk[0..n]) catch {};
-            w.flush() catch {};
-        }
-        done += n;
+        const w = f.write(self.linux.io, @intCast(fd), chunk[0..n]);
+        if (w < 0) return .{ .value = @bitCast(w) };
+        done += @intCast(w);
+        if (w == 0) break;
     }
-    return .{ .value = len };
+    return .{ .value = done };
 }
 
 pub fn sysWritev(self: *Process, fd: u64, iov: u64, count: u64) SyscallError!Result {
@@ -526,11 +565,211 @@ pub fn sysWritev(self: *Process, fd: u64, iov: u64, count: u64) SyscallError!Res
 }
 
 pub fn sysGetcwd(self: *Process, buf: u64, size: u64) SyscallError!Result {
+    if (self.linux.fs) |f| {
+        const n = f.getcwd(self.linux.io, @intCast(@min(size, svc.fs.path_max)));
+        if (n < 0) return .{ .value = @bitCast(n) };
+        const cwd = f.reply();
+        if (size < cwd.len + 1) return .{ .value = errno(E.RANGE) };
+        try self.write(buf, cwd);
+        try self.writeInt(u8, buf + cwd.len, 0);
+        return .{ .value = buf };
+    }
     const cwd = "/";
     if (size < cwd.len + 1) return .{ .value = errno(E.RANGE) };
     try self.write(buf, cwd);
     try self.writeInt(u8, buf + cwd.len, 0);
     return .{ .value = buf };
+}
+
+// -- filesystem syscalls --------------------------------------------------
+
+/// readCString reads a NUL-terminated guest string into `buf` and returns the
+/// bytes before the NUL.
+fn readCString(self: *Process, va: u64, buf: []u8) SyscallError![]const u8 {
+    var i: usize = 0;
+    while (i < buf.len) : (i += 1) {
+        buf[i] = try self.readInt(u8, va + i);
+        if (buf[i] == 0) return buf[0..i];
+    }
+    return error.Bad;
+}
+
+fn fsClient(self: *Process) ?*svc.fs.Client {
+    return self.linux.fs;
+}
+
+pub fn sysOpenat(self: *Process, dirfd: u64, path_va: u64, flags: u64, mode: u64) SyscallError!Result {
+    _ = dirfd;
+    _ = mode;
+    const f = self.fsClient() orelse return .{ .value = errno(E.NOENT) };
+    var buf: [svc.fs.path_max]u8 = undefined;
+    const path = try self.readCString(path_va, &buf);
+    return .{ .value = @bitCast(f.open(self.linux.io, path, @intCast(flags))) };
+}
+
+pub fn sysRead(self: *Process, fd: u64, buf_va: u64, len: u64) SyscallError!Result {
+    if (fd == 0) return .{ .value = 0 };
+    if (fd <= 2) return .{ .value = errno(E.BADF) };
+    const f = self.fsClient() orelse return .{ .value = errno(E.BADF) };
+    const want: u32 = @intCast(@min(len, svc.fs.data_max));
+    const n = f.read(self.linux.io, @intCast(fd), want);
+    if (n < 0) return .{ .value = @bitCast(n) };
+    if (n > 0) try self.write(buf_va, f.reply());
+    return .{ .value = @intCast(n) };
+}
+
+pub fn sysPread(self: *Process, fd: u64, buf_va: u64, len: u64, offset: u64) SyscallError!Result {
+    const f = self.fsClient() orelse return .{ .value = errno(E.BADF) };
+    const want: u32 = @intCast(@min(len, svc.fs.data_max));
+    const n = f.pread(self.linux.io, @intCast(fd), offset, want);
+    if (n < 0) return .{ .value = @bitCast(n) };
+    if (n > 0) try self.write(buf_va, f.reply());
+    return .{ .value = @intCast(n) };
+}
+
+pub fn sysPwrite(self: *Process, fd: u64, buf_va: u64, len: u64, offset: u64) SyscallError!Result {
+    const f = self.fsClient() orelse return .{ .value = errno(E.BADF) };
+    var chunk: [svc.fs.data_max]u8 = undefined;
+    var done: u64 = 0;
+    while (done < len) {
+        const n: usize = @intCast(@min(len - done, chunk.len));
+        try self.read(buf_va + done, chunk[0..n]);
+        const w = f.pwrite(self.linux.io, @intCast(fd), offset + done, chunk[0..n]);
+        if (w < 0) return .{ .value = @bitCast(w) };
+        done += @intCast(w);
+        if (w == 0) break;
+    }
+    return .{ .value = done };
+}
+
+pub fn sysClose(self: *Process, fd: u64) SyscallError!Result {
+    if (fd <= 2) return .{ .value = 0 };
+    const f = self.fsClient() orelse return .{ .value = errno(E.BADF) };
+    return .{ .value = @bitCast(f.close(self.linux.io, @intCast(fd))) };
+}
+
+pub fn sysLseek(self: *Process, fd: u64, off: u64, whence: u64) SyscallError!Result {
+    const f = self.fsClient() orelse return .{ .value = errno(E.BADF) };
+    const r = f.lseek(self.linux.io, @intCast(fd), @bitCast(off), @intCast(whence));
+    return .{ .value = @bitCast(r) };
+}
+
+pub fn sysFstat(self: *Process, fd: u64, stat_va: u64) SyscallError!Result {
+    const f = self.fsClient() orelse return .{ .value = errno(E.BADF) };
+    const r = f.fstat(self.linux.io, @intCast(fd));
+    if (r < 0) return .{ .value = @bitCast(r) };
+    try self.writeStat(stat_va, f.reply());
+    return .{ .value = 0 };
+}
+
+pub fn sysNewfstatat(self: *Process, dirfd: u64, path_va: u64, stat_va: u64, flags: u64) SyscallError!Result {
+    _ = dirfd;
+    _ = flags;
+    const f = self.fsClient() orelse return .{ .value = errno(E.NOENT) };
+    var buf: [svc.fs.path_max]u8 = undefined;
+    const path = try self.readCString(path_va, &buf);
+    const r = f.stat(self.linux.io, path);
+    if (r < 0) return .{ .value = @bitCast(r) };
+    try self.writeStat(stat_va, f.reply());
+    return .{ .value = 0 };
+}
+
+pub fn sysGetdents64(self: *Process, fd: u64, buf_va: u64, len: u64) SyscallError!Result {
+    const f = self.fsClient() orelse return .{ .value = errno(E.BADF) };
+    const want: u32 = @intCast(@min(len, svc.fs.data_max));
+    const n = f.getdents(self.linux.io, @intCast(fd), want);
+    if (n < 0) return .{ .value = @bitCast(n) };
+    if (n > 0) try self.write(buf_va, f.reply());
+    return .{ .value = @intCast(n) };
+}
+
+pub fn sysChdir(self: *Process, path_va: u64) SyscallError!Result {
+    const f = self.fsClient() orelse return .{ .value = errno(E.NOENT) };
+    var buf: [svc.fs.path_max]u8 = undefined;
+    const path = try self.readCString(path_va, &buf);
+    return .{ .value = @bitCast(f.chdir(self.linux.io, path)) };
+}
+
+pub fn sysFaccessat(self: *Process, dirfd: u64, path_va: u64, mode: u64, flags: u64) SyscallError!Result {
+    _ = dirfd;
+    _ = flags;
+    const f = self.fsClient() orelse return .{ .value = errno(E.NOENT) };
+    var buf: [svc.fs.path_max]u8 = undefined;
+    const path = try self.readCString(path_va, &buf);
+    return .{ .value = @bitCast(f.access(self.linux.io, path, @intCast(mode))) };
+}
+
+pub fn sysReadlinkat(self: *Process, dirfd: u64, path_va: u64, buf_va: u64, len: u64) SyscallError!Result {
+    _ = dirfd;
+    const f = self.fsClient() orelse return .{ .value = errno(E.INVAL) };
+    var buf: [svc.fs.path_max]u8 = undefined;
+    const path = try self.readCString(path_va, &buf);
+    const n = f.readlink(self.linux.io, path, @intCast(@min(len, svc.fs.path_max)));
+    if (n < 0) return .{ .value = @bitCast(n) };
+    if (n > 0) try self.write(buf_va, f.reply());
+    return .{ .value = @intCast(n) };
+}
+
+pub fn sysMkdirat(self: *Process, dirfd: u64, path_va: u64, mode: u64) SyscallError!Result {
+    _ = dirfd;
+    const f = self.fsClient() orelse return .{ .value = errno(E.ROFS) };
+    var buf: [svc.fs.path_max]u8 = undefined;
+    const path = try self.readCString(path_va, &buf);
+    return .{ .value = @bitCast(f.mkdir(self.linux.io, path, @intCast(mode))) };
+}
+
+pub fn sysUnlinkat(self: *Process, dirfd: u64, path_va: u64, flags: u64) SyscallError!Result {
+    _ = dirfd;
+    const f = self.fsClient() orelse return .{ .value = errno(E.ROFS) };
+    var buf: [svc.fs.path_max]u8 = undefined;
+    const path = try self.readCString(path_va, &buf);
+    const removedir: u64 = 0x200;
+    const r = if (flags & removedir != 0) f.rmdir(self.linux.io, path) else f.unlink(self.linux.io, path);
+    return .{ .value = @bitCast(r) };
+}
+
+/// writeStat writes the guest architecture's `struct stat` from the service's
+/// generic `Stat` bytes. The two layouts differ (amd64 is 144 bytes with a
+/// 64-bit nlink; riscv64 is 128 bytes with a 32-bit nlink), so the fields are
+/// written by offset.
+fn writeStat(self: *Process, stat_va: u64, bytes: []const u8) SyscallError!void {
+    if (bytes.len < @sizeOf(svc.fs.Stat)) return error.Bad;
+    var st: svc.fs.Stat = undefined;
+    @memcpy(std.mem.asBytes(&st), bytes[0..@sizeOf(svc.fs.Stat)]);
+    var zeros: [160]u8 = @splat(0);
+    try self.write(stat_va, &zeros);
+    const blocks: i64 = @intCast((st.size + 511) / 512);
+    switch (builtin.cpu.arch) {
+        .x86_64 => {
+            try self.writeInt(u64, stat_va + 0, st.ino);
+            try self.writeInt(u64, stat_va + 8, st.ino);
+            try self.writeInt(u64, stat_va + 16, st.nlink);
+            try self.writeInt(u32, stat_va + 24, st.mode);
+            try self.writeInt(u32, stat_va + 28, st.uid);
+            try self.writeInt(u32, stat_va + 32, st.gid);
+            try self.writeInt(u64, stat_va + 48, st.size);
+            try self.writeInt(i64, stat_va + 56, 4096);
+            try self.writeInt(i64, stat_va + 64, blocks);
+            try self.writeInt(i64, stat_va + 72, st.atime);
+            try self.writeInt(i64, stat_va + 88, st.mtime);
+            try self.writeInt(i64, stat_va + 104, st.ctime);
+        },
+        .riscv64 => {
+            try self.writeInt(u64, stat_va + 0, st.ino);
+            try self.writeInt(u64, stat_va + 8, st.ino);
+            try self.writeInt(u32, stat_va + 16, st.mode);
+            try self.writeInt(u32, stat_va + 20, st.nlink);
+            try self.writeInt(u32, stat_va + 24, st.uid);
+            try self.writeInt(u32, stat_va + 28, st.gid);
+            try self.writeInt(i64, stat_va + 48, @intCast(st.size));
+            try self.writeInt(u32, stat_va + 56, 4096);
+            try self.writeInt(i64, stat_va + 64, blocks);
+            try self.writeInt(i64, stat_va + 72, st.atime);
+            try self.writeInt(i64, stat_va + 88, st.mtime);
+            try self.writeInt(i64, stat_va + 104, st.ctime);
+        },
+        else => @compileError("linuxemu: no struct stat for " ++ @tagName(builtin.cpu.arch)),
+    }
 }
 
 pub fn sysMmap(self: *Process, addr: u64, len: u64, prot: u64, flags: u64) SyscallError!Result {
@@ -709,7 +948,9 @@ pub fn sysSysinfo(self: *Process, buf: u64) SyscallError!Result {
 
 /// run loads `image`, starts the root thread, and services ecalls until
 /// every thread has left. It returns the root's exit status.
-pub fn run(self: *Process, image: []const u8) !u64 {
+pub fn run(self: *Process, image: []const u8, argv: []const []const u8, env: []const []const u8) !u64 {
+    self.argv = argv;
+    self.env = env;
     _ = try self.load(image);
     self.initCompute();
     self.root = try self.createThread();

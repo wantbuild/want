@@ -233,7 +233,7 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
         .image = image,
         .arena = arena,
         .stack_top = 0x2_0000_0000,
-        .stack_pages = 16,
+        .stack_pages = 64,
         .caps_addr = 0x1_0000_8000,
         .uart_addr = 0x3f8,
         .uart_pages = 1,

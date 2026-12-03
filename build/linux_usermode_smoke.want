@@ -1,0 +1,63 @@
+// linux_usermode_smoke builds a small static Go program, boots it under the
+// usermode sandbox (linuxemu as the dnu root, its filesystem served by want),
+// and captures the file it wrote. The guest spawns a thousand goroutines,
+// sums their results, and writes "sum=999000\n" to /out/result.txt; the target
+// evaluates to the run's output tree, so
+// `want cat build/linux_usermode_smoke/out/result.txt` prints the marker.
+//
+// The linuxemu payload is built from source by `zig build binaries` (see
+// `linux.*_u` in stdlib/linux); no ELF is committed. It needs the pinned Go
+// toolchain the lang/go package fetches.
+build = (#import "want:build")
+paths = (#import "want:build/paths")
+go    = (#import "want:lang/go")
+zig   = (#import "want:lang/zig")
+vm    = (#import "want:vm")
+linux = (#import "want:linux")
+
+buildBudget = (build.Cost {
+	.memory  = 2147483648
+	.cpu     = 1000000
+	.timeout = 0
+})
+
+// vmBudget bounds the guest: the sandbox needs only a small RAM for linuxemu
+// and the guest, not the host's whole memory.
+vmBudget = (build.Cost {
+	.memory  = 536870912
+	.cpu     = 1000000
+	.timeout = 300
+})
+
+checkExit = \(code: B8) Unit {
+	(#match (#eq code (B8 0)) {
+		0 => (#panic (#anyValue (String "linux_usermode_smoke: the guest exited non-zero"))),
+		1 => {},
+	})
+}
+
+.input = [
+	(paths.unit "build.zig"),
+	(paths.unit "build.zig.zon"),
+	(paths.prefix "src/"),
+	(paths.prefix "stdlib/"),
+	(paths.prefix "vendor/"),
+	(paths.prefix "./zig-pkg/"),
+]
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc     = ctx.jobs
+	zigctx = (zig.new jc (build.budget jc) zig.x86_64_linux zig.LATEST)
+	pkgfs  = (build.pickRoot jc ctx.input "build/zig-pkg")
+	zigctx = (zig.withPkgfs zigctx pkgfs)
+	// The linuxemu payloads come from the root build's `binaries` step.
+	payload = (zig.build zigctx ctx.input "x86_64-linux-musl")
+	src     = (build.pickRoot jc ctx.input "stdlib/vm/testdata/gosmoke")
+	gctx    = (go.new jc buildBudget go.linux_amd64 go.LATEST)
+	exe     = (go.build gctx src "./.")
+	elf     = (build.fileAt jc exe "app")
+	vres    = (linux.amd64_u jc vmBudget payload "/app" elf [] ["GODEBUG=asyncpreemptoff=1"])
+	_       = (checkExit (vres 0))
+
+	(vm.outputTree vres)
+}

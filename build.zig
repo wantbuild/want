@@ -305,28 +305,22 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
-    // `sandbox` is a user-mode sandbox: it runs a guest under ptrace and
-    // delivers its syscalls to a handler. It is standalone (std only) and does
-    // not use std.Io, so it can be exercised without the want runtime.
+    // `sandbox` is a user-mode sandbox: the QEMU driver that boots a dnu guest
+    // (`src/sandbox/user.zig`) and the filesystem service it hosts
+    // (`src/sandbox/fs.zig`). It is standalone (std only) and does not use the
+    // want runtime, so it can be exercised without it.
     const sandbox_mod = b.addModule("sandbox", .{
         .root_source_file = b.path("src/sandbox/root.zig"),
         .target = target,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "dnu/svc", .module = b.dependency("dnu", .{}).module("dnu/svc") },
+            .{ .name = "dnu/boot", .module = b.dependency("dnu", .{}).module("dnu/boot") },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "stores", .module = stores_mod },
+        },
     });
-
-    // sandbox_bench measures the per-syscall cost of ptrace interception. It
-    // spawns its own executable as the guest, so it needs no extra artifact.
-    // Run it with `zig build sandbox-bench -Doptimize=ReleaseFast`.
-    const sandbox_bench_mod = b.createModule(.{
-        .root_source_file = b.path("src/sandbox/bench.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const sandbox_bench_exe = b.addExecutable(.{
-        .name = "sandbox-bench",
-        .root_module = sandbox_bench_mod,
-    });
-    const sandbox_bench_step = b.step("sandbox-bench", "Run the syscall interception benchmark");
-    sandbox_bench_step.dependOn(&b.addRunArtifact(sandbox_bench_exe).step);
 
     // `exec` is the executor module (src/exec/root.zig): the job executors
     // System drives (linux, wasm, mvm, io, spore, want) plus the shared task
@@ -354,6 +348,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "nnc", .module = nnc_mod },
             .{ .name = "oci", .module = oci_mod },
             .{ .name = "usnet", .module = usnet_mod },
+            .{ .name = "sandbox", .module = sandbox_mod },
         },
         .error_tracing = is_native,
     });
@@ -413,6 +408,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
     exec_mod.addImport("qemu", qemu_mod);
+    sandbox_mod.addImport("qemu", qemu_mod);
 
     // `mime` maps file paths to the content types the third-party upload
     // clients send. It is shared by the github and cloudflare modules.
@@ -1016,12 +1012,22 @@ pub fn build(b: *std.Build) void {
     // they embed, the boot path, the benches, and the tests. stdlib/dnu/build.zig
     // owns them and hangs the dnu tests off the aggregate and check steps, so
     // nothing needs to be handed back.
-    dnu_build.add(b, target, zio_module, test_step, test_fast_step, check_step);
+    const dnu_payloads = dnu_build.add(b, target, zio_module, sandbox_mod, test_step, test_fast_step, check_step);
 
-    // Entry points: the two installed executables.
+    // The vm-executor tests boot the payloads installed under zig-out/bin/, so
+    // they must depend on the install steps; otherwise changing linuxemu leaves
+    // the test reading a stale ELF (the build runner has no other reason to
+    // rebuild it).
+    for (exec_test_runs, exec_test_groups) |run, group| {
+        if (std.mem.eql(u8, group.step, "exec-vm")) {
+            run.step.dependOn(dnu_payloads.linuxemu_amd64);
+            run.step.dependOn(dnu_payloads.linuxemu_riscv64);
+        }
+    }
+
+    // Entry points: the installed executable.
     const check_exes = [_]struct { name: []const u8, module: *std.Build.Module }{
         .{ .name = "want", .module = cmd_mod },
-        .{ .name = "sandbox-bench", .module = sandbox_bench_mod },
     };
     for (check_exes) |spec| {
         const check = b.addExecutable(.{ .name = spec.name, .root_module = spec.module });
@@ -1071,6 +1077,12 @@ pub fn build(b: *std.Build) void {
     const binaries_step = b.step("binaries", "Install the static want CLI for the requested target");
     const install_bin = b.addInstallFile(exe.getEmittedBin(), "want");
     binaries_step.dependOn(&install_bin.step);
+    // The usermode sandbox payloads (linuxemu) come from the dnu step builder;
+    // only those are added, so `zig.build` does not pull the whole install.
+    binaries_step.dependOn(dnu_payloads.linuxemu_riscv64);
+    binaries_step.dependOn(dnu_payloads.linuxemu_amd64);
+    binaries_step.dependOn(dnu_payloads.guest_riscv64);
+    binaries_step.dependOn(dnu_payloads.guest_amd64);
 }
 
 /// guestLessThan orders the discovered guest programs by stem, so the embedded

@@ -7,14 +7,24 @@ const std = @import("std");
 /// add builds the bare-metal guests, the boot path, the benches, and the tests
 /// off the root's aggregate steps. It uses the modules the `dnu` dependency
 /// exposes, so the root and the package share one set of module instances.
+/// Payloads are the install steps for the linuxemu sandbox-root ELFs, so the
+/// root `binaries` step can expose them without pulling the whole install.
+pub const Payloads = struct {
+    linuxemu_amd64: *std.Build.Step,
+    linuxemu_riscv64: *std.Build.Step,
+    guest_amd64: *std.Build.Step,
+    guest_riscv64: *std.Build.Step,
+};
+
 pub fn add(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     zio: *std.Build.Module,
+    sandbox_mod: *std.Build.Module,
     test_step: *std.Build.Step,
     test_fast_step: *std.Build.Step,
     check_step: *std.Build.Step,
-) void {
+) Payloads {
     const dep = b.dependency("dnu", .{});
     const mach = dep.module("dnu/mach");
     const ordered = dep.module("dnu/ordered");
@@ -161,9 +171,10 @@ pub fn add(
         .root_source_file = guest_zig,
         .target = faayn_user_target,
     });
-    // linuxemu is a dnu user-space program that hosts a Linux/RISC-V binary,
-    // forwarding and emulating its syscalls. It embeds one guest image so the
-    // build type-checks the whole emulator for the target it runs on.
+    // linuxemu built as the sandbox root: a dnu program the QEMU sandbox
+    // boots as PID 1, reading the Linux ELF, argv/env, and service queues from
+    // the scenario blob. Building it type-checks the whole emulator for the
+    // target it runs on.
     const linuxemu_exe = b.addExecutable(.{
         .name = "faayn-riscv-linuxemu",
         .root_module = b.createModule(.{
@@ -266,6 +277,9 @@ pub fn add(
         .root_source_file = boot_amd64_wf.add("boot_image_amd64.zig", "pub const elf = @embedFile(\"boot-amd64.elf\");\n"),
         .target = target,
     });
+    // The usermode sandbox driver boots these images, so it embeds them too.
+    sandbox_mod.addImport("boot_image", boot_image);
+    sandbox_mod.addImport("boot_image_amd64", boot_image_amd64);
     const dnu_boot_amd64_step = b.step("dnu-boot-amd64", "Build the bare-metal amd64 boot image");
     dnu_boot_amd64_step.dependOn(&boot_amd64_exe.step);
 
@@ -313,6 +327,28 @@ pub fn add(
             .{ .name = "linux", .module = linux_abi },
         },
     });
+    // The usermode sandbox payloads, installed under fixed names so `zig
+    // build binaries` exposes them to the want build system's `zig.build`.
+    const linuxemu_amd64_exe = b.addExecutable(.{
+        .name = "faayn-amd64-linuxemu",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/linux/linuxemu/main.zig"),
+            .target = amd64_user_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dnu/user", .module = user },
+                .{ .name = "dnu/svc", .module = svc },
+                .{ .name = "dnu/dev", .module = dev },
+                .{ .name = "linuxemu", .module = linuxemu_amd64 },
+                .{ .name = "linux_guest", .module = linux_guest_amd64 },
+            },
+        }),
+    });
+    guest_steps.append(b.allocator, &linuxemu_amd64_exe.step) catch @panic("OOM");
+    const install_linuxemu_riscv = b.addInstallFile(linuxemu_exe.getEmittedBin(), "bin/linuxemu-riscv64");
+    const install_linuxemu_amd64 = b.addInstallFile(linuxemu_amd64_exe.getEmittedBin(), "bin/linuxemu-amd64");
+    const install_guest_riscv = b.addInstallFile(linux_guest_exe.getEmittedBin(), "bin/linux-guest-riscv64");
+    const install_guest_amd64 = b.addInstallFile(linux_guest_exe_amd64.getEmittedBin(), "bin/linux-guest-amd64");
     const amd64_guest_wf = b.addWriteFiles();
     var amd64_guest_source: std.ArrayList(u8) = .empty;
     defer amd64_guest_source.deinit(b.allocator);
@@ -545,6 +581,13 @@ pub fn add(
     dnu_step.dependOn(&b.addRunArtifact(kernel_tests).step);
     dnu_step.dependOn(&b.addRunArtifact(test_tests).step);
     for (guest_steps.items) |step| dnu_step.dependOn(step);
+
+    return .{
+        .linuxemu_amd64 = &install_linuxemu_amd64.step,
+        .linuxemu_riscv64 = &install_linuxemu_riscv.step,
+        .guest_amd64 = &install_guest_amd64.step,
+        .guest_riscv64 = &install_guest_riscv.step,
+    };
 }
 
 /// guestLessThan orders the guest program stems so the build is deterministic.

@@ -318,6 +318,13 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
     return .{ .argv = argv.items };
 }
 
+/// resolveBinary resolves the QEMU binary to run for `arch`, honoring
+/// WANT_QEMU and an explicit override. It is the part of `command` a caller
+/// that builds its own argv (the usermode sandbox) needs.
+pub fn resolveBinary(alloc: std.mem.Allocator, io: std.Io, arch: Arch, explicit_path: ?[]const u8) ![]const u8 {
+    return resolveQemu(alloc, io, binaryPath(arch, explicit_path));
+}
+
 /// binaryPath names the QEMU binary to run: the explicit override first, then
 /// WANT_QEMU, then the arch's default, which resolveQemu looks up on PATH.
 fn binaryPath(arch: Arch, explicit: ?[]const u8) []const u8 {

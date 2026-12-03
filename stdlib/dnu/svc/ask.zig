@@ -619,6 +619,26 @@ pub fn AskProtocol(Req: type, Resp: type, comptime enable_health: bool) type {
                 try self.reply(io, request.req_id, body);
             }
 
+            /// tryServeOne is `serveOne` without blocking: it serves one
+            /// request if one is already posted and returns false otherwise.
+            /// It is what a server whose peer is in another address space (a
+            /// QEMU guest) uses, since the pipe's `wait`/`wake` are
+            /// intra-process and cannot signal across the boundary.
+            pub fn tryServeOne(self: *Server, io: std.Io, ctx: *anyopaque, handler: Handler) dev.Pipe.IoError!bool {
+                if (self.heartbeat()) |hb| _ = hb.tryServeOne(io);
+                var request: Request = undefined;
+                {
+                    try self.rx.lock(io);
+                    defer self.rx.unlock(io);
+                    const lane = self.pipe.lane(self.base);
+                    if (lane.peek() == null) return false;
+                    _ = lane.tryConsume(std.mem.asBytes(&request)) orelse return false;
+                }
+                const body = handler(ctx, request.req_id, request.body) orelse return true;
+                try self.reply(io, request.req_id, body);
+                return true;
+            }
+
             /// reply posts a response for `req_id`. A handler that answered
             /// later calls it once it knows the answer.
             ///

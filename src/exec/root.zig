@@ -370,7 +370,7 @@ fn taskUsesCache(jc: *sys.Ctx, op: []const u8, task: sys.Task) bool {
     if (std.mem.eql(u8, op, Linux.Executor.OP_CSPAWN)) {
         return Linux.taskUsesCache(jc.io, jc.allocator, jc.store.ro(), task);
     }
-    if (std.mem.eql(u8, op, Vm.OP_AMD64)) {
+    if (std.mem.eql(u8, op, Vm.OP_AMD64) or std.mem.eql(u8, op, Vm.OP_AMD64_U)) {
         return Vm.taskUsesCache(jc.io, jc.allocator, jc.store.ro(), task);
     }
     return false;

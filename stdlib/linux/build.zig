@@ -31,6 +31,12 @@ const arches = [_]Arch{
 };
 
 pub fn build(b: *std.Build) void {
+    // `binaries` installs the linuxemu payloads for both guest architectures,
+    // so `cd stdlib/linux && zig build binaries` leaves them under bin/. The
+    // root build installs its own copies through the dnu step builder; no ELF
+    // is committed.
+    const binaries_step = b.step("binaries", "Install the linuxemu payloads");
+    binaries_step.dependOn(b.getInstallStep());
 
     // The dnu modules come from the dnu package, so the emulator and the root
     // share one set of module instances.

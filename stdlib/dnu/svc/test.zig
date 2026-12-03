@@ -2101,7 +2101,6 @@ test "bytestream reader buffers a short read and drains it next" {
     try std.testing.expectEqualStrings("def", &second);
 }
 
-
 test "health client pings and the server pongs" {
     const io = std.Io.failing;
 
@@ -2310,4 +2309,8 @@ test "the Asker server answers a heartbeat on its own" {
     try testing.expectEqual(@as(u64, 1), server.heartbeat().?.answered);
     try client.heartbeat().?.waitPong(io);
     try testing.expect(!client.heartbeat().?.pending());
+}
+
+test {
+    _ = @import("fs.zig");
 }

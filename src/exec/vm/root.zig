@@ -10,6 +10,21 @@ const qemu = @import("qemu");
 const cache_dir = @import("../cache_dir.zig");
 const vhost_net = @import("vhost_net.zig");
 const vhost_user = @import("vhost_user.zig");
+const sandbox = @import("sandbox");
+
+/// Mount, MountKind, and UserTask are the generic usermode task shape: an ELF to
+/// run as the dnu root process, an opaque config blob for that ELF, and the
+/// service queues to map into it. They live in the sandbox driver and are
+/// re-exported here so the op surface reads from one place.
+pub const Mount = sandbox.Mount;
+pub const MountKind = sandbox.MountKind;
+pub const UserTask = sandbox.UserTask;
+
+/// AMD64UTask and RISCV64UTask are the `vm.<arch>_u` inputs. The guest
+/// architecture is the op name, not the task: the same shape runs an amd64 or
+/// riscv64 usermode image under dnu with the host serving its queues.
+pub const AMD64UTask = UserTask;
+pub const RISCV64UTask = UserTask;
 
 /// AMD64Task is the input to every vm.<arch> operator: the kernel and optional
 /// initrd to boot, extra kernel command line arguments, the block devices to
@@ -130,6 +145,13 @@ pub const OP_ARM64 = "vm.arm64";
 /// riscv64 host and TCG-emulated elsewhere.
 pub const OP_RISCV64 = "vm.riscv64";
 
+/// OP_AMD64_U is the vm.amd64_u op name: run an amd64 usermode image as the dnu
+/// root process under QEMU, with the task's service queues served from want.
+pub const OP_AMD64_U = "vm.amd64_u";
+
+/// OP_RISCV64_U is the vm.riscv64_u op name: the riscv64 twin of vm.amd64_u.
+pub const OP_RISCV64_U = "vm.riscv64_u";
+
 /// ENV_QEMU names the QEMU binary the vm executor runs, overriding the PATH
 /// lookup. `want config` reports the resolved value.
 pub const ENV_QEMU = qemu.ENV_QEMU;
@@ -177,11 +199,11 @@ pub const Executor = struct {
         return .{ .state_dir = state_dir };
     }
 
-    /// op_names is offered on Linux for every guest architecture. A guest that
-    /// matches the host runs under KVM; the others run under QEMU's TCG
-    /// emulation, so there is no host-arch gate.
+    /// op_names is offered on Linux for every guest architecture. A full-machine
+    /// or usermode guest that matches the host runs under KVM; the others run
+    /// under QEMU's TCG emulation, so there is no host-arch gate.
     pub const op_names: []const []const u8 = if (builtin.os.tag == .linux)
-        &.{ OP_AMD64, OP_ARM64, OP_RISCV64 }
+        &.{ OP_AMD64, OP_ARM64, OP_RISCV64, OP_AMD64_U, OP_RISCV64_U }
     else
         &.{};
 
@@ -204,6 +226,8 @@ pub const Executor = struct {
                 .{ "amd64", OP_AMD64, MachineTask },
                 .{ "arm64", OP_ARM64, MachineTask },
                 .{ "riscv64", OP_RISCV64, MachineTask },
+                .{ "amd64_u", OP_AMD64_U, AMD64UTask },
+                .{ "riscv64_u", OP_RISCV64_U, RISCV64UTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -215,7 +239,31 @@ pub const Executor = struct {
             .amd64 => |t| self.run(jc, alloc, .amd64, t),
             .arm64 => |t| self.run(jc, alloc, .arm64, t),
             .riscv64 => |t| self.run(jc, alloc, .riscv64, t),
+            .amd64_u => |t| self.runUser(jc, alloc, .amd64, t),
+            .riscv64_u => |t| self.runUser(jc, alloc, .riscv64, t),
         };
+    }
+
+    /// runUser is the body of `vm.<arch>_u`: boot the usermode image under QEMU
+    /// and wrap the captured tree (if any) in the shared `VmResult`/`Output`
+    /// shape.
+    fn runUser(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: UserTask) !sys.Result {
+        _ = self;
+        const outcome = sandbox.runUser(jc, alloc, arch, task) catch |err| {
+            std.log.err("vm.{s}: usermode sandbox failed: {s}", .{ @tagName(arch), @errorName(err) });
+            return err;
+        };
+        const output: Output = if (outcome.output) |seg| .{ .virtiofs = seg } else .none;
+        const result = VmResult{ .exit_code = outcome.exit_code, .output = output };
+        const wo = jc.store.wo();
+        const value = try exec_root.task_marshaller.makeAnyValue(VmResult, jc.io, wo, result);
+        // The output Segment's paths were only needed to marshal the result.
+        switch (output) {
+            .none => {},
+            .virtiofs => |seg| seg.deinit(alloc),
+            .block => {},
+        }
+        return .{ .ok = .{ .value = value } };
     }
 
     fn run(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: MachineTask) !sys.Result {
@@ -461,7 +509,7 @@ pub const Executor = struct {
         // own stdout and stderr both go to the vmm log; the guest's serial
         // console and process streams go to their own logs through the
         // chardevs built above.
-        const child = spawnChild(io, alloc, command.argv, vmm_log, vmm_log) catch |err| switch (err) {
+        const child = sandbox.spawnChild(io, alloc, command.argv, vmm_log, vmm_log) catch |err| switch (err) {
             // The binary resolved above, but it can disappear (or stop being
             // executable) before the fork.
             error.FileNotFound => return error.QemuNotFound,
@@ -737,154 +785,6 @@ fn cleanupStaged(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, stag
     }
 }
 
-/// Proc is a child process started by spawnChild: its pid is also its process
-/// group id, because the child leads its own group (so Ctx.kill_pgid can kill
-/// the child and everything it spawned).
-const Proc = struct {
-    pid: linux.pid_t,
-
-    /// wait waits for the child to exit and returns its Term. It goes through
-    /// the Io runtime's async child wait (zio's io_uring waitid), so it does
-    /// not block the runtime thread and a cancelled job interrupts it; the
-    /// child is killed by the job's cancellation path (kill_pgid) or dies with
-    /// this process through the child's PR_SET_PDEATHSIG.
-    fn wait(self: Proc, io: std.Io) !std.process.Child.Term {
-        var child: std.process.Child = .{
-            .id = self.pid,
-            .thread_handle = {},
-            .stdin = null,
-            .stdout = null,
-            .stderr = null,
-            .request_resource_usage_statistics = false,
-        };
-        return child.wait(io);
-    }
-};
-
-/// spawnChild starts `argv` as a child process whose stdin is /dev/null, whose
-/// stdout and stderr are the given files, and which leads its own process
-/// group. On any failure up to and including the exec, the child is reaped
-/// before the error is returned, so no zombie is left behind.
-///
-/// WORKAROUND(std-spawn-reap): this exists only because std.process.spawn
-/// (std.Io.Threaded.processSpawnPosix) forks the child and reports its
-/// pre-exec error without a waitpid, so a spawn that fails before exec — a
-/// missing QEMU, or an exec that fails under memory pressure — leaves a
-/// zombie until want exits. Delete this helper and go back to
-/// std.process.spawn once the runtime we spawn through reaps the child on a
-/// failed spawn: zio carries the fix (processSpawnImpl in
-/// zig-pkg/zio-*/src/io.zig has a TODO to implement its own fork+exec
-/// wrapper), and the std error path is the underlying bug.
-fn spawnChild(
-    io: std.Io,
-    alloc: std.mem.Allocator,
-    argv: []const []const u8,
-    stdout: std.Io.File,
-    stderr: std.Io.File,
-) !Proc {
-    // Marshal everything the child needs before the fork: between fork and
-    // exec the child may only run async-signal-safe code, and it must not
-    // allocate (the allocator may be a libc allocator).
-    const argv_z = try alloc.allocSentinel(?[*:0]const u8, argv.len, null);
-    for (argv, 0..) |arg, i| {
-        argv_z[i] = (try alloc.dupeSentinel(u8, arg, 0)).ptr;
-    }
-
-    const devnull = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .read_write });
-    defer devnull.close(io);
-
-    // The child writes its errno here when it fails before (or at) the exec.
-    // CLOEXEC makes a successful exec close the write end, which the parent
-    // reads as EOF.
-    var err_pipe: [2]linux.fd_t = undefined;
-    switch (linux.errno(linux.pipe2(&err_pipe, .{ .CLOEXEC = true }))) {
-        .SUCCESS => {},
-        else => |e| return errnoError(e),
-    }
-
-    const rc = linux.fork();
-    switch (linux.errno(rc)) {
-        .SUCCESS => {},
-        else => |e| {
-            _ = linux.close(err_pipe[0]);
-            _ = linux.close(err_pipe[1]);
-            return errnoError(e);
-        },
-    }
-    if (rc == 0) {
-        // Child: no allocation, no std.Io, and no cleanup that could run on
-        // the way out — just the stdio/exec sequence and an exit.
-        _ = linux.close(err_pipe[0]);
-        var err = dupStdio(devnull.handle, 0);
-        if (err == .SUCCESS) err = dupStdio(stdout.handle, 1);
-        if (err == .SUCCESS) err = dupStdio(stderr.handle, 2);
-        if (err == .SUCCESS) err = linux.errno(linux.setpgid(0, 0));
-        // Die if the parent (want) dies, on every exit path, not only the
-        // job's cancellation path: ctrl-c, a crash, or any early exit must
-        // never leave QEMU running.
-        if (err == .SUCCESS) err = linux.errno(linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0));
-        if (err == .SUCCESS) err = linux.errno(linux.execve(argv_z[0].?, @ptrCast(argv_z.ptr), @ptrCast(std.c.environ)));
-        const code: [2]u8 = @bitCast(@backingInt(err));
-        _ = linux.write(err_pipe[1], &code, code.len);
-        linux.exit(127);
-    }
-
-    _ = linux.close(err_pipe[1]);
-    const child_pid: linux.pid_t = @intCast(rc);
-    var err_buf: [2]u8 = undefined;
-    var got: usize = 0;
-    while (got < err_buf.len) {
-        const n = linux.read(err_pipe[0], err_buf[got..].ptr, err_buf.len - got);
-        switch (linux.errno(n)) {
-            .SUCCESS => {
-                if (n == 0) break; // Exec succeeded: the CLOEXEC write end closed.
-                got += n;
-            },
-            .INTR => continue,
-            // An unreadable pipe leaves the child's fate unknown; treat it as
-            // a successful exec (Proc.wait then reaps it) rather than guess.
-            else => break,
-        }
-    }
-    _ = linux.close(err_pipe[0]);
-    if (got == err_buf.len) {
-        // The child failed before exec: reap it, then report the errno it
-        // sent, under the name std.process.spawn would have used.
-        var status: i32 = 0;
-        _ = linux.waitpid(child_pid, &status, 0);
-        const err: u16 = @bitCast(err_buf);
-        return errnoError(@fromBackingInt(@intCast(err)));
-    }
-    return .{ .pid = child_pid };
-}
-
-/// dupStdio makes `new` a copy of `old`, clearing CLOEXEC on the copy so it
-/// survives the exec. dup2 is a no-op when the numbers already match (and
-/// would leave CLOEXEC set), so that case clears the flag directly.
-fn dupStdio(old: linux.fd_t, new: linux.fd_t) std.posix.E {
-    if (old == new) {
-        const rc = linux.fcntl(old, linux.F.GETFD, 0);
-        const err = linux.errno(rc);
-        if (err != .SUCCESS) return err;
-        return linux.errno(linux.fcntl(old, linux.F.SETFD, rc & ~@as(usize, linux.FD_CLOEXEC)));
-    }
-    return linux.errno(linux.dup2(old, new));
-}
-
-/// errnoError maps a raw syscall errno to the error it stands for, using the
-/// name std.process.SpawnError would have produced where one exists.
-fn errnoError(e: std.posix.E) anyerror {
-    return switch (e) {
-        .NOENT => error.FileNotFound,
-        .ACCES => error.AccessDenied,
-        .PERM => error.PermissionDenied,
-        .NOMEM, .AGAIN => error.SystemResources,
-        .MFILE => error.ProcessFdQuotaExceeded,
-        .NFILE => error.SystemFdQuotaExceeded,
-        else => error.Unexpected,
-    };
-}
-
 // realDirPath resolves `dir` to an absolute host filesystem path.
 fn realDirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -907,6 +807,8 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
             .{ "amd64", OP_AMD64, MachineTask },
             .{ "arm64", OP_ARM64, MachineTask },
             .{ "riscv64", OP_RISCV64, MachineTask },
+            .{ "amd64_u", OP_AMD64_U, AMD64UTask },
+            .{ "riscv64_u", OP_RISCV64_U, RISCV64UTask },
         },
         exec_root.task_marshaller,
         arena.allocator(),
@@ -923,6 +825,13 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
                 }
             }
             if (vm_task.network.len > 0) return true;
+        },
+        .amd64_u, .riscv64_u => |u| {
+            // A queue served from outside the guest is non-hermetic only for
+            // networking; an fs queue over a stored tree is content-addressed.
+            for (u.mounts) |m| {
+                if (m.kind == .net) return true;
+            }
         },
     }
     return false;
