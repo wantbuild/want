@@ -45,6 +45,11 @@ const TestSpace = struct {
     /// ecall_config is the last config `create` was handed, or null when the
     /// request asked to inherit.
     ecall_config: ?cap.ECallConfig = null,
+    /// host_map, when set, makes `mount` alias this memfd into the host process
+    /// at the requested address instead of mapping into the emulated `space`.
+    /// It is how a host test drives a usermode-style server, which reaches its
+    /// mounts through ordinary pointers rather than through a `Space`.
+    host_map: ?std.posix.fd_t = null,
 
     const vtable: cap.Service(mach.Thread).VTable = .{
         .mint_space = mint_space,
@@ -74,6 +79,18 @@ const TestSpace = struct {
     fn mount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, prefix: cap.MemPrefix, dst: cap.MemPrefix) cap.Error!u64 {
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         if (target != caller_id) return error.NotMapped;
+        if (self.host_map) |fd| {
+            const bytes = prefix.bytes();
+            _ = std.posix.mmap(
+                @ptrFromInt(dst.start),
+                @intCast(bytes),
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .SHARED, .FIXED = true },
+                fd,
+                0,
+            ) catch return error.NotMapped;
+            return bytes;
+        }
         const pages: [*]Space.Page = @ptrFromInt(@as(u64, prefix.start));
         const count = prefix.bytes() >> Space.PAGE_LOG_BYTES;
         const reg = Space.Region.init(dst.start, count) catch return error.NotMapped;
@@ -83,6 +100,11 @@ const TestSpace = struct {
     fn unmount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, dst: cap.MemPrefix) cap.Error!void {
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         if (target != caller_id) return error.NotMounted;
+        if (self.host_map != null) {
+            const p: [*]align(std.heap.page_size_min) const u8 = @ptrFromInt(dst.start);
+            std.posix.munmap(p[0..@intCast(dst.bytes())]);
+            return;
+        }
         const count = dst.bytes() >> Space.PAGE_LOG_BYTES;
         const reg = Space.Region.init(dst.start, count) catch return error.NotMounted;
         self.space.unmount(reg) catch |err| return cap.initSpace(err);
@@ -483,17 +505,24 @@ test "socket server works through capabilities, not addresses" {
     const stream = std.Io.net.Stream{ .socket = .{ .handle = fds[0], .address = undefined } };
     const peer = std.Io.net.Stream{ .socket = .{ .handle = fds[1], .address = undefined } };
 
-    // The caller's buffer: real pages mapped into the caller's own space.
+    // The caller's buffer: real pages backed by a memfd, so the usermode-style
+    // server's mount can alias them into its own half of the host address space.
     var caller_space = Space.init(a);
     defer caller_space.deinit();
-    const buf = try a.alignedAlloc(u8, .of(Space.Page), 2 * Space.PAGE_BYTES);
-    defer a.free(buf);
+    const size = 2 * Space.PAGE_BYTES;
+    const caller_fd = try std.posix.memfd_create("socket-test", 0);
+    defer _ = std.os.linux.close(caller_fd);
+    if (std.posix.errno(std.os.linux.ftruncate(caller_fd, @intCast(size))) != .SUCCESS)
+        return error.FtruncateFailed;
+    const buf = try std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, caller_fd, 0);
+    defer std.posix.munmap(buf);
     @memset(buf, 0);
-    const caller_at: u64 = 0x1_0000_0000;
+    const caller_at: u64 = @intFromPtr(buf.ptr);
     try caller_space.mapPagesAt(caller_at, std.mem.bytesAsSlice(Space.Page, buf));
 
     // Two capability servers share the secret: one owns the caller's space and
-    // mints for it, the other owns the socket service's space and mounts there.
+    // mints for it, the other aliases the caller's memfd into the socket
+    // service's half of the host address space.
     var caller_queue: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
     var caller_h = TestSpace{ .space = &caller_space };
     var caller_server = try cap.Server(mach.Thread).init(&secret, caller_id, &caller_queue, caller_h.handler());
@@ -508,7 +537,7 @@ test "socket server works through capabilities, not addresses" {
     var socket_space = Space.init(a);
     defer socket_space.deinit();
     var socket_queue: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var socket_h = TestSpace{ .space = &socket_space };
+    var socket_h = TestSpace{ .space = &socket_space, .host_map = caller_fd };
     var socket_cap_server = try cap.Server(mach.Thread).init(&secret, socket_id, &socket_queue, socket_h.handler());
     var socket_thread: CapThread = .{};
     try socket_thread.start(&socket_cap_server, &socket_queue, io);
@@ -521,7 +550,7 @@ test "socket server works through capabilities, not addresses" {
     var queue: [socket.proto.pipe_size]u8 align(4096) = @splat(0);
     var network = socket.Network.init(a);
     defer network.deinit(io);
-    var server = try socket.Server.init(a, network.service(), &socket_caps, &socket_space, .{}, &queue);
+    var server = try socket.Server.init(a, network.service(), &socket_caps, .{}, &queue);
     defer server.deinit(io);
     try network.conns.put(1, stream);
     network.next_handle = 2;
@@ -538,9 +567,8 @@ test "socket server works through capabilities, not addresses" {
     _ = try q_recv(io, &queue, &resp);
     try testing.expectEqual(socket_id, resp.body.identify);
 
-    // send: the service reads "hello" out of the pages the capability names,
-    // through its own space.
-    try caller_space.copyIn(caller_at, "hello");
+    // send: the service reads "hello" out of the pages the capability names.
+    @memcpy(buf[0..5], "hello");
     try q_send(io, &queue, 2, .{ .tag = .send, .data = .{ .send = .{
         .handle = 1,
         .cap = tok,
@@ -590,7 +618,7 @@ test "socket server works through capabilities, not addresses" {
     _ = try q_recv(io, &queue, &resp);
     try testing.expectEqual(@as(u64, 5), resp.body.net.len);
     var out: [5]u8 = undefined;
-    try caller_space.copyOut(&out, caller_at);
+    @memcpy(&out, buf[0..5]);
     try testing.expectEqualStrings("world", &out);
 
     // A window that runs past the capability is refused, and nothing is read.
@@ -729,16 +757,24 @@ test "blobcache stores and fetches blobs through capabilities" {
     const blob_id: cap.Identity = 7;
 
     // The caller's four pages (a capability names a power-of-two run): the
-    // post source, the get destination, and an array of CIDs.
+    // post source, the get destination, and an array of CIDs. The pages live in
+    // a memfd so the server's usermode-style mount can alias them into its own
+    // half of the host address space.
     var caller_space = Space.init(a);
     defer caller_space.deinit();
-    const buf = try a.alignedAlloc(u8, .of(Space.Page), 4 * Space.PAGE_BYTES);
-    defer a.free(buf);
+    const size = 4 * Space.PAGE_BYTES;
+    const caller_fd = try std.posix.memfd_create("blobcache-test", 0);
+    defer _ = std.os.linux.close(caller_fd);
+    if (std.posix.errno(std.os.linux.ftruncate(caller_fd, @intCast(size))) != .SUCCESS)
+        return error.FtruncateFailed;
+    const buf = try std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, caller_fd, 0);
+    defer std.posix.munmap(buf);
     @memset(buf, 0);
-    const caller_at: u64 = 0x1_0000_0000;
+    const caller_at: u64 = @intFromPtr(buf.ptr);
     try caller_space.mapPagesAt(caller_at, std.mem.bytesAsSlice(Space.Page, buf));
 
-    // The service's own space: only the mounts live in it.
+    // The service's own space: unused, because `blob_h` aliases the memfd
+    // instead of mapping into an emulated space.
     var blob_space = Space.init(a);
     defer blob_space.deinit();
 
@@ -756,7 +792,7 @@ test "blobcache stores and fetches blobs through capabilities" {
     var caller_caps = cap.Client.init(caller_ask.service(), caller_pipe.lane(cap.notify_lane));
 
     var blob_queue: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var blob_h = TestSpace{ .space = &blob_space };
+    var blob_h = TestSpace{ .space = &blob_space, .host_map = caller_fd };
     var blob_cap_server = try cap.Server(mach.Thread).init(&secret, blob_id, &blob_queue, blob_h.handler());
     var blob_thread: CapThread = .{};
     try blob_thread.start(&blob_cap_server, &blob_queue, io);
@@ -770,7 +806,7 @@ test "blobcache stores and fetches blobs through capabilities" {
     var store = BlobStore.init(a);
     defer store.deinit();
     var queue: [blobcache.pipe_size]u8 align(4096) = @splat(0);
-    var server = try blobcache.Server.init(a, store.service(), &blob_caps, &blob_space, .{}, &queue);
+    var server = try blobcache.Server.init(a, store.service(), &blob_caps, .{}, &queue);
     defer server.deinit(io);
 
     // One capability over all four pages, sealed for the blob service.

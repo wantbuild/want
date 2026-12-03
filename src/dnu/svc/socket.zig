@@ -435,9 +435,10 @@ pub const Network = struct {
     }
 };
 
-/// Server is the trusted side: it owns an address space of its own, mounts the
-/// caller's capabilities into it, and works through that. It never needs the
-/// caller's space, and it never reads a token.
+/// Server is the trusted side: it mounts the caller's capabilities into its
+/// own address space through the capability client and works through the
+/// resulting pointers. It never needs the caller's space, never reads a token,
+/// and never touches page tables.
 pub const Server = struct {
     /// pipe_config describes the queue memory this server's pipe needs.
     pub const pipe_config = proto.server_config;
@@ -450,16 +451,13 @@ pub const Server = struct {
         cache_entries: usize = 4,
     };
 
-    a: std.mem.Allocator,
     /// service is the network the connections live on.
     service: Service,
-    /// caps speaks to the capability server that owns `space`, and is the
-    /// identity this service publishes: tokens are sealed for it.
+    /// caps speaks to the capability server that owns this process's address
+    /// space, and is the identity this service publishes: tokens are sealed for
+    /// it. The server mounts through it and reaches the memory directly; it
+    /// never holds a `Space`, so it cannot touch page tables.
     caps: *caps.Client,
-    /// space is the service's own address space: only the cache's mounts live
-    /// in it. The caller owns it (the capability server that mounts for this
-    /// service holds the same one) and keeps it alive as long as the server.
-    space: *Space,
     mount_cache: cache.Cache,
     config: Config,
     pipe: dev.Pipe,
@@ -470,26 +468,24 @@ pub const Server = struct {
     identity: ?caps.Identity = null,
 
     /// init returns a Server for the pipe in `queue_mem`. `service` is the
-    /// network the connections live on, and `space` is the address space the
-    /// server mounts into; the caller keeps both alive. Nothing the server
-    /// holds points back at itself, so it can be built and returned by value.
+    /// network the connections live on; the caller keeps it alive. Nothing the
+    /// server holds points back at itself, so it can be built and returned by
+    /// value.
     pub fn init(
         a: std.mem.Allocator,
         service: Service,
         cap_client: *caps.Client,
-        space: *Space,
         config: Config,
         queue_mem: []const u8,
     ) !Server {
         // The mounts start well clear of anything a real address space uses:
-        // this space holds nothing but them.
-        const base: u64 = 0x8000_0000_0000;
+        // this server holds nothing but them, and the address is in the lower
+        // (user) half of every supported address space.
+        const base: u64 = 0x4000_0000_0000;
         const pipe = try dev.Pipe.init(queue_mem, &proto.server_lanes);
         return .{
-            .a = a,
             .service = service,
             .caps = cap_client,
-            .space = space,
             .mount_cache = try cache.Cache.init(a, cap_client, base, .{ .entries = config.cache_entries }),
             .config = config,
             .pipe = pipe,
@@ -497,8 +493,8 @@ pub const Server = struct {
         };
     }
 
-    /// deinit unmounts what is still cached and releases the space. The
-    /// connections belong to the `Service`, which its owner releases.
+    /// deinit unmounts what is still cached. The connections belong to the
+    /// `Service`, which its owner releases.
     pub fn deinit(self: *Server, io: std.Io) void {
         self.mount_cache.deinit(io);
         self.* = undefined;
@@ -544,20 +540,14 @@ pub const Server = struct {
             .reject => |code| return status(code),
         };
 
-        // The bytes are read through the mount, a page at a time: the space is
-        // the only way the server names the caller's memory.
-        var buf: [Space.PAGE_BYTES]u8 = undefined;
-        var done: u64 = 0;
-        while (done < req.len) {
-            const n: usize = @intCast(@min(buf.len, req.len - done));
-            self.space.copyOut(buf[0..n], mounted.at + req.off + done) catch return failed();
-            _ = self.service.send(self.io, req.handle, buf[0..n]) catch |err| return status(switch (err) {
-                error.NoHandle => .NoHandle,
-                error.Failed => .Failed,
-            });
-            done += n;
-        }
-        return .{ .net = .{ .len = req.len } };
+        // The mount landed the caller's pages in this address space, so the
+        // window is an ordinary slice; the network reads it in place.
+        const bytes = @as([*]const u8, @ptrFromInt(mounted.at + req.off))[0..@intCast(req.len)];
+        const sent = self.service.send(self.io, req.handle, bytes) catch |err| return status(switch (err) {
+            error.NoHandle => .NoHandle,
+            error.Failed => .Failed,
+        });
+        return .{ .net = .{ .len = @intCast(sent) } };
     }
 
     fn recv(self: *Server, req: Transfer) RespBody {
@@ -566,20 +556,14 @@ pub const Server = struct {
             .reject => |code| return status(code),
         };
 
-        var buf: [Space.PAGE_BYTES]u8 = undefined;
-        var done: u64 = 0;
-        while (done < req.len) {
-            const n: usize = @intCast(@min(buf.len, req.len - done));
-            const got = self.service.recv(self.io, req.handle, buf[0..n]) catch |err| return status(switch (err) {
-                error.NoHandle => .NoHandle,
-                error.Failed => .Failed,
-            });
-            if (got == 0) break;
-            self.space.copyIn(mounted.at + req.off + done, buf[0..got]) catch return failed();
-            done += got;
-            if (got < n) break; // nothing more is available right now
-        }
-        return .{ .net = .{ .len = done } };
+        // The network writes the received bytes straight into the caller's
+        // mounted pages.
+        const bytes = @as([*]u8, @ptrFromInt(mounted.at + req.off))[0..@intCast(req.len)];
+        const got = self.service.recv(self.io, req.handle, bytes) catch |err| return status(switch (err) {
+            error.NoHandle => .NoHandle,
+            error.Failed => .Failed,
+        });
+        return .{ .net = .{ .len = @intCast(got) } };
     }
 
     fn close(self: *Server, h: u64) RespBody {

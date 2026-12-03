@@ -364,9 +364,10 @@ pub const Client = struct {
     }
 };
 
-/// Server is the trusted side: it owns an address space of its own, mounts the
-/// caller's capabilities into it, and works through that. It never needs the
-/// caller's space, and it never reads a token.
+/// Server is the trusted side: it mounts the caller's capabilities into its
+/// own address space through the capability client and works through the
+/// resulting pointers. It never needs the caller's space, never reads a token,
+/// and never touches page tables.
 pub const Server = struct {
     /// pipe_config describes the queue memory this server's pipe needs.
     pub const pipe_config = proto.server_config;
@@ -379,17 +380,14 @@ pub const Server = struct {
         cache_entries: usize = 4,
     };
 
-    a: std.mem.Allocator,
     /// service is the store the blobs live in. The server keeps only the pipe
     /// and the mounts; the service keeps the bytes.
     service: Service,
-    /// caps speaks to the capability server that owns `space`, and is the
-    /// identity this service publishes: tokens are sealed for it.
+    /// caps speaks to the capability server that owns this process's address
+    /// space, and is the identity this service publishes: tokens are sealed for
+    /// it. The server mounts through it and reaches the memory directly; it
+    /// never holds a `Space`, so it cannot touch page tables.
     caps: *caps.Client,
-    /// space is the service's own address space: only the cache's mounts live
-    /// in it. The caller owns it (the capability server that mounts for this
-    /// service holds the same one) and keeps it alive as long as the server.
-    space: *Space,
     mount_cache: cache.Cache,
     config: Config,
     pipe: dev.Pipe,
@@ -398,47 +396,35 @@ pub const Server = struct {
     /// capability client.
     io: std.Io = undefined,
     identity: ?caps.Identity = null,
-    /// staging is the bounce buffer a `get` reads a blob into before copying it
-    /// page by page into the caller's capability. It is `max_transfer` long
-    /// and allocated once, so serving a request never allocates.
-    staging: []u8,
 
     /// init returns a Server for the pipe in `queue_mem`. `service` is the
-    /// store the blobs live in, and `space` is the address space the server
-    /// mounts into; the caller keeps both alive. Nothing the server holds
-    /// points back at itself, so it can be built and returned by value.
+    /// store the blobs live in; the caller keeps it alive. Nothing the server
+    /// holds points back at itself, so it can be built and returned by value.
     pub fn init(
         a: std.mem.Allocator,
         service: Service,
         cap_client: *caps.Client,
-        space: *Space,
         config: Config,
         queue_mem: []const u8,
     ) !Server {
         // The mounts start well clear of anything a real address space uses:
-        // this space holds nothing but them.
-        const base: u64 = 0x8000_0000_0000;
+        // this server holds nothing but them, and the address is in the lower
+        // (user) half of every supported address space.
+        const base: u64 = 0x4000_0000_0000;
         const pipe = try dev.Pipe.init(queue_mem, &proto.server_lanes);
-        const staging = try a.alloc(u8, @intCast(config.max_transfer));
-        errdefer a.free(staging);
         return .{
-            .a = a,
             .service = service,
             .caps = cap_client,
-            .space = space,
             .mount_cache = try cache.Cache.init(a, cap_client, base, .{ .entries = config.cache_entries }),
             .config = config,
             .pipe = pipe,
             .asker = .init(pipe),
-            .staging = staging,
         };
     }
 
-    /// deinit unmounts what is still cached, releases the staging buffer, and
-    /// forgets the server.
+    /// deinit unmounts what is still cached and forgets the server.
     pub fn deinit(self: *Server, io: std.Io) void {
         self.mount_cache.deinit(io);
-        self.a.free(self.staging);
         self.* = undefined;
     }
 
@@ -474,11 +460,12 @@ pub const Server = struct {
             .region => |r| r,
             .reject => |code| return .{ .get = .{ .payload = 0, .err = code } },
         };
+        // The mount landed the caller's pages in this address space, so the
+        // window is an ordinary slice. The service fills it in place.
         const len: usize = req.len;
-        const n = self.service.get(self.io, req.cid, self.staging[0..len]) catch |err|
+        const dst = @as([*]u8, @ptrFromInt(mounted.at + @as(u64, req.offset)))[0..len];
+        const n = self.service.get(self.io, req.cid, dst) catch |err|
             return .{ .get = .{ .payload = 0, .err = storeError(err) } };
-        self.space.copyIn(mounted.at + @as(u64, req.offset), self.staging[0..n]) catch
-            return .{ .get = .{ .payload = 0, .err = .OutOfBounds } };
         return .{ .get = .{ .payload = @intCast(n), .err = .OK } };
     }
 
@@ -490,9 +477,8 @@ pub const Server = struct {
             .reject => |code| return .{ .post = .{ .payload = @splat(0), .err = code } },
         };
         const len: usize = req.len;
-        self.space.copyOut(self.staging[0..len], mounted.at + @as(u64, req.offset)) catch
-            return .{ .post = .{ .payload = @splat(0), .err = .OutOfBounds } };
-        const cid = self.service.post(self.io, req.algo, self.staging[0..len]) catch |err|
+        const src = @as([*]const u8, @ptrFromInt(mounted.at + @as(u64, req.offset)))[0..len];
+        const cid = self.service.post(self.io, req.algo, src) catch |err|
             return .{ .post = .{ .payload = @splat(0), .err = storeError(err) } };
         return .{ .post = .{ .payload = cid, .err = .OK } };
     }
@@ -506,9 +492,8 @@ pub const Server = struct {
             .reject => |code| return .{ .exists = .{ .payload = @splat(0), .err = code } },
         };
         const n: usize = @intCast(bytes);
-        self.space.copyOut(self.staging[0..n], mounted.at + @as(u64, req.offset)) catch
-            return .{ .exists = .{ .payload = @splat(0), .err = .OutOfBounds } };
-        const cids = std.mem.bytesAsSlice(CID, self.staging[0..n]);
+        const raw = @as([*]const u8, @ptrFromInt(mounted.at + @as(u64, req.offset)))[0..n];
+        const cids = std.mem.bytesAsSlice(CID, raw);
         const bitmap = self.service.exists(self.io, cids) catch |err|
             return .{ .exists = .{ .payload = @splat(0), .err = storeError(err) } };
         return .{ .exists = .{ .payload = bitmap, .err = .OK } };
