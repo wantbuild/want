@@ -7,7 +7,7 @@ const dev = @import("dev");
 const http = @import("http.zig");
 const mem = @import("mem.zig");
 const compute = @import("compute.zig");
-const Space = @import("mach").riscv64.Space(.sv48);
+const Space = @import("mach").Space;
 const svc = @import("root.zig");
 const cap = @import("cap.zig");
 const mach = @import("mach");
@@ -76,7 +76,7 @@ const TestSpace = struct {
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         return cap.span(self.space, addr, len);
     }
-    fn mount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, prefix: cap.MemPrefix, dst: cap.MemPrefix) cap.Error!u64 {
+    fn mount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, prefix: cap.MemPrefix, dst: cap.MemPrefix, len: u64) cap.Error!u64 {
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         if (target != caller_id) return error.NotMapped;
         if (self.host_map) |fd| {
@@ -91,11 +91,9 @@ const TestSpace = struct {
             ) catch return error.NotMapped;
             return bytes;
         }
-        const pages: [*]Space.Page = @ptrFromInt(@as(u64, prefix.start));
-        const count = prefix.bytes() >> Space.PAGE_LOG_BYTES;
-        const reg = Space.Region.init(dst.start, count) catch return error.NotMapped;
-        self.space.mount(reg, pages[0..@intCast(count)]) catch |err| return cap.initSpace(err);
-        return prefix.bytes();
+        const n = @min(len, prefix.bytes());
+        self.space.mount(dst.start, @as(u64, prefix.start), n) catch |err| return cap.initSpace(err);
+        return n;
     }
     fn unmount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, dst: cap.MemPrefix) cap.Error!void {
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
@@ -105,9 +103,7 @@ const TestSpace = struct {
             std.posix.munmap(p[0..@intCast(dst.bytes())]);
             return;
         }
-        const count = dst.bytes() >> Space.PAGE_LOG_BYTES;
-        const reg = Space.Region.init(dst.start, count) catch return error.NotMounted;
-        self.space.unmount(reg) catch |err| return cap.initSpace(err);
+        self.space.unmount(dst.start, dst.bytes()) catch |err| return cap.initSpace(err);
     }
     fn create(ctx: ?*anyopaque, caller_id: cap.Identity, config: ?cap.ECallConfig) cap.Error!cap.Identity {
         _ = caller_id;
@@ -1363,6 +1359,7 @@ test "cap server mints hardware spans and mounts them as one mount" {
                 .iden = local,
                 .dst = .{ .start = @intCast(0x2_0000_0000), .log_size = 13 },
                 .contents = tok,
+                .len = std.math.maxInt(u64),
             } },
         },
     }));
@@ -1394,6 +1391,7 @@ test "cap server mints hardware spans and mounts them as one mount" {
                 .iden = local,
                 .dst = .{ .start = @intCast(0x3_0000_0000), .log_size = 13 },
                 .contents = tok,
+                .len = std.math.maxInt(u64),
             } },
         },
     }));
@@ -1535,23 +1533,19 @@ test "cap server mounts memory into a newly created identity" {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             return cap.span(self.src, addr, len);
         }
-        fn mount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, prefix: cap.MemPrefix, dst: cap.MemPrefix) cap.Error!u64 {
+        fn mount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, prefix: cap.MemPrefix, dst: cap.MemPrefix, len: u64) cap.Error!u64 {
             _ = caller_id;
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (target != self.child_id) return error.NotMapped;
-            const pages: [*]Space.Page = @ptrFromInt(@as(u64, prefix.start));
-            const count = prefix.bytes() >> Space.PAGE_LOG_BYTES;
-            const reg = Space.Region.init(dst.start, count) catch return error.NotMapped;
-            self.child.mount(reg, pages[0..@intCast(count)]) catch |err| return cap.initSpace(err);
-            return prefix.bytes();
+            const n = @min(len, prefix.bytes());
+            self.child.mount(dst.start, @as(u64, prefix.start), n) catch |err| return cap.initSpace(err);
+            return n;
         }
         fn unmount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, dst: cap.MemPrefix) cap.Error!void {
             _ = caller_id;
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (target != self.child_id) return error.NotMounted;
-            const count = dst.bytes() >> Space.PAGE_LOG_BYTES;
-            const reg = Space.Region.init(dst.start, count) catch return error.NotMounted;
-            self.child.unmount(reg) catch |err| return cap.initSpace(err);
+            self.child.unmount(dst.start, dst.bytes()) catch |err| return cap.initSpace(err);
         }
         fn create(ctx: ?*anyopaque, caller_id: cap.Identity, config: ?cap.ECallConfig) cap.Error!cap.Identity {
             _ = caller_id;
@@ -1657,6 +1651,7 @@ test "cap server mounts memory into a newly created identity" {
             .iden = iden.cap,
             .dst = .{ .start = @intCast(child_at), .log_size = 13 },
             .contents = contents,
+            .len = std.math.maxInt(u64),
         } } },
     }));
     try server.serveOne(io);

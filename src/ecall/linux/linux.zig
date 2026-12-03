@@ -8,13 +8,18 @@
 //! live here rather than in the emulator, and `linuxemu` reads them by name.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
-/// SYS is the RISC-V Linux syscall table, from the Zig standard library
-/// (`std.os.linux.syscalls.RiscV64`). It is the `asm-generic` numbering; the
-/// emulator answers the subset a statically linked program needs and reports
-/// `ENOSYS` for the rest. Table entries are enum members, so comparisons use
-/// `@intFromEnum`.
-pub const SYS = std.os.linux.syscalls.RiscV64;
+/// SYS is the Linux syscall table for the guest architecture. The guest makes
+/// its native trap (`ecall` on riscv64, `syscall` on x86_64), so the numbers
+/// must be the ones that architecture's Linux uses. The emulator answers the
+/// subset a statically linked program needs and reports `ENOSYS` for the rest.
+/// Table entries are enum members, so comparisons use `@intFromEnum`.
+pub const SYS = switch (builtin.cpu.arch) {
+    .riscv64 => std.os.linux.syscalls.RiscV64,
+    .x86_64 => std.os.linux.syscalls.X64,
+    else => @compileError("linux: no syscall table for " ++ @tagName(builtin.cpu.arch)),
+};
 
 /// Errno is the subset of Linux error numbers the emulator returns. Linux
 /// reports an error as `-errno`.
@@ -247,6 +252,8 @@ pub const Service = struct {
         getegid: *const fn (ctx: ?*anyopaque) Result,
         /// `set_tid_address` (1 args).
         set_tid_address: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `arch_prctl` (2 args), x86_64 only.
+        arch_prctl: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
         /// `set_robust_list` (2 args).
         set_robust_list: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
         /// `get_robust_list` (3 args).
@@ -308,6 +315,14 @@ pub const Service = struct {
     /// unknown number is `ENOSYS`. The table is named per syscall, so this is
     /// just the mapping from a number to its method.
     pub fn call(self: Service, op: u64, args: [6]u64) Result {
+        // `riscv_hwprobe` exists only in the riscv64 table; on x86_64 it falls
+        // through to the generic switch and reports ENOSYS.
+        if (builtin.cpu.arch == .riscv64 and op == @backingInt(SYS.riscv_hwprobe)) {
+            return self.vtable.riscv_hwprobe(self.userdata, args[0], args[1], args[2], args[3], args[4]);
+        }
+        if (builtin.cpu.arch == .x86_64 and op == @backingInt(SYS.arch_prctl)) {
+            return self.vtable.arch_prctl(self.userdata, args[0], args[1]);
+        }
         return switch (op) {
             @backingInt(SYS.write) => self.vtable.write(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.writev) => self.vtable.writev(self.userdata, args[0], args[1], args[2]),
@@ -370,7 +385,6 @@ pub const Service = struct {
             @backingInt(SYS.setsid) => self.vtable.setsid(self.userdata),
             @backingInt(SYS.prlimit64) => self.vtable.prlimit64(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.getrandom) => self.vtable.getrandom(self.userdata, args[0], args[1], args[2]),
-            @backingInt(SYS.riscv_hwprobe) => self.vtable.riscv_hwprobe(self.userdata, args[0], args[1], args[2], args[3], args[4]),
             @backingInt(SYS.uname) => self.vtable.uname(self.userdata, args[0]),
             @backingInt(SYS.sysinfo) => self.vtable.sysinfo(self.userdata, args[0]),
             @backingInt(SYS.clone) => self.vtable.clone(self.userdata, args[0], args[1], args[2], args[3], args[4]),
@@ -388,13 +402,26 @@ pub fn errno(e: i64) u64 {
     return @bitCast(-e);
 }
 
-test "the syscall table is the asm-generic numbering" {
-    // A few anchors from `asm-generic/unistd.h`, so a wrong table is caught.
-    try std.testing.expectEqual(@as(usize, 63), @backingInt(SYS.read));
-    try std.testing.expectEqual(@as(usize, 64), @backingInt(SYS.write));
-    try std.testing.expectEqual(@as(usize, 98), @backingInt(SYS.futex));
-    try std.testing.expectEqual(@as(usize, 113), @backingInt(SYS.clock_gettime));
-    try std.testing.expectEqual(@as(usize, 220), @backingInt(SYS.clone));
-    try std.testing.expectEqual(@as(usize, 222), @backingInt(SYS.mmap));
-    try std.testing.expectEqual(@as(usize, 258), @backingInt(SYS.riscv_hwprobe));
+test "the syscall table has the target's numbering" {
+    switch (builtin.cpu.arch) {
+        .riscv64 => {
+            // A few anchors from `asm-generic/unistd.h`.
+            try std.testing.expectEqual(@as(usize, 63), @backingInt(SYS.read));
+            try std.testing.expectEqual(@as(usize, 64), @backingInt(SYS.write));
+            try std.testing.expectEqual(@as(usize, 98), @backingInt(SYS.futex));
+            try std.testing.expectEqual(@as(usize, 113), @backingInt(SYS.clock_gettime));
+            try std.testing.expectEqual(@as(usize, 220), @backingInt(SYS.clone));
+            try std.testing.expectEqual(@as(usize, 222), @backingInt(SYS.mmap));
+            try std.testing.expectEqual(@as(usize, 258), @backingInt(SYS.riscv_hwprobe));
+        },
+        .x86_64 => {
+            try std.testing.expectEqual(@as(usize, 0), @backingInt(SYS.read));
+            try std.testing.expectEqual(@as(usize, 1), @backingInt(SYS.write));
+            try std.testing.expectEqual(@as(usize, 202), @backingInt(SYS.futex));
+            try std.testing.expectEqual(@as(usize, 228), @backingInt(SYS.clock_gettime));
+            try std.testing.expectEqual(@as(usize, 56), @backingInt(SYS.clone));
+            try std.testing.expectEqual(@as(usize, 9), @backingInt(SYS.mmap));
+        },
+        else => {},
+    }
 }

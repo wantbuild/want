@@ -8,6 +8,7 @@
 //! has no console service.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const user = @import("user");
 
 pub const std_options: std.Options = .{
@@ -15,8 +16,10 @@ pub const std_options: std.Options = .{
     .page_size_max = 4096,
 };
 
-/// uart is the UART the boot maps into the first process.
-const uart = user.dev.UART.initAt(@ptrFromInt(0x1000_0000));
+/// uart is the UART the boot maps into the first process: memory-mapped on
+/// riscv64, the 16550 I/O ports on amd64.
+const uart_addr: usize = if (builtin.cpu.arch == .riscv64) 0x1000_0000 else 0x3f8;
+const uart = user.dev.UART.initAt(@ptrFromInt(uart_addr));
 
 /// window_va is where this program maps the `memory` capability. It is test
 /// information, so it lives here in the program's own ELF.
@@ -28,7 +31,7 @@ fn main(init: user.Init) !void {
     const boot_cfg = init.boot orelse user.exit(0xee);
     const caps = init.caps orelse user.exit(0xee);
     const me = caps.whoami(init.io) catch user.exit(0xee);
-    const scratch_len = caps.mount(init.io, me.cap, .{ .start = window_va, .log_size = 0 }, boot_cfg.memory) catch user.exit(0xee);
+    const scratch_len = caps.mount(init.io, me.cap, .{ .start = window_va, .log_size = 0 }, boot_cfg.memory, std.math.maxInt(u64)) catch user.exit(0xee);
     if (scratch_len < want) {
         uart.write("small\n");
         user.exit(0x41);

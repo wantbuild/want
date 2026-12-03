@@ -113,6 +113,31 @@ fn sleep(cycles: u64) void {
 const RunnerFn = @typeInfo(kernel_mod.Env.Runner).pointer.child;
 const VM = @typeInfo(@typeInfo(RunnerFn).@"fn".param_types[0].?).pointer.child;
 
+/// mount maps `bytes` of hardware starting at `hw` into `space` at `at`.
+/// mount and unmount are the kernel-side memory hooks. In machine mode the
+/// kernel addresses hardware directly, so there is nothing to do; the guest
+/// mappings are `Space.mount`/`unmount`.
+fn mount(space: ?*mach.Space, at: u64, hw: u64, bytes: u64) anyerror!void {
+    _ = space;
+    _ = at;
+    _ = hw;
+    _ = bytes;
+}
+
+/// unmount is the inverse of `mount`; see there.
+fn unmount(space: ?*mach.Space, at: u64, len: u64) anyerror!void {
+    _ = space;
+    _ = at;
+    _ = len;
+}
+
+/// resolve is the identity in machine mode: the kernel's own addresses are
+/// already hardware addresses.
+fn resolve(space: ?*mach.Space, va: u64) anyerror!u64 {
+    _ = space;
+    return va;
+}
+
 /// runner enters the guest for one slice through the riscv64 runner.
 fn runner(vm: *VM, max_cycles: u64) u64 {
     const thread = &vm.thread;
@@ -150,6 +175,8 @@ export fn bootMain() callconv(.c) noreturn {
         .stack_top = 0x2_0000_0000,
         .stack_pages = 16,
         .caps_addr = 0x1_0000_8000,
+        .uart_addr = uart0,
+        .uart_pages = 1,
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
         .scenario_addr = scenario_addr,
@@ -164,6 +191,9 @@ export fn bootMain() callconv(.c) noreturn {
         .allocator = a,
         .sleep = sleep,
         .runner = &runner,
+        .mount = &mount,
+        .unmount = &unmount,
+        .resolve = &resolve,
     }, 1, .{
         .round_cycles = config.round_cycles,
         .slot_min_cycles = config.slot_min_cycles,
@@ -184,7 +214,7 @@ export fn bootMain() callconv(.c) noreturn {
     var id: u32 = 2;
     while (kernel.getState(id)) |st| : (id += 1) {
         uart.write("env status = ");
-        putHex(st.regs[10]);
+        putHex(st.ret());
         uart.putc('\n');
     } else |_| {}
     test_finisher.* = finisher_pass;

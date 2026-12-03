@@ -20,7 +20,7 @@
 //! This file is the type: `PageAllocator` is the file struct itself.
 const std = @import("std");
 const svc = @import("svc");
-const Space = @import("mach").riscv64.Space(.sv48);
+const Space = @import("mach").Space;
 
 const mem = svc.mem;
 const caps = svc.caps;
@@ -127,7 +127,7 @@ fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: us
         self.mem_client.free(self.io, tok) catch {};
         return null;
     };
-    _ = self.caps_client.mount(self.io, local, .{ .start = @intCast(addr), .log_size = 0 }, tok) catch {
+    _ = self.caps_client.mount(self.io, local, .{ .start = @intCast(addr), .log_size = 0 }, tok, pages * page_size) catch {
         // The host buffer exists but could not be mapped: hand it back instead
         // of leaking it.
         self.mem_client.free(self.io, tok) catch {};
@@ -227,7 +227,7 @@ fn grow(self: *PageAllocator, slot: usize, extra: u64) bool {
         self.mem_client.free(self.io, tok) catch {};
         return false;
     };
-    _ = self.caps_client.mount(self.io, local, .{ .start = @intCast(self.next), .log_size = 0 }, tok) catch {
+    _ = self.caps_client.mount(self.io, local, .{ .start = @intCast(self.next), .log_size = 0 }, tok, extra * page_size) catch {
         self.mem_client.free(self.io, tok) catch {};
         return false;
     };
@@ -260,11 +260,11 @@ fn relocate(self: *PageAllocator, slot: usize, extra: u64, alignment: u64) ?u64 
     // unreachable.
     const local = self.localIdentity() orelse return null;
     const tok = self.mem_client.alloc(self.io, extra) catch return null;
-    _ = self.caps_client.mount(self.io, local, .{ .start = @intCast(at + pages * page_size), .log_size = 0 }, tok) catch {
+    _ = self.caps_client.mount(self.io, local, .{ .start = @intCast(at + pages * page_size), .log_size = 0 }, tok, extra * page_size) catch {
         self.mem_client.free(self.io, tok) catch {};
         return null;
     };
-    _ = self.caps_client.mount(self.io, local, .{ .start = @intCast(at), .log_size = 0 }, block.chunks[0].tok) catch {
+    _ = self.caps_client.mount(self.io, local, .{ .start = @intCast(at), .log_size = 0 }, block.chunks[0].tok, pages * page_size) catch {
         _ = unmount(self, at + pages * page_size, extra);
         self.mem_client.free(self.io, tok) catch {};
         return null;

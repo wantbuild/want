@@ -42,9 +42,10 @@ pub const Service = struct {
         return kernelOf(ctx).mintSpace(caller_id, addr, len);
     }
 
-    fn mount(ctx: ?*anyopaque, _: ID, target: ID, prefix: cap.MemPrefix, dst: cap.MemPrefix) cap.Error!u64 {
-        kernelOf(ctx).mount(target, dst.start, prefix) catch |err| return cap.initSpace(err);
-        return prefix.bytes();
+    fn mount(ctx: ?*anyopaque, _: ID, target: ID, prefix: cap.MemPrefix, dst: cap.MemPrefix, len: u64) cap.Error!u64 {
+        const n = @min(len, prefix.bytes());
+        kernelOf(ctx).mount(target, dst.start, @as(u64, prefix.start), n) catch |err| return cap.initSpace(err);
+        return n;
     }
 
     fn unmount(ctx: ?*anyopaque, _: ID, target: ID, dst: cap.MemPrefix) cap.Error!void {
@@ -72,7 +73,7 @@ pub const Service = struct {
     fn wait_for(ctx: ?*anyopaque, _: ID, target: ID) cap.Error!?u64 {
         const k = kernelOf(ctx);
         if (!k.isHalted(target)) return null;
-        return (k.getState(target) catch return null).regs[10];
+        return (k.getState(target) catch return null).ret();
     }
 
     fn set_state(ctx: ?*anyopaque, _: ID, target: ID, state: root.Thread) cap.Error!void {

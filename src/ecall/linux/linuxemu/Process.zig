@@ -9,6 +9,7 @@
 //! same pages. `Thread` and the small wire types it needs live here too.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const user = @import("user");
 const svc = @import("svc");
 const dev = @import("dev");
@@ -49,6 +50,18 @@ const errno = abi.errno;
 /// themselves live in `linux`.
 const pt_load: u32 = 1;
 const em_riscv: u16 = 243;
+/// em_expected is the ELF machine the hosted Linux binary must carry.
+const em_expected: u16 = switch (builtin.cpu.arch) {
+    .riscv64 => em_riscv,
+    .x86_64 => 0x3e,
+    else => @compileError("linuxemu: no ELF machine for " ++ @tagName(builtin.cpu.arch)),
+};
+/// machine_name is the `uname -m` string the guest sees.
+const machine_name: []const u8 = switch (builtin.cpu.arch) {
+    .riscv64 => "riscv64",
+    .x86_64 => "x86_64",
+    else => @compileError("linuxemu: no machine name for " ++ @tagName(builtin.cpu.arch)),
+};
 
 /// Region is one span of the guest's address space. A committed region owns a
 /// run of the host's pages (the same physical pages the guest sees); a reserved
@@ -172,7 +185,9 @@ fn commit(self: *Process, va: u64, len: u64, prot: u64) SyscallError!void {
         .start = @intCast(va),
         .log_size = @intCast(std.math.log2_int(u64, r.run)),
     };
-    self.mountAll(dst, r.tok) catch return error.NoMemory;
+    // Map the segment's own bytes, not the run's rounded width: a mount
+    // refuses to clobber, and the rounding would cover the next segment.
+    self.mountAll(dst, r.tok, bytes) catch return error.NoMemory;
     try self.record(.{ .start = va, .len = bytes, .run = r.run, .host = r.host, .prot = prot });
 }
 
@@ -183,12 +198,12 @@ fn reserve(self: *Process, va: u64, len: u64) SyscallError!void {
     try self.record(.{ .start = va, .len = bytes, .prot = PROT.NONE });
 }
 
-/// mountAll maps a run into every live thread.
-fn mountAll(self: *Process, dst: cap.MemPrefix, tok: cap.Cap.Token) !void {
+/// mountAll maps `len` bytes of a run into every live thread.
+fn mountAll(self: *Process, dst: cap.MemPrefix, tok: cap.Cap.Token, len: u64) !void {
     for (self.threads) |maybe| {
         const t = maybe orelse continue;
         if (t.exited) continue;
-        _ = try self.linux.caps.mount(self.linux.io, t.cap, dst, tok);
+        _ = try self.linux.caps.mount(self.linux.io, t.cap, dst, tok, len);
     }
 }
 
@@ -239,7 +254,7 @@ fn write(self: *Process, va: u64, bytes: []const u8) SyscallError!void {
 }
 
 /// writeInt writes a little-endian `T` to guest memory.
-fn writeInt(self: *Process, comptime T: type, va: u64, v: T) SyscallError!void {
+pub fn writeInt(self: *Process, comptime T: type, va: u64, v: T) SyscallError!void {
     var bytes: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(T, &bytes, v, .little);
     try self.write(va, &bytes);
@@ -252,7 +267,7 @@ pub fn load(self: *Process, image: []const u8) SyscallError!u64 {
     if (image.len < @sizeOf(abi.ElfHeader)) return error.Bad;
     const eh: *const abi.ElfHeader = @ptrCast(@alignCast(image.ptr));
     if (!std.mem.eql(u8, eh.ident[0..4], "\x7fELF")) return error.Bad;
-    if (eh.e_machine != em_riscv) return error.Bad;
+    if (eh.e_machine != em_expected) return error.Bad;
     self.entry = eh.e_entry;
     // AT_PHDR is the *virtual* address of the program header table, not its
     // file offset: the runtime dereferences it. The table lives in the
@@ -390,7 +405,7 @@ fn createThread(self: *Process) SyscallError!*Thread {
             .log_size = @intCast(std.math.log2_int(u64, region.run)),
         };
         const tok = self.mintRegion(region) catch continue;
-        _ = self.linux.caps.mount(self.linux.io, child.cap, mem, tok) catch {};
+        _ = self.linux.caps.mount(self.linux.io, child.cap, mem, tok, region.len) catch {};
     }
 
     self.threads[slot] = t;
@@ -412,13 +427,14 @@ fn freeThreadSlot(self: *Process) ?usize {
 
 /// sysClone backs `clone(CLONE_VM|...)`: a new thread over the same pages,
 /// starting after the ecall with `a0 = 0` and the given stack.
-pub fn sysClone(self: *Process, t: *Thread, flags: u64, stack: u64, ptid: u64, ctid: u64) SyscallError!Result {
+pub fn sysClone(self: *Process, t: *Thread, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) SyscallError!Result {
     if (flags & CLONE.VM == 0) return .{ .value = errno(E.NOSYS) };
     const child = try self.createThread();
     var state = self.linux.caps.getState(self.linux.io, t.cap) catch return error.NoMemory;
-    state.regs[10] = 0;
-    state.regs[2] = stack;
-    state.pc += 4;
+    state.setRet(0);
+    state.setSP(stack);
+    state.incrPC();
+    if (flags & CLONE.SETTLS != 0) state.setTLS(tls);
     self.linux.caps.setState(self.linux.io, child.cap, state) catch return error.NoMemory;
     if (ptid != 0 and flags & CLONE.PARENT_SETTID != 0) self.writeInt(u32, ptid, @intCast(child.tid)) catch {};
     if (ctid != 0 and flags & CLONE.CHILD_CLEARTID != 0) self.writeInt(u32, ctid, @intCast(child.tid)) catch {};
@@ -670,7 +686,7 @@ pub fn sysGetrandom(self: *Process, buf: u64, len: u64) SyscallError!Result {
 }
 
 pub fn sysUname(self: *Process, buf: u64) SyscallError!Result {
-    const vals = [_][]const u8{ "Linux", "dnu", "6.0.0", "#1 linuxemu", "riscv64", "" };
+    const vals = [_][]const u8{ "Linux", "dnu", "6.0.0", "#1 linuxemu", machine_name, "" };
     var field: [65]u8 = @splat(0);
     for (vals, 0..) |v, i| {
         @memset(field[0..], 0);
@@ -696,8 +712,8 @@ pub fn run(self: *Process, image: []const u8) !u64 {
     self.root = try self.createThread();
     const sp = try self.buildStack();
     var state: svc.Thread = .{};
-    state.pc = self.entry;
-    state.regs[2] = sp;
+    state.setPC(self.entry);
+    state.setSP(sp);
     try self.linux.caps.setState(self.linux.io, self.root.cap, state);
     self.schedule(self.root);
 

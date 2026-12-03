@@ -9,6 +9,7 @@
 //! mints straight over the scratch memory it already holds.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const svc = @import("svc");
 const cap = svc.cap;
 const ecall = svc.ecall;
@@ -79,6 +80,12 @@ const ProgramHeader = extern struct {
 
 const pt_load: u32 = 1;
 const em_riscv: u16 = 243;
+/// em_expected is the ELF machine the scenario must carry for this target.
+const em_expected: u16 = switch (builtin.cpu.arch) {
+    .riscv64 => em_riscv,
+    .x86_64 => 0x3e,
+    else => @compileError("testinit: no ELF machine for " ++ @tagName(builtin.cpu.arch)),
+};
 
 /// MemService is the DynMem `Service` `testinit` hosts. It owns no staging
 /// space: the pages it hands out are the scratch pages `testinit` already
@@ -141,8 +148,10 @@ const mem_pipe_size = mem.Client.pipe_config.size();
 const time_pipe_size = time.Client.pipe_config.size();
 const console_pipe_size = bytestream.pipe_config.size();
 /// uart is the real serial device the boot mapped in. Only the console server
-/// writes it; the kernel is not told about it.
-const uart = dev.UART.initAt(@ptrFromInt(0x1000_0000));
+/// writes it; the kernel is not told about it. The riscv64 machine memory-maps
+/// it, and the amd64 machine exposes it on the 16550 I/O ports.
+const uart_addr: usize = if (builtin.cpu.arch == .riscv64) 0x1000_0000 else 0x3f8;
+const uart = dev.UART.initAt(@ptrFromInt(uart_addr));
 
 /// ecall_req_len and ecall_resp_len size the forwarded-ecall queues `testinit`
 /// hosts for each child when `flag_ecall` is set.
@@ -217,7 +226,7 @@ const EcallService = struct {
         if (op == 0) {
             self.done = true;
             var state: svc.Thread = .{};
-            state.regs[10] = a0;
+            state.setRet(a0);
             self.caps.setState(self.io, self.child_cap, state) catch {};
             self.caps.destroy(self.io, self.child_cap) catch {};
             return null;
@@ -249,7 +258,7 @@ const EcallService = struct {
         if (op == 0) {
             self.done = true;
             var state: svc.Thread = .{};
-            state.regs[10] = a0;
+            state.setRet(a0);
             self.caps.setState(self.io, self.child_cap, state) catch {};
             self.caps.destroy(self.io, self.child_cap) catch {};
             return null;
@@ -268,14 +277,14 @@ fn main(init: user.Init) !void {
     // Map the memory capability the boot granted. The child stacks, service
     // pipes, and heaps are carved from this window.
     const me = caps.whoami(init.io) catch user.exit(0xa1);
-    const scratch_len = caps.mount(init.io, me.cap, .{ .start = mem_va, .log_size = 0 }, boot_cfg.memory) catch user.exit(0xa1);
+    const scratch_len = caps.mount(init.io, me.cap, .{ .start = mem_va, .log_size = 0 }, boot_cfg.memory, std.math.maxInt(u64)) catch user.exit(0xa1);
     const scratch_va = mem_va;
 
     const p: *const plan_mod.Plan = @ptrFromInt(scenario_va);
     if (p.magic != plan_mod.magic) user.exit(0xb0);
     const elf_base = scenario_va + plan_mod.blob_off;
     const eh: *const ElfHeader = @ptrFromInt(elf_base);
-    if (eh.e_machine != em_riscv) user.exit(0xb1);
+    if (eh.e_machine != em_expected) user.exit(0xb1);
     const n: usize = @intCast(p.num_envs);
     if (n == 0 or n > max_envs) user.exit(0xb3);
 
@@ -364,10 +373,13 @@ fn main(init: user.Init) !void {
             const last = std.mem.alignForward(u64, ph.p_offset + ph.p_memsz, page_bytes);
             const len = ceilPow2((last - first) / page_bytes) * page_bytes;
             const tok = caps.mint_space(init.io, elf_base + first, len) catch user.exit(0xa3);
+            // Map only the segment's own bytes, not the capability's rounded
+            // width: a mount refuses to clobber, and the rounding would cover
+            // the next segment's first page.
             _ = caps.mount(init.io, child.cap, .{
                 .start = @intCast(std.mem.alignBackward(u64, ph.p_vaddr, page_bytes)),
                 .log_size = @intCast(std.math.log2_int(u64, len)),
-            }, tok) catch user.exit(0xa3);
+            }, tok, last - first) catch user.exit(0xa3);
         }
 
         // A private stack at the same virtual address in every environment.
@@ -375,11 +387,11 @@ fn main(init: user.Init) !void {
         _ = caps.mount(init.io, child.cap, .{
             .start = @intCast(p.stack_top - stack_len),
             .log_size = @intCast(std.math.log2_int(u64, stack_len)),
-        }, stack_tok) catch user.exit(0xa3);
+        }, stack_tok, stack_len) catch user.exit(0xa3);
 
         if (shared_on) {
             const shared_tok = caps.mint_space(init.io, shared_phys, page_bytes) catch user.exit(0xa3);
-            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.shared_addr), .log_size = 12 }, shared_tok) catch user.exit(0xa3);
+            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.shared_addr), .log_size = 12 }, shared_tok, page_bytes) catch user.exit(0xa3);
         }
 
         // The DynMem pipe is one buffer both ends write: mapped into the child
@@ -387,7 +399,7 @@ fn main(init: user.Init) !void {
         if (mem_on) {
             const pipe_at = mem_pipes_at + i * mem_pipe_len;
             const pipe_tok = caps.mint_space(init.io, pipe_at, mem_pipe_len) catch user.exit(0xa3);
-            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(mem_pipe_va), .log_size = 0 }, pipe_tok) catch user.exit(0xa3);
+            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(mem_pipe_va), .log_size = 0 }, pipe_tok, mem_pipe_len) catch user.exit(0xa3);
             const buf = @as([*]u8, @ptrFromInt(pipe_at))[0..mem_pipe_size];
             services[i] = .{
                 .caps = caps,
@@ -404,7 +416,7 @@ fn main(init: user.Init) !void {
         if (time_on) {
             const pipe_at = time_pipes_at + i * time_pipe_len;
             const pipe_tok = caps.mint_space(init.io, pipe_at, time_pipe_len) catch user.exit(0xa3);
-            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.time_pipe), .log_size = 0 }, pipe_tok) catch user.exit(0xa3);
+            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.time_pipe), .log_size = 0 }, pipe_tok, time_pipe_len) catch user.exit(0xa3);
             clock_services[i] = time.Clock.init(0);
             clocks[i] = time.Server.init(@as([*]u8, @ptrFromInt(pipe_at))[0..time_pipe_size], clock_services[i].service()) catch user.exit(0xa7);
         }
@@ -414,7 +426,7 @@ fn main(init: user.Init) !void {
         if (console_on) {
             const pipe_at = console_pipes_at + i * console_pipe_len;
             const pipe_tok = caps.mint_space(init.io, pipe_at, console_pipe_len) catch user.exit(0xa3);
-            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.console_pipe), .log_size = 0 }, pipe_tok) catch user.exit(0xa3);
+            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.console_pipe), .log_size = 0 }, pipe_tok, console_pipe_len) catch user.exit(0xa3);
             consoles[i] = dev.Pipe.init(@as([*]u8, @ptrFromInt(pipe_at))[0..console_pipe_size], &bytestream.source_lanes) catch user.exit(0xa7);
         }
 
@@ -432,10 +444,7 @@ fn main(init: user.Init) !void {
         };
 
         var state: svc.Thread = .{};
-        state.pc = eh.e_entry;
-        state.regs[2] = cfg_va;
-        state.regs[10] = p.roles[i];
-        state.regs[31] = cfg_va;
+        svc.mach.setEntry(&state, eh.e_entry, cfg_va, cfg_va, p.roles[i], 0);
         caps.setState(init.io, child.cap, state) catch user.exit(0xa4);
 
         const parts = caps.split_compute(init.io, rest, rest_len - part_len) catch user.exit(0xa5);

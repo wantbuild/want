@@ -12,7 +12,7 @@
 
 const std = @import("std");
 const dev = @import("dev");
-const Space = @import("mach").riscv64.Space(.sv48);
+const Space = @import("mach").Space;
 const svc = @import("root.zig");
 const mach = @import("mach");
 
@@ -277,6 +277,10 @@ fn Protocol(comptime Thread: type) type {
                 dst: MemPrefix,
                 /// contents names the pages to map.
                 contents: Cap.Token,
+                /// len is how many of `contents`'s bytes to map. The capability
+                /// rounds its width to a power of two, so a caller that names
+                /// an exact segment passes the exact length here.
+                len: u64,
             },
             unmount: extern struct {
                 /// iden names the identity whose space the mount is dropped from.
@@ -602,13 +606,13 @@ pub const Client = struct {
         return r.split_compute.payload;
     }
 
-    /// mount maps the range named by `contents` into the space named by `iden`
-    /// at `dst`, and returns how many bytes it mapped. `iden` authorizes the
-    /// mount; it need not belong to the caller.
-    pub fn mount(self: *Client, io: std.Io, iden: Cap.Token, dst: MemPrefix, contents: Cap.Token) SendError!u64 {
+    /// mount maps `len` bytes of the range named by `contents` into the space
+    /// named by `iden` at `dst`, and returns how many bytes it mapped. `iden`
+    /// authorizes the mount; it need not belong to the caller.
+    pub fn mount(self: *Client, io: std.Io, iden: Cap.Token, dst: MemPrefix, contents: Cap.Token, len: u64) SendError!u64 {
         const r = try self.transport.ask(io, .{
             .tag = .mount,
-            .data = .{ .mount = .{ .iden = iden, .dst = dst, .contents = contents } },
+            .data = .{ .mount = .{ .iden = iden, .dst = dst, .contents = contents, .len = len } },
         });
         try r.mount.err.asError();
         return r.mount.payload;
@@ -757,10 +761,11 @@ pub fn Service(comptime Thread: type) type {
             /// mint_space resolves `[addr, addr + len)` in the handler's space to the
             /// prefix of hardware pages behind it.
             mint_space: *const fn (ctx: ?*anyopaque, caller_id: Identity, addr: u64, len: u64) Error!MemPrefix,
-            /// mount maps the pages named by `prefix` into `target`'s space at
-            /// `dst` and returns how many bytes it mapped. A local mount names
-            /// the caller's own identity, so `target == caller_id`.
-            mount: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, prefix: MemPrefix, dst: MemPrefix) Error!u64,
+            /// mount maps `len` bytes of the pages named by `prefix` into
+            /// `target`'s space at `dst` and returns how many bytes it mapped.
+            /// A local mount names the caller's own identity, so
+            /// `target == caller_id`.
+            mount: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, prefix: MemPrefix, dst: MemPrefix, len: u64) Error!u64,
             /// unmount drops the mount named by `dst` from `target`'s space.
             unmount: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, dst: MemPrefix) Error!void,
             /// create makes one new identity for `id`, the identity the request
@@ -801,8 +806,8 @@ pub fn Service(comptime Thread: type) type {
         pub fn mint_space(self: Self, caller_id: Identity, addr: u64, len: u64) Error!MemPrefix {
             return self.vtable.mint_space(self.ctx, caller_id, addr, len);
         }
-        pub fn mount(self: Self, caller_id: Identity, target: Identity, prefix: MemPrefix, dst: MemPrefix) Error!u64 {
-            return self.vtable.mount(self.ctx, caller_id, target, prefix, dst);
+        pub fn mount(self: Self, caller_id: Identity, target: Identity, prefix: MemPrefix, dst: MemPrefix, len: u64) Error!u64 {
+            return self.vtable.mount(self.ctx, caller_id, target, prefix, dst, len);
         }
         pub fn unmount(self: Self, caller_id: Identity, target: Identity, dst: MemPrefix) Error!void {
             return self.vtable.unmount(self.ctx, caller_id, target, dst);
@@ -1032,7 +1037,7 @@ pub fn Server(comptime Thread: type) type {
                     if (iden.tag != .iden) return error.CapDecryptFailed;
                     const contents = Cap.decrypt(&deriveKey(self.secret, self.id), m.contents) catch return error.CapDecryptFailed;
                     if (contents.tag != .mem) return error.CapDecryptFailed;
-                    const count = try self.service.mount(self.id, iden.target.iden.id, contents.target.shared.prefix, m.dst);
+                    const count = try self.service.mount(self.id, iden.target.iden.id, contents.target.shared.prefix, m.dst, m.len);
                     return .{ .mount = .{ .payload = count, .err = .OK } };
                 },
                 .unmount => {

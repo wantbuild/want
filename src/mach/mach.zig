@@ -21,7 +21,27 @@ pub const amd64 = @import("amd64.zig");
 pub const arm64 = @import("arm64.zig");
 
 pub const Thread = Mach.Thread;
-pub const Space = Mach.Space;
+/// Space is the target's address space: an Sv48 page table on riscv64, an
+/// x86-64 4-level page table on amd64.
+pub const Space = switch (builtin.cpu.arch) {
+    .riscv64 => riscv64.Space(.sv48),
+    .x86_64 => amd64.Space,
+    .aarch64 => arm64.Space,
+    else => @compileError("mach: no Space for " ++ @tagName(builtin.cpu.arch)),
+};
+/// Root is the page-table root a runner installs for the target's `Space`.
+pub const Root = Space.Root;
+
+/// ecall_cause is the machine's trap cause for a user environment call.
+pub const ecall_cause = Mach.ecall_cause;
+/// counter_cause is the machine's trap cause for a user counter read, or a
+/// sentinel that never appears when the machine has none.
+pub const counter_cause = Mach.counter_cause;
+/// emulateCounter handles a trapped counter read in software, or returns false
+/// when the machine has none to emulate.
+pub const emulateCounter = Mach.emulateCounter;
+/// setEntry installs the boot handoff registers for the target machine.
+pub const setEntry = Mach.setEntry;
 
 /// elf loads a static riscv64 userspace image into a `Space`.
 pub const elf = @import("elf.zig");

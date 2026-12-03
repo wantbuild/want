@@ -14,7 +14,7 @@
 
 pub const std = @import("std");
 pub const dev = @import("dev");
-const Space = @import("mach").riscv64.Space(.sv48);
+const Space = @import("mach").Space;
 pub const svc = @import("root.zig");
 
 const caps = svc.caps;

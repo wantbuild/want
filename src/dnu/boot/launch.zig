@@ -30,12 +30,6 @@ const Kernel = root.Kernel;
 
 /// page_bytes is the page size the region and the mappings use.
 const page_bytes: u64 = 4096;
-/// uart_addr is where the `virt` machine maps the SiFive UART. The boot maps it
-/// into the first process so a console server can drive it directly; the kernel
-/// is never told about it.
-const uart_addr: u64 = 0x1000_0000;
-/// uart_pages is how many pages the UART device occupies.
-const uart_pages: u64 = 1;
 
 /// arena is the RAM the first process's memory is built in. It is not a BSS
 /// array: the boot reads its extent from the boot descriptor, so the same boot
@@ -57,6 +51,10 @@ pub const Config = struct {
     stack_pages: u64,
     /// caps_addr is where the capability service pipe is mapped in ID 1.
     caps_addr: u64,
+    /// uart_addr and uart_pages describe the console device the boot maps into
+    /// the first process so a console server can drive it directly.
+    uart_addr: u64,
+    uart_pages: u64 = 1,
     /// round_cycles is how long a full round of a core runs, in the runner's
     /// units, and slot_min_cycles is the shortest a timeslice may be.
     round_cycles: u64,
@@ -83,23 +81,23 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
     const loaded = try elf.loadInto(config.arena, config.image, &segments);
     cursor = loaded.used;
     for (loaded.segments) |seg| {
-        try k.mount(id, seg.at, prefix(seg.start, seg.bytes));
+        try k.mount(id, seg.at, seg.start, seg.bytes);
     }
 
     // The stack is one contiguous span of the same region.
     const stack_len = config.stack_pages * page_bytes;
     const stack = try allocSpan(stack_len);
-    try k.mount(id, config.stack_top - stack_len, prefix(@intFromPtr(stack.ptr), stack_len));
+    try k.mount(id, config.stack_top - stack_len, @intFromPtr(stack.ptr), stack_len);
 
     // The capability service's pipe, mapped into the kernel and the guest.
     try k.attachCapServer(id, config.caps_addr);
 
     // The UART, mapped so userspace can drive it directly.
-    try k.mount(id, uart_addr, prefix(uart_addr, uart_pages * page_bytes));
+    try k.mount(id, config.uart_addr, config.uart_addr, config.uart_pages * page_bytes);
 
     // The host's scenario region, if any.
     if (config.scenario_max != 0) {
-        try k.mount(id, config.scenario_va, prefix(config.scenario_addr, config.scenario_max));
+        try k.mount(id, config.scenario_va, config.scenario_addr, config.scenario_max);
     }
 
     // The resources the first process may hand out: the free tail of the
@@ -126,7 +124,7 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
     };
     const uart_cap: cap.Cap = .{
         .target = .{ .shared = .{
-            .prefix = prefix(uart_addr, uart_pages * page_bytes),
+            .prefix = prefix(config.uart_addr, config.uart_pages * page_bytes),
             .read = true,
             .write = true,
             .execute = false,
@@ -155,18 +153,14 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
     // the last register, and the host scenario region in a0/a1. The first
     // process hardcodes no address.
     var state = try k.getState(id);
-    state.pc = loaded.entry;
-    state.regs[2] = cfg_va;
-    state.regs[10] = config.scenario_va;
-    state.regs[11] = config.scenario_max;
-    state.regs[31] = cfg_va;
+    mach.setEntry(&state, loaded.entry, cfg_va, cfg_va, config.scenario_va, config.scenario_max);
     try k.setState(id, state);
 
     try k.schedSet(.{ .core = 0, .slice = cap.ThreadSlice.all() }, id);
     try k.run(0);
     // The exit status is still in a0 of the stopped hart, which `getState`
     // returns, so the boot can report it without a status accessor.
-    return (try k.getState(id)).regs[10];
+    return (try k.getState(id)).ret();
 }
 
 /// prefix names the span `[start, start + bytes)`. `log_size` is rounded up to

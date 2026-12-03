@@ -10,20 +10,37 @@
 //! the caller.
 
 const std = @import("std");
-const riscv64 = @import("riscv64.zig");
+const builtin = @import("builtin");
+
+/// Fault is the target `Space`'s rejection set; the loader's errors include it
+/// because loading maps pages.
+const Fault = switch (builtin.cpu.arch) {
+    .riscv64 => @import("riscv64.zig").Fault,
+    .x86_64 => @import("amd64.zig").Fault,
+    .aarch64 => @import("arm64.zig").Fault,
+    else => @compileError("elf: no Fault for " ++ @tagName(builtin.cpu.arch)),
+};
+
+/// machine is the ELF machine a userspace image must carry for this target.
+const machine: std.elf.EM = switch (builtin.cpu.arch) {
+    .riscv64 => .RISCV,
+    .x86_64 => .X86_64,
+    .aarch64 => .AARCH64,
+    else => @compileError("elf: no machine for " ++ @tagName(builtin.cpu.arch)),
+};
 
 /// Error is what a load can report: the image's own rejections, plus whatever
 /// mapping its pages can fail with.
 pub const Error = error{
     NotElf,
-    NotRiscv64,
+    UnsupportedMachine,
     UnsupportedType,
     Truncated,
     SegmentOutsideFile,
     NoLoadableSegment,
     TooManySegments,
     RegionTooSmall,
-} || riscv64.Fault || std.mem.Allocator.Error;
+} || Fault || std.mem.Allocator.Error;
 
 /// load maps every PT_LOAD segment of `bytes` into `space` and returns the
 /// entry point. BSS (the part of p_memsz beyond p_filesz) is zeroed.
@@ -38,7 +55,7 @@ pub fn load(space: anytype, a: std.mem.Allocator, bytes: []const u8) Error!u64 {
         .EXEC, .DYN => {},
         else => return error.UnsupportedType,
     }
-    if (header.machine != .RISCV) return error.NotRiscv64;
+    if (header.machine != machine) return error.UnsupportedMachine;
 
     // ProgramHeaderBufferIterator slices `bytes[phoff..]` without a bounds
     // check of its own, so vet the table before handing it the buffer.
@@ -90,7 +107,7 @@ pub fn loadInto(region: []align(4096) u8, bytes: []const u8, out: []Segment) Err
         .EXEC, .DYN => {},
         else => return error.UnsupportedType,
     }
-    if (header.machine != .RISCV) return error.NotRiscv64;
+    if (header.machine != machine) return error.UnsupportedMachine;
 
     const table = std.math.mul(u64, header.phnum, @sizeOf(std.elf.Elf64.Phdr)) catch return error.Truncated;
     if (header.phoff > bytes.len or table > bytes.len - header.phoff) return error.Truncated;

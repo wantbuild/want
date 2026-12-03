@@ -11,8 +11,9 @@ const std = @import("std");
 /// Pipe is a single-producer single-consumer pipe device.
 pub const Pipe = @import("Pipe.zig");
 pub const Timer = @import("Timer.zig").Timer;
-/// Uart is the SiFive UART a riscv64 `virt` machine maps.
-pub const UART = @import("UART.zig");
+/// Uart is the machine's first console: memory-mapped on riscv64, port I/O on
+/// an amd64 guest.
+pub const UART = @import("UART.zig").UART;
 /// DynPipe is a `Pipe` whose lanes are added and dropped at runtime, with the
 /// queue memory allocated from an arena the pipe owns.
 pub const DynPipe = @import("DynPipe.zig");

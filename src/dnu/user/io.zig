@@ -477,9 +477,14 @@ pub const IO = struct {
         errdefer a.rawFree(result, result_alignment, @returnAddress());
 
         // The trampoline finds its task in s0: the switch restores sp/fp/pc, and
-        // fp is free because a fresh task has no frame to keep.
+        // fp is free because a fresh task has no frame to keep. On x86-64 the
+        // stack must be biased by the return address the C ABI expects at entry,
+        // since the trampoline jumps rather than calls.
         const f = &self.fibers[idx];
-        const top = @intFromPtr(stack.ptr) + stack.len;
+        const top = @intFromPtr(stack.ptr) + stack.len - switch (builtin.cpu.arch) {
+            .x86_64 => 8,
+            else => 0,
+        };
         f.* = .{
             .io = self,
             .index = idx,

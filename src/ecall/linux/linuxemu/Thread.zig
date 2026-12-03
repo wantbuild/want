@@ -14,6 +14,7 @@
 //! the kernel's forwarded register window and hands it to `dispatch`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const svc = @import("svc");
 const dev = @import("dev");
 const linux = @import("linux");
@@ -166,6 +167,7 @@ const vtable = linux.Service.VTable{
     .getgid = ok0,
     .getegid = ok0,
     .set_tid_address = gettid1,
+    .arch_prctl = archPrctl,
     .set_robust_list = ok2,
     .get_robust_list = ok3,
     .rt_sigaction = ok4,
@@ -196,6 +198,31 @@ const vtable = linux.Service.VTable{
 fn ok0(ctx: ?*anyopaque) linux.Result {
     _ = ctx;
     return .{ .value = 0 };
+}
+
+/// archPrctl handles `arch_prctl`, which on x86_64 carries the TLS base the
+/// guest sets with `ARCH_SET_FS`. Other commands (and every other machine) are
+/// refused.
+fn archPrctl(ctx: ?*anyopaque, code: u64, addr: u64) linux.Result {
+    if (builtin.cpu.arch == .x86_64) {
+        const t: *Thread = @ptrCast(@alignCast(ctx.?));
+        // ARCH_SET_FS = 0x1002, ARCH_GET_FS = 0x1003.
+        switch (code) {
+            0x1002 => {
+                var state = t.process.linux.caps.getState(t.process.linux.io, t.cap) catch return .{ .value = errno(E.FAULT) };
+                state.fs_base = addr;
+                t.process.linux.caps.setState(t.process.linux.io, t.cap, state) catch return .{ .value = errno(E.FAULT) };
+                return .{ .value = 0 };
+            },
+            0x1003 => {
+                const state = t.process.linux.caps.getState(t.process.linux.io, t.cap) catch return .{ .value = errno(E.FAULT) };
+                t.process.writeInt(u64, addr, state.fs_base) catch return .{ .value = errno(E.FAULT) };
+                return .{ .value = 0 };
+            },
+            else => return .{ .value = errno(E.INVAL) },
+        }
+    }
+    return .{ .value = errno(E.NOSYS) };
 }
 
 fn ok1(ctx: ?*anyopaque, a0: u64) linux.Result {
@@ -422,10 +449,9 @@ fn sysinfo(ctx: ?*anyopaque, buf: u64) linux.Result {
     return Process.result(t.process.sysSysinfo(buf));
 }
 
-fn clone(ctx: ?*anyopaque, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) linux.Result {
+fn clone(ctx: ?*anyopaque, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) linux.Result {
     const t = threadOf(ctx);
-    _ = tls;
-    return Process.result(t.process.sysClone(t, flags, stack, ptid, ctid));
+    return Process.result(t.process.sysClone(t, flags, stack, ptid, ctid, tls));
 }
 
 fn exit(ctx: ?*anyopaque, status: u64) linux.Result {

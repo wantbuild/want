@@ -1,6 +1,7 @@
 //! prog12 is the forwarded-ecall scenario. It makes an ordinary ecall, reads
 //! the reply, and exits with a status that shows what it got back.
 const std = @import("std");
+const builtin = @import("builtin");
 const user = @import("user");
 
 pub const std_options: std.Options = .{
@@ -8,13 +9,23 @@ pub const std_options: std.Options = .{
     .page_size_max = 4096,
 };
 
-/// rawEcall is a plain ecall: `a7` carries the operation and `a0` the argument.
+/// rawEcall is a plain ecall carrying an operation and one argument, on the
+/// machine's own call instruction. The kernel forwards it to the parent, so the
+/// call number is not a faayn count here.
 fn rawEcall(op: u64, a0: u64) u64 {
-    return asm volatile ("ecall"
-        : [ret] "={x10}" (-> u64),
-        : [op] "{x17}" (op),
-          [a0] "{x10}" (a0),
-        : .{ .memory = true });
+    return switch (builtin.cpu.arch) {
+        .riscv64 => asm volatile ("ecall"
+            : [ret] "={x10}" (-> u64),
+            : [op] "{x17}" (op),
+              [a0] "{x10}" (a0),
+            : .{ .memory = true }),
+        .x86_64 => asm volatile ("syscall"
+            : [ret] "={rax}" (-> u64),
+            : [op] "{rax}" (op),
+              [a0] "{rdi}" (a0),
+            : .{ .rcx = true, .r11 = true, .memory = true }),
+        else => @compileError("prog12: no ecall for " ++ @tagName(builtin.cpu.arch)),
+    };
 }
 
 fn main(init: user.Init) !void {

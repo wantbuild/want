@@ -336,14 +336,16 @@ fn entryFor(comptime main: *const Main, comptime is_boot: bool) type {
         }
 
         /// nativeEntry is the body `_start` jumps to on x86_64 and aarch64: the
-        /// environment sets the `Config` pointer in the first argument register,
-        /// so no raw register file is needed. It synthesizes a register block
-        /// with the pointer in slot 31 (the last register, matching riscv `x31`)
-        /// and, for the older role-in-a0 convention, slot 10.
-        fn nativeEntry(role: u64) callconv(.c) noreturn {
+        /// environment sets the handoff registers directly, so no raw register
+        /// file is needed. It synthesizes the riscv-shaped block the thunk
+        /// reads: `rdi` is the `Config`, `rsi` the scenario/role word (a0), and
+        /// `rdx` the scenario size (a1), and the last register is the `Config`
+        /// pointer too.
+        fn nativeEntry(config: u64, role: u64, scenario_max: u64) callconv(.c) noreturn {
             var regs: [32]u64 = @splat(0);
             regs[10] = role;
-            regs[31] = role;
+            regs[11] = scenario_max;
+            regs[31] = config;
             thunk(&regs);
         }
     };

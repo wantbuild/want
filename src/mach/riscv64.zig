@@ -15,6 +15,10 @@ pub const Thread = extern struct {
 
     pub const nregs = 32;
 
+    /// ecall_len is the size in bytes of the `ecall` instruction `incrPC`
+    /// steps over.
+    pub const ecall_len: u64 = 4;
+
     /// ExtA is the A extension's state: the load-reserved address, or `none`
     /// when the reservation is not armed.
     pub const ExtA = extern struct {
@@ -50,6 +54,66 @@ pub const Thread = extern struct {
 
     pub fn reset(self: *Thread) void {
         self.* = .{};
+    }
+
+    /// getPC and setPC name the program counter through methods, so a kernel
+    /// that is generic over the machine never spells the field itself.
+    pub fn getPC(self: *const Thread) u64 {
+        return self.pc;
+    }
+
+    pub fn setPC(self: *Thread, new_pc: u64) void {
+        self.pc = new_pc;
+    }
+
+    /// incrPC steps past the trap instruction that just ran. The riscv call
+    /// trap, `ecall`, is four bytes.
+    pub fn incrPC(self: *Thread) void {
+        self.pc += ecall_len;
+    }
+
+    /// ecallNo is the signed call number the trap carried: the count in `a7`.
+    pub fn ecallNo(self: *const Thread) i64 {
+        return @bitCast(self.regs[17]);
+    }
+
+    /// setEcallNo writes the signed call number the trap carries.
+    pub fn setEcallNo(self: *Thread, v: i64) void {
+        self.regs[17] = @bitCast(v);
+    }
+
+    /// arg is ecall argument `i`; the ABI puts the arguments in `a0..a5`.
+    pub fn arg(self: *const Thread, i: usize) u64 {
+        return self.regs[10 + i];
+    }
+
+    /// setArg writes ecall argument `i`.
+    pub fn setArg(self: *Thread, i: usize, v: u64) void {
+        self.regs[10 + i] = v;
+    }
+
+    /// ret is the value the ecall returns to the guest, in `a0`.
+    pub fn ret(self: *const Thread) u64 {
+        return self.regs[10];
+    }
+
+    /// setRet writes the value the ecall returns to the guest.
+    pub fn setRet(self: *Thread, v: u64) void {
+        self.regs[10] = v;
+    }
+
+    /// sp and setSP name the stack pointer, which the ABI keeps in x2.
+    pub fn sp(self: *const Thread) u64 {
+        return self.regs[2];
+    }
+
+    pub fn setSP(self: *Thread, v: u64) void {
+        self.regs[2] = v;
+    }
+
+    /// setTLS installs the thread pointer (x4) the TLS lives behind.
+    pub fn setTLS(self: *Thread, v: u64) void {
+        self.regs[4] = v;
     }
 };
 
@@ -203,6 +267,8 @@ pub fn Space(comptime mode: Mode) type {
         pub const va_bits = mode.vaBits();
         /// format is the page-table format this `Space` uses.
         pub const format = mode;
+        /// Root is the page-table root a runner installs in `satp`.
+        pub const Root = Table;
 
         /// Region names a page-aligned span of the virtual address space: a
         /// base page number and a page count. It is a single 64-bit word, so
@@ -294,23 +360,30 @@ pub fn Space(comptime mode: Mode) type {
             }
         }
 
-        /// mount maps the `pages` of `reg` at the region's start. The slice
-        /// must hold exactly the region's pages: the caller owns them, and the
-        /// range must be entirely unmapped.
-        pub fn mount(self: *Self, reg: Region, pages: []const Page) Error!void {
-            if (reg.pages == 0) return;
-            std.debug.assert(reg.pages == pages.len);
-            if (reg.end() > (@as(u64, 1) << va_bits)) return error.BadAddress;
+        /// mount maps `bytes` of memory starting at the hardware address `hw`
+        /// at the virtual address `at`. It is how the kernel gives an
+        /// environment memory: the pages are the caller's and must stay alive
+        /// while mapped. A range that is already mapped is refused.
+        pub fn mount(self: *Self, at: Addr, hw: u64, bytes: u64) Error!void {
+            const count = bytes >> PAGE_LOG_BYTES;
+            const reg = try Region.init(at, count);
             var p = reg.start();
             while (p < reg.end()) : (p += PAGE_BYTES) {
                 if (self.isMapped(p)) return error.PageAlreadyMapped;
             }
-            for (pages, 0..) |*page, i| try self.mapPageAt(reg.start() + i * PAGE_BYTES, page);
+            var i: u64 = 0;
+            while (i < count) : (i += 1) {
+                const page: *const Page = @ptrFromInt(hw + i * PAGE_BYTES);
+                try self.mapPageAt(reg.start() + i * PAGE_BYTES, page);
+            }
         }
 
-        /// unmount drops every page of `reg`. Pages dropped individually are
-        /// already gone; only a region with nothing mapped is `NotMounted`.
-        pub fn unmount(self: *Self, reg: Region) Error!void {
+        /// unmount drops the mappings for `[at, at + len)`. The key is the
+        /// virtual address, not a hardware one; a region with nothing mapped
+        /// is `NotMounted`.
+        pub fn unmount(self: *Self, at: Addr, len: u64) Error!void {
+            const count = len >> PAGE_LOG_BYTES;
+            const reg = try Region.init(at, count);
             if (reg.pages == 0) return;
             var any = false;
             var p = reg.start();
@@ -319,6 +392,13 @@ pub fn Space(comptime mode: Mode) type {
             }
             if (!any) return error.NotMounted;
             try self.unmapRegion(reg.start(), reg.bytes());
+        }
+
+        /// resolve returns the hardware address of the guest word at `va`.
+        pub fn resolve(self: *Self, va: Addr) Error!u64 {
+            const mask = PAGE_BYTES - 1;
+            const page = try self.loadPage(va & ~mask);
+            return @intFromPtr(page) + (va & mask);
         }
 
         /// unmapAll drops every mapping at once: the root is forgotten, so
@@ -461,6 +541,51 @@ pub fn Space(comptime mode: Mode) type {
 /// TrapHandler handles a non-timer trap at the single machine-mode trap entry:
 /// an environment call, a fault, and so on. It runs in machine mode with the
 /// trapped thread already saved in `hart.current`.
+/// ecall_cause is `mcause` for a user environment call.
+pub const ecall_cause: u64 = 8;
+/// counter_cause is `mcause` for a user counter read the machine does not
+/// expose directly.
+pub const counter_cause: u64 = 2;
+
+/// emulateCounter handles a trapped `csrrs rd, <counter>, x0` by writing the
+/// machine counter into `rd`. It returns false for anything else, so the caller
+/// ends the guest.
+pub fn emulateCounter(thread: *Thread, tval: u64) bool {
+    const insn: u32 = @truncate(tval);
+    // SYSTEM opcode, CSRRS with rs1 == x0: the `rdcycle`/`rdtime`/`rdinstret`
+    // pseudo-instructions.
+    if ((insn & 0x7f) != 0x73) return false;
+    if (((insn >> 12) & 0x7) != 2) return false;
+    if (((insn >> 15) & 0x1f) != 0) return false;
+    const val: u64 = switch (insn >> 20) {
+        0xc00 => asm volatile ("csrr %[v], cycle"
+            : [v] "=r" (-> u64),
+        ),
+        0xc01 => asm volatile ("csrr %[v], time"
+            : [v] "=r" (-> u64),
+        ),
+        0xc02 => asm volatile ("csrr %[v], instret"
+            : [v] "=r" (-> u64),
+        ),
+        else => return false,
+    };
+    const rd = (insn >> 7) & 0x1f;
+    if (rd != 0) thread.regs[rd] = val;
+    thread.incrPC();
+    return true;
+}
+
+/// setEntry points `thread` at `entry` with `sp` and the boot handoff
+/// registers: the last register points at the `InitConfig`, `a0` at the
+/// scenario virtual address, and `a1` at the scenario size.
+pub fn setEntry(thread: *Thread, entry: u64, sp: u64, config: u64, scenario_va: u64, scenario_max: u64) void {
+    thread.pc = entry;
+    thread.regs[2] = sp;
+    thread.regs[31] = config;
+    thread.regs[10] = scenario_va;
+    thread.regs[11] = scenario_max;
+}
+
 pub const TrapHandler = *const fn (hart: *Hart, thread: *Thread, cause: u64, tval: u64) void;
 
 /// timer_irq is `mcause` for a machine timer interrupt: the interrupt bit with

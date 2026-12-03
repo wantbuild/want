@@ -1,6 +1,7 @@
 const std = @import("std");
 const dev = @import("dev");
 const faayn = @import("faayn");
+const mach = @import("mach");
 const ordered = @import("ordered");
 
 const cap = @import("svc").cap;
@@ -31,11 +32,30 @@ pub const Env = struct {
     /// Runner runs one scheduled environment for at most `max_cycles` and
     /// returns how many it used.
     pub const Runner = *const fn (vm: *VM, max_cycles: u64) u64;
+    /// Mount makes `bytes` of hardware memory starting at `hw` reachable to
+    /// the kernel itself, for the environment whose `space` is given (or null
+    /// when there is none). It is not the guest mapping: that is `Space`'s own
+    /// `mount`. A machine whose kernel already addresses physical
+    /// memory (machine mode, or an identity map) makes this a no-op.
+    pub const Mount = *const fn (space: ?*Space, at: u64, hw: HWAddr, bytes: u64) anyerror!void;
+    /// Unmount is the inverse of `Mount` for `[at, at + len)`.
+    pub const Unmount = *const fn (space: ?*Space, at: u64, len: u64) anyerror!void;
+    /// Resolve turns a kernel address into the hardware address of the same
+    /// byte. A machine that addresses physical memory directly makes this the
+    /// identity.
+    pub const Resolve = *const fn (space: ?*Space, va: u64) anyerror!HWAddr;
 
     random: Random,
     allocator: std.mem.Allocator,
     sleep: Sleep,
     runner: Runner,
+    /// mount, unmount, and resolve are the machine's *kernel-side* memory
+    /// operations, supplied by the boot. Guest address-space management is on
+    /// `Space`; these hooks exist for a machine that must map hardware into
+    /// the kernel's own address space.
+    mount: Mount,
+    unmount: Unmount,
+    resolve: Resolve,
 };
 
 /// Ctx is the context a kernel call runs in: the identity making the call and
@@ -138,7 +158,7 @@ pub const Kernel = struct {
             // itself wake a guest parked on it.
             if (self.capServer(ent.iden)) |server| {
                 if (server.serveOneNB()) {
-                    self.wake(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head), std.math.maxInt(u32));
+                    self.wake(self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32));
                     worked = true;
                 }
             }
@@ -222,9 +242,9 @@ pub const Kernel = struct {
     /// mount maps the hardware pages named by `hw` at `at` in `id`'s address
     /// space. It goes through the `Space` abstraction and never touches the
     /// root pointer itself. The environment is locked while its space changes.
-    pub fn mount(self: *Kernel, id: ID, at: u64, hw: cap.MemPrefix) !void {
+    pub fn mount(self: *Kernel, id: ID, at: u64, hw: HWAddr, bytes: u64) !void {
         const env = self.envs.get(id) orelse return error.EnvNotFound;
-        try env.mount(at, hw);
+        try env.mount(at, hw, bytes);
     }
 
     /// unmount drops the mappings for `[at, at + len)` in `id`'s address space.
@@ -253,19 +273,19 @@ pub const Kernel = struct {
         const last = std.mem.alignForward(u64, end, page_bytes);
         const count = (last - first) >> Space.PAGE_LOG_BYTES;
 
-        const head = space.loadPage(first) catch return error.NotMapped;
+        const head = space.resolve(first) catch return error.NotMapped;
         var i: u64 = 1;
         while (i < count) : (i += 1) {
-            const page = space.loadPage(first + i * page_bytes) catch return error.NotMapped;
+            const hw = space.resolve(first + i * page_bytes) catch return error.NotMapped;
             // A capability names one run, so the pages must be next to each
             // other in hardware, not merely next to each other here.
-            if (@intFromPtr(page) != @intFromPtr(head) + i * page_bytes) return error.NotContiguous;
+            if (hw != head + i * page_bytes) return error.NotContiguous;
         }
 
         const bytes = count * page_bytes;
         if (bytes & (bytes - 1) != 0) return error.NotContiguous;
         return .{
-            .start = @intCast(@intFromPtr(head)),
+            .start = @intCast(head),
             .log_size = @intCast(std.math.log2_int(u64, bytes)),
         };
     }
@@ -304,7 +324,7 @@ pub const Kernel = struct {
         const n: u64 = @min(len, self.config.await_max);
 
         // 1. Record the watch set, aliasing the guest's own bytes.
-        const watch_phys = physOf(space, ptr) catch return;
+        const watch_phys = space.resolve(ptr) catch return;
         const watching = @as([*]const faayn.WatchAny, @ptrFromInt(watch_phys))[0..@intCast(n)];
         env.setStatus(.{ .waiting = watching });
 
@@ -312,7 +332,7 @@ pub const Kernel = struct {
         var i: u64 = 0;
         while (i < n) : (i += 1) {
             const watch = readWatch(space, ptr, i) catch continue;
-            const phys = physOf(space, watch.address()) catch watch.address();
+            const phys = space.resolve(watch.address()) catch watch.address();
             self.park(caller, phys, @intCast(watch.belief())) catch {};
         }
 
@@ -338,7 +358,7 @@ pub const Kernel = struct {
         env.setStatus(.{ .done = .{} });
         // Leave the status in a0 so `getState` (and `waitFor`) can read it back,
         // whether the hart exited cleanly or on a trap.
-        env.vm.thread.regs[10] = status;
+        env.vm.thread.setRet(status);
         // Answer anyone holding a `waitFor` on this identity. A waiter fields
         // its request on its own capability server, so every server is asked;
         // one that answers has a reply its lane must be woken for, because the
@@ -347,7 +367,7 @@ pub const Kernel = struct {
         while (it.next()) |env_ptr| {
             const server = if (env_ptr.*.cap) |*s| s else continue;
             if (server.halted(caller, status)) {
-                self.wake(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head), std.math.maxInt(u32));
+                self.wake(self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32));
             }
         }
     }
@@ -356,7 +376,7 @@ pub const Kernel = struct {
     pub fn notify(self: *Kernel, caller: ID, addr: u64, num_waiter: u32) void {
         const env = self.envs.get(caller) orelse return;
         const va = addr & ~@as(u64, 3);
-        const phys = physOf(&env.vm.space, va) catch va;
+        const phys = env.vm.space.resolve(va) catch va;
         self.wake(phys, num_waiter);
     }
 
@@ -445,7 +465,7 @@ pub const Kernel = struct {
     fn serviceEcall(self: *Kernel, env: *VMEnv) VMEnv.ECallProgress {
         const progress = env.serviceEcall();
         if (progress == .submitted) {
-            if (env.ecallRequestHead()) |head| self.wake(@intFromPtr(head), std.math.maxInt(u32));
+            if (env.ecallRequestHead()) |head| self.wake(self.resolveKernel(@intFromPtr(head)), std.math.maxInt(u32));
         }
         return progress;
     }
@@ -476,8 +496,8 @@ pub const Kernel = struct {
     ///   - anything else ends the guest with the trap cause as its status.
     pub fn trap(self: *Kernel, thread: *Thread, cause: u64, tval: u64) void {
         const caller = self.currentOf(0);
-        if (cause != 8) {
-            if (cause == 2 and emulateCounter(thread, tval)) return;
+        if (cause != mach.ecall_cause) {
+            if (cause == mach.counter_cause and mach.emulateCounter(thread, tval)) return;
             self.exit(caller, cause);
             return;
         }
@@ -485,43 +505,15 @@ pub const Kernel = struct {
             self.captureEcall(caller);
             return;
         }
-        const raw: i64 = @bitCast(thread.regs[17]);
+        const raw = thread.ecallNo();
         if (raw == 0) {
-            self.exit(caller, thread.regs[10]);
+            self.exit(caller, thread.arg(0));
         } else if (raw < 0) {
-            self.notify(caller, thread.regs[10], @intCast(-raw));
-            thread.pc += 4;
+            self.notify(caller, thread.arg(0), @intCast(-raw));
+            thread.incrPC();
         } else {
-            self.await(caller, @intCast(raw), thread.regs[10]);
+            self.await(caller, @intCast(raw), thread.arg(0));
         }
-    }
-
-    /// emulateCounter handles a trapped `csrrs rd, <counter>, x0` by writing the
-    /// machine counter into `rd` and advancing past the instruction. It returns
-    /// false for anything else, so the caller ends the guest.
-    fn emulateCounter(thread: *Thread, tval: u64) bool {
-        const insn: u32 = @truncate(tval);
-        // SYSTEM opcode, CSRRS with rs1 == x0: the `rdcycle`/`rdtime`/
-        // `rdinstret` pseudo-instructions.
-        if ((insn & 0x7f) != 0x73) return false;
-        if (((insn >> 12) & 0x7) != 2) return false;
-        if (((insn >> 15) & 0x1f) != 0) return false;
-        const val: u64 = switch (insn >> 20) {
-            0xc00 => asm volatile ("csrr %[v], cycle"
-                : [v] "=r" (-> u64),
-            ),
-            0xc01 => asm volatile ("csrr %[v], time"
-                : [v] "=r" (-> u64),
-            ),
-            0xc02 => asm volatile ("csrr %[v], instret"
-                : [v] "=r" (-> u64),
-            ),
-            else => return false,
-        };
-        const rd = (insn >> 7) & 0x1f;
-        if (rd != 0) thread.regs[rd] = val;
-        thread.pc += 4;
-        return true;
     }
 
     /// isWaiting reports whether `id` is parked on any address.
@@ -534,6 +526,14 @@ pub const Kernel = struct {
     pub fn isHalted(self: *Kernel, id: ID) bool {
         const env = self.envs.get(id) orelse return false;
         return env.isDone();
+    }
+
+    /// resolveKernel turns a kernel address into the hardware address used as
+    /// a lock key. A machine that addresses physical memory directly makes it
+    /// the identity; one that does not translates it. The guest side uses
+    /// `Space.resolve`, so the two keys meet at the same physical word.
+    fn resolveKernel(self: *Kernel, ptr: u64) HWAddr {
+        return self.env.resolve(null, ptr) catch ptr;
     }
 
     /// wake resumes at most `at_most` environments parked on `addr`. The lock
@@ -561,11 +561,7 @@ pub const Kernel = struct {
         const buf = try self.a.alignedAlloc(u8, .fromByteUnits(page), roundUp(size, page));
         errdefer self.a.free(buf);
         @memset(buf, 0);
-        var off: u64 = 0;
-        while (off < buf.len) : (off += Space.PAGE_BYTES) {
-            const pg: *const Space.Page = @ptrCast(@alignCast(buf.ptr + off));
-            try env.vm.space.mapPageAt(addr + off, pg);
-        }
+        try env.vm.space.mount(addr, @intFromPtr(buf.ptr), buf.len);
         const server = try CapServer.init(self.secret, id, buf[0..size], CapHandler.service(self));
         env.cap = server;
         env.cap_buf = buf;
@@ -588,13 +584,13 @@ pub const Kernel = struct {
         const parent = self.envs.get(caller) orelse return error.NotMapped;
         const space = &parent.vm.space;
         const page_bytes: u64 = Space.PAGE_BYTES;
-        const head = space.loadPage(config.addr) catch return error.NotMapped;
+        const head = space.resolve(config.addr) catch return error.NotMapped;
         var off: u64 = page_bytes;
         while (off < size) : (off += page_bytes) {
-            const page = space.loadPage(config.addr + off) catch return error.NotMapped;
-            if (@intFromPtr(page) != @intFromPtr(head) + off) return error.NotMapped;
+            const hw = space.resolve(config.addr + off) catch return error.NotMapped;
+            if (hw != head + off) return error.NotMapped;
         }
-        const phys: [*]u8 = @ptrCast(@alignCast(head));
+        const phys: [*]u8 = @ptrFromInt(head);
         return .{ .handler = caller, .base = phys, .lanes = lanes };
     }
 
@@ -845,17 +841,17 @@ const VMEnv = struct {
         };
     }
 
-    /// captureEcall records the ecall the guest just trapped on. `a7` is the
-    /// operation and `a0..a5` are the argument registers; the guest is left on
-    /// the ecall so the reply can advance it.
+    /// captureEcall records the ecall the guest just trapped on. The call
+    /// number and arguments come from the machine's ecall ABI; the guest is
+    /// left on the ecall so the reply can advance it.
     pub fn captureEcall(self: *VMEnv) void {
         self.lock();
         defer self.unlock();
         if (self.ecall == null) return;
-        const regs = self.vm.thread.regs;
+        const thread = &self.vm.thread;
         self.status = .{ .ecall_request = .{
-            .op = regs[17],
-            .args = .{ regs[10], regs[11], regs[12], regs[13], regs[14], regs[15] },
+            .op = @bitCast(thread.ecallNo()),
+            .args = .{ thread.arg(0), thread.arg(1), thread.arg(2), thread.arg(3), thread.arg(4), thread.arg(5) },
         } };
     }
 
@@ -887,10 +883,12 @@ const VMEnv = struct {
                 if (response.req_id != req_id) return .blocked;
                 const vals = response.body.slice();
                 for (vals, 0..) |v, i| {
-                    if (10 + i >= self.vm.thread.regs.len) break;
-                    self.vm.thread.regs[10 + i] = v;
+                    if (i >= ecall.max_args) break;
+                    // The first value is the trap's result (`a0`/`rax`); the
+                    // rest are the following argument registers.
+                    if (i == 0) self.vm.thread.setRet(v) else self.vm.thread.setArg(i, v);
                 }
-                self.vm.thread.pc += 4;
+                self.vm.thread.incrPC();
                 self.status = .{ .preempted = .{} };
                 return .answered;
             },
@@ -926,8 +924,8 @@ const VMEnv = struct {
         for (watching, 0..) |watch, i| {
             const cur = self.vm.space.loadW(@intCast(watch.address())) catch continue;
             if (watch.changed(cur)) {
-                self.vm.thread.regs[10] = @intCast(i);
-                self.vm.thread.pc += 4;
+                self.vm.thread.setRet(@intCast(i));
+                self.vm.thread.incrPC();
                 break;
             }
         }
@@ -960,27 +958,21 @@ const VMEnv = struct {
         return self.vm.thread;
     }
 
-    /// mount maps the hardware pages named by `hw` at `at`, reusing the pages
-    /// the capability names rather than copying them.
-    pub fn mount(self: *VMEnv, at: u64, hw: cap.MemPrefix) !void {
+    /// mount maps `bytes` of hardware starting at `hw` at `at`, reusing the
+    /// pages rather than copying them. It holds the environment lock while its
+    /// address space changes.
+    pub fn mount(self: *VMEnv, at: u64, hw: HWAddr, bytes: u64) !void {
         self.lock();
         defer self.unlock();
-        const space = &self.vm.space;
-        const count = hw.bytes() >> Space.PAGE_LOG_BYTES;
-        var i: u64 = 0;
-        while (i < count) : (i += 1) {
-            const page: *const Space.Page = @ptrFromInt(hw.start + i * Space.PAGE_BYTES);
-            try space.mapPageAt(at + i * Space.PAGE_BYTES, page);
-        }
+        try self.vm.space.mount(at, hw, bytes);
     }
 
-    /// unmount drops the mappings for `[at, at + len)`.
+    /// unmount drops the mappings for `[at, at + len)`. It holds the
+    /// environment lock while its address space changes.
     pub fn unmount(self: *VMEnv, at: u64, len: u64) !void {
         self.lock();
         defer self.unlock();
-        const count = len >> Space.PAGE_LOG_BYTES;
-        const reg = Space.Region.init(at, count) catch return error.BadAddress;
-        try self.vm.space.unmount(reg);
+        try self.vm.space.unmount(at, len);
     }
 
     /// unmapAll drops every mapping in the address space.
@@ -1082,14 +1074,6 @@ const Locks = struct {
 
 /// Timers is the per-address timer registry.
 pub const Timers = struct {};
-
-/// physOf translates a guest virtual address to the physical address of the
-/// word it names, so a wake that names a kernel page matches a guest park.
-fn physOf(space: *Space, va: u64) !u64 {
-    const page_mask: u64 = Space.PAGE_BYTES - 1;
-    const page = try space.loadPage(va & ~page_mask);
-    return @intFromPtr(page) + (va & page_mask);
-}
 
 /// readWatch decodes watch `i` of the set at guest address `ptr`. The watch
 /// layout is fixed and mirrors `faayn.WatchAny`: a tagged address then the

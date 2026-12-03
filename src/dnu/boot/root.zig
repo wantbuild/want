@@ -44,6 +44,37 @@ pub const default_ram: u64 = 256 << 20;
 /// default_scratch is the arena PID 1 may carve its children's memory from.
 pub const default_scratch: u64 = 48 << 20;
 
+/// Arch names the qemu machine a boot image targets. The boot and the host
+/// must agree on every fixed address, so both come from `ArchConfig`.
+pub const Arch = enum { riscv64, amd64 };
+
+/// ArchConfig is the per-arch set of fixed addresses `create` and `qemuArgs`
+/// must agree with the boot on.
+pub const ArchConfig = struct {
+    ram_base: u64,
+    plan_addr: u64,
+    arena_start: u64,
+    scenario_addr: u64,
+};
+
+/// archConfig returns the fixed addresses for `arch`.
+pub fn archConfig(arch: Arch) ArchConfig {
+    return switch (arch) {
+        .riscv64 => .{
+            .ram_base = 0x8000_0000,
+            .plan_addr = 0x8100_0000,
+            .arena_start = 0x8190_0000,
+            .scenario_addr = 0x8110_0000,
+        },
+        .amd64 => .{
+            .ram_base = 0,
+            .plan_addr = 0x0200_0000,
+            .arena_start = 0x0400_0000,
+            .scenario_addr = 0x0300_0000,
+        },
+    };
+}
+
 /// Options configures `createBootImage`.
 pub const Options = struct {
     /// scenario is an optional blob (a `plan.Plan` page plus an ELF) mapped
@@ -58,6 +89,8 @@ pub const Options = struct {
     /// serial is QEMU's `-serial` target. It defaults to `stdio`; a caller that
     /// wants the output in a file (to inspect a hang) names one.
     serial: ?[]const u8 = null,
+    /// arch selects the QEMU machine and the fixed addresses the boot reads.
+    arch: Arch = .riscv64,
 };
 
 /// BootImage is the assembled image: the bytes, where each goes, and the
@@ -75,6 +108,8 @@ pub const BootImage = struct {
     ram_bytes: u64,
     /// serial is QEMU's `-serial` target.
     serial: ?[]const u8,
+    /// arch selects the QEMU machine and the loader addresses.
+    arch: Arch,
 
     /// createBootImage lays `program` at the top of a `ram_bytes` machine,
     /// builds the descriptor for `options.scratch_bytes`, and returns the
@@ -83,12 +118,16 @@ pub const BootImage = struct {
     pub fn create(kernel: []const u8, program: []const u8, options: Options) !BootImage {
         const program_bytes = std.mem.alignForward(u64, program.len, 4096);
         const scratch_bytes = std.mem.alignForward(u64, options.scratch_bytes, 4096);
-        const ram_top = ram_base + options.ram_bytes;
-        if (ram_top < arena_start + program_bytes + scratch_bytes) return error.ProgramTooLarge;
+        const cfg = archConfig(options.arch);
+        // QEMU's PVH boot writes its `hvm_start_info` and related structures at
+        // the top of RAM, so the amd64 program is placed below a margin.
+        const reserve: u64 = if (options.arch == .amd64) 4 << 20 else 0;
+        const ram_top = cfg.ram_base + options.ram_bytes;
+        if (ram_top < cfg.arena_start + program_bytes + scratch_bytes + reserve) return error.ProgramTooLarge;
 
-        // The program sits at the very top of RAM; the arena runs from
+        // The program sits at the top of RAM; the arena runs from
         // `arena_start` up to it.
-        const program_at = ram_top - program_bytes;
+        const program_at = ram_top - reserve - program_bytes;
         if (options.scenario) |s| {
             if (s.len > scenario_max) return error.ScenarioTooLarge;
         }
@@ -105,6 +144,7 @@ pub const BootImage = struct {
             .plan = bp,
             .ram_bytes = options.ram_bytes,
             .serial = options.serial,
+            .arch = options.arch,
         };
     }
 
@@ -133,13 +173,14 @@ pub const BootImage = struct {
             scenario_path = try realPath(a, dir, io, "boot-scenario.bin");
         }
 
-        const plan_loader = try std.fmt.allocPrint(a, "loader,file={s},addr=0x{x},force-raw=on", .{ plan_path, plan_addr });
+        const cfg = archConfig(self.arch);
+        const plan_loader = try std.fmt.allocPrint(a, "loader,file={s},addr=0x{x},force-raw=on", .{ plan_path, cfg.plan_addr });
         errdefer a.free(plan_loader);
         const program_loader = try std.fmt.allocPrint(a, "loader,file={s},addr=0x{x},force-raw=on", .{ program_path, self.plan.program_at });
         errdefer a.free(program_loader);
         var scenario_loader: ?[]const u8 = null;
         if (scenario_path) |p| {
-            scenario_loader = try std.fmt.allocPrint(a, "loader,file={s},addr=0x{x},force-raw=on", .{ p, scenario_addr });
+            scenario_loader = try std.fmt.allocPrint(a, "loader,file={s},addr=0x{x},force-raw=on", .{ p, cfg.scenario_addr });
         }
 
         const ram = try std.fmt.allocPrint(a, "{d}M", .{self.ram_bytes >> 20});
@@ -147,14 +188,23 @@ pub const BootImage = struct {
 
         var argv: std.ArrayList([]const u8) = .empty;
         errdefer argv.deinit(a);
-        const fixed = [_][]const u8{
-            qemu,        "-machine",              "virt",
-            "-cpu",      "rv64,zkr=on,d=on,f=on", "-bios",
-            "none",      "-kernel",               kernel_path,
-            "-m",        ram,                     "-device",
-            plan_loader, "-device",               program_loader,
-        };
-        try argv.appendSlice(a, &fixed);
+        try argv.append(a, qemu);
+        try argv.append(a, "-machine");
+        try argv.append(a, if (self.arch == .riscv64) "virt" else "pc");
+        try argv.append(a, "-cpu");
+        try argv.append(a, if (self.arch == .riscv64) "rv64,zkr=on,d=on,f=on" else "max");
+        if (self.arch == .riscv64) {
+            try argv.append(a, "-bios");
+            try argv.append(a, "none");
+        }
+        try argv.append(a, "-kernel");
+        try argv.append(a, kernel_path);
+        try argv.append(a, "-m");
+        try argv.append(a, ram);
+        try argv.append(a, "-device");
+        try argv.append(a, plan_loader);
+        try argv.append(a, "-device");
+        try argv.append(a, program_loader);
         if (scenario_loader) |s| {
             try argv.append(a, "-device");
             try argv.append(a, s);

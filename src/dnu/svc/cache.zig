@@ -93,7 +93,7 @@ pub fn get(self: *Cache, io: std.Io, tok: cap.Cap.Token) !Region {
     // reaches: a token the cache cannot read is still one it can place.
     const at = self.next;
     const local = try self.localIdentity(io);
-    const len = try self.client.mount(io, local, .{ .start = @intCast(at), .log_size = 0 }, tok);
+    const len = try self.client.mount(io, local, .{ .start = @intCast(at), .log_size = 0 }, tok, std.math.maxInt(u64));
     self.mounts += 1;
     self.next += len;
 

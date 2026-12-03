@@ -24,10 +24,40 @@ fn testSleep(cycles: u64) void {
 }
 
 fn testKernel(a: std.mem.Allocator) !Kernel {
-    return Kernel.init(.{ .random = testRandom, .allocator = a, .sleep = testSleep, .runner = testEcallRunner }, 1, .{
+    return Kernel.init(.{
+        .random = testRandom,
+        .allocator = a,
+        .sleep = testSleep,
+        .runner = testEcallRunner,
+        .mount = &testMount,
+        .unmount = &testUnmount,
+        .resolve = &testResolve,
+    }, 1, .{
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
     });
+}
+
+/// testMount and testUnmount are the kernel-side hooks; the host tests drive
+/// guest mapping through `Space`, so these are no-ops that satisfy `Env`.
+fn testMount(space: ?*Space, at: u64, hw: u64, bytes: u64) anyerror!void {
+    _ = space;
+    _ = at;
+    _ = hw;
+    _ = bytes;
+}
+
+/// testUnmount is the inverse of `testMount`; see there.
+fn testUnmount(space: ?*Space, at: u64, len: u64) anyerror!void {
+    _ = space;
+    _ = at;
+    _ = len;
+}
+
+/// testResolve is the identity: the host addresses memory directly.
+fn testResolve(space: ?*Space, va: u64) anyerror!u64 {
+    _ = space;
+    return va;
 }
 
 /// test_ctx is the kernel-side caller every create uses in these tests.
@@ -72,7 +102,7 @@ test "mount maps a page and mintSpace resolves it" {
 
     var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
     const va: u64 = 0x1_0000_0000;
-    try k.mount(id, va, .{ .start = @intCast(@intFromPtr(&page)), .log_size = 12 });
+    try k.mount(id, va, @intFromPtr(&page), Space.PAGE_BYTES);
 
     const prefix = try k.mintSpace(id, va, Space.PAGE_BYTES);
     try testing.expectEqual(@as(u58, @intCast(@intFromPtr(&page))), prefix.start);
@@ -87,7 +117,7 @@ test "exit halts the env and leaves its status in a0" {
     try testing.expect(!k.isHalted(id));
     k.exit(id, 0x42);
     try testing.expect(k.isHalted(id));
-    try testing.expectEqual(@as(u64, 0x42), (try k.getState(id)).regs[10]);
+    try testing.expectEqual(@as(u64, 0x42), (try k.getState(id)).ret());
 }
 
 test "await parks on a watched word and notify wakes it" {
@@ -97,7 +127,7 @@ test "await parks on a watched word and notify wakes it" {
 
     var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
     const base: u64 = 0x1_0000_2000;
-    try k.mount(id, base, .{ .start = @intCast(@intFromPtr(&page)), .log_size = 12 });
+    try k.mount(id, base, @intFromPtr(&page), Space.PAGE_BYTES);
 
     // The watched word is the page's first u32; the watch set (one 16-byte
     // WatchAny) sits at +16. Guest addresses are the kernel's here, so the
@@ -120,12 +150,12 @@ test "getState/setState round-trip through the env mutex" {
     const id = try k.create(ctx(), null);
 
     var state: Thread = .{};
-    state.pc = 0xdead_beef;
-    state.regs[10] = 7;
+    state.setPC(0xdead_beef);
+    state.setRet(7);
     try k.setState(id, state);
     const got = try k.getState(id);
-    try testing.expectEqual(@as(u64, 0xdead_beef), got.pc);
-    try testing.expectEqual(@as(u64, 7), got.regs[10]);
+    try testing.expectEqual(@as(u64, 0xdead_beef), got.getPC());
+    try testing.expectEqual(@as(u64, 7), got.ret());
 }
 
 /// test_ecall_server is the parent's queue server the fake runner drives. It is
@@ -240,10 +270,7 @@ test "a forwarded ecall is answered by the parent and resumes the child" {
     @memset(buf, 0);
 
     const queue_va: u64 = 0x1_0000_0000;
-    try k.mount(parent, queue_va, .{
-        .start = @intCast(@intFromPtr(buf.ptr)),
-        .log_size = @intCast(std.math.log2_int(usize, run)),
-    });
+    try k.mount(parent, queue_va, @intFromPtr(buf.ptr), run);
 
     // The parent's server side, over the same memory the kernel just grasped.
     const lanes = svc.ecall.serverLanes(req_len, resp_len);
@@ -259,11 +286,11 @@ test "a forwarded ecall is answered by the parent and resumes the child" {
         .resp_queue_len = resp_len,
     });
 
-    // The child traps: `a7` is the operation and `a0` its argument.
+    // The child traps: the call number is the operation and arg 0 the value.
     var state: Thread = .{};
-    state.pc = 0x1000;
-    state.regs[17] = 0x42;
-    state.regs[10] = 0x7;
+    state.setPC(0x1000);
+    state.setEcallNo(0x42);
+    state.setArg(0, 0x7);
     try k.setState(child, state);
     k.captureEcall(child);
 
@@ -274,8 +301,8 @@ test "a forwarded ecall is answered by the parent and resumes the child" {
 
     // The reply was `op + a0`, and the kernel advanced the guest past the ecall.
     const got = try k.getState(child);
-    try testing.expectEqual(@as(u64, 0x49), got.regs[10]);
-    try testing.expectEqual(@as(u64, 0x1004), got.pc);
+    try testing.expectEqual(@as(u64, 0x49), got.ret());
+    try testing.expectEqual(@as(u64, 0x1000 + Thread.ecall_len), got.getPC());
 }
 
 test "create rejects a bad forwarded-ecall queue" {

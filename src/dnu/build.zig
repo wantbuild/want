@@ -132,6 +132,13 @@ pub fn add(
         .cpu_arch = .riscv64,
         .os_tag = .freestanding,
     });
+    // The amd64 userspace and boot target. The same sources build for both;
+    // the kernel picks `mach.Space`/`mach.Thread` from the target.
+    const amd64_user_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .freestanding,
+        .cpu_model = .baseline,
+    });
 
     // linuxemu hosts a Linux/RISC-V binary. Its guest image is a real Linux ELF
     // cross-compiled here, embedded as bytes so the test is self-contained.
@@ -328,6 +335,130 @@ pub fn add(
     const dnu_boot_step = b.step("dnu-boot", "Build the bare-metal riscv64 boot image");
     dnu_boot_step.dependOn(&boot_exe.step);
 
+    // The amd64 twin of the boot image: the same kernel sources, an x86-64
+    // entry stub, and the high-half linker script.
+    const boot_amd64_exe = b.addExecutable(.{
+        .name = "dnu-boot-amd64",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/dnu/boot/amd64.zig"),
+            .target = amd64_user_target,
+            .optimize = .ReleaseSmall,
+            .code_model = .kernel,
+            .imports = &.{
+                .{ .name = "dev", .module = dev },
+                .{ .name = "mach", .module = mach },
+                .{ .name = "svc", .module = svc },
+                .{ .name = "boot", .module = boot_mod },
+                .{ .name = "kernel", .module = kernel },
+                .{ .name = "init", .module = init_mod },
+                .{ .name = "plan", .module = plan_mod },
+            },
+        }),
+    });
+    boot_amd64_exe.root_module.addAssemblyFile(b.path("src/dnu/boot/amd64_entry.S"));
+    boot_amd64_exe.linker_script = b.path("src/dnu/boot/amd64.ld");
+    const boot_amd64_wf = b.addWriteFiles();
+    _ = boot_amd64_wf.addCopyFile(boot_amd64_exe.getEmittedBin(), "boot-amd64.elf");
+    const boot_image_amd64 = b.addModule("boot_image_amd64", .{
+        .root_source_file = boot_amd64_wf.add("boot_image_amd64.zig", "pub const elf = @embedFile(\"boot-amd64.elf\");\n"),
+        .target = target,
+    });
+    const dnu_boot_amd64_step = b.step("dnu-boot-amd64", "Build the bare-metal amd64 boot image");
+    dnu_boot_amd64_step.dependOn(&boot_amd64_exe.step);
+
+    // The amd64 twins of the userspace programs and PID 1, including the
+    // x86_64 linuxemu and the Linux guests it hosts.
+    const linux_guest_target_amd64 = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .linux,
+        .abi = .musl,
+    });
+    const linux_guest_exe_amd64 = b.addExecutable(.{
+        .name = "linux-guest-amd64",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ecall/linux/linuxemu/testdata/guest.zig"),
+            .target = linux_guest_target_amd64,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    const linux_guest_wf_amd64 = b.addWriteFiles();
+    _ = linux_guest_wf_amd64.addCopyFile(linux_guest_exe_amd64.getEmittedBin(), "linux_guest.elf");
+    const linux_guest_amd64 = b.addModule("linux_guest_amd64", .{
+        .root_source_file = linux_guest_wf_amd64.add("linux_guest_amd64.zig", "pub const elf = @embedFile(\"linux_guest.elf\");\n"),
+        .target = amd64_user_target,
+    });
+
+    const go_build_amd64 = b.addSystemCommand(&.{ go_exe, "build", "-trimpath", "-ldflags=-s -w", "-o" });
+    const go_elf_amd64 = go_build_amd64.addOutputFileArg("go_guest.elf");
+    go_build_amd64.setCwd(b.path("src/ecall/linux/linuxemu/testdata/gotest"));
+    go_build_amd64.setEnvironmentVariable("GOOS", "linux");
+    go_build_amd64.setEnvironmentVariable("GOARCH", "amd64");
+    const go_guest_wf_amd64 = b.addWriteFiles();
+    _ = go_guest_wf_amd64.addCopyFile(go_elf_amd64, "go_guest.elf");
+    const go_guest_amd64 = b.addModule("go_guest_amd64", .{
+        .root_source_file = go_guest_wf_amd64.add("go_guest_amd64.zig", "pub const elf = @embedFile(\"go_guest.elf\");\n"),
+        .target = amd64_user_target,
+    });
+
+    const linuxemu_amd64 = b.addModule("linuxemu_amd64", .{
+        .root_source_file = b.path("src/ecall/linux/linuxemu/linuxemu.zig"),
+        .target = amd64_user_target,
+        .imports = &.{
+            .{ .name = "user", .module = user },
+            .{ .name = "svc", .module = svc },
+            .{ .name = "dev", .module = dev },
+            .{ .name = "linux", .module = linux_abi },
+        },
+    });
+    const amd64_guest_wf = b.addWriteFiles();
+    var amd64_guest_source: std.ArrayList(u8) = .empty;
+    defer amd64_guest_source.deinit(b.allocator);
+    for (guest_stems.items) |stem| {
+        const guest = b.addExecutable(.{
+            .name = b.fmt("faayn-amd64-{s}", .{stem}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.pathJoin(&.{ guest_dir, b.fmt("{s}.zig", .{stem}) })),
+                .target = amd64_user_target,
+                .optimize = .ReleaseSmall,
+                .imports = &.{
+                    .{ .name = "user", .module = user },
+                    .{ .name = "svc", .module = svc },
+                    .{ .name = "linuxemu", .module = linuxemu_amd64 },
+                    .{ .name = "linux_guest", .module = linux_guest_amd64 },
+                    .{ .name = "go_guest", .module = go_guest_amd64 },
+                },
+            }),
+        });
+        guest_steps.append(b.allocator, &guest.step) catch @panic("OOM");
+        _ = amd64_guest_wf.addCopyFile(guest.getEmittedBin(), stem);
+        amd64_guest_source.appendSlice(b.allocator, b.fmt("pub const {s} = @embedFile(\"{s}\");\n", .{ stem, stem })) catch @panic("OOM");
+    }
+    const amd64_guest_zig = amd64_guest_wf.add("user_guest_amd64.zig", amd64_guest_source.items);
+    const user_guest_amd64 = b.addModule("user_guest_amd64", .{
+        .root_source_file = amd64_guest_zig,
+        .target = amd64_user_target,
+    });
+    const testinit_exe_amd64 = b.addExecutable(.{
+        .name = "faayn-amd64-test-init",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/dnu/testdata/testinit.zig"),
+            .target = amd64_user_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "user", .module = user },
+                .{ .name = "svc", .module = svc },
+                .{ .name = "plan", .module = plan_mod },
+            },
+        }),
+    });
+    guest_steps.append(b.allocator, &testinit_exe_amd64.step) catch @panic("OOM");
+    const testinit_wf_amd64 = b.addWriteFiles();
+    _ = testinit_wf_amd64.addCopyFile(testinit_exe_amd64.getEmittedBin(), "testinit");
+    const testinit_image_amd64 = b.addModule("testinit_image_amd64", .{
+        .root_source_file = testinit_wf_amd64.add("testinit_image_amd64.zig", "pub const elf = @embedFile(\"testinit\");\n"),
+        .target = amd64_user_target,
+    });
+
     // health_bench measures a heartbeat round trip over the health protocol's
     // pipe. It is its own module so it can import the service and device
     // modules directly. Run it with `zig build health-bench`.
@@ -435,6 +566,9 @@ pub fn add(
                 .{ .name = "boot_image", .module = boot_image },
                 .{ .name = "testinit_image", .module = testinit_image },
                 .{ .name = "user_guest", .module = user_guest },
+                .{ .name = "boot_image_amd64", .module = boot_image_amd64 },
+                .{ .name = "testinit_image_amd64", .module = testinit_image_amd64 },
+                .{ .name = "user_guest_amd64", .module = user_guest_amd64 },
                 .{ .name = "plan", .module = plan_mod },
                 .{ .name = "boot", .module = boot_mod },
             },

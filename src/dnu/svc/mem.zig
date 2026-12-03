@@ -9,7 +9,7 @@
 
 pub const std = @import("std");
 pub const dev = @import("dev");
-const Space = @import("mach").riscv64.Space(.sv48);
+const Space = @import("mach").Space;
 pub const svc = @import("root.zig");
 
 /// Tag names the DynMem operation a request asks for.
@@ -240,7 +240,7 @@ pub const SpaceService = struct {
     pub fn deinit(self: *SpaceService) void {
         var it = self.pools.valueIterator();
         while (it.next()) |pool| {
-            self.space.unmount(pool.reg) catch {};
+            self.space.unmount(pool.reg.start(), pool.reg.bytes()) catch {};
             self.a.free(pool.buf);
         }
         self.pools.deinit();
@@ -267,8 +267,8 @@ pub const SpaceService = struct {
         // resolve the address it is given to the hardware pages behind it.
         const at = self.next;
         const reg = try Space.Region.init(at, pages);
-        try self.space.mount(reg, std.mem.bytesAsSlice(Space.Page, buf));
-        errdefer self.space.unmount(reg) catch {};
+        try self.space.mount(at, @intFromPtr(buf.ptr), bytes);
+        errdefer self.space.unmount(at, bytes) catch {};
 
         const tok = try self.caps.mint_space(self.io, at, bytes);
         errdefer _ = self.pools.remove(tok);
@@ -281,7 +281,7 @@ pub const SpaceService = struct {
         _ = io;
         const self: *SpaceService = @ptrCast(@alignCast(ctx));
         if (self.pools.fetchRemove(tok)) |kv| {
-            self.space.unmount(kv.value.reg) catch {};
+            self.space.unmount(kv.value.reg.start(), kv.value.reg.bytes()) catch {};
             self.a.free(kv.value.buf);
         }
     }

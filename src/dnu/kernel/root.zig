@@ -16,11 +16,10 @@ pub const Env = kernel.Env;
 pub const Ctx = kernel.Ctx;
 
 const mach = @import("mach");
-/// Space is the Sv48 page table the runner installs for the QEMU `virt`
-/// machine.
-pub const Space = mach.riscv64.Space(.sv48);
-/// Root is the page-table root `enterUser` installs in `satp`; it is
-/// `space.root`.
-pub const Root = mach.riscv64.Table;
+/// Space is the target's page table: the runner installs its root in `satp` or
+/// CR3.
+pub const Space = mach.Space;
+/// Root is the page-table root a runner installs.
+pub const Root = mach.Root;
 /// Thread is the machine's register file.
-pub const Thread = mach.riscv64.Thread;
+pub const Thread = mach.Thread;
