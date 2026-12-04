@@ -352,8 +352,13 @@ fn main(init: user.Init) !void {
     // one forwarded-ecall queue per environment, then one heap per environment.
     const stack_len = p.stack_pages * page_bytes;
     var at = std.mem.alignForward(u64, scratch_va + n * stack_len, page_bytes);
+    // The shared region is shared by every environment, so it must be a
+    // power-of-two page run: the capability that carries it names one.
+    const shared_pages: u64 = if (p.shared_pages == 0) 1 else p.shared_pages;
+    if (shared_pages & (shared_pages - 1) != 0) user.exit(0xb5);
+    const shared_len = shared_pages * page_bytes;
     const shared_phys = at;
-    if (shared_on) at += page_bytes;
+    if (shared_on) at += shared_len;
     const mem_pipes_at = std.mem.alignForward(u64, at, page_bytes);
     if (mem_on) at = mem_pipes_at + n * mem_pipe_len;
     const time_pipes_at = std.mem.alignForward(u64, at, page_bytes);
@@ -466,8 +471,8 @@ fn main(init: user.Init) !void {
         }, stack_tok, stack_len) catch user.exit(0xa3);
 
         if (shared_on) {
-            const shared_tok = caps.mint_space(init.io, shared_phys, page_bytes) catch user.exit(0xa3);
-            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.shared_addr), .log_size = 12 }, shared_tok, page_bytes) catch user.exit(0xa3);
+            const shared_tok = caps.mint_space(init.io, shared_phys, shared_len) catch user.exit(0xa3);
+            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.shared_addr), .log_size = @intCast(std.math.log2_int(u64, shared_len)) }, shared_tok, shared_len) catch user.exit(0xa3);
         }
 
         // The DynMem pipe is one buffer both ends write: mapped into the child

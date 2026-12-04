@@ -616,6 +616,7 @@ pub fn add(
                 .{ .name = "testinit_image_arm64", .module = testinit_image_arm64 },
                 .{ .name = "user_guest_arm64", .module = user_guest_arm64 },
                 .{ .name = "dnu/plan", .module = plan_mod },
+                .{ .name = "dnu/dev", .module = dev },
                 .{ .name = "dnu/boot", .module = boot_mod },
             },
         }),

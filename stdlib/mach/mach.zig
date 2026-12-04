@@ -40,6 +40,20 @@ pub const counter_cause = Mach.counter_cause;
 /// emulateCounter handles a trapped counter read in software, or returns false
 /// when the machine has none to emulate.
 pub const emulateCounter = Mach.emulateCounter;
+/// isInterrupt reports whether a trap cause is an asynchronous interrupt.
+pub const isInterrupt = Mach.isInterrupt;
+/// interruptClaim takes the pending device interrupt for a core, or null.
+pub const interruptClaim = Mach.interruptClaim;
+/// interruptComplete finishes servicing a claimed interrupt.
+pub const interruptComplete = Mach.interruptComplete;
+/// interruptMask masks or unmasks a device interrupt.
+pub const interruptMask = Mach.interruptMask;
+/// irq_base is the first device IRQ number on the machine.
+pub const irq_base = Mach.irq_base;
+/// irqInit initializes the machine's interrupt controller.
+pub const irqInit = Mach.irqInit;
+/// irqEnable unmasks one device interrupt line on a core.
+pub const irqEnable = Mach.irqEnable;
 /// setEntry installs the boot handoff registers for the target machine.
 pub const setEntry = Mach.setEntry;
 

@@ -55,6 +55,15 @@ pub const Config = struct {
     /// the first process so a console server can drive it directly.
     uart_addr: u64,
     uart_pages: u64 = 1,
+    /// virtio_addr and virtio_pages describe the virtio-mmio register window the
+    /// boot maps into the first process, when the machine has one. The amd64
+    /// `pc` machine does not: its virtio devices are PCI and out of scope here.
+    virtio_addr: u64 = 0,
+    virtio_pages: u64 = 0,
+    /// virtio_irq_base and virtio_irq_count describe the device interrupt lines
+    /// the boot enables and mints capabilities for, in device-slot order.
+    virtio_irq_base: u32 = 0,
+    virtio_irq_count: u32 = 0,
     /// round_cycles is how long a full round of a core runs, in the runner's
     /// units, and slot_min_cycles is the shortest a timeslice may be.
     round_cycles: u64,
@@ -106,6 +115,12 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
     // The UART, mapped so userspace can drive it directly.
     try k.mount(id, config.uart_addr, config.uart_addr, config.uart_pages * page_bytes);
 
+    // The virtio-mmio register window, when the machine has one, so a driver in
+    // the first process can reach a device's registers.
+    if (config.virtio_pages != 0) {
+        try k.mount(id, config.virtio_addr, config.virtio_addr, config.virtio_pages * page_bytes);
+    }
+
     // The host's scenario region, if any.
     if (config.scenario_max != 0) {
         try k.mount(id, config.scenario_va, config.scenario_addr, config.scenario_max);
@@ -137,10 +152,11 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
 
     // The `InitConfig` and the capability tokens it names live at the top of
     // the first process's stack, just below the guard the register save needs.
-    // The span holds the struct plus one token per core and the UART.
+    // The span holds the struct plus one token per core, the UART, and one per
+    // interrupt line.
     const cfg_span: u64 = std.mem.alignForward(
         u64,
-        @as(u64, @sizeOf(InitConfig)) + (@as(u64, config.cores) + 1) * @as(u64, @sizeOf(cap.Cap.Token)),
+        @as(u64, @sizeOf(InitConfig)) + (@as(u64, config.cores) + 1 + config.virtio_irq_count) * @as(u64, @sizeOf(cap.Cap.Token)),
         16,
     );
     const cfg_va = config.stack_top - cfg_span;
@@ -167,6 +183,19 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
     var handoff_entropy: [32]u8 = undefined;
     try k.env.random(&handoff_entropy);
     handoff_entropy = deriveHandoffEntropy(handoff_entropy);
+
+    // One interrupt capability per device line, in slot order. A holder turns
+    // one into a futex wake with `irq_bind`; the boot enables the lines.
+    if (config.virtio_irq_count != 0) {
+        var irq_i: u32 = 0;
+        while (irq_i < config.virtio_irq_count) : (irq_i += 1) {
+            const irq_cap: cap.Cap = .{
+                .target = .{ .irq = .{ .irq = config.virtio_irq_base + irq_i } },
+                .tag = .irq,
+            };
+            tokens_phys[config.cores + 1 + irq_i] = k.mint(irq_cap, id);
+        }
+    }
     cfg.* = .{
         .cap_queue = Slice(u8).init(@as([*]u8, @ptrFromInt(config.caps_addr))[0..cap.Client.pipe_config.size()]),
         .memory = k.mint(memory_cap, id),
@@ -174,6 +203,7 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
         .cores = Slice(cap.Cap.Token).init(tokens_va[0..config.cores]),
         .uarts = Slice(cap.Cap.Token).init(tokens_va[config.cores .. config.cores + 1]),
         .timers = Slice(cap.Cap.Token).empty(),
+        .irqs = Slice(cap.Cap.Token).init(tokens_va[config.cores + 1 .. config.cores + 1 + config.virtio_irq_count]),
     };
 
     // Start the hart: the entry, the stack, a pointer to the `InitConfig` in

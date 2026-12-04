@@ -615,11 +615,132 @@ pub const TrapHandler = *const fn (hart: *Hart, thread: *Thread, cause: u64, tva
 /// exception code 7.
 pub const timer_irq: u64 = (1 << 63) | 7;
 
+// ---- external interrupts (PLIC) -------------------------------------------
+
+/// isInterrupt reports whether a trap cause is an asynchronous interrupt rather
+/// than an exception. On riscv every interrupt sets `mcause`'s top bit; the
+/// timer is handled inside `trapMain`, so the kernel only ever sees an external
+/// (or software) interrupt this way.
+pub fn isInterrupt(cause: u64) bool {
+    return cause >> 63 != 0;
+}
+
+/// plic_base is the QEMU `virt` machine's platform-level interrupt controller.
+const plic_base: usize = 0x0c00_0000;
+
+/// irq_base is the first SPI the `virt` machine wires to virtio-mmio.
+pub const irq_base: u32 = 1;
+
+/// irqInit is a no-op on riscv: the PLIC needs no global setup beyond each
+/// context's threshold, which `irqEnable` sets.
+pub fn irqInit() void {}
+
+/// plicContext is the PLIC context for `core`'s machine-mode hart. QEMU gives
+/// each hart a machine context (`2 * hart`) and, when S-mode exists, a
+/// supervisor context (`2 * hart + 1`); the kernel is machine mode.
+fn plicContext(core: u32) u32 {
+    return 2 * core;
+}
+
+/// plicPriority is the selected interrupt's priority register.
+fn plicPriority(irq: u32) *volatile u32 {
+    return @ptrFromInt(plic_base + 4 * @as(usize, irq));
+}
+
+/// plicEnable is the enable word for `context` holding `irq`'s bit.
+fn plicEnable(context: u32, irq: u32) *volatile u32 {
+    return @ptrFromInt(plic_base + 0x2000 + @as(usize, context) * 0x80 + 4 * (irq / 32));
+}
+
+/// plicThreshold and plicClaim are the context's threshold and claim/complete
+/// registers; they share a stride of 0x1000 with the claim one word in.
+fn plicThreshold(context: u32) *volatile u32 {
+    return @ptrFromInt(plic_base + 0x20_0000 + @as(usize, context) * 0x1000);
+}
+
+fn plicClaim(context: u32) *volatile u32 {
+    return @ptrFromInt(plic_base + 0x20_0000 + @as(usize, context) * 0x1000 + 4);
+}
+
+/// irqEnable sets `irq`'s priority, unmasks it in `core`'s contexts, and opens
+/// the contexts' thresholds. The boot calls it for each device line it wants
+/// the kernel to route. Both the machine and supervisor contexts are enabled:
+/// which one QEMU wires the device line to is the machine's business, and the
+/// kernel only ever reaches the one whose claim reports the interrupt.
+pub fn irqEnable(core: u32, irq: u32) void {
+    plicPriority(irq).* = 1;
+    var k: u32 = 0;
+    while (k < 2) : (k += 1) {
+        const ctx = plicContext(core) + k;
+        maskContext(ctx, irq, false);
+        plicThreshold(ctx).* = 0;
+    }
+}
+
+/// claim_context remembers which context reported the last claim, so
+/// `interruptComplete` writes back to the same one.
+var claim_context: [max_harts]u32 = @splat(0);
+
+/// interruptClaim takes the highest-priority pending interrupt for `core` from
+/// either of its two contexts, or null when none is pending. The caller must
+/// `interruptComplete` it.
+pub fn interruptClaim(core: u32) ?u32 {
+    const base = plicContext(core);
+    var k: u32 = 0;
+    while (k < 2) : (k += 1) {
+        const irq = plicClaim(base + k).*;
+        if (irq != 0) {
+            if (core < max_harts) claim_context[core] = base + k;
+            return irq;
+        }
+    }
+    return null;
+}
+
+/// interruptComplete tells the PLIC the interrupt has been serviced, on the
+/// context it was claimed from.
+pub fn interruptComplete(core: u32, irq: u32) void {
+    const ctx = if (core < max_harts) claim_context[core] else plicContext(core);
+    plicClaim(ctx).* = irq;
+}
+
+/// interruptMask masks or unmasks `irq` in both of `core`'s contexts. Masking on
+/// delivery keeps a level-triggered line from storming before its driver acks
+/// the device.
+pub fn interruptMask(core: u32, irq: u32, masked: bool) void {
+    var k: u32 = 0;
+    while (k < 2) : (k += 1) maskContext(plicContext(core) + k, irq, masked);
+}
+
+fn maskContext(context: u32, irq: u32, masked: bool) void {
+    const reg = plicEnable(context, irq);
+    const bit = @as(u32, 1) << @intCast(irq % 32);
+    if (masked) reg.* &= ~bit else reg.* |= bit;
+}
+
 /// clint is the QEMU `virt` machine's timer: `mtime` counts, `mtimecmp` is the
 /// per-hart deadline for hart 0.
 const clint_mtime: *volatile u64 = @ptrFromInt(0x0200_BFF8);
 /// clint_mtimecmp_base is hart 0's `mtimecmp`; hart `i`'s is `base + i*8`.
 const clint_mtimecmp_base: usize = 0x0200_4000;
+/// clint_msip_base is hart 0's software-interrupt register; hart `i`'s is
+/// `base + i*4`. Setting it raises a machine software interrupt, which is how a
+/// core wakes a halted peer.
+const clint_msip_base: usize = 0x0200_0000;
+
+/// software_irq is `mcause` for a machine software interrupt.
+pub const software_irq: u64 = (1 << 63) | 3;
+
+/// setSoftwareInterrupt raises or lowers `hart`'s software interrupt.
+pub fn setSoftwareInterrupt(hart: usize, on: bool) void {
+    const p: *volatile u32 = @ptrFromInt(clint_msip_base + 4 * hart);
+    p.* = @intFromBool(on);
+}
+
+/// currentHartId reads the running hart's id.
+pub fn currentHartId() usize {
+    return hartId();
+}
 
 /// mtimecmp returns the running hart's `mtimecmp` register.
 fn mtimecmp() *volatile u64 {
@@ -692,12 +813,12 @@ pub fn run(hart: *Hart, thread: *Thread, space: anytype, ticks: u64) void {
         (S.format.satp() << 60) | (@intFromPtr(root) >> page_log_bytes)
     else
         0;
-    // Arm the timer and enable the machine timer interrupt before entering
-    // user mode.
+    // Arm the timer and enable the machine timer, software, and external
+    // interrupts before entering user mode.
     mtimecmp().* = clint_mtime.* + ticks;
-    asm volatile ("csrs mie, %[mtie]"
+    asm volatile ("csrs mie, %[bits]"
         :
-        : [mtie] "r" (@as(u64, 1 << 7)),
+        : [bits] "r" (@as(u64, (1 << 3) | (1 << 7) | (1 << 11))),
     );
     // Let user mode read `cycle`, `time`, and `instret`: a libc or runtime that
     // reads them (Go's `cputicks` reads `time`) would otherwise trap.
@@ -887,7 +1008,78 @@ fn trapEntry() align(4) callconv(.naked) noreturn {
 /// timer, dispatches a non-timer trap to `hart.handler`, and points `mret` back
 /// at the kernel. It is `export`ed because the trap entry's asm calls it by
 /// name.
+///
+/// A trap that arrived from machine mode (a device interrupt taken while the
+/// kernel runs or idles) is different: the frame is the kernel's own, so it is
+/// not copied into the user thread, and the return goes back to the interrupted
+/// kernel instruction instead of `resume_pc`.
 fn trapMain(hart: *Hart, frame: *[32]u64, cause: u64, epc: u64, cycle: u64, instret: u64) callconv(.c) void {
+    const mstatus = asm volatile ("csrr %[v], mstatus"
+        : [v] "=r" (-> u64),
+    );
+    if (((mstatus >> 11) & 3) == 3) {
+        hart.cause = cause;
+        hart.tval = asm volatile ("csrr %[v], mtval"
+            : [v] "=r" (-> u64),
+        );
+        // A timer taken while the kernel runs must be disarmed here or it
+        // re-fires immediately in machine mode.
+        mtimecmp().* = ~@as(u64, 0);
+        if (cause == software_irq) {
+            // An inter-processor wake: clear the pending bit and go back to the
+            // run loop, which rechecks the wake flag.
+            setSoftwareInterrupt(hartId(), false);
+        } else if (cause != timer_irq and hart.handler != 0) {
+            const thread: *Thread = @ptrFromInt(hart.current);
+            const handler: TrapHandler = @ptrFromInt(hart.handler);
+            handler(hart, thread, cause, hart.tval);
+        }
+        // Restore the interrupted kernel frame and resume it.
+        asm volatile (
+            \\ mv t6, %[f]
+            \\ addi t0, t6, 256
+            \\ csrw mscratch, t0
+            \\ csrw mepc, %[e]
+            \\ li t0, 0x1800
+            \\ csrw mstatus, t0
+            \\ ld ra, 8(t6)
+            \\ ld sp, 16(t6)
+            \\ ld gp, 24(t6)
+            \\ ld tp, 32(t6)
+            \\ ld t0, 40(t6)
+            \\ ld t1, 48(t6)
+            \\ ld t2, 56(t6)
+            \\ ld s0, 64(t6)
+            \\ ld s1, 72(t6)
+            \\ ld a0, 80(t6)
+            \\ ld a1, 88(t6)
+            \\ ld a2, 96(t6)
+            \\ ld a3, 104(t6)
+            \\ ld a4, 112(t6)
+            \\ ld a5, 120(t6)
+            \\ ld a6, 128(t6)
+            \\ ld a7, 136(t6)
+            \\ ld s2, 144(t6)
+            \\ ld s3, 152(t6)
+            \\ ld s4, 160(t6)
+            \\ ld s5, 168(t6)
+            \\ ld s6, 176(t6)
+            \\ ld s7, 184(t6)
+            \\ ld s8, 192(t6)
+            \\ ld s9, 200(t6)
+            \\ ld s10, 208(t6)
+            \\ ld s11, 216(t6)
+            \\ ld t3, 224(t6)
+            \\ ld t4, 232(t6)
+            \\ ld t5, 240(t6)
+            \\ ld t6, 248(t6)
+            \\ mret
+            :
+            : [f] "r" (frame),
+              [e] "r" (epc),
+            : .{ .memory = true });
+        unreachable;
+    }
     const thread: *Thread = @ptrFromInt(hart.current);
     thread.regs = frame.*;
     thread.pc = epc;
@@ -909,7 +1101,7 @@ fn trapMain(hart: *Hart, frame: *[32]u64, cause: u64, epc: u64, cycle: u64, inst
     );
     asm volatile ("csrw mstatus, %[v]"
         :
-        : [v] "r" (@as(u64, (1 << 7) | (3 << 11))),
+        : [v] "r" (@as(u64, (3 << 11))),
     );
 }
 

@@ -126,6 +126,13 @@ pub const Cap = packed struct(u128) {
             write: bool,
             _pad: u28 = 0,
         },
+        /// irq names a device interrupt line. A holder may bind it to a futex
+        /// word, turning an interrupt on the line into a wake without ever
+        /// handling the interrupt in userspace.
+        irq: packed struct {
+            irq: u32,
+            _pad: u94 = 0,
+        },
     };
     pub const Type = enum(u2) {
         iden,
@@ -133,7 +140,8 @@ pub const Cap = packed struct(u128) {
         mem,
         /// a fraction of a core's compute
         time,
-        _,
+        /// a device interrupt line
+        irq,
     };
 
     /// Token is the sealed form of a `Cap`: 16 bytes of ciphertext followed by
@@ -227,6 +235,8 @@ pub const Tag = enum(u32) {
     destroy,
     /// space_refcount reports how many mounts a frame carries.
     space_refcount,
+    /// irq_bind routes a device interrupt capability to a futex word.
+    irq_bind,
     /// A tag the peer invented: the server rejects it rather than trapping.
     _,
 };
@@ -346,6 +356,12 @@ fn Protocol(comptime Thread: type) type {
                 /// frame is a memory capability naming the frame.
                 frame: Cap.Token,
             },
+            /// irq_bind names the interrupt capability and the futex word an
+            /// interrupt on its line should wake.
+            irq_bind: extern struct {
+                token: Cap.Token,
+                word: u64,
+            },
         }, Tag);
 
         pub const RespBody = extern union {
@@ -371,6 +387,7 @@ fn Protocol(comptime Thread: type) type {
             /// SpaceRefcount reports how many mounts a frame carries. `control`
             /// (MaxU32) means the kernel owns it as a control block.
             pub const SpaceRefcount = svc.Fallible(u32, WireError);
+            pub const IrqBind = svc.Fallible(void, WireError);
 
             whoami: IdentityCap,
             mint_space: MintSpace,
@@ -389,6 +406,7 @@ fn Protocol(comptime Thread: type) type {
             waitFor: WaitFor,
             destroy: Destroy,
             space_refcount: SpaceRefcount,
+            irq_bind: IrqBind,
         };
 
         pub const proto = svc.AskProtocol(@This().ReqBody, @This().RespBody, false);
@@ -453,6 +471,8 @@ pub const Error = error{
     Destroyed,
     /// The capability does not grant the permission the operation needs.
     PermissionDenied,
+    /// A bounded structure the server owns could not grow.
+    OutOfMemory,
 };
 
 /// WireError is the on-the-wire error code: `OK` means the request succeeded.
@@ -468,6 +488,7 @@ pub const WireError = enum(u8) {
     PermissionDenied = 8,
     BadSlice = 9,
     Destroyed = 10,
+    OutOfMemory = 11,
     _,
 
     /// asError turns a wire code into the client's error set.
@@ -483,6 +504,7 @@ pub const WireError = enum(u8) {
             .PermissionDenied => error.PermissionDenied,
             .BadSlice => error.BadSlice,
             .Destroyed => error.Destroyed,
+            .OutOfMemory => error.OutOfMemory,
             // Including a code this build does not know.
             else => error.CapDecryptFailed,
         };
@@ -501,6 +523,7 @@ pub const WireError = enum(u8) {
             error.PermissionDenied => .PermissionDenied,
             error.BadSlice => .BadSlice,
             error.Destroyed => .Destroyed,
+            error.OutOfMemory => .OutOfMemory,
         };
     }
 
@@ -787,6 +810,17 @@ pub const Client = struct {
         return r.space_refcount.payload;
     }
 
+    /// bindIrq routes the device interrupt named by `token` to wake waiters on
+    /// the futex word at `word`, an address in the caller's own space. The
+    /// caller then only parks on that word; it never handles the interrupt.
+    pub fn bindIrq(self: *Client, io: std.Io, token: Cap.Token, word: u64) SendError!void {
+        const r = try self.transport.ask(io, .{
+            .tag = .irq_bind,
+            .data = .{ .irq_bind = .{ .token = token, .word = word } },
+        });
+        try r.irq_bind.err.asError();
+    }
+
     /// transfer reseals `tok` for `dest` and returns the new token.
     pub fn transfer(self: *Client, io: std.Io, tok: Cap.Token, dest: Identity) SendError!Cap.Token {
         const r = try self.transport.ask(io, .{
@@ -856,6 +890,9 @@ pub fn Service(comptime Thread: type) type {
             /// currentSlice reports the timeslice the caller is currently
             /// scheduled in, or `NotScheduled` when it is not scheduled.
             currentSlice: *const fn (ctx: ?*anyopaque, caller_id: Identity) Error!ComputeSlice,
+            /// irq_bind routes the device interrupt named by `irq` to wake
+            /// waiters on the word at `word` in the caller's space.
+            irq_bind: *const fn (ctx: ?*anyopaque, caller_id: Identity, irq: u32, word: u64) Error!void,
         };
 
         /// init erases a concrete handler and its context.
@@ -904,6 +941,9 @@ pub fn Service(comptime Thread: type) type {
         }
         pub fn currentSlice(self: Self, caller_id: Identity) Error!ComputeSlice {
             return self.vtable.currentSlice(self.ctx, caller_id);
+        }
+        pub fn irq_bind(self: Self, caller_id: Identity, irq: u32, word: u64) Error!void {
+            return self.vtable.irq_bind(self.ctx, caller_id, irq, word);
         }
     };
 }
@@ -1234,6 +1274,13 @@ pub fn Server(comptime Thread: type) type {
                     const count = try self.service.space_refcount(self.id, frame.target.shared.prefix);
                     return .{ .space_refcount = .{ .payload = count, .err = .OK } };
                 },
+                .irq_bind => {
+                    const m = req.data.irq_bind;
+                    const irq_cap = Cap.decrypt(&deriveKey(self.secret, self.id), m.token) catch return error.CapDecryptFailed;
+                    if (irq_cap.tag != .irq) return error.CapDecryptFailed;
+                    try self.service.irq_bind(self.id, irq_cap.target.irq.irq, m.word);
+                    return .{ .irq_bind = .{ .payload = {}, .err = .OK } };
+                },
                 else => return error.CapDecryptFailed,
             }
         }
@@ -1254,6 +1301,7 @@ pub fn Server(comptime Thread: type) type {
                 .create => .{ .create = .{ .payload = .{ .id = 0, .cap = @splat(0) }, .err = wire } },
                 .destroy => .{ .destroy = .{ .payload = @splat(0), .err = wire } },
                 .space_refcount => .{ .space_refcount = .{ .payload = 0, .err = wire } },
+                .irq_bind => .{ .irq_bind = .{ .payload = {}, .err = wire } },
                 .setState => .{ .setState = .{ .payload = {}, .err = wire } },
                 .sched_set => .{ .sched_set = .{ .payload = {}, .err = wire } },
                 .sched_get => .{ .sched_get = .{ .payload = 0, .err = wire } },

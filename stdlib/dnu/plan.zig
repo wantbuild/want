@@ -55,6 +55,11 @@ pub const Plan = extern struct {
     /// process waits, so a scenario that needs the host to release a futex word
     /// can drive it from userspace.
     actions: [8]Action = @splat(.{}),
+    /// shared_pages is how many pages `flag_shared` maps into every environment.
+    /// It must be a power of two, because the capability that carries it names
+    /// a power-of-two run. One page is enough to synchronize on; a scenario
+    /// that puts a device ring in the shared region asks for more.
+    shared_pages: u32 = 1,
 
     /// flag_shared maps one page into every environment at `shared_addr`, so
     /// the environments observe one another's writes.

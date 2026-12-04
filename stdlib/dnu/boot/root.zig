@@ -105,6 +105,10 @@ pub const Options = struct {
     /// process names one: the host maps the same file, so the queues are
     /// shared live between the two.
     shared_ram: ?[]const u8 = null,
+    /// extra_args are appended to QEMU's command line before the fixed tail.
+    /// They are how a test attaches a device the boot knows nothing about,
+    /// such as a virtio-blk drive.
+    extra_args: []const []const u8 = &.{},
 };
 
 /// BootImage is the assembled image: the bytes, where each goes, and the
@@ -126,6 +130,8 @@ pub const BootImage = struct {
     arch: Arch,
     /// shared_ram is the host path backing guest RAM, or null.
     shared_ram: ?[]const u8,
+    /// extra_args are passed through to QEMU's command line.
+    extra_args: []const []const u8 = &.{},
 
     /// createBootImage lays `program` at the top of a `ram_bytes` machine,
     /// builds the descriptor for `options.scratch_bytes`, and returns the
@@ -163,6 +169,7 @@ pub const BootImage = struct {
             .serial = options.serial,
             .arch = options.arch,
             .shared_ram = options.shared_ram,
+            .extra_args = options.extra_args,
         };
     }
 
@@ -255,6 +262,7 @@ pub const BootImage = struct {
             try argv.append(a, "-device");
             try argv.append(a, s);
         }
+        try argv.appendSlice(a, self.extra_args);
         const serial = self.serial orelse "stdio";
         const tail = [_][]const u8{
             "-display", "none", "-monitor",   "none",

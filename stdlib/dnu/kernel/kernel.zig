@@ -18,6 +18,13 @@ pub const ID = cap.Identity;
 /// HWAddr is a physical device address.
 pub const HWAddr = u64;
 
+/// Route is one bound device interrupt: the physical futex word an interrupt on
+/// the line wakes, and the environment that bound it.
+const Route = struct {
+    addr: HWAddr,
+    owner: ID,
+};
+
 const Thread = @import("root.zig").Thread;
 const Space = @import("root.zig").Space;
 const CACHE_LINE_BYTES = 64;
@@ -54,7 +61,6 @@ pub const Env = struct {
     /// byte. A machine that addresses physical memory directly makes this the
     /// identity.
     pub const Resolve = *const fn (space: ?*Space, va: u64) anyerror!HWAddr;
-
     random: Random,
     allocator: std.mem.Allocator,
     sleep: Sleep,
@@ -109,6 +115,10 @@ pub const Kernel = struct {
     envs: std.AutoHashMapUnmanaged(ID, *align(Space.PAGE_BYTES) VMEnv) = .empty,
     /// locks indexes parked environments by the address they wait on.
     locks: Locks,
+    /// irq_routes maps a machine IRQ number to the physical futex word a bound
+    /// driver parks on. An interrupt on a routed line wakes that word; the
+    /// driver never handles the interrupt itself.
+    irq_routes: std.AutoHashMapUnmanaged(u32, Route) = .empty,
     /// refcounts counts the live mounts of each hardware page. Every `mount`
     /// takes a page reference and every `unmount` drops one, so `unmapAll` and
     /// `destroy` release exactly what an environment held. The kernel needs the
@@ -155,6 +165,7 @@ pub const Kernel = struct {
             .cores = cores,
             .locks = .init(a),
             .refcounts = .init(a),
+            .irq_routes = .empty,
         };
     }
 
@@ -165,6 +176,7 @@ pub const Kernel = struct {
             env.*.vm.space.deinit();
         }
         self.refcounts.deinit();
+        self.irq_routes.deinit(self.a);
         self.envs.deinit(self.a);
         self.locks.deinit();
         for (self.cores) |*core| core.shared.sched.deinit();
@@ -182,6 +194,11 @@ pub const Kernel = struct {
         const core = &self.cores[core_id];
         var idle: usize = 0;
         while (!self.shutdown.load(.acquire)) {
+            // The kernel runs with interrupts disabled, so a device line is
+            // serviced by polling the controller on every pass. This is what
+            // wakes a driver parked on a bound futex even when the run loop
+            // never reaches its idle path.
+            _ = self.pollInterrupts(core_id);
             const next = core.nextSlot(core.local.pos) orelse {
                 self.env.idle(core_id);
                 idle = 0;
@@ -488,7 +505,10 @@ pub const Kernel = struct {
         while (i < n) : (i += 1) {
             const watch = readWatch(space, ptr, i) catch continue;
             const phys = space.resolve(watch.address()) catch watch.address();
-            self.park(caller, phys, @intCast(watch.belief())) catch {};
+            self.park(caller, phys) catch {};
+            // Parking on a bound interrupt word re-arms its line, so the driver
+            // only has to acknowledge the device and sleep.
+            self.unmaskRouted(phys);
         }
 
         // 3. Re-check: a change that happened before we registered would have
@@ -535,9 +555,12 @@ pub const Kernel = struct {
     }
 
     /// park records that `id` is waiting on the word at `addr`. The lock index
-    /// is by physical address, so a later wake reaches it without scanning.
-    fn park(self: *Kernel, id: ID, addr: HWAddr, belief: u32) !void {
-        try self.locks.add(self.a, id, addr, belief);
+    /// is by physical address, so a later wake reaches it without scanning. The
+    /// belief is not taken: it is read back from the guest's own watch set when
+    /// the env is woken, which is also what lets a 64-bit watch park without
+    /// narrowing its value.
+    fn park(self: *Kernel, id: ID, addr: HWAddr) !void {
+        try self.locks.add(self.a, id, addr);
     }
 
     /// currentOf returns the identity `core_id` is running, or 0 when it is
@@ -649,6 +672,10 @@ pub const Kernel = struct {
     ///     rather than ending the guest; a runtime reads `time` at startup.
     ///   - anything else ends the guest with the trap cause as its status.
     pub fn trap(self: *Kernel, core_id: u32, thread: *Thread, cause: u64, tval: u64) void {
+        if (mach.isInterrupt(cause)) {
+            _ = self.pollInterrupts(core_id);
+            return;
+        }
         const caller = self.currentOf(core_id);
         if (cause != mach.ecall_cause) {
             if (cause == mach.counter_cause and mach.emulateCounter(thread, tval)) return;
@@ -673,6 +700,50 @@ pub const Kernel = struct {
     /// isWaiting reports whether `id` is parked on any address.
     pub fn isWaiting(self: *Kernel, id: ID) bool {
         return self.locks.containsIden(id);
+    }
+
+    /// pollInterrupts services every pending device interrupt on `core`: claim
+    /// it, wake the futex word it routes to, mask it so a level-triggered line
+    /// cannot storm before the driver acknowledges, and complete it. The trap
+    /// path calls it for a machine external interrupt; a boot also calls it
+    /// from its idle loop, because the kernel runs with interrupts disabled and
+    /// a controller latches a pending line until it is claimed.
+    pub fn pollInterrupts(self: *Kernel, core_id: u32) u32 {
+        var n: u32 = 0;
+        while (n < 64) {
+            const irq = mach.interruptClaim(core_id) orelse break;
+            if (self.irq_routes.get(irq)) |route| self.wake(route.addr, std.math.maxInt(u32));
+            mach.interruptMask(core_id, irq, true);
+            mach.interruptComplete(core_id, irq);
+            n += 1;
+        }
+        return n;
+    }
+
+    /// bindIrq routes machine interrupt `irq` to the physical word behind
+    /// `word`, an address in `caller`'s space. A later interrupt on the line
+    /// wakes every environment parked on that word, which is how a userspace
+    /// driver receives a completion while sleeping on a futex and never
+    /// handling the interrupt.
+    pub fn bindIrq(self: *Kernel, caller: ID, irq: u32, word: u64) !void {
+        const env = self.lookup(caller) orelse return error.EnvNotFound;
+        const phys = env.vm.space.resolve(word & ~@as(u64, 3)) catch return error.NotMapped;
+        self.irq_routes.put(self.a, irq, .{ .addr = phys, .owner = caller }) catch
+            return error.OutOfMemory;
+        var core: u32 = 0;
+        while (core < self.cores.len) : (core += 1) mach.interruptMask(core, irq, false);
+    }
+
+    /// unmaskRouted unmasks any IRQ whose wake word is `phys`. An environment
+    /// about to park on a bound word calls it, so a driver that has just
+    /// acknowledged its device lets the line fire again.
+    fn unmaskRouted(self: *Kernel, phys: HWAddr) void {
+        var it = self.irq_routes.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.addr != phys) continue;
+            var core: u32 = 0;
+            while (core < self.cores.len) : (core += 1) mach.interruptMask(core, e.key_ptr.*, false);
+        }
     }
 
     /// isHalted reports whether `id` has exited. A missing identity is not
@@ -1372,9 +1443,8 @@ const Locks = struct {
     }
 
     /// add parks `id` on the word at `addr`.
-    pub fn add(self: *Locks, a: std.mem.Allocator, id: ID, addr: HWAddr, belief: u32) !void {
+    pub fn add(self: *Locks, a: std.mem.Allocator, id: ID, addr: HWAddr) !void {
         _ = a;
-        _ = belief;
         self.mu.lock();
         defer self.mu.unlock();
         try self.locked.put(.{ .addr = addr, .id = id }, {});

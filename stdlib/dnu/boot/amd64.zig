@@ -80,7 +80,8 @@ var kernel: kernel_mod.Kernel = undefined;
 fn outb(port: u16, value: u8) void {
     asm volatile ("outb %[v], %[p]"
         :
-        : [v] "{al}" (value), [p] "{dx}" (port),
+        : [v] "{al}" (value),
+          [p] "{dx}" (port),
         : .{ .memory = true });
 }
 
@@ -308,7 +309,8 @@ fn poweroff() noreturn {
     // PM1a control block on the `pc` machine; SLP_TYP S5 is 0x2000.
     asm volatile ("outw %[v], %[p]"
         :
-        : [v] "{ax}" (@as(u16, 0x2000)), [p] "{dx}" (@as(u16, 0x604)),
+        : [v] "{ax}" (@as(u16, 0x2000)),
+          [p] "{dx}" (@as(u16, 0x604)),
         : .{ .memory = true });
     halt();
 }

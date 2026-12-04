@@ -22,6 +22,8 @@ const boot_image_arm64 = @import("boot_image_arm64");
 const testinit_image_arm64 = @import("testinit_image_arm64");
 const user_guest_arm64 = @import("user_guest_arm64");
 const plan_mod = @import("dnu/plan");
+const virtio = @import("dnu/dev").virtio;
+const contract = @import("testdata/test_virtio.zig");
 
 /// Arch is a machine the harness can boot.
 const Arch = enum { riscv64, amd64, arm64 };
@@ -60,7 +62,7 @@ const QemuState = struct {
 var qemu_states: [archs.len]QemuState = @splat(.{});
 
 fn hasQemu(io: std.Io, arch: Arch) bool {
-    const state = &qemu_states[@intFromEnum(arch)];
+    const state = &qemu_states[@backingInt(arch)];
     if (state.checked) return state.available;
     state.checked = true;
     var child = std.process.spawn(io, .{
@@ -394,7 +396,7 @@ test "prog1: two environments synchronize on a shared page" {
     const io = std.testing.io;
 
     // Role 0 waits for the cell; role 1 writes it and notifies.
-    try checkBoth(a, io, "prog1", twoEnv(0, 1), null, &.{ "env status = 0xfeed" });
+    try checkBoth(a, io, "prog1", twoEnv(0, 1), null, &.{"env status = 0xfeed"});
 }
 
 test "prog1: two environments synchronize with a second hart online" {
@@ -404,7 +406,7 @@ test "prog1: two environments synchronize with a second hart online" {
     // The scenario schedules both environments on core 0 under one core, and
     // on cores 0 and 1 under two; the two-core case exercises secondary bringup
     // and cross-core notify/wake.
-    try checkBothCores(a, io, "prog1", twoEnv(0, 1), 2, &.{ "env status = 0xfeed" });
+    try checkBothCores(a, io, "prog1", twoEnv(0, 1), 2, &.{"env status = 0xfeed"});
 }
 
 test "prog2: the std.Io futex pair synchronizes two environments" {
@@ -413,7 +415,7 @@ test "prog2: the std.Io futex pair synchronizes two environments" {
 
     // The same roles through `std.Io`'s futex wrappers instead of the raw
     // syscalls, so the user interface is exercised end to end.
-    try checkBoth(a, io, "prog2", twoEnv(0, 1), null, &.{ "env status = 0xfeed" });
+    try checkBoth(a, io, "prog2", twoEnv(0, 1), null, &.{"env status = 0xfeed"});
 }
 
 test "prog11: a wake through the capability service releases a raw waiter" {
@@ -422,7 +424,7 @@ test "prog11: a wake through the capability service releases a raw waiter" {
 
     // The notifier wakes through the kernel's capability service instead of the
     // raw NOTIFY, so its child environment needs a capability server of its own.
-    try checkBoth(a, io, "prog11", twoEnv(0, 1), null, &.{ "env status = 0xfeed" });
+    try checkBoth(a, io, "prog11", twoEnv(0, 1), null, &.{"env status = 0xfeed"});
 }
 
 test "prog12: a forwarded ecall is answered by the parent" {
@@ -434,7 +436,7 @@ test "prog12: a forwarded ecall is answered by the parent" {
     // EXIT too: it records the status and destroys the child. The child is not
     // awaited, because its EXIT is itself a forwarded ecall.
     const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_ecall, .wait_mask = 0 };
-    try checkBoth(a, io, "prog12", plan, null, &.{ "env status = 0x5a" });
+    try checkBoth(a, io, "prog12", plan, null, &.{"env status = 0x5a"});
 }
 
 test "prog13: linuxemu runs a Linux guest" {
@@ -462,7 +464,7 @@ test "prog5: the hosted DynMem service backs the allocator" {
     // scratch and reseals the capability for the child.
     var plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_mem };
     plan.roles[0] = 2;
-    try checkBoth(a, io, "prog5", plan, null, &.{ "env status = 0x1" });
+    try checkBoth(a, io, "prog5", plan, null, &.{"env status = 0x1"});
 }
 
 test "prog3: the hosted clock answers a sleep" {
@@ -473,7 +475,7 @@ test "prog3: the hosted clock answers a sleep" {
     // with the time it woke at. `testinit` advances the clock to the earliest
     // deadline, so the answer is the deterministic 1000ns.
     const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_time };
-    try checkBoth(a, io, "prog3", plan, null, &.{ "env status = 0x3e8" });
+    try checkBoth(a, io, "prog3", plan, null, &.{"env status = 0x3e8"});
 }
 
 test "prog4: the Io clock serves a futex timeout" {
@@ -483,7 +485,7 @@ test "prog4: the Io clock serves a futex timeout" {
     // The same clock through `std.Io`: the futex word never changes, so only
     // the deadline ends the wait.
     const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_time };
-    try checkBoth(a, io, "prog4", plan, null, &.{ "env status = 0x3e8" });
+    try checkBoth(a, io, "prog4", plan, null, &.{"env status = 0x3e8"});
 }
 
 test "prog5 role 6: resize grows the block in place" {
@@ -492,7 +494,7 @@ test "prog5 role 6: resize grows the block in place" {
 
     var plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_mem };
     plan.roles[0] = 6;
-    try checkBoth(a, io, "prog5", plan, null, &.{ "env status = 0x77" });
+    try checkBoth(a, io, "prog5", plan, null, &.{"env status = 0x77"});
 }
 
 test "prog5 role 7: remap relocates and preserves contents" {
@@ -501,7 +503,7 @@ test "prog5 role 7: remap relocates and preserves contents" {
 
     var plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_mem };
     plan.roles[0] = 7;
-    try checkBoth(a, io, "prog5", plan, null, &.{ "env status = 0x88" });
+    try checkBoth(a, io, "prog5", plan, null, &.{"env status = 0x88"});
 }
 
 test "prog5 role 3: free unmounts the block" {
@@ -546,7 +548,7 @@ test "prog10: a notify wakes only the environment watching the address" {
     plan.roles[0] = 1; // watches B
     plan.roles[1] = 0; // watches A
     plan.roles[2] = 2; // writes A and notifies
-    try checkBoth(a, io, "prog10", plan, null, &.{ "env status = 0xa0" });
+    try checkBoth(a, io, "prog10", plan, null, &.{"env status = 0xa0"});
 }
 
 test "prog7: the console server writes the UART" {
@@ -556,7 +558,7 @@ test "prog7: the console server writes the UART" {
     // Role 0 prints one formatted line to stderr. The console server runs in
     // `testinit` and writes the real UART the boot mapped in.
     const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_console };
-    try checkBoth(a, io, "prog7", plan, null, &.{ "hello 7" });
+    try checkBoth(a, io, "prog7", plan, null, &.{"hello 7"});
 }
 
 test "prog8 role 0: two fibers released one word at a time" {
@@ -574,7 +576,7 @@ test "prog8 role 0: two fibers released one word at a time" {
     plan.roles[0] = 0;
     plan.actions[0] = .{ .kind = plan_mod.action_write, .offset = 0, .value = 1 };
     plan.actions[1] = .{ .kind = plan_mod.action_write, .offset = 4, .value = 1 };
-    try checkBoth(a, io, "prog8", plan, null, &.{ "env status = 0x2" });
+    try checkBoth(a, io, "prog8", plan, null, &.{"env status = 0x2"});
 }
 
 test "prog8 role 1: one wake releases every fiber on the word" {
@@ -589,7 +591,7 @@ test "prog8 role 1: one wake releases every fiber on the word" {
     };
     plan.roles[0] = 1;
     plan.actions[0] = .{ .kind = plan_mod.action_write, .offset = 0, .value = 1 };
-    try checkBoth(a, io, "prog8", plan, null, &.{ "env status = 0x3" });
+    try checkBoth(a, io, "prog8", plan, null, &.{"env status = 0x3"});
 }
 
 test "prog9: fiber futex timeouts share the hosted clock" {
@@ -601,7 +603,7 @@ test "prog9: fiber futex timeouts share the hosted clock" {
     // clock service, and uses an address above the DynMem region for the pipe.
     var plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_time | plan_mod.Plan.flag_shared };
     plan.time_pipe = 0x1_0002_0000;
-    try checkBoth(a, io, "prog9", plan, null, &.{ "env status = 0x2" });
+    try checkBoth(a, io, "prog9", plan, null, &.{"env status = 0x2"});
 }
 
 test "prog16: std.Io random draws from the seeded entropy service" {
@@ -612,4 +614,250 @@ test "prog16: std.Io random draws from the seeded entropy service" {
     // and serves this pipe; a zero draw would mean the service never ran.
     const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_random, .wait_mask = 1 };
     try checkBoth(a, io, "prog16", plan, null, &.{"env status = 0x99"});
+}
+
+test "prog19: two environments speak virtio over shared memory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Role 0 is a virtio device and role 1 its driver; both live in the dnu
+    // kernel and share a multi-page region that holds the split ring and every
+    // buffer. QEMU never sees a device.
+    var plan = plan_mod.Plan{
+        .num_envs = 2,
+        .flags = plan_mod.Plan.flag_shared | plan_mod.Plan.flag_console,
+        .shared_addr = 0x3_0000_0000,
+        .shared_pages = 256,
+        .wait_mask = 0x3,
+    };
+    plan.roles[0] = 0;
+    plan.roles[1] = 1;
+    try checkBoth(a, io, "prog19", plan, null, &.{ "virtio driver: 4096 messages ok", "vring ok", "dev done" });
+}
+
+/// gpaSlice views the shared RAM at a guest physical address.
+fn gpaSlice(ram: []u8, ram_base: u64, gpa: u64) []u8 {
+    return ram[@intCast(gpa - ram_base)..];
+}
+
+test "prog17: a host-served virtio ring moves data through QEMU" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The host lays a split ring into the scenario region, boots prog17 as PID
+    // 1 with that RAM shared, and serves the ring from its own mapping of the
+    // file. Every message crosses the QEMU boundary. amd64 is KVM-accelerated
+    // on this host, so the transaction is fast enough to run here.
+    const arch: Arch = .amd64;
+    if (!hasQemu(io, arch)) return error.SkipZigTest;
+    const cfg = boot_mod.archConfig(.amd64);
+
+    const num: u16 = 64;
+    const req_len: u32 = 256;
+    const resp_len: u32 = 16;
+    const messages: u32 = 256;
+    const delta: i64 = @as(i64, @intCast(cfg.scenario_addr)) - @as(i64, @intCast(contract.scenario_va));
+    const ring_off: u32 = contract.header_bytes;
+    const ring_bytes: u32 = @intCast(std.mem.alignForward(usize, virtio.Queue.size(num), 16));
+    const buf_off: u32 = ring_off + ring_bytes;
+    const blob_len: u32 = buf_off + num * (req_len + resp_len);
+
+    // The scenario blob is the contract plus the ring and the slot buffers.
+    const blob = try a.alloc(u8, blob_len);
+    defer a.free(blob);
+    @memset(blob, 0);
+    const c: *contract.Config = @ptrCast(@alignCast(blob.ptr));
+    c.* = .{
+        .num = num,
+        .req_len = req_len,
+        .resp_len = resp_len,
+        .messages = messages,
+        .ring_off = ring_off,
+        .buf_off = buf_off,
+        .delta = delta,
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The RAM file QEMU maps MAP_SHARED and the host maps too.
+    const ram_bytes: u64 = 256 << 20;
+    {
+        var f = try tmp.dir.createFile(io, "ram.bin", .{ .truncate = true });
+        defer f.close(io);
+        try f.setLength(io, ram_bytes);
+    }
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(io, "ram.bin", &path_buf);
+    const ram_path = try a.dupe(u8, path_buf[0..path_len]);
+    defer a.free(ram_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const image = try boot_mod.createBootImage(kernelFor(arch), prog(arch, "prog17"), .{
+        .scenario = blob,
+        .ram_bytes = ram_bytes,
+        .arch = .amd64,
+        .shared_ram = ram_path,
+    });
+    const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe(arch));
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    errdefer child.kill(io);
+
+    const ram_file = try tmp.dir.openFile(io, "ram.bin", .{ .mode = .read_write });
+    defer ram_file.close(io);
+    const ram = std.posix.mmap(null, @intCast(ram_bytes), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, ram_file.handle, 0) catch return error.MmapFailed;
+    defer std.posix.munmap(ram);
+
+    // The ring and the done word as the host sees them.
+    const ring = gpaSlice(ram, cfg.ram_base, cfg.scenario_addr + @as(u64, ring_off))[0..virtio.Queue.size(num)];
+    var device = try virtio.Device.attach(ring, num, 0);
+    const done: *u32 = @ptrCast(@alignCast(gpaSlice(ram, cfg.ram_base, cfg.scenario_addr + @as(u64, @offsetOf(contract.Config, "done"))).ptr));
+
+    // Serve until the guest says every response checked, or time runs out.
+    const start = std.Io.Timestamp.now(io, .awake);
+    while (@atomicLoad(u32, done, .acquire) == 0 and start.untilNow(io, .awake).nanoseconds < 30_000_000_000) {
+        while (device.popAvail()) |head| {
+            const req = device.descAt(head);
+            const resp = device.descAt(req.next);
+            const body = gpaSlice(ram, cfg.ram_base, req.addr)[0..req.len];
+            const out = gpaSlice(ram, cfg.ram_base, resp.addr)[0..resp.len];
+            std.mem.writeInt(u32, out[0..4], std.mem.readInt(u32, body[0..4], .little), .little);
+            std.mem.writeInt(u32, out[4..8], contract.checksum(body), .little);
+            device.pushUsed(head, resp.len);
+        }
+    }
+    if (@atomicLoad(u32, done, .acquire) == 0) {
+        child.kill(io);
+        _ = child.wait(io) catch {};
+        return error.DeviceTimeout;
+    }
+    const term = try child.wait(io);
+    try std.testing.expect(switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    });
+}
+
+/// bootArchOf maps the harness's `Arch` to the boot package's.
+fn bootArchOf(arch: Arch) boot_mod.Arch {
+    return switch (arch) {
+        .riscv64 => .riscv64,
+        .amd64 => .amd64,
+        .arm64 => .arm64,
+    };
+}
+
+/// bootRaw boots `program` as PID 1 with a raw `scenario` blob and QEMU's
+/// `extra_args`, capturing the serial output. It is `bootProgram` with the
+/// scenario and args a device test needs.
+fn bootRaw(a: std.mem.Allocator, io: std.Io, arch: Arch, program: []const u8, scenario: []const u8, extra_args: []const []const u8) ![]u8 {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    _ = try tmp.dir.writeFile(io, .{ .sub_path = "serial.txt", .data = "" });
+    var serial_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const serial_len = try tmp.dir.realPathFile(io, "serial.txt", &serial_buf);
+    const serial_path = try a.dupe(u8, serial_buf[0..serial_len]);
+    defer a.free(serial_path);
+    const serial_arg = try std.fmt.allocPrint(a, "file:{s}", .{serial_path});
+    defer a.free(serial_arg);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const image = try boot_mod.createBootImage(kernelFor(arch), program, .{
+        .scenario = scenario,
+        .serial = serial_arg,
+        .arch = bootArchOf(arch),
+        .extra_args = extra_args,
+    });
+    const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe(arch));
+
+    const result = std.process.run(a, io, .{
+        .argv = argv,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .boot } },
+    }) catch |err| {
+        const read = tmp.dir.readFileAlloc(io, "serial.txt", a, .unlimited) catch null;
+        if (read) |o| {
+            std.debug.print("bootRaw arch={s} error {s}:\n{s}\n", .{ @tagName(arch), @errorName(err), o });
+            a.free(o);
+        }
+        return err;
+    };
+    defer a.free(result.stderr);
+    if (tmp.dir.readFileAlloc(io, "serial.txt", a, .unlimited)) |out| {
+        a.free(result.stdout);
+        return out;
+    } else |_| {
+        return result.stdout;
+    }
+}
+
+test "prog18: a real QEMU virtio-blk device reads and writes the ring" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The `virt` machine exposes virtio-mmio devices; the boot maps that window
+    // into PID 1, and prog18 finds the block device, reads sector 0, and writes
+    // sector 1. The host checks both ends: the driver's own read of the pattern
+    // and the host's read of the file after QEMU exits.
+    var ran = false;
+    for ([_]Arch{ .riscv64, .arm64 }) |arch| {
+        if (!hasQemu(io, arch)) continue;
+        ran = true;
+        const arch_cfg = boot_mod.archConfig(bootArchOf(arch));
+
+        var disk_tmp = std.testing.tmpDir(.{});
+        defer disk_tmp.cleanup();
+        const disk_bytes: usize = 1 << 20;
+        const disk = try a.alloc(u8, disk_bytes);
+        defer a.free(disk);
+        @memset(disk, 0);
+        for (disk[0..512], 0..) |*b, i| b.* = @truncate(i);
+        try disk_tmp.dir.writeFile(io, .{ .sub_path = "disk.img", .data = disk });
+        var disk_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const disk_len = try disk_tmp.dir.realPathFile(io, "disk.img", &disk_buf);
+        const drive = try std.fmt.allocPrint(a, "if=none,file={s},format=raw,id=blk0", .{disk_buf[0..disk_len]});
+        defer a.free(drive);
+
+        // The scenario is just the contract, so the guest learns `delta`.
+        var scenario: [contract.header_bytes]u8 align(4096) = @splat(0);
+        const sc: *contract.Config = @ptrCast(@alignCast(&scenario));
+        sc.* = .{
+            .num = 0,
+            .req_len = 0,
+            .resp_len = 0,
+            .messages = 0,
+            .ring_off = 0,
+            .buf_off = 0,
+            .delta = @as(i64, @intCast(arch_cfg.scenario_addr)) - @as(i64, @intCast(contract.scenario_va)),
+        };
+
+        const extra = [_][]const u8{
+            "-global", "virtio-mmio.force-legacy=false",
+            "-drive",  drive,
+            "-device", "virtio-blk-device,drive=blk0",
+        };
+        const out = try bootRaw(a, io, arch, prog(arch, "prog18"), &scenario, &extra);
+        defer a.free(out);
+        if (std.mem.indexOf(u8, out, "virtio blk ok") == null) {
+            std.debug.print("prog18 arch={s} output:\n{s}\n", .{ @tagName(arch), out });
+        }
+        try std.testing.expect(std.mem.indexOf(u8, out, "virtio blk ok") != null);
+
+        // The guest's write must have reached the file.
+        const readback = try disk_tmp.dir.readFileAlloc(io, "disk.img", a, .unlimited);
+        defer a.free(readback);
+        try std.testing.expectEqual(disk_bytes, readback.len);
+        for (readback[512..1024], 512..) |b, i| {
+            try std.testing.expectEqual(@as(u8, @truncate(i ^ 0xa5)), b);
+        }
+    }
+    if (!ran) return error.SkipZigTest;
 }

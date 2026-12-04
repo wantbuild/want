@@ -133,11 +133,15 @@ fn sleep(cycles: u64) void {
     while (i < cycles) : (i += 1) std.atomic.spinLoopHint();
 }
 
-/// idle parks a core with nothing to do until another core wakes it. It polls
-/// rather than `wfi`: the trap vector assumes user-mode traps, so a machine
-/// interrupt during kernel idle would corrupt the parked context.
+/// idle parks a core with nothing to do until another core or a device wakes
+/// it. It spins rather than halting (a halted core is not reliably woken on
+/// this machine), polling the interrupt controller each pass so a device line
+/// is still routed to the bound futex.
 fn idle(core_id: u32) void {
-    while (!core_wake[core_id].swap(false, .acquire)) std.atomic.spinLoopHint();
+    while (!core_wake[core_id].swap(false, .acquire)) {
+        _ = kernel.pollInterrupts(core_id);
+        std.atomic.spinLoopHint();
+    }
 }
 
 /// wakeCore posts a wake for `core_id`, so its idle loop rechecks for work.
@@ -223,6 +227,10 @@ export fn bootMain(hartid: u64) callconv(.c) noreturn {
         .caps_addr = 0x1_0000_8000,
         .uart_addr = uart0,
         .uart_pages = 1,
+        .virtio_addr = 0x1000_1000,
+        .virtio_pages = 8,
+        .virtio_irq_base = 1,
+        .virtio_irq_count = 8,
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
         .scenario_addr = scenario_addr,
@@ -257,6 +265,18 @@ export fn bootMain(hartid: u64) callconv(.c) noreturn {
     // `kernel.run` before `launch` schedules ID 1; they idle until it does.
     boot_ready.store(true, .release);
 
+    // Enable the device interrupt lines the first process may route. The boot
+    // owns the controller; the kernel only claims and completes.
+    mach.irqInit();
+    {
+        var c: u32 = 0;
+        while (c < ncores) : (c += 1) {
+            var irq_i: u32 = 0;
+            while (irq_i < config.virtio_irq_count) : (irq_i += 1) {
+                mach.irqEnable(c, config.virtio_irq_base + irq_i);
+            }
+        }
+    }
     const status = launch(&kernel, config) catch unreachable;
 
     uart.write("init status = ");

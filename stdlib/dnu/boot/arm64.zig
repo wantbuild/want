@@ -119,7 +119,12 @@ fn sleep(cycles: u64) void {
 /// idle parks a core with nothing to do until another core wakes it. It polls
 /// rather than `wfe`: no interrupt wakes a sleeping core yet.
 fn idle(core_id: u32) void {
-    while (!core_wake[core_id].swap(false, .acquire)) asm volatile ("yield");
+    while (!core_wake[core_id].swap(false, .acquire)) {
+        // The kernel runs with IRQs masked, so a device line is serviced by
+        // polling the GIC while there is nothing to run.
+        _ = kernel.pollInterrupts(core_id);
+        asm volatile ("yield");
+    }
 }
 
 /// wakeCore posts a wake for `core_id`, so its idle loop rechecks for work.
@@ -205,6 +210,10 @@ export fn bootMain() callconv(.c) noreturn {
         .caps_addr = 0x1_0000_8000,
         .uart_addr = uart0,
         .uart_pages = 1,
+        .virtio_addr = 0x0a00_0000,
+        .virtio_pages = 16,
+        .virtio_irq_base = 16,
+        .virtio_irq_count = 32,
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
         .scenario_addr = scenario_addr,
@@ -242,6 +251,16 @@ export fn bootMain() callconv(.c) noreturn {
     // `kernel.run` before `launch` schedules ID 1; they idle until it does.
     boot_ready.store(true, .release);
     if (ncores > 1) startAps(ncores);
+
+    // Enable the device interrupt lines the first process may route.
+    mach.irqInit();
+    {
+        var c: u32 = 0;
+        while (c < ncores) : (c += 1) {
+            var irq_i: u32 = 0;
+            while (irq_i < 32) : (irq_i += 1) mach.irqEnable(c, 16 + irq_i);
+        }
+    }
 
     const status = launch(&kernel, config) catch |err| {
         serialWrite("dnu init: launch failed: ");
@@ -314,5 +333,3 @@ fn putHex(value: u64) void {
         }
     }
 }
-
-

@@ -25,6 +25,7 @@ pub const Service = struct {
         .schedUnset = sched_unset,
         .notify = notify,
         .currentSlice = current_slice,
+        .irq_bind = irq_bind,
     };
 
     /// service erases a `Kernel` and this vtable for the cap server.
@@ -105,5 +106,16 @@ pub const Service = struct {
 
     fn current_slice(ctx: ?*anyopaque, caller_id: ID) cap.Error!cap.ComputeSlice {
         return kernelOf(ctx).currentSlice(caller_id) catch return error.NotScheduled;
+    }
+
+    /// irq_bind routes a device interrupt to a futex word in the caller's
+    /// space, so the caller can sleep on the word and never handle the
+    /// interrupt. The interrupt capability is the authority; the kernel only
+    /// turns the number it names into a route.
+    fn irq_bind(ctx: ?*anyopaque, caller_id: ID, irq: u32, word: u64) cap.Error!void {
+        kernelOf(ctx).bindIrq(caller_id, irq, word) catch |err| switch (err) {
+            error.EnvNotFound, error.NotMapped => return error.NotMapped,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
     }
 };

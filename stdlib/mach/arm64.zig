@@ -605,6 +605,82 @@ pub const ecall_cause: u64 = svc_ec;
 /// counter read.
 pub const counter_cause: u64 = std.math.maxInt(u64);
 
+// ---- external interrupts (GICv2) ------------------------------------------
+
+/// interrupt_cause is the sentinel `cause` the IRQ vector hands the kernel.
+/// An asynchronous IRQ has no meaningful `esr_el1`, so the vector does not try
+/// to decode one: the kernel only needs to know it was an interrupt.
+pub const interrupt_cause: u64 = std.math.maxInt(u64) - 1;
+
+/// isInterrupt reports whether a trap cause is the IRQ sentinel.
+pub fn isInterrupt(cause: u64) bool {
+    return cause == interrupt_cause;
+}
+
+/// gicd_base and gicc_base are the QEMU `virt` GICv2 distributor and CPU
+/// interface (the device tree advertises `arm,cortex-a15-gic`). The kernel runs
+/// at EL1 with its RAM and devices in the high half, so a device is reached at
+/// `kernel_link_vma + physical`.
+const gicd_base: usize = @intCast(kernel_link_vma + 0x0800_0000);
+const gicc_base: usize = @intCast(kernel_link_vma + 0x0801_0000);
+
+inline fn gicd(off: usize) *volatile u32 {
+    return @ptrFromInt(gicd_base + off);
+}
+
+inline fn gicc(off: usize) *volatile u32 {
+    return @ptrFromInt(gicc_base + off);
+}
+
+/// irq_base is the first SPI number the `virt` machine wires to virtio-mmio.
+/// The INTID the GIC uses is the SPI number plus 32.
+pub const irq_base: u32 = 16;
+
+/// irqInit enables the distributor and this hart's CPU interface. The boot
+/// calls it once per hart before enabling any line.
+pub fn irqInit() void {
+    gicd(0x000).* = 1; // GICD_CTLR: enable group 1
+    gicc(0x0000).* = 1; // GICC_CTLR: enable group 1
+    gicc(0x0004).* = 0xff; // GICC_PMR: let every priority through
+}
+
+/// irqEnable unmasks `irq` (an SPI number) and routes it to `core`. GICv2's
+/// target register is byte-per-INTID and only the first eight bits name harts,
+/// so a core past 8 falls back to hart 0.
+pub fn irqEnable(core: u32, irq: u32) void {
+    const intid = irq + 32;
+    const prio: *volatile u8 = @ptrFromInt(gicd_base + 0x400 + intid);
+    prio.* = 0xa0;
+    const target_bit = if (core < 8) @as(u8, 1) << @intCast(core) else @as(u8, 1);
+    const target: *volatile u8 = @ptrFromInt(gicd_base + 0x800 + intid);
+    target.* = target_bit;
+    gicd(0x100 + 4 * (intid / 32)).* |= @as(u32, 1) << @intCast(intid % 32);
+}
+
+/// interruptClaim takes the pending interrupt's SPI number, or null when the
+/// GIC reports a spurious one. The caller must `interruptComplete` it.
+pub fn interruptClaim(core: u32) ?u32 {
+    _ = core;
+    const iar = gicc(0x000c).*;
+    const intid = iar & 0x3ff;
+    if (intid >= 1020) return null;
+    return intid - 32;
+}
+
+/// interruptComplete acknowledges the interrupt to the GIC.
+pub fn interruptComplete(core: u32, irq: u32) void {
+    _ = core;
+    gicc(0x0010).* = irq + 32;
+}
+
+/// interruptMask masks or unmasks `irq`.
+pub fn interruptMask(core: u32, irq: u32, masked: bool) void {
+    _ = core;
+    const intid = irq + 32;
+    const reg: *volatile u32 = @ptrFromInt(gicd_base + (if (masked) @as(usize, 0x180) else 0x100) + 4 * (intid / 32));
+    reg.* = @as(u32, 1) << @intCast(intid % 32);
+}
+
 /// emulateCounter always returns false on arm64: there is no counter trap to
 /// handle.
 pub fn emulateCounter(thread: *Thread, tval: u64) bool {
@@ -803,7 +879,7 @@ fn exceptionVectors() align(2048) callconv(.naked) void {
         \\ .align 7
         \\ b trap_entry
         \\ .align 7
-        \\ b el1_halt
+        \\ b irq_entry
         \\ .align 7
         \\ b el1_halt
         \\ .align 7
@@ -847,6 +923,34 @@ fn exceptionVectors() align(2048) callconv(.naked) void {
         \\ mrs x1, esr_el1
         \\ mrs x2, far_el1
         \\ bl trapMain
+        \\irq_entry:
+        \\ sub sp, sp, #288
+        \\ stp x0, x1, [sp, #0]
+        \\ stp x2, x3, [sp, #16]
+        \\ stp x4, x5, [sp, #32]
+        \\ stp x6, x7, [sp, #48]
+        \\ stp x8, x9, [sp, #64]
+        \\ stp x10, x11, [sp, #80]
+        \\ stp x12, x13, [sp, #96]
+        \\ stp x14, x15, [sp, #112]
+        \\ stp x16, x17, [sp, #128]
+        \\ stp x18, x19, [sp, #144]
+        \\ stp x20, x21, [sp, #160]
+        \\ stp x22, x23, [sp, #176]
+        \\ stp x24, x25, [sp, #192]
+        \\ stp x26, x27, [sp, #208]
+        \\ stp x28, x29, [sp, #224]
+        \\ str x30, [sp, #240]
+        \\ mrs x0, sp_el0
+        \\ str x0, [sp, #248]
+        \\ mrs x0, elr_el1
+        \\ str x0, [sp, #256]
+        \\ mrs x0, spsr_el1
+        \\ str x0, [sp, #264]
+        \\ mrs x0, tpidr_el0
+        \\ str x0, [sp, #272]
+        \\ mov x0, sp
+        \\ bl irqMain
         \\el1_halt:
         \\ wfe
         \\ b el1_halt
@@ -868,6 +972,29 @@ fn trapMain(frame: *const Thread, esr: u64, far: u64) callconv(.c) noreturn {
     if (hart.handler != 0) {
         const handler: TrapHandler = @ptrFromInt(hart.handler);
         handler(hart, thread, cause, far);
+    }
+    asm volatile ("br %[f]"
+        :
+        : [f] "r" (@intFromPtr(&arm64_resume)),
+        : .{ .memory = true });
+    unreachable;
+}
+
+/// irqMain is `trapMain` for an asynchronous interrupt: an IRQ has no useful
+/// `esr_el1`, so it reports the sentinel cause and lets the kernel claim the
+/// line. It runs at EL1 with the trapped thread saved in `hart.current`, and
+/// resumes the kernel through `arm64_resume`.
+fn irqMain(frame: *const Thread) callconv(.c) noreturn {
+    const hart: *Hart = @ptrFromInt(asm volatile ("mrs %[v], tpidr_el1"
+        : [v] "=r" (-> u64),
+    ));
+    const thread: *Thread = @ptrFromInt(hart.current);
+    thread.* = frame.*;
+    hart.cause = interrupt_cause;
+    hart.tval = 0;
+    if (hart.handler != 0) {
+        const handler: TrapHandler = @ptrFromInt(hart.handler);
+        handler(hart, thread, interrupt_cause, 0);
     }
     asm volatile ("br %[f]"
         :
@@ -898,7 +1025,10 @@ comptime {
     // The naked entry and trap path call `trapMain` by name, so it needs an
     // external symbol. Export it only on arm64, so importing this file for its
     // data types on another host does not pull the AArch64 runtime in.
-    if (builtin.cpu.arch == .aarch64) @export(&trapMain, .{ .name = "trapMain" });
+    if (builtin.cpu.arch == .aarch64) {
+        @export(&trapMain, .{ .name = "trapMain" });
+        @export(&irqMain, .{ .name = "irqMain" });
+    }
 }
 
 test "Space maps and unmaps a page" {

@@ -164,6 +164,49 @@ pub fn emulateCounter(thread: *Thread, tval: u64) bool {
     return false;
 }
 
+// ---- external interrupts ------------------------------------------------
+//
+// The `pc` machine's virtio devices are PCI/MSI, which the kernel does not
+// enumerate yet, so there is no controller to route. The stubs keep the
+// machine interface uniform and let the kernel compile the router out.
+
+/// interrupt_cause is a sentinel that never appears, because no external
+/// vector is installed.
+pub const interrupt_cause: u64 = std.math.maxInt(u64);
+
+pub fn isInterrupt(cause: u64) bool {
+    _ = cause;
+    return false;
+}
+
+pub fn interruptClaim(core: u32) ?u32 {
+    _ = core;
+    return null;
+}
+
+pub fn interruptComplete(core: u32, irq: u32) void {
+    _ = core;
+    _ = irq;
+}
+
+pub fn interruptMask(core: u32, irq: u32, masked: bool) void {
+    _ = core;
+    _ = irq;
+    _ = masked;
+}
+
+/// irq_base is the first device IRQ; amd64 has none wired yet.
+pub const irq_base: u32 = 0;
+
+/// irqInit is a no-op: there is no controller to initialize yet.
+pub fn irqInit() void {}
+
+/// irqEnable is a no-op: there is no controller to enable a line on yet.
+pub fn irqEnable(core: u32, irq: u32) void {
+    _ = core;
+    _ = irq;
+}
+
 /// setEntry points `thread` at `entry` with `sp` and the boot handoff
 /// registers: `rdi` points at the `InitConfig`, `rsi` at the scenario virtual
 /// address, and `rdx` at the scenario size.
@@ -729,7 +772,9 @@ fn idtSet(vector: usize, handler: usize, dpl: u2) void {
 fn wrmsr(msr: u32, value: u64) void {
     asm volatile ("wrmsr"
         :
-        : [c] "{ecx}" (msr), [a] "{eax}" (@as(u32, @truncate(value))), [d] "{edx}" (@as(u32, @truncate(value >> 32))),
+        : [c] "{ecx}" (msr),
+          [a] "{eax}" (@as(u32, @truncate(value))),
+          [d] "{edx}" (@as(u32, @truncate(value >> 32))),
         : .{ .memory = true });
 }
 
@@ -737,7 +782,8 @@ fn rdmsr(msr: u32) u64 {
     var lo: u32 = undefined;
     var hi: u32 = undefined;
     asm volatile ("rdmsr"
-        : [a] "={eax}" (lo), [d] "={edx}" (hi),
+        : [a] "={eax}" (lo),
+          [d] "={edx}" (hi),
         : [c] "{ecx}" (msr),
         : .{ .memory = true });
     return (@as(u64, hi) << 32) | lo;
@@ -774,7 +820,10 @@ pub fn install(hart: *Hart, core: u32, root: *Table, handler: ?TrapHandler) void
         \\ lretq
         \\ 1:
         ::: .{ .rax = true, .memory = true });
-    asm volatile ("ltr %[s]" : : [s] "r" (@as(u16, 0x28)), : .{ .memory = true });
+    asm volatile ("ltr %[s]"
+        :
+        : [s] "r" (@as(u16, 0x28)),
+        : .{ .memory = true });
 
     idtSet(14, @intFromPtr(&amd64_page_fault_entry), 0);
     idtSet(13, @intFromPtr(&amd64_general_protection_entry), 0);

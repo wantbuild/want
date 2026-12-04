@@ -28,6 +28,15 @@ fn waitForStub(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) 
     return 0;
 }
 
+/// irqBindStub stubs the kernel's interrupt routing in the service-layer tests;
+/// they never bind an IRQ.
+fn irqBindStub(ctx: ?*anyopaque, caller_id: cap.Identity, irq: u32, word: u64) cap.Error!void {
+    _ = ctx;
+    _ = caller_id;
+    _ = irq;
+    _ = word;
+}
+
 /// blockToken seals a one-page memory capability for `iden`, the shape the
 /// capability service requires a `create` to carry.
 fn blockToken(secret: *[32]u8, iden: cap.Identity, prefix: cap.MemPrefix) cap.Cap.Token {
@@ -83,6 +92,7 @@ const TestSpace = struct {
         .schedUnset = schedUnset,
         .notify = notify,
         .currentSlice = currentSlice,
+        .irq_bind = irqBindStub,
     };
 
     fn handler(self: *TestSpace) cap.Service(mach.Thread) {
@@ -1622,6 +1632,7 @@ test "cap server mounts memory into a newly created identity" {
             .schedUnset = schedUnset,
             .notify = notify,
             .currentSlice = currentSlice,
+            .irq_bind = irqBindStub,
         };
 
         fn handler(self: *@This()) cap.Service(mach.Thread) {

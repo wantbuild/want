@@ -1,7 +1,8 @@
 //! dev is the guest's view of the machine's devices: the `Pipe`, the `Timer`,
-//! the `Uart`, and the device tree's `rng-seed`, plus `DynPipe`, which builds a
-//! pipe's memory at runtime. Everything else about a device (lane layout,
-//! cursors, sizes) hangs off those types.
+//! the `Uart`, the device tree's `rng-seed`, and `virtio`, the split
+//! virtqueues and MMIO transport of a virtio device, plus `DynPipe`, which
+//! builds a pipe's memory at runtime. Everything else about a device (lane
+//! layout, cursors, sizes, ring layout) hangs off those types.
 //!
 //! The module depends on nothing but `std`: blocking device operations take a
 //! `std.Io`, so the caller decides how waits are implemented (on a hart that is
@@ -20,6 +21,9 @@ pub const random = @import("random.zig");
 /// DynPipe is a `Pipe` whose lanes are added and dropped at runtime, with the
 /// queue memory allocated from an arena the pipe owns.
 pub const DynPipe = @import("DynPipe.zig");
+/// virtio is the guest's split virtqueues and the modern virtio-mmio transport
+/// a driver programs to hand them to the device.
+pub const virtio = @import("virtio.zig");
 
 pub const PipeView = struct {
     pipe: Pipe,

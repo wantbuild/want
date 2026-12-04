@@ -58,4 +58,8 @@ pub const InitConfig = extern struct {
     /// timers contains capabilities to each system timer, when the kernel can
     /// mint them.
     timers: Slice(cap.Cap.Token),
+    /// irqs contains capabilities to each device interrupt line the machine
+    /// wires to userspace, in device-slot order. A holder binds one to a futex
+    /// word so an interrupt wakes the word instead of being handled.
+    irqs: Slice(cap.Cap.Token),
 };
