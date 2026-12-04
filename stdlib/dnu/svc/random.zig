@@ -1,4 +1,4 @@
-//! random is the entropy service: an Ascon sponge that entropy sources seed
+//! random is the entropy service: a Keccak sponge that entropy sources seed
 //! and clients draw 256-bit values from.
 //!
 //! It is not an `AskProtocol`. The pipe has exactly two lanes, one per
@@ -12,11 +12,12 @@
 //! parked on a full take lane cannot stop a give from being absorbed, and a
 //! give parked on a full give lane cannot stop a take.
 //!
-//! The pool is a sponge over the 320-bit Ascon state. A give draws secret
-//! entropy from the pool, derives a caller-specific mask from it, blinds the
-//! contribution with that mask, and absorbs the blinded value; a take permutes,
-//! squeezes 256 bits, and permutes again, so the output is neither recoverable
-//! from the state nor repeated. Seed credit is tracked per source: each identity
+//! The pool is a Keccak sponge: the 1600-bit permutation with the SHAKE256
+//! rate of 136 bytes, so its 64-byte capacity gives each 256-bit draw 256-bit
+//! security. A give draws secret entropy from the pool, derives a
+//! caller-specific mask from it, blinds the contribution with that mask, and
+//! absorbs the blinded value; a take permutes, squeezes 256 bits, and permutes
+//! again, so the output is neither recoverable from the state nor repeated. Seed credit is tracked per source: each identity
 //! lands in one of `bucket_count` buckets, and a bucket keeps the largest claim
 //! it has seen, so repeated gives from one identity never add up and a caller
 //! cannot seed the pool alone. The pool stays unreadable until the buckets
@@ -144,7 +145,7 @@ pub const Client256 = struct {
     }
 };
 
-/// Server256 is the entropy pool itself. It owns the Ascon state and the seed
+/// Server256 is the entropy pool itself. It owns the Keccak state and the seed
 /// credit; the environment seeds it through `give`/`fromDevice`, and `serve`
 /// runs it over a pipe.
 pub const Server256 = struct {
@@ -162,20 +163,23 @@ pub const Server256 = struct {
     /// seeded is broadcast when the pool first reaches `seeded_bits`, so a
     /// take that arrives before the pool is seeded waits instead of failing.
     seeded: std.Io.Condition = .init,
-    state: std.crypto.core.Ascon(.native) = .init(@splat(0)),
+    state: std.crypto.core.keccak.KeccakF(1600) = .{},
 
     /// seeded_bits is how much credited entropy the pool needs before it may be
     /// read.
     pub const seeded_bits: u16 = 256;
 
+    /// keccak_rate is the sponge's rate: the SHAKE256 rate of 136 bytes, which
+    /// leaves a 64-byte capacity, and so 256 bits of security.
+    const keccak_rate: usize = 136;
+
     /// absorb_domain, squeeze_domain, and mask_domain keep the three uses of
-    /// the permutation distinct. Each is XORed into the first byte of the
-    /// sponge's capacity, which is outside the 256-bit rate the entropy
-    /// occupies.
+    /// the permutation distinct. Each is XORed into the sponge's capacity at
+    /// `keccak_rate`, outside the rate the entropy occupies.
     const absorb_domain: u8 = 0x01;
     const squeeze_domain: u8 = 0x02;
     const mask_domain: u8 = 0x03;
-    const domain_offset: usize = @sizeOf(Entropy256);
+    const domain_offset: usize = keccak_rate;
 
     /// give blinds the caller's contribution with a mask derived from secret
     /// pool state and the caller's identity, then absorbs the blinded value.
@@ -243,10 +247,10 @@ pub const Server256 = struct {
     /// 256-bit mask. It runs on a throwaway permutation, so it needs no lock
     /// and cannot disturb the pool.
     fn maskFor(pooled: Entropy256, id: cap.Identity) Entropy256 {
-        var local = std.crypto.core.Ascon(.native).init(@splat(0));
+        var local: std.crypto.core.keccak.KeccakF(1600) = .{};
         local.addByte(mask_domain, domain_offset);
         local.addBytes(&pooled);
-        local.addBytes(std.mem.asBytes(&id));
+        for (std.mem.asBytes(&id), 0..) |b, i| local.addByte(b, @sizeOf(Entropy256) + i);
         local.permute();
         var mask: Entropy256 = undefined;
         local.extractBytes(&mask);
