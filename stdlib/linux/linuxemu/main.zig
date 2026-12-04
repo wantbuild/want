@@ -97,7 +97,7 @@ fn main(init: user.Init) !void {
         fba.allocator(),
         &console.writer,
         &fs_client,
-        .{},
+        .{ .seed = linuxemu.seedFromEntropy(boot_cfg.entropy) },
     );
     const status = linux.runCapture(guest, argv, env) catch user.exit(0xfd);
     const captured = console.written();

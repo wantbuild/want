@@ -33,6 +33,28 @@ const fs = svc.fs;
 
 /// Process is the one emulated process, and Thread is one task in it.
 pub const Process = @import("Process.zig");
+
+/// default_seed is the deterministic seed a caller with no entropy source
+/// starts the guest's `getrandom` stream from.
+pub const default_seed: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// seedFromEntropy folds 32 bytes of entropy into the 64-bit seed the guest's
+/// `getrandom` stream takes. The LCG only carries 64 bits, so XORing the four
+/// words keeps the whole value in play.
+pub fn seedFromEntropy(entropy: [32]u8) u64 {
+    const words: [4]u64 = @bitCast(entropy);
+    return words[0] ^ words[1] ^ words[2] ^ words[3];
+}
+
+/// seedFromIo draws 32 bytes from a `std.Io` random service and folds them into
+/// the guest's seed. It is how a scenario host, which was handed a
+/// `user.Config` rather than the boot handoff, seeds the guest from the entropy
+/// service its parent hosts. A missing service falls back to `default_seed`.
+pub fn seedFromIo(io: std.Io) u64 {
+    var entropy: [32]u8 = @splat(0);
+    std.Io.randomSecure(io, &entropy) catch return default_seed;
+    return seedFromEntropy(entropy);
+}
 pub const Thread = Process.Thread;
 
 /// Linux is one emulator instance and the state it runs on. A dnu guest program
@@ -54,6 +76,12 @@ pub const Linux = struct {
         /// to.
         req_queue_len: u32 = 16,
         resp_queue_len: u32 = 16,
+        /// seed initializes the guest's `getrandom` stream. A caller with real
+        /// entropy (the sandbox root, from the boot handoff; a scenario host,
+        /// from the entropy service its parent translated that handoff into)
+        /// passes a value derived from it; the default is the deterministic
+        /// seed the guests have always used.
+        seed: u64 = default_seed,
     };
 
     /// caps is the capability client the emulator uses to talk to the kernel:
@@ -107,6 +135,7 @@ pub const Linux = struct {
     /// exit, so a caller can flush a captured console first.
     pub fn runCapture(self: *Linux, image: []const u8, argv: []const []const u8, env: []const []const u8) !u64 {
         self.root = Process.init(self);
+        self.root.?.rand = self.config.seed;
         return self.root.?.run(image, argv, env);
     }
 

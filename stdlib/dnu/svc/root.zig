@@ -14,6 +14,13 @@ pub const cap = @import("cap.zig");
 pub const caps = cap;
 pub const Cap = cap.Cap;
 
+/// random is the entropy service: an Ascon pool behind a two-lane pipe.
+pub const random = @import("random.zig");
+pub const Entropy256 = random.Entropy256;
+pub const Random256 = random.Service256;
+pub const Random256Client = random.Client256;
+pub const Random256Server = random.Server256;
+
 pub const health = @import("health.zig");
 /// HealthNode is one end of the heartbeat service; `health.Side` says which.
 pub const HealthNode = health.Node;

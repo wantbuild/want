@@ -1,7 +1,7 @@
-//! dev is the guest's view of the memory-mapped devices: the `Pipe`, the
-//! `Timer`, and the `Uart`, plus `DynPipe`, which builds a pipe's memory at
-//! runtime. Everything else about a device (lane layout, cursors, sizes) hangs
-//! off those types.
+//! dev is the guest's view of the machine's devices: the `Pipe`, the `Timer`,
+//! the `Uart`, and the device tree's `rng-seed`, plus `DynPipe`, which builds a
+//! pipe's memory at runtime. Everything else about a device (lane layout,
+//! cursors, sizes) hangs off those types.
 //!
 //! The module depends on nothing but `std`: blocking device operations take a
 //! `std.Io`, so the caller decides how waits are implemented (on a hart that is
@@ -14,6 +14,9 @@ pub const Timer = @import("Timer.zig").Timer;
 /// Uart is the machine's first console: memory-mapped on riscv64, port I/O on
 /// an amd64 guest.
 pub const UART = @import("UART.zig").UART;
+/// random is the entropy the machine's device tree carries: QEMU's
+/// `/chosen/rng-seed`.
+pub const random = @import("random.zig");
 /// DynPipe is a `Pipe` whose lanes are added and dropped at runtime, with the
 /// queue memory allocated from an arena the pipe owns.
 pub const DynPipe = @import("DynPipe.zig");
@@ -25,4 +28,5 @@ pub const PipeView = struct {
 
 test {
     _ = @import("test.zig");
+    _ = @import("random.zig");
 }

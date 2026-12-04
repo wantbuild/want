@@ -137,7 +137,12 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
 
     // The `InitConfig` and the capability tokens it names live at the top of
     // the first process's stack, just below the guard the register save needs.
-    const cfg_span: u64 = 256;
+    // The span holds the struct plus one token per core and the UART.
+    const cfg_span: u64 = std.mem.alignForward(
+        u64,
+        @as(u64, @sizeOf(InitConfig)) + (@as(u64, config.cores) + 1) * @as(u64, @sizeOf(cap.Cap.Token)),
+        16,
+    );
     const cfg_va = config.stack_top - cfg_span;
     const cfg: *InitConfig = @ptrFromInt(@intFromPtr(stack.ptr) + stack_len - cfg_span);
     const tokens_va: [*]cap.Cap.Token = @ptrFromInt(cfg_va + @sizeOf(InitConfig));
@@ -156,9 +161,16 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
         tokens_phys[core_i] = k.mint(core_cap, id);
     }
     tokens_phys[config.cores] = k.mint(uart_cap, id);
+    // Seed the first process's random service from a fresh draw, domain-hashed
+    // so it is never the kernel's capability secret even when the boot's
+    // entropy source is deterministic (the amd64/arm64 test boot).
+    var handoff_entropy: [32]u8 = undefined;
+    try k.env.random(&handoff_entropy);
+    handoff_entropy = deriveHandoffEntropy(handoff_entropy);
     cfg.* = .{
         .cap_queue = Slice(u8).init(@as([*]u8, @ptrFromInt(config.caps_addr))[0..cap.Client.pipe_config.size()]),
         .memory = k.mint(memory_cap, id),
+        .entropy = handoff_entropy,
         .cores = Slice(cap.Cap.Token).init(tokens_va[0..config.cores]),
         .uarts = Slice(cap.Cap.Token).init(tokens_va[config.cores .. config.cores + 1]),
         .timers = Slice(cap.Cap.Token).empty(),
@@ -191,6 +203,23 @@ fn floorPrefix(start: u64, bytes: u64) cap.MemPrefix {
     if (bytes < page_bytes) return .{ .start = @intCast(start), .log_size = 12 };
     const log_size: u6 = @intCast(std.math.log2_int(u64, bytes));
     return .{ .start = @intCast(start), .log_size = log_size };
+}
+
+/// handoff_domain separates the handoff entropy from the kernel's secret.
+const handoff_domain = "dnu boot handoff entropy v1";
+
+/// deriveHandoffEntropy turns a fresh draw into the value handed to ID 1. The
+/// Ascon permutation is one-way, so the kernel secret is not recoverable from
+/// it, and it is a different value, so a deterministic boot entropy source
+/// cannot leak the secret by handing over the same bytes.
+fn deriveHandoffEntropy(draw: [32]u8) [32]u8 {
+    var st = std.crypto.core.Ascon(.native).init(@splat(0));
+    st.addBytes(handoff_domain);
+    st.addBytes(&draw);
+    st.permute();
+    var out: [32]u8 = undefined;
+    st.extractBytes(&out);
+    return out;
 }
 
 /// allocSpan carves a page-aligned, contiguous span of `len` bytes.

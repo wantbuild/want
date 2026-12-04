@@ -25,6 +25,7 @@ const builtin = @import("builtin");
 const user = @import("root.zig");
 const bytestream = @import("dnu/svc").bytestream;
 const caps = @import("dnu/svc").caps;
+const random_svc = @import("dnu/svc").random;
 const time = @import("dnu/svc").time;
 
 const WatchAny = user.WatchAny;
@@ -104,6 +105,14 @@ pub const IO = struct {
     /// so a wake reaches waiters by way of the trusted server rather than the
     /// raw syscall. Without one the raw syscall is used.
     caps: ?*caps.Client = null,
+    /// entropy, when given, is the random service client `random` and
+    /// `randomSecure` draw from. Without one `randomSecure` reports
+    /// `EntropyUnavailable` and `random` fills zeros, as in `std.Io.failing`.
+    entropy: ?*random_svc.Client256 = null,
+    /// entropy_lock serializes the random pipe's single consumer across tasks:
+    /// a draw can block on the lane, so only one task may be in `take` at a
+    /// time.
+    entropy_lock: std.Io.Mutex = .init,
     /// stderr is where `lockStderr` output goes. `std.Io.LockedStderr` is
     /// defined in terms of a file writer, so the console writer sits inside one;
     /// its file handle is never used, only its interface. A program with no
@@ -153,6 +162,9 @@ pub const IO = struct {
         /// caps, when given, is the capability client wakes go through instead
         /// of the raw syscall.
         caps: ?*caps.Client = null,
+        /// entropy, when given, is the random service client the random
+        /// methods draw from.
+        entropy: ?*random_svc.Client256 = null,
     };
 
     /// init returns the state an interface can be built on. Build it where it
@@ -163,6 +175,7 @@ pub const IO = struct {
             .time = options.time,
             .console = options.console,
             .caps = options.caps,
+            .entropy = options.entropy,
         };
     }
 
@@ -258,6 +271,45 @@ pub const IO = struct {
             return;
         }
         user.notify(@intFromPtr(ptr), max_waiters);
+    }
+
+    /// randomSecure fills `buffer` with entropy from the random service. Without
+    /// one it reports `EntropyUnavailable`, matching `std.Io.failing`.
+    pub fn randomSecure(self: *IO, buffer: []u8) std.Io.RandomSecureError!void {
+        const client = self.entropy orelse return error.EntropyUnavailable;
+        return self.fillEntropy(client, buffer);
+    }
+
+    /// random fills `buffer` from the random service as well; it is at least as
+    /// strong as `std.Io` requires. `std.Io.random` cannot report a failure, so
+    /// a missing or failing service falls back to the failing behavior: zeros.
+    pub fn random(self: *IO, buffer: []u8) void {
+        const client = self.entropy orelse {
+            @memset(buffer, 0);
+            return;
+        };
+        self.fillEntropy(client, buffer) catch {
+            @memset(buffer, 0);
+        };
+    }
+
+    /// fillEntropy copies 256-bit draws from the client into `buffer`, so a
+    /// buffer that is not a multiple of the draw size still fills completely.
+    /// The lock serializes the pipe's single consumer across tasks.
+    fn fillEntropy(self: *IO, client: *random_svc.Client256, buffer: []u8) std.Io.RandomSecureError!void {
+        const iface = self.io();
+        self.entropy_lock.lockUncancelable(iface);
+        defer self.entropy_lock.unlock(iface);
+        var i: usize = 0;
+        while (i < buffer.len) {
+            const e = client.take(iface) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return error.EntropyUnavailable,
+            };
+            const n = @min(e.len, buffer.len - i);
+            @memcpy(buffer[i..][0..n], e[0..n]);
+            i += n;
+        }
     }
 
     /// checkCancel reports `error.Canceled` when the running task has a
@@ -718,6 +770,14 @@ const trampolines = struct {
         stateOf(userdata).futexWake(ptr, max_waiters);
     }
 
+    fn random(userdata: ?*anyopaque, buffer: []u8) void {
+        stateOf(userdata).random(buffer);
+    }
+
+    fn randomSecure(userdata: ?*anyopaque, buffer: []u8) std.Io.RandomSecureError!void {
+        return stateOf(userdata).randomSecure(buffer);
+    }
+
     fn checkCancel(userdata: ?*anyopaque) std.Io.Cancelable!void {
         return stateOf(userdata).checkCancel();
     }
@@ -792,6 +852,8 @@ const vtable: std.Io.VTable = blk: {
     vt.futexWait = trampolines.futexWait;
     vt.futexWaitUncancelable = trampolines.futexWaitUncancelable;
     vt.futexWake = trampolines.futexWake;
+    vt.random = trampolines.random;
+    vt.randomSecure = trampolines.randomSecure;
     vt.checkCancel = trampolines.checkCancel;
     vt.swapCancelProtection = trampolines.swapCancelProtection;
     vt.recancel = trampolines.recancel;

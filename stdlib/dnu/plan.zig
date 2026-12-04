@@ -44,6 +44,11 @@ pub const Plan = extern struct {
     /// console_pipe is where `flag_console` maps the console pipe, a one-way
     /// byte stream the first process drains to the UART.
     console_pipe: u64 = 0x1_0001_0000,
+    /// random_pipe is where `flag_random` maps the entropy pipe, a two-lane
+    /// service the first process seeds from the boot handoff and serves. It
+    /// sits above the capability service's pipe (`0x1_0000_8000`) and below the
+    /// clock pipe's usual address (`0x1_0002_0000`).
+    random_pipe: u64 = 0x1_0001_8000,
     /// num_actions is how many entries of `actions` are live.
     num_actions: u32 = 0,
     /// actions are the host's scripted writes, run once before the first
@@ -71,6 +76,10 @@ pub const Plan = extern struct {
     /// environment it creates: the children make ordinary ecalls, which the
     /// kernel forwards to the first process instead of running the faayn ABI.
     pub const flag_ecall: u32 = 16;
+
+    /// flag_random maps an entropy pipe into every environment and has the
+    /// first process seed and host the entropy service for it.
+    pub const flag_random: u32 = 32;
 };
 
 /// Action is one scripted host write. `kind` selects the operation; `offset` is

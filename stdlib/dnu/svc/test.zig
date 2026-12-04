@@ -14,6 +14,7 @@ const mach = @import("dnu/mach");
 const health = @import("health.zig");
 const socket = @import("socket.zig");
 const blobcache = @import("blobcache.zig");
+const random = @import("random.zig");
 const testing = std.testing;
 
 /// TestSpace is a capability handler over a raw `Space`: enough to test
@@ -2309,6 +2310,118 @@ test "the Asker server answers a heartbeat on its own" {
     try testing.expectEqual(@as(u64, 1), server.heartbeat().?.answered);
     try client.heartbeat().?.waitPong(io);
     try testing.expect(!client.heartbeat().?.pending());
+}
+
+test "random: distinct sources seed the pool and draws differ" {
+    const io = std.Io.failing;
+    var server: svc.Random256Server = .{};
+
+    // One source's claim clamps its bucket below the threshold, so a single
+    // source cannot seed the pool however many times it gives.
+    try server.give(io, 1, @splat(0x5a), svc.Random256Server.seeded_bits);
+    try testing.expectEqual(@as(u16, 255), server.total);
+
+    // A second source in another bucket crosses it.
+    try server.give(io, 2, @splat(0x6b), svc.Random256Server.seeded_bits);
+    try testing.expect(server.total >= svc.Random256Server.seeded_bits);
+    const first = try server.take(io, 1);
+    const second = try server.take(io, 1);
+    try testing.expect(!std.mem.eql(u8, &first, &second));
+}
+
+test "random: each lane buffers a page and maps the two directions" {
+    const io = std.Io.failing;
+    var queue: [random.pipe_size]u8 align(dev.Pipe.PAGE_BYTES) = @splat(0);
+    const client_pipe = try dev.Pipe.init(&queue, &random.client_lanes);
+    const server_pipe = try dev.Pipe.init(&queue, &random.server_lanes);
+
+    var client = svc.Random256Client.init(.{ .pipe = client_pipe, .lane_offset = 0 });
+
+    // The take lane (lane 0) is server to client.
+    const posted: svc.Entropy256 = @splat(0x42);
+    try server_pipe.lane(0).produce(io, &posted);
+    try testing.expectEqual(@as(svc.Entropy256, @splat(0x42)), try client.take(io));
+
+    // The give lane (lane 1) is client to server.
+    try client.give(io, @splat(0x99));
+    var got: svc.Entropy256 = undefined;
+    _ = try server_pipe.lane(1).consume(io, &got);
+    try testing.expectEqual(@as(svc.Entropy256, @splat(0x99)), got);
+
+    // A page buffers `page / element` elements before the ring is full.
+    const capacity = dev.Pipe.PAGE_BYTES / @sizeOf(svc.Entropy256);
+    const e: svc.Entropy256 = @splat(7);
+    var buffered: usize = 0;
+    while (client_pipe.lane(1).tryProduce(&e)) : (buffered += 1) {}
+    try testing.expectEqual(capacity, buffered);
+}
+
+test "random: a device draw is credited once under its reserved identity" {
+    const io = std.Io.failing;
+    var buf: [256]u8 = undefined;
+    var seed: svc.Entropy256 = undefined;
+    for (&seed, 0..) |*b, i| b.* = @intCast(i + 1);
+    const dtb = randomTestDtb(&buf, seed);
+
+    var server: svc.Random256Server = .{};
+    try server.fromDevice(io, svc.Random256Server.seeded_bits, .{ .rng_seed = dev.random.RngSeed.init(dtb) });
+    try testing.expectEqual(@as(u16, 255), server.total);
+    // The same device reading again does not buy a second bucket.
+    try server.fromDevice(io, svc.Random256Server.seeded_bits, .{ .rng_seed = dev.random.RngSeed.init(dtb) });
+    try testing.expectEqual(@as(u16, 255), server.total);
+}
+
+/// randomTestDtb writes a minimal DTB holding `/chosen/rng-seed = seed` into
+/// `buf` and returns the slice written.
+fn randomTestDtb(buf: []u8, seed: svc.Entropy256) []u8 {
+    const off_struct: u32 = 40;
+    const struct_len: u32 = 4 + 4 + 4 + 8 + 4 + 4 + 4 + 32 + 4 + 4 + 4;
+    const off_strings: u32 = off_struct + struct_len;
+    const strings = "rng-seed\x00";
+    const total: u32 = off_strings + strings.len;
+
+    const put = struct {
+        fn word(b: []u8, off: u32, v: u32) void {
+            std.mem.writeInt(u32, b[off..][0..4], v, .big);
+        }
+    };
+    put.word(buf, 0, 0xd00d_feed);
+    put.word(buf, 4, total);
+    put.word(buf, 8, off_struct);
+    put.word(buf, 12, off_strings);
+    put.word(buf, 16, 0);
+    put.word(buf, 20, 17);
+    put.word(buf, 24, 16);
+    put.word(buf, 28, 0);
+    put.word(buf, 32, strings.len);
+    put.word(buf, 36, struct_len);
+
+    var o: u32 = off_struct;
+    put.word(buf, o, 1);
+    o += 4;
+    buf[o] = 0;
+    o += 4;
+    put.word(buf, o, 1);
+    o += 4;
+    @memcpy(buf[o..][0..7], "chosen\x00");
+    o += 8;
+    put.word(buf, o, 3);
+    o += 4;
+    put.word(buf, o, 32);
+    o += 4;
+    put.word(buf, o, 0);
+    o += 4;
+    @memcpy(buf[o..][0..32], &seed);
+    o += 32;
+    put.word(buf, o, 2);
+    o += 4;
+    put.word(buf, o, 2);
+    o += 4;
+    put.word(buf, o, 9);
+    o += 4;
+
+    @memcpy(buf[off_strings..][0..strings.len], strings);
+    return buf[0..total];
 }
 
 test {

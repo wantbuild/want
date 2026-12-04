@@ -37,14 +37,18 @@ pub const TokenSlice = Slice(cap.Cap.Token);
 /// layout is fixed and a parent compiled separately can build it: a pointer to
 /// one is passed in the last 64-bit register.
 ///
-/// ID 1 gets raw resources (`memory`, `cores`, `uarts`, `timers`) and sets
-/// userspace up from them. A scenario a dnu program launches gets a `user.Config`
-/// instead, not this.
+/// ID 1 gets raw resources (`memory`, `entropy`, `cores`, `uarts`, `timers`) and
+/// sets userspace up from them. A scenario a dnu program launches gets a
+/// `user.Config` instead, not this.
 pub const InitConfig = extern struct {
     /// cap_queue points to where the capability queue is mounted.
     cap_queue: Slice(u8),
     /// memory is a capability to all of the memory the system granted.
     memory: cap.Cap.Token,
+    /// entropy seeds the first process's random service. It is derived from a
+    /// fresh draw and is not the kernel's capability secret, so handing it over
+    /// does not let userspace forge capabilities.
+    entropy: [32]u8,
     /// cores is a slice of capabilities to each CPU core: each token points to
     /// a `ComputeSlice` for a full core.
     cores: Slice(cap.Cap.Token),

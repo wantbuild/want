@@ -15,6 +15,7 @@ const cap = svc.cap;
 const ecall = svc.ecall;
 const mem = svc.mem;
 const time = svc.time;
+const random = svc.random;
 const bytestream = svc.bytestream;
 const dev = user.dev;
 const user = @import("dnu/user");
@@ -154,11 +155,13 @@ fn pipeLen(comptime size: usize) u64 {
 
 const mem_pipe_len = pipeLen(mem.Client.pipe_config.size());
 const time_pipe_len = pipeLen(time.Client.pipe_config.size());
+const random_pipe_len = pipeLen(random.pipe_size);
 const console_pipe_len = pipeLen(bytestream.pipe_config.size());
 /// The exact sizes the pipe views need; the scratch mapping is rounded up to a
 /// power-of-two run for the capability, but `dev.Pipe.init` wants the footprint.
 const mem_pipe_size = mem.Client.pipe_config.size();
 const time_pipe_size = time.Client.pipe_config.size();
+const random_pipe_size = random.pipe_size;
 const console_pipe_size = bytestream.pipe_config.size();
 /// uart is the real serial device the boot mapped in. Only the console server
 /// writes it; the kernel is not told about it. The riscv64 machine memory-maps
@@ -295,6 +298,25 @@ const EcallService = struct {
     }
 };
 
+/// serveRandom keeps one child's entropy pipe moving: it drains any
+/// contributions the child offered, fills the take lane while there is room,
+/// and then wakes the child so a blocked take sees the new draws. The server
+/// was seeded in the setup loop, so `take` never waits here.
+fn serveRandom(io: std.Io, server: *random.Server256, pipe: *const dev.Pipe) void {
+    const give = pipe.lane(1);
+    var e: random.Entropy256 = undefined;
+    while (give.peek() != null) {
+        _ = give.consume(io, &e) catch break;
+        server.give(io, 0, e, 0) catch break;
+    }
+    const take = pipe.lane(0);
+    while (true) {
+        const draw = server.take(io, 0) catch break;
+        if (!take.tryProduce(&draw)) break;
+    }
+    take.wake(io);
+}
+
 fn main(init: user.Init) !void {
     const boot_cfg = init.boot orelse user.exit(0xee);
     const caps = init.caps orelse user.exit(0xee);
@@ -320,13 +342,14 @@ fn main(init: user.Init) !void {
 
     const mem_on = p.flags & plan_mod.Plan.flag_mem != 0;
     const time_on = p.flags & plan_mod.Plan.flag_time != 0;
+    const random_on = p.flags & plan_mod.Plan.flag_random != 0;
     const console_on = p.flags & plan_mod.Plan.flag_console != 0;
     const shared_on = p.flags & plan_mod.Plan.flag_shared != 0;
     const ecall_on = p.flags & plan_mod.Plan.flag_ecall != 0;
 
     // Scratch layout: one stack per environment, then the shared page, then one
-    // DynMem pipe and one clock pipe per environment, then one forwarded-ecall
-    // queue per environment, then one heap per environment.
+    // DynMem pipe, one clock pipe, and one entropy pipe per environment, then
+    // one forwarded-ecall queue per environment, then one heap per environment.
     const stack_len = p.stack_pages * page_bytes;
     var at = std.mem.alignForward(u64, scratch_va + n * stack_len, page_bytes);
     const shared_phys = at;
@@ -337,6 +360,8 @@ fn main(init: user.Init) !void {
     if (time_on) at = time_pipes_at + n * time_pipe_len;
     const console_pipes_at = std.mem.alignForward(u64, at, page_bytes);
     if (console_on) at = console_pipes_at + n * console_pipe_len;
+    const random_pipes_at = std.mem.alignForward(u64, at, page_bytes);
+    if (random_on) at = random_pipes_at + n * random_pipe_len;
     const ecall_pipes_at = std.mem.alignForward(u64, at, page_bytes);
     if (ecall_on) at = ecall_pipes_at + n * ecall_pipe_len;
     // One page per environment is the control block the kernel stores the
@@ -358,6 +383,8 @@ fn main(init: user.Init) !void {
     var servers: [max_envs]mem.Server = undefined;
     var clocks: [max_envs]time.Server = undefined;
     var clock_services: [max_envs]time.Clock = undefined;
+    var randoms: [max_envs]random.Server256 = undefined;
+    var random_pipes: [max_envs]dev.Pipe = undefined;
     var consoles: [max_envs]dev.Pipe = undefined;
     var ecall_lanes: [max_envs][2]dev.Pipe.LaneSpec = undefined;
     var ecall_services: [max_envs]EcallService = undefined;
@@ -480,6 +507,23 @@ fn main(init: user.Init) !void {
             consoles[i] = dev.Pipe.init(@as([*]u8, @ptrFromInt(pipe_at))[0..console_pipe_size], &bytestream.source_lanes) catch user.exit(0xa7);
         }
 
+        // The entropy pipe is two lanes: the child takes draws and, in
+        // principle, gives contributions. The pool is seeded from the boot
+        // handoff, which is not the kernel's capability secret. The pool credits
+        // at most 255 bits per source, so one handoff cannot seed it alone: a
+        // real machine has several entropy sources, and here the handoff is
+        // credited from a few identities to stand in for them.
+        if (random_on) {
+            const pipe_at = random_pipes_at + i * random_pipe_len;
+            const pipe_tok = caps.mint_space(init.io, pipe_at, random_pipe_len) catch user.exit(0xa3);
+            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.random_pipe), .log_size = 0 }, pipe_tok, random_pipe_len) catch user.exit(0xa3);
+            random_pipes[i] = dev.Pipe.init(@as([*]u8, @ptrFromInt(pipe_at))[0..random_pipe_size], &random.server_lanes) catch user.exit(0xa7);
+            randoms[i] = .{};
+            for (0..4) |k| {
+                randoms[i].give(init.io, @intCast(k), boot_cfg.entropy, random.Server256.seeded_bits) catch user.exit(0xa8);
+            }
+        }
+
         // The child's environment is a `Config` at the top of its stack: the
         // parent names every address the child may use and points the last
         // register at it. The child names nothing of its own.
@@ -490,6 +534,7 @@ fn main(init: user.Init) !void {
             .caps_queue = caps_queue,
             .mem_queue = if (mem_on) @as([*]const u8, @ptrFromInt(mem_pipe_va))[0..mem.Client.pipe_config.size()] else null,
             .time_queue = if (time_on) @as([*]const u8, @ptrFromInt(p.time_pipe))[0..time.Client.pipe_config.size()] else null,
+            .random_queue = if (random_on) @as([*]const u8, @ptrFromInt(p.random_pipe))[0..random_pipe_size] else null,
             .console_queue = if (console_on) @as([*]const u8, @ptrFromInt(p.console_pipe))[0..bytestream.pipe_config.size()] else null,
         };
 
@@ -553,6 +598,10 @@ fn main(init: user.Init) !void {
             if (clocks[i].pipe.lane(0).peek() != null) clocks[i].serveOne(init.io) catch {};
             if (clocks[i].earliest()) |deadline| clocks[i].advance(init.io, deadline) catch {};
         };
+        if (random_on) for (0..n) |i| {
+            if (done[i]) continue;
+            serveRandom(init.io, &randoms[i], &random_pipes[i]);
+        };
         if (ecall_on) for (0..n) |i| {
             if (ecall_services[i].done) continue;
             while (ecall_servers[i].serveReady(init.io) catch false) {}
@@ -562,9 +611,10 @@ fn main(init: user.Init) !void {
         // Watch the reply lane and every pending service lane. `kinds` records
         // which service each watch belongs to, so the changed index routes back
         // to the pipe that has work.
-        var watches: [8]user.WatchAny = undefined;
-        var kinds: [8]u8 = undefined;
-        var owners: [8]u8 = undefined;
+        // The reply lane plus up to five service lanes per environment.
+        var watches: [1 + 5 * max_envs]user.WatchAny = undefined;
+        var kinds: [1 + 5 * max_envs]u8 = undefined;
+        var owners: [1 + 5 * max_envs]u8 = undefined;
         var count: usize = 0;
         watches[count] = user.Watch64.init(@ptrFromInt(@intFromPtr(caps.replyWake())), caps.replyWake().*).any();
         kinds[count] = 0;
@@ -597,6 +647,17 @@ fn main(init: user.Init) !void {
             owners[count] = @intCast(i);
             count += 1;
         };
+        if (random_on) for (0..n) |i| {
+            if (done[i]) continue;
+            if (count == watches.len) user.exit(0xbf);
+            // The take lane is a producer lane here, so room appears when the
+            // child consumes and advances the tail.
+            const tail = random_pipes[i].lane(0).tail;
+            watches[count] = user.Watch64.init(@ptrFromInt(@intFromPtr(tail)), tail.*).any();
+            kinds[count] = 5;
+            owners[count] = @intCast(i);
+            count += 1;
+        };
         if (ecall_on) for (0..n) |i| {
             if (ecall_services[i].done) continue;
             if (count == watches.len) user.exit(0xbf);
@@ -622,6 +683,7 @@ fn main(init: user.Init) !void {
                     uart.write(buf[0..len]);
                 }
             },
+            5 => serveRandom(init.io, &randoms[i], &random_pipes[i]),
             4 => {
                 if (!ecall_services[i].done) {
                     while (ecall_servers[i].serveReady(init.io) catch false) {}

@@ -27,7 +27,11 @@ fn main(init: user.Init) !void {
         init.alloc,
         if (stderr) |*w| w else null,
         init.fs,
-        .{ .req_queue_len = req_queue_len, .resp_queue_len = resp_queue_len },
+        .{
+            .req_queue_len = req_queue_len,
+            .resp_queue_len = resp_queue_len,
+            .seed = linuxemu.seedFromIo(init.io),
+        },
     );
     linux.run(linux_guest.elf, &.{"linuxprog"}, &.{"GOMAXPROCS=1"});
 }

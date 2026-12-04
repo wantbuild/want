@@ -372,7 +372,7 @@ test "prog15: linuxemu runs a Go program" {
     // exits.
     const plan = plan_mod.Plan{
         .num_envs = 1,
-        .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_console,
+        .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_console | plan_mod.Plan.flag_random,
         .wait_mask = 1,
     };
     try checkBothOn(a, io, &linux_archs, "prog15", plan, 128 << 20, &.{"hello from go"});
@@ -447,7 +447,7 @@ test "prog13: linuxemu runs a Linux guest" {
     // the clock, and exits 0. A DynMem heap and a console are its resources.
     const plan = plan_mod.Plan{
         .num_envs = 1,
-        .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_console,
+        .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_console | plan_mod.Plan.flag_random,
         .wait_mask = 1,
     };
     try checkBothOn(a, io, &linux_archs, "prog13", plan, null, &.{ "linuxemu: hello from linux", "linuxemu: done", "env status = 0x0" });
@@ -602,4 +602,14 @@ test "prog9: fiber futex timeouts share the hosted clock" {
     var plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_time | plan_mod.Plan.flag_shared };
     plan.time_pipe = 0x1_0002_0000;
     try checkBoth(a, io, "prog9", plan, null, &.{ "env status = 0x2" });
+}
+
+test "prog16: std.Io random draws from the seeded entropy service" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The first process seeds the entropy pool from `boot.InitConfig.entropy`
+    // and serves this pipe; a zero draw would mean the service never ran.
+    const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_random, .wait_mask = 1 };
+    try checkBoth(a, io, "prog16", plan, null, &.{"env status = 0x99"});
 }

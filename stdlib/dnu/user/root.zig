@@ -106,6 +106,8 @@ pub const Config = struct {
     alloc_base: u64 = 0x4_0000_0000,
     /// time_queue is the queue memory of the clock service pipe.
     time_queue: ?[]const u8 = null,
+    /// random_queue is the queue memory of the entropy service pipe.
+    random_queue: ?[]const u8 = null,
     /// socket_queue is the queue memory of the socket service pipe.
     socket_queue: ?[]const u8 = null,
     /// fs_queue is the queue memory of the filesystem service pipe.
@@ -155,6 +157,9 @@ const Services = struct {
     time_ask: time.proto.FixedClient(4) = undefined,
     time_client: time.Client = undefined,
 
+    random_pipe: dev.Pipe = undefined,
+    random_client: svc.random.Client256 = undefined,
+
     socket_ask: socket.proto.FixedClient(4) = undefined,
     socket_client: socket.Client = undefined,
     fs_client: fs.Client = undefined,
@@ -188,6 +193,10 @@ const Services = struct {
             self.time_ask = time.proto.FixedClient(4).init(queue_mem) catch unreachable;
             self.time_client = .init(self.time_ask.service());
         }
+        if (config.random_queue) |queue_mem| {
+            self.random_pipe = dev.Pipe.init(queue_mem, &svc.random.client_lanes) catch unreachable;
+            self.random_client = .init(.{ .pipe = self.random_pipe, .lane_offset = 0 });
+        }
         if (config.console_queue) |queue_mem| {
             self.console_pipe = dev.Pipe.init(queue_mem, &bytestream.lanes) catch unreachable;
             self.console_sink = bytestream.Sink.init(.{ .pipe = self.console_pipe, .lane_offset = 0 });
@@ -196,6 +205,7 @@ const Services = struct {
             .time = if (config.time_queue != null) &self.time_client else null,
             .console = if (config.console_queue != null) &self.console_sink else null,
             .caps = if (config.caps_queue != null) &self.caps_client else null,
+            .entropy = if (config.random_queue != null) &self.random_client else null,
         });
 
         // Both service queues make a heap; anything less means no heap. The
