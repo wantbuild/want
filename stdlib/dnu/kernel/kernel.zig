@@ -206,8 +206,16 @@ pub const Kernel = struct {
             // the reply lane: `tryProduce` advances the cursor but does not
             // itself wake a guest parked on it.
             if (self.capServer(ent.iden)) |server| {
+                // `serveOneNB` also returns true when it takes a request but
+                // holds it (a `waitFor` whose target is still running). Only
+                // wake the reply lane if a reply actually advanced it, or a
+                // parked client would resume with no changed watch.
+                const reply_head = server.pipe.lane(cap.ask_base + 1).head;
+                const before = reply_head.*;
                 if (server.serveOneNB()) {
-                    self.wake(self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32));
+                    if (reply_head.* != before) {
+                        self.wake(self.resolveKernel(@intFromPtr(reply_head)), std.math.maxInt(u32));
+                    }
                     worked = true;
                 }
             }
@@ -728,7 +736,10 @@ pub const Kernel = struct {
         const buf = try self.a.alignedAlloc(u8, .fromByteUnits(page), roundUp(size, page));
         errdefer self.a.free(buf);
         @memset(buf, 0);
-        try env.mount(&self.refcounts, addr, @intFromPtr(buf.ptr), buf.len);
+        // The refcount keys are hardware pages, so hand `env.mount` the pool
+        // page's physical address rather than its kernel pointer.
+        const buf_hw = self.env.resolve(null, @intFromPtr(buf.ptr)) catch @intFromPtr(buf.ptr);
+        try env.mount(&self.refcounts, addr, buf_hw, buf.len);
         const server = try CapServer.init(self.secret, id, buf[0..size], CapHandler.service(self));
         env.cap = server;
         env.cap_buf = buf;

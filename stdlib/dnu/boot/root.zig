@@ -46,7 +46,7 @@ pub const default_scratch: u64 = 48 << 20;
 
 /// Arch names the qemu machine a boot image targets. The boot and the host
 /// must agree on every fixed address, so both come from `ArchConfig`.
-pub const Arch = enum { riscv64, amd64 };
+pub const Arch = enum { riscv64, amd64, arm64 };
 
 /// ArchConfig is the per-arch set of fixed addresses `create` and `qemuArgs`
 /// must agree with the boot on.
@@ -71,6 +71,12 @@ pub fn archConfig(arch: Arch) ArchConfig {
             .plan_addr = 0x0200_0000,
             .arena_start = 0x0400_0000,
             .scenario_addr = 0x0300_0000,
+        },
+        .arm64 => .{
+            .ram_base = 0x4000_0000,
+            .plan_addr = 0x4200_0000,
+            .arena_start = 0x4400_0000,
+            .scenario_addr = 0x4300_0000,
         },
     };
 }
@@ -210,9 +216,19 @@ pub const BootImage = struct {
             try argv.append(a, try std.fmt.allocPrint(a, "memory-backend-file,id=dnurm,size={d},mem-path={s},share=on", .{ self.ram_bytes, path }));
         }
         try argv.append(a, "-machine");
-        try argv.append(a, if (self.arch == .riscv64) "virt" else "pc");
+        try argv.append(a, switch (self.arch) {
+            .amd64 => "pc",
+            .riscv64 => "virt",
+            // EL2 gives QEMU the HVC conduit its PSCI is reached on; the boot
+            // drops from EL2 to EL1 before running the kernel.
+            .arm64 => "virt,virtualization=on",
+        });
         try argv.append(a, "-cpu");
-        try argv.append(a, if (self.arch == .riscv64) "rv64,zkr=on,d=on,f=on" else "max");
+        try argv.append(a, switch (self.arch) {
+            .riscv64 => "rv64,zkr=on,d=on,f=on",
+            .amd64 => "max",
+            .arm64 => "cortex-a57",
+        });
         if (self.arch == .riscv64) {
             try argv.append(a, "-bios");
             try argv.append(a, "none");

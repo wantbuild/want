@@ -52,6 +52,13 @@ pub fn add(
         .os_tag = .freestanding,
         .cpu_model = .baseline,
     });
+    // The arm64 userspace and boot target. The same sources build for all
+    // three; the kernel picks `mach.Space`/`mach.Thread` from the target.
+    const arm64_user_target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .freestanding,
+        .cpu_model = .baseline,
+    });
 
     // linuxemu hosts a Linux/RISC-V binary. Its guest image is a real Linux ELF
     // cross-compiled here, embedded as bytes so the test is self-contained.
@@ -283,6 +290,38 @@ pub fn add(
     const dnu_boot_amd64_step = b.step("dnu-boot-amd64", "Build the bare-metal amd64 boot image");
     dnu_boot_amd64_step.dependOn(&boot_amd64_exe.step);
 
+    // The arm64 twin of the boot image: the same kernel sources, an AArch64
+    // entry trampoline, and the high-half linker script.
+    const boot_arm64_exe = b.addExecutable(.{
+        .name = "dnu-boot-arm64",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/dnu/boot/arm64.zig"),
+            .target = arm64_user_target,
+            // ReleaseSmall miscompiles the arm64 boot (the guest hangs before
+            // its first ecall); ReleaseSafe is correct, so keep checks on.
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "dnu/dev", .module = dev },
+                .{ .name = "dnu/mach", .module = mach },
+                .{ .name = "dnu/svc", .module = svc },
+                .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/kernel", .module = kernel },
+                .{ .name = "init", .module = init_mod },
+                .{ .name = "dnu/plan", .module = plan_mod },
+            },
+        }),
+    });
+    boot_arm64_exe.root_module.addAssemblyFile(b.path("stdlib/dnu/boot/arm64_entry.S"));
+    boot_arm64_exe.linker_script = b.path("stdlib/dnu/boot/arm64.ld");
+    const boot_arm64_wf = b.addWriteFiles();
+    _ = boot_arm64_wf.addCopyFile(boot_arm64_exe.getEmittedBin(), "boot-arm64.elf");
+    const boot_image_arm64 = b.addModule("boot_image_arm64", .{
+        .root_source_file = boot_arm64_wf.add("boot_image_arm64.zig", "pub const elf = @embedFile(\"boot-arm64.elf\");\n"),
+        .target = target,
+    });
+    const dnu_boot_arm64_step = b.step("dnu-boot-arm64", "Build the bare-metal arm64 boot image");
+    dnu_boot_arm64_step.dependOn(&boot_arm64_exe.step);
+
     // The amd64 twins of the userspace programs and PID 1, including the
     // x86_64 linuxemu and the Linux guests it hosts.
     const linux_guest_target_amd64 = b.resolveTargetQuery(.{
@@ -396,6 +435,57 @@ pub fn add(
     const testinit_image_amd64 = b.addModule("testinit_image_amd64", .{
         .root_source_file = testinit_wf_amd64.add("testinit_image_amd64.zig", "pub const elf = @embedFile(\"testinit\");\n"),
         .target = amd64_user_target,
+    });
+
+    // The arm64 twins of the userspace programs and PID 1. `prog13` and
+    // `prog15` host a Linux binary, and the `linux` ABI and `linuxemu` only
+    // define the riscv64 and amd64 guest architectures, so they are left out
+    // here; the tests that run them stay riscv64/amd64.
+    const arm64_guest_wf = b.addWriteFiles();
+    var arm64_guest_source: std.ArrayList(u8) = .empty;
+    defer arm64_guest_source.deinit(b.allocator);
+    for (guest_stems.items) |stem| {
+        if (std.mem.eql(u8, stem, "prog13") or std.mem.eql(u8, stem, "prog15")) continue;
+        const guest = b.addExecutable(.{
+            .name = b.fmt("faayn-arm64-{s}", .{stem}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.pathJoin(&.{ guest_dir, b.fmt("{s}.zig", .{stem}) })),
+                .target = arm64_user_target,
+                .optimize = .ReleaseSmall,
+                .imports = &.{
+                    .{ .name = "dnu/user", .module = user },
+                    .{ .name = "dnu/svc", .module = svc },
+                },
+            }),
+        });
+        guest_steps.append(b.allocator, &guest.step) catch @panic("OOM");
+        _ = arm64_guest_wf.addCopyFile(guest.getEmittedBin(), stem);
+        arm64_guest_source.appendSlice(b.allocator, b.fmt("pub const {s} = @embedFile(\"{s}\");\n", .{ stem, stem })) catch @panic("OOM");
+    }
+    const arm64_guest_zig = arm64_guest_wf.add("user_guest_arm64.zig", arm64_guest_source.items);
+    const user_guest_arm64 = b.addModule("user_guest_arm64", .{
+        .root_source_file = arm64_guest_zig,
+        .target = arm64_user_target,
+    });
+    const testinit_exe_arm64 = b.addExecutable(.{
+        .name = "faayn-arm64-test-init",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/dnu/testdata/testinit.zig"),
+            .target = arm64_user_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dnu/user", .module = user },
+                .{ .name = "dnu/svc", .module = svc },
+                .{ .name = "dnu/plan", .module = plan_mod },
+            },
+        }),
+    });
+    guest_steps.append(b.allocator, &testinit_exe_arm64.step) catch @panic("OOM");
+    const testinit_wf_arm64 = b.addWriteFiles();
+    _ = testinit_wf_arm64.addCopyFile(testinit_exe_arm64.getEmittedBin(), "testinit");
+    const testinit_image_arm64 = b.addModule("testinit_image_arm64", .{
+        .root_source_file = testinit_wf_arm64.add("testinit_image_arm64.zig", "pub const elf = @embedFile(\"testinit\");\n"),
+        .target = arm64_user_target,
     });
 
     // The dnu benchmarks: each `stdlib/dnu/bench/*.zig` becomes an executable
@@ -522,6 +612,9 @@ pub fn add(
                 .{ .name = "boot_image_amd64", .module = boot_image_amd64 },
                 .{ .name = "testinit_image_amd64", .module = testinit_image_amd64 },
                 .{ .name = "user_guest_amd64", .module = user_guest_amd64 },
+                .{ .name = "boot_image_arm64", .module = boot_image_arm64 },
+                .{ .name = "testinit_image_arm64", .module = testinit_image_arm64 },
+                .{ .name = "user_guest_arm64", .module = user_guest_arm64 },
                 .{ .name = "dnu/plan", .module = plan_mod },
                 .{ .name = "dnu/boot", .module = boot_mod },
             },

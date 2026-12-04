@@ -24,6 +24,11 @@ fn rawEcall(op: u64, a0: u64) u64 {
             : [op] "{rax}" (op),
               [a0] "{rdi}" (a0),
             : .{ .rcx = true, .r11 = true, .memory = true }),
+        .aarch64 => asm volatile ("svc #0"
+            : [ret] "={x0}" (-> u64),
+            : [op] "{x8}" (op),
+              [a0] "{x0}" (a0),
+            : .{ .memory = true }),
         else => @compileError("prog12: no ecall for " ++ @tagName(builtin.cpu.arch)),
     };
 }

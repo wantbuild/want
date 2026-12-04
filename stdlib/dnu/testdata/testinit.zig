@@ -86,6 +86,7 @@ const em_riscv: u16 = 243;
 const em_expected: u16 = switch (builtin.cpu.arch) {
     .riscv64 => em_riscv,
     .x86_64 => 0x3e,
+    .aarch64 => 0xb7,
     else => @compileError("testinit: no ELF machine for " ++ @tagName(builtin.cpu.arch)),
 };
 
@@ -162,7 +163,11 @@ const console_pipe_size = bytestream.pipe_config.size();
 /// uart is the real serial device the boot mapped in. Only the console server
 /// writes it; the kernel is not told about it. The riscv64 machine memory-maps
 /// it, and the amd64 machine exposes it on the 16550 I/O ports.
-const uart_addr: usize = if (builtin.cpu.arch == .riscv64) 0x1000_0000 else 0x3f8;
+const uart_addr: usize = switch (builtin.cpu.arch) {
+    .riscv64 => 0x1000_0000,
+    .aarch64 => 0x0900_0000,
+    else => 0x3f8,
+};
 const uart = dev.UART.initAt(@ptrFromInt(uart_addr));
 
 /// ecall_req_len and ecall_resp_len size the forwarded-ecall queues `testinit`

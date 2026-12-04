@@ -18,13 +18,21 @@ const testinit_image = @import("testinit_image");
 const testinit_image_amd64 = @import("testinit_image_amd64");
 const user_guest = @import("user_guest");
 const user_guest_amd64 = @import("user_guest_amd64");
+const boot_image_arm64 = @import("boot_image_arm64");
+const testinit_image_arm64 = @import("testinit_image_arm64");
+const user_guest_arm64 = @import("user_guest_arm64");
 const plan_mod = @import("dnu/plan");
 
 /// Arch is a machine the harness can boot.
-const Arch = enum { riscv64, amd64 };
+const Arch = enum { riscv64, amd64, arm64 };
 
 /// archs is every machine the harness tries, in order.
-const archs = [_]Arch{ .riscv64, .amd64 };
+const archs = [_]Arch{ .riscv64, .amd64, .arm64 };
+
+/// linux_archs is the subset that can host a Linux guest through `linuxemu`.
+/// The `linux` ABI defines only the riscv64 and amd64 guest architectures, so
+/// the two linuxemu scenarios stay off arm64.
+const linux_archs = [_]Arch{ .riscv64, .amd64 };
 
 /// qemuExe is the QEMU the test runs for `arch`: the arch's `WANT_QEMU_*`
 /// variable when set, then `WANT_QEMU`, and the arch's default binary.
@@ -32,12 +40,14 @@ fn qemuExe(arch: Arch) []const u8 {
     const env_name = switch (arch) {
         .riscv64 => "WANT_QEMU_RISCV64",
         .amd64 => "WANT_QEMU_AMD64",
+        .arm64 => "WANT_QEMU_ARM64",
     };
     if (std.c.getenv(env_name)) |p| return std.mem.span(p);
     if (std.c.getenv("WANT_QEMU")) |p| return std.mem.span(p);
     return switch (arch) {
         .riscv64 => "qemu-system-riscv64",
         .amd64 => "qemu-system-x86_64",
+        .arm64 => "qemu-system-aarch64",
     };
 }
 
@@ -72,6 +82,7 @@ fn kernelFor(arch: Arch) []const u8 {
     return switch (arch) {
         .riscv64 => boot_image.elf,
         .amd64 => boot_image_amd64.elf,
+        .arm64 => boot_image_arm64.elf,
     };
 }
 
@@ -79,6 +90,7 @@ fn testinitFor(arch: Arch) []const u8 {
     return switch (arch) {
         .riscv64 => testinit_image.elf,
         .amd64 => testinit_image_amd64.elf,
+        .arm64 => testinit_image_arm64.elf,
     };
 }
 
@@ -87,6 +99,11 @@ fn prog(arch: Arch, comptime name: []const u8) []const u8 {
     return switch (arch) {
         .riscv64 => @field(user_guest, name),
         .amd64 => @field(user_guest_amd64, name),
+        // `prog13` and `prog15` host a Linux binary and only build for the
+        // riscv64 and amd64 guest ABIs; the arm64 module has no such entry, so
+        // fall back to the riscv ELF. Those tests run on `linux_archs`, which
+        // excludes arm64, so the fallback is never booted.
+        .arm64 => if (@hasDecl(user_guest_arm64, name)) @field(user_guest_arm64, name) else @field(user_guest, name),
     };
 }
 
@@ -156,6 +173,7 @@ fn bootSerial(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, pla
         .arch = switch (arch) {
             .riscv64 => .riscv64,
             .amd64 => .amd64,
+            .arm64 => .arm64,
         },
     });
     const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe(arch));
@@ -202,6 +220,7 @@ fn bootProgram(a: std.mem.Allocator, io: std.Io, arch: Arch, program: []const u8
         .arch = switch (arch) {
             .riscv64 => .riscv64,
             .amd64 => .amd64,
+            .arm64 => .arm64,
         },
     });
     const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe(arch));
@@ -237,8 +256,14 @@ fn twoEnv(first: u64, second: u64) plan_mod.Plan {
 /// checkBoth runs the scenario `name` on every architecture with a usable QEMU
 /// and requires every needle in each output. It skips only when no QEMU ran.
 fn checkBoth(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: plan_mod.Plan, scratch: ?u64, needles: []const []const u8) !void {
+    return checkBothOn(a, io, &archs, name, plan, scratch, needles);
+}
+
+/// checkBothOn is `checkBoth` over an explicit architecture list, so a scenario
+/// with an architecture-specific payload can narrow the set.
+fn checkBothOn(a: std.mem.Allocator, io: std.Io, arches: []const Arch, comptime name: []const u8, plan: plan_mod.Plan, scratch: ?u64, needles: []const []const u8) !void {
     var ran = false;
-    for (archs) |arch| {
+    for (arches) |arch| {
         if (!hasQemu(io, arch)) continue;
         const program = prog(arch, name);
         const out = if (scratch) |s|
@@ -282,6 +307,7 @@ fn pageFaultStatus(arch: Arch) u64 {
     return switch (arch) {
         .riscv64 => 0xf,
         .amd64 => 0xe,
+        .arm64 => 0x24,
     };
 }
 
@@ -349,7 +375,7 @@ test "prog15: linuxemu runs a Go program" {
         .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_console,
         .wait_mask = 1,
     };
-    try checkBoth(a, io, "prog15", plan, 128 << 20, &.{"hello from go"});
+    try checkBothOn(a, io, &linux_archs, "prog15", plan, 128 << 20, &.{"hello from go"});
 }
 
 test "createBootImage sizes the first process's memory" {
@@ -424,7 +450,7 @@ test "prog13: linuxemu runs a Linux guest" {
         .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_console,
         .wait_mask = 1,
     };
-    try checkBoth(a, io, "prog13", plan, null, &.{ "linuxemu: hello from linux", "linuxemu: done", "env status = 0x0" });
+    try checkBothOn(a, io, &linux_archs, "prog13", plan, null, &.{ "linuxemu: hello from linux", "linuxemu: done", "env status = 0x0" });
 }
 
 test "prog5: the hosted DynMem service backs the allocator" {

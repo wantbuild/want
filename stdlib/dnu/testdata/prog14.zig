@@ -17,8 +17,12 @@ pub const std_options: std.Options = .{
 };
 
 /// uart is the UART the boot maps into the first process: memory-mapped on
-/// riscv64, the 16550 I/O ports on amd64.
-const uart_addr: usize = if (builtin.cpu.arch == .riscv64) 0x1000_0000 else 0x3f8;
+/// riscv64 and arm64, the 16550 I/O ports on amd64.
+const uart_addr: usize = switch (builtin.cpu.arch) {
+    .riscv64 => 0x1000_0000,
+    .aarch64 => 0x0900_0000,
+    else => 0x3f8,
+};
 const uart = user.dev.UART.initAt(@ptrFromInt(uart_addr));
 
 /// window_va is where this program maps the `memory` capability. It is test

@@ -68,6 +68,12 @@ pub const Config = struct {
     scenario_addr: u64 = 0,
     scenario_max: u64 = 0,
     scenario_va: u64 = 0,
+    /// phys_offset is the offset from a kernel pointer to the physical address
+    /// of the same byte: 0 when the kernel addresses memory directly (or by an
+    /// identity map), or `kernel_vma` when the kernel runs at a high virtual
+    /// address. Capabilities name physical addresses, so the free arena tail
+    /// is lowered by it.
+    phys_offset: u64 = 0,
 };
 
 /// launch builds and runs the first environment, returning the status it left
@@ -83,16 +89,16 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
 
     // The root environment's state lives in a page the boot sets aside for it.
     const block = try allocSpan(page_bytes);
-    try k.reserve(@intFromPtr(block.ptr));
-    const id = try k.create(0, @intFromPtr(block.ptr), null);
+    try k.reserve(@intFromPtr(block.ptr) - config.phys_offset);
+    const id = try k.create(0, @intFromPtr(block.ptr) - config.phys_offset, null);
     for (loaded.segments) |seg| {
-        try k.mount(id, seg.at, seg.start, seg.bytes);
+        try k.mount(id, seg.at, seg.start - config.phys_offset, seg.bytes);
     }
 
     // The stack is one contiguous span of the same region.
     const stack_len = config.stack_pages * page_bytes;
     const stack = try allocSpan(stack_len);
-    try k.mount(id, config.stack_top - stack_len, @intFromPtr(stack.ptr), stack_len);
+    try k.mount(id, config.stack_top - stack_len, @intFromPtr(stack.ptr) - config.phys_offset, stack_len);
 
     // The capability service's pipe, mapped into the kernel and the guest.
     try k.attachCapServer(id, config.caps_addr);
@@ -112,7 +118,7 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
     const free_len: u64 = @intCast(arena.len - cursor);
     const memory_cap: cap.Cap = .{
         .target = .{ .shared = .{
-            .prefix = floorPrefix(free_start, free_len),
+            .prefix = floorPrefix(free_start - config.phys_offset, free_len),
             .read = true,
             .write = true,
             .execute = false,

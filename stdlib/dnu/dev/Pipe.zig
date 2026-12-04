@@ -395,11 +395,16 @@ pub const Lane = struct {
     }
 
     /// waitIO blocks until the lane has data (consumer) or room (producer),
-    /// waiting on the peer cursor through `io`. It is a cancelation point.
-    fn waitIO(self: Lane, io: std.Io) std.Io.Cancelable!void {
+    /// waiting on the peer cursor through `io`. `expect` is the peer cursor
+    /// value read *before* the caller's emptiness check: the futex compares
+    /// against it, so a produce/consume that lands between the check and the
+    /// wait is not lost. Reading the cursor fresh here would pass the already
+    /// advanced value and park even though the lane changed. It is a
+    /// cancelation point.
+    fn waitIO(self: Lane, io: std.Io, expect: u64) std.Io.Cancelable!void {
         switch (self.spec.direction) {
-            .consumer => try io.futexWait(u32, @ptrCast(self.head), @truncate(self.head.*)),
-            .producer => try io.futexWait(u32, @ptrCast(self.tail), @truncate(self.tail.*)),
+            .consumer => try io.futexWait(u32, @ptrCast(self.head), @truncate(expect)),
+            .producer => try io.futexWait(u32, @ptrCast(self.tail), @truncate(expect)),
         }
     }
 
@@ -419,14 +424,23 @@ pub const Lane = struct {
             const e: usize = @intCast(self.spec.element);
             if (data.len != e) return error.BadElementSize;
         }
-        while (!self.tryProduce(data)) try self.waitIO(io);
-        self.wakeIO(io);
+        while (true) {
+            // Capture the peer cursor before the full check so a consume that
+            // races the wait leaves the futex with a stale value to compare.
+            const expect = self.tail.*;
+            if (self.tryProduce(data)) {
+                self.wakeIO(io);
+                return;
+            }
+            try self.waitIO(io, expect);
+        }
     }
 
     /// consume waits through `io` for data and then wakes the producer. It is a
     /// cancelation point and returns the element length.
     pub fn consume(self: Lane, io: std.Io, out: []u8) IoError!usize {
         while (true) {
+            const expect = self.head.*;
             if (self.tryConsume(out)) |n| {
                 self.wakeIO(io);
                 return n;
@@ -434,7 +448,7 @@ pub const Lane = struct {
             if (self.peek()) |need| {
                 if (out.len < need) return error.BufferTooSmall;
             }
-            try self.waitIO(io);
+            try self.waitIO(io, expect);
         }
     }
 
@@ -445,12 +459,14 @@ pub const Lane = struct {
     pub fn wait(self: Lane, io: std.Io) void {
         switch (self.spec.direction) {
             .consumer => {
+                const expect = self.head.*;
                 if (self.head.* != self.tail.*) return;
-                io.futexWaitUncancelable(u32, @ptrCast(self.head), @truncate(self.head.*));
+                io.futexWaitUncancelable(u32, @ptrCast(self.head), @truncate(expect));
             },
             .producer => {
+                const expect = self.tail.*;
                 if (self.head.* - self.tail.* < self.capacity()) return;
-                io.futexWaitUncancelable(u32, @ptrCast(self.tail), @truncate(self.tail.*));
+                io.futexWaitUncancelable(u32, @ptrCast(self.tail), @truncate(expect));
             },
         }
     }

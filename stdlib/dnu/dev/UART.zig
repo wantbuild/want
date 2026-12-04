@@ -1,14 +1,15 @@
 //! Uart is the machine's first console: the boot path logs through it before
 //! any driver or userspace exists, and the console server drives it directly.
 //!
-//! Two implementations exist. On the riscv64 QEMU `virt` machine the UART is
+//! Three implementations exist. On the riscv64 QEMU `virt` machine the UART is
 //! the SiFive block at 0x10000000 and every register is memory-mapped. On an
 //! amd64 `pc` machine it is the 16550 at I/O port 0x3f8, so the guest uses
 //! `in`/`out` and needs the TSS I/O map to allow the port (the boot leaves the
-//! map absent, which permits all ports).
+//! map absent, which permits all ports). On an arm64 `virt` machine it is the
+//! PL011 at 0x09000000, a different memory-mapped shape.
 //!
-//! The host build (not a guest) keeps the memory-mapped shape so the device
-//! layout tests stay meaningful.
+//! The host build (not a guest) keeps the SiFive memory-mapped shape so the
+//! device layout tests stay meaningful.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -105,5 +106,39 @@ const Port = struct {
     }
 };
 
+/// Pl011 is the Arm PrimeCell UART (PL011) the arm64 `virt` machine maps at
+/// 0x09000000. Only the data and flag registers are needed for a polled
+/// console.
+const Pl011 = extern struct {
+    /// dr is the data register: a write transmits, a read receives.
+    dr: u32,
+    /// rsr_ecr is the receive status / error clear register.
+    rsr_ecr: u32,
+    _reserved0: [4]u32,
+    /// fr is the flag register. `txff` is set while the transmit FIFO is full.
+    fr: u32,
+    _reserved1: [1]u32,
+    _reserved2: [13]u32,
+
+    /// txff is the transmit-FIFO-full flag in `fr`.
+    const txff: u32 = 1 << 5;
+
+    /// initAt views the UART's registers at `x`.
+    pub fn initAt(x: *anyopaque) *volatile Pl011 {
+        return @ptrCast(@alignCast(x));
+    }
+
+    /// putc waits for the transmit FIFO to have room and writes one byte.
+    pub fn putc(self: *volatile Pl011, c: u8) void {
+        while (self.fr & txff != 0) {}
+        self.dr = c;
+    }
+
+    /// write sends every byte of `bytes`, in order.
+    pub fn write(self: *volatile Pl011, bytes: []const u8) void {
+        for (bytes) |c| self.putc(c);
+    }
+};
+
 /// UART is the machine's console shape.
-pub const UART = if (use_port) Port else Mmio;
+pub const UART = if (use_port) Port else if (builtin.cpu.arch == .aarch64) Pl011 else Mmio;

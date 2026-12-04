@@ -921,6 +921,62 @@ inline fn switchCtx(old: *std.Io.fiber.Context, new: *const std.Io.fiber.Context
               .r15 = true,
               .memory = true,
             }),
+        // The save area is {sp, fp, pc}. x29 is the frame pointer, and the
+        // switch restores the task pointer into it for the trampoline. x30
+        // (the link register) is saved on the stack around the switch: LLVM
+        // does not spill `lr` for an inline-asm clobber, so the compiler would
+        // otherwise assume the caller's return address survives a switch into
+        // another task and return to the wrong place.
+        .aarch64 => asm volatile (
+            \\ str x30, [sp, #-16]!
+            \\ adr x9, 0f
+            \\ str x9, [x0, #16]
+            \\ mov x9, sp
+            \\ str x9, [x0, #0]
+            \\ str x29, [x0, #8]
+            \\ ldr x9, [x1, #0]
+            \\ mov sp, x9
+            \\ ldr x29, [x1, #8]
+            \\ ldr x9, [x1, #16]
+            \\ br x9
+            \\0:
+            \\ ldr x30, [sp], #16
+            :
+            : [old] "{x0}" (old),
+              [new] "{x1}" (new),
+            : .{
+              .x0 = true,
+              .x1 = true,
+              .x2 = true,
+              .x3 = true,
+              .x4 = true,
+              .x5 = true,
+              .x6 = true,
+              .x7 = true,
+              .x8 = true,
+              .x9 = true,
+              .x10 = true,
+              .x11 = true,
+              .x12 = true,
+              .x13 = true,
+              .x14 = true,
+              .x15 = true,
+              .x16 = true,
+              .x17 = true,
+              .x18 = true,
+              .x19 = true,
+              .x20 = true,
+              .x21 = true,
+              .x22 = true,
+              .x23 = true,
+              .x24 = true,
+              .x25 = true,
+              .x26 = true,
+              .x27 = true,
+              .x28 = true,
+              .x29 = true,
+              .memory = true,
+            }),
         else => @compileError("switchCtx has no implementation for " ++ @tagName(builtin.cpu.arch)),
     }
 }
@@ -952,6 +1008,11 @@ fn fiberTrampoline() callconv(.naked) noreturn {
         .x86_64 => asm volatile (
             \\ movq %%rbp, %%rdi
             \\ jmp rvm_fiber_entry
+        ),
+        // switchCtx restores the task pointer into x29 on arm64.
+        .aarch64 => asm volatile (
+            \\ mov x0, x29
+            \\ b rvm_fiber_entry
         ),
         else => @compileError("fiberTrampoline has no implementation for " ++ @tagName(builtin.cpu.arch)),
     }
