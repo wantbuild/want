@@ -9,6 +9,7 @@ const wantfs = @import("wantfs");
 const qemu = @import("qemu");
 const cache_dir = @import("../cache_dir.zig");
 const vhost_net = @import("vhost_net.zig");
+const vhost_fs = @import("vhost_fs.zig");
 const vhost_user = @import("vhost_user.zig");
 const sandbox = @import("sandbox");
 
@@ -178,10 +179,11 @@ pub const VmResult = struct {
 
 /// Executor runs guest VMs with QEMU (https://www.qemu.org): one VM per Task,
 /// for the guest architecture the op name selects. The executor stages the
-/// task's Segments into the job's scratch dir, starts a virtiofsd daemon per
-/// share, starts the arch's QEMU system emulator, streams the serial console,
-/// the guest's stdout/stderr, and QEMU's own logs to the job logs, and
-/// captures the task's output device, if any, once the guest stops.
+/// task's Segments into the job's scratch dir, serves each virtio-fs share
+/// from an in-process vhost-user-fs backend, starts the arch's QEMU system
+/// emulator, streams the serial console, the guest's stdout/stderr, and QEMU's
+/// own logs to the job logs, and captures the task's output device, if any,
+/// once the guest stops.
 pub const Executor = struct {
     state_dir: std.Io.Dir,
     /// qemu_path overrides the QEMU binary to run; null resolves the
@@ -190,10 +192,6 @@ pub const Executor = struct {
     /// so it owns the host's suitability (tests use this hook for the path
     /// that cannot be run at all).
     qemu_path: ?[]const u8 = null,
-    /// virtiofsd_path overrides the virtiofsd binary behind the virtio-fs
-    /// shares; null resolves WANT_VIRTIOFSD, then "virtiofsd" on PATH, then
-    /// the usual libexec locations.
-    virtiofsd_path: ?[]const u8 = null,
 
     pub fn init(state_dir: std.Io.Dir) Executor {
         return .{ .state_dir = state_dir };
@@ -308,10 +306,10 @@ pub const Executor = struct {
         // so they are absolute from here on.
         const job_abs = try realDirPath(io, alloc, job_dir);
 
-        // The vhost-user backends (virtiofsd and net) listen on AF_UNIX
-        // sockets under this directory before QEMU starts. Prefer the job's
-        // scratch dir, removed with the rest of the job when the run ends; see
-        // openSockDir for the path-length fallback.
+        // The vhost-user backends (fs and net) listen on AF_UNIX sockets under
+        // this directory before QEMU starts. Prefer the job's scratch dir,
+        // removed with the rest of the job when the run ends; see openSockDir
+        // for the path-length fallback.
         var sock_threads: std.ArrayList(std.Thread) = .empty;
         var sock_listeners: std.ArrayList(i32) = .empty;
         var sock_stops: std.ArrayList(i32) = .empty;
@@ -356,14 +354,8 @@ pub const Executor = struct {
         // materialized into the job dir and stripped of write bits; an output
         // or drive is a fresh, writable job-dir directory; a cache is a
         // persistent volume outside the job dir that cleanup must not touch.
-        // QEMU has no built-in virtio-fs, so every share gets its own virtiofsd
-        // daemon listening on a socket that QEMU connects to.
-        const virtiofsd_bin: ?[]const u8 = if (task.fs.len > 0)
-            try qemu.virtiofsd.resolve(alloc, io, self.virtiofsd_path)
-        else
-            null;
-        var fs_daemons: std.ArrayList(qemu.virtiofsd.Daemon) = .empty;
-        defer for (fs_daemons.items) |*daemon| daemon.deinit(io);
+        // Each share is served by an in-process vhost-user-fs backend on a
+        // socket QEMU connects to (this replaces the external virtiofsd).
         var shares: std.ArrayList(qemu.Share) = .empty;
         var fs_names: std.ArrayList([]const u8) = .empty;
         for (task.fs, 0..) |dev, i| {
@@ -417,7 +409,16 @@ pub const Executor = struct {
                 },
             };
             const sock_path = try std.fmt.allocPrint(alloc, "{s}/fs-{d}.sock", .{ sock_dir.?, i });
-            try fs_daemons.append(alloc, try qemu.virtiofsd.start(alloc, io, virtiofsd_bin.?, sock_path, path, vmm_log));
+            // The backend listens before QEMU starts and QEMU connects as the
+            // vhost-user frontend. It serves the share directory in-process,
+            // so no external virtiofsd is needed.
+            const listen_fd = try vhost_user.listenUnix(sock_path);
+            try sock_listeners.append(alloc, listen_fd);
+            const stop_fd = try vhost_user.makeWakeFd();
+            try sock_stops.append(alloc, stop_fd);
+            const fs_cfg = vhost_fs.Config{ .root_path = path, .tag = tag };
+            const th = try std.Thread.spawn(.{}, serveFs, .{ alloc, io, listen_fd, fs_cfg, stop_fd });
+            try sock_threads.append(alloc, th);
             try shares.append(alloc, .{ .path = path, .socket = sock_path, .tag = tag });
             try fs_names.append(alloc, name);
         }
@@ -582,6 +583,14 @@ pub const Executor = struct {
 fn serveNet(alloc: std.mem.Allocator, listen_fd: i32, cfg: vhost_net.Config, stop_fd: i32) void {
     vhost_net.serve(alloc, listen_fd, cfg, stop_fd) catch |err| {
         std.log.err("vm: vhost-user-net backend failed: {s}", .{@errorName(err)});
+    };
+}
+
+/// serveFs runs one vhost-user-fs backend, reporting a failure to the vmm log
+/// so a protocol or mapping error is not silently swallowed by the thread.
+fn serveFs(alloc: std.mem.Allocator, io: std.Io, listen_fd: i32, cfg: vhost_fs.Config, stop_fd: i32) void {
+    vhost_fs.serve(alloc, io, listen_fd, cfg, stop_fd) catch |err| {
+        std.log.err("vm: vhost-user-fs backend failed: {s}", .{@errorName(err)});
     };
 }
 

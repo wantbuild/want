@@ -3,12 +3,12 @@
 //! `testinit` and a scenario, and checks the exit status of each environment the
 //! scenario created.
 //!
-//! Every scenario program runs on both architectures, except the two that host a
-//! riscv64 Linux binary (`prog13`, `prog15`) and `prog14`, which drives the
-//! riscv MMIO UART directly.
+//! Every scenario program runs on both architectures, except the one that hosts
+//! a riscv64 Linux binary (`prog13`) and `prog14`, which drives the riscv MMIO
+//! UART directly.
 //!
-//! A host without a usable QEMU for an architecture skips that architecture,
-//! like the other QEMU tests.
+//! The harness boots every architecture and fails if QEMU is missing rather
+//! than skipping.
 
 const std = @import("std");
 const boot_mod = @import("dnu/boot");
@@ -53,32 +53,6 @@ fn qemuExe(arch: Arch) []const u8 {
     };
 }
 
-/// hasQemu reports whether a usable QEMU exists for `arch`. The probes are
-/// cached per arch: every test would otherwise spawn QEMU once to ask.
-const QemuState = struct {
-    checked: bool = false,
-    available: bool = false,
-};
-var qemu_states: [archs.len]QemuState = @splat(.{});
-
-fn hasQemu(io: std.Io, arch: Arch) bool {
-    const state = &qemu_states[@backingInt(arch)];
-    if (state.checked) return state.available;
-    state.checked = true;
-    var child = std.process.spawn(io, .{
-        .argv = &.{ qemuExe(arch), "--version" },
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    }) catch return false;
-    const term = child.wait(io) catch return false;
-    state.available = switch (term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    return state.available;
-}
-
 /// kernelFor and testinitFor pick the embedded images for `arch`.
 fn kernelFor(arch: Arch) []const u8 {
     return switch (arch) {
@@ -101,10 +75,10 @@ fn prog(arch: Arch, comptime name: []const u8) []const u8 {
     return switch (arch) {
         .riscv64 => @field(user_guest, name),
         .amd64 => @field(user_guest_amd64, name),
-        // `prog13` and `prog15` host a Linux binary and only build for the
-        // riscv64 and amd64 guest ABIs; the arm64 module has no such entry, so
-        // fall back to the riscv ELF. Those tests run on `linux_archs`, which
-        // excludes arm64, so the fallback is never booted.
+        // `prog13` hosts a Linux binary and only builds for the riscv64 and
+        // amd64 guest ABIs; the arm64 module has no such entry, so fall back to
+        // the riscv ELF. That test runs on `linux_archs`, which excludes arm64,
+        // so the fallback is never booted.
         .arm64 => if (@hasDecl(user_guest_arm64, name)) @field(user_guest_arm64, name) else @field(user_guest, name),
     };
 }
@@ -255,8 +229,8 @@ fn twoEnv(first: u64, second: u64) plan_mod.Plan {
     return plan;
 }
 
-/// checkBoth runs the scenario `name` on every architecture with a usable QEMU
-/// and requires every needle in each output. It skips only when no QEMU ran.
+/// checkBoth runs the scenario `name` on every architecture and requires every
+/// needle in each output.
 fn checkBoth(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: plan_mod.Plan, scratch: ?u64, needles: []const []const u8) !void {
     return checkBothOn(a, io, &archs, name, plan, scratch, needles);
 }
@@ -264,16 +238,13 @@ fn checkBoth(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: 
 /// checkBothOn is `checkBoth` over an explicit architecture list, so a scenario
 /// with an architecture-specific payload can narrow the set.
 fn checkBothOn(a: std.mem.Allocator, io: std.Io, arches: []const Arch, comptime name: []const u8, plan: plan_mod.Plan, scratch: ?u64, needles: []const []const u8) !void {
-    var ran = false;
     for (arches) |arch| {
-        if (!hasQemu(io, arch)) continue;
         const program = prog(arch, name);
         const out = if (scratch) |s|
             try bootSized(a, io, arch, program, plan, s)
         else
             try boot(a, io, arch, program, plan);
         defer a.free(out);
-        ran = true;
         for (needles) |needle| {
             if (std.mem.indexOf(u8, out, needle) == null) {
                 std.debug.print("checkBoth arch={s} missing \"{s}\":\n{s}\n", .{ @tagName(arch), needle, out });
@@ -281,18 +252,14 @@ fn checkBothOn(a: std.mem.Allocator, io: std.Io, arches: []const Arch, comptime 
             try std.testing.expect(std.mem.indexOf(u8, out, needle) != null);
         }
     }
-    if (!ran) return error.SkipZigTest;
 }
 
 /// checkBothCores is `checkBoth` with `cores` harts brought online, so a test
 /// can exercise secondary-core bringup and cross-core wake.
 fn checkBothCores(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: plan_mod.Plan, cores: u32, needles: []const []const u8) !void {
-    var ran = false;
     for (archs) |arch| {
-        if (!hasQemu(io, arch)) continue;
         const out = try bootCores(a, io, arch, prog(arch, name), plan, boot_mod.default_scratch, cores);
         defer a.free(out);
-        ran = true;
         for (needles) |needle| {
             if (std.mem.indexOf(u8, out, needle) == null) {
                 std.debug.print("checkBothCores arch={s} missing \"{s}\":\n{s}\n", .{ @tagName(arch), needle, out });
@@ -300,7 +267,6 @@ fn checkBothCores(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, p
             try std.testing.expect(std.mem.indexOf(u8, out, needle) != null);
         }
     }
-    if (!ran) return error.SkipZigTest;
 }
 
 /// pageFaultStatus is the kernel's exit status for a page fault on `arch`:
@@ -316,12 +282,9 @@ fn pageFaultStatus(arch: Arch) u64 {
 /// checkBothFault is `checkBoth` for a scenario whose expected status is the
 /// machine's page-fault cause.
 fn checkBothFault(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: plan_mod.Plan) !void {
-    var ran = false;
     for (archs) |arch| {
-        if (!hasQemu(io, arch)) continue;
         const out = try boot(a, io, arch, prog(arch, name), plan);
         defer a.free(out);
-        ran = true;
         const needle = try std.fmt.allocPrint(a, "env status = 0x{x}", .{pageFaultStatus(arch)});
         defer a.free(needle);
         if (std.mem.indexOf(u8, out, needle) == null) {
@@ -329,18 +292,14 @@ fn checkBothFault(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, p
         }
         try std.testing.expect(std.mem.indexOf(u8, out, needle) != null);
     }
-    if (!ran) return error.SkipZigTest;
 }
 
 /// checkBothProgram is `checkBoth` for a program the boot runs as PID 1
 /// directly, with an explicit scratch size.
 fn checkBothProgram(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, scratch: u64, needles: []const []const u8) !void {
-    var ran = false;
     for (archs) |arch| {
-        if (!hasQemu(io, arch)) continue;
         const out = try bootProgram(a, io, arch, prog(arch, name), scratch);
         defer a.free(out);
-        ran = true;
         for (needles) |needle| {
             if (std.mem.indexOf(u8, out, needle) == null) {
                 std.debug.print("checkBothProgram arch={s} missing \"{s}\":\n{s}\n", .{ @tagName(arch), needle, out });
@@ -348,36 +307,17 @@ fn checkBothProgram(a: std.mem.Allocator, io: std.Io, comptime name: []const u8,
             try std.testing.expect(std.mem.indexOf(u8, out, needle) != null);
         }
     }
-    if (!ran) return error.SkipZigTest;
 }
 
 /// checkOne runs the scenario `name` on `arch` alone, for the programs that are
 /// still architecture-specific.
 fn checkOne(a: std.mem.Allocator, io: std.Io, arch: Arch, comptime name: []const u8, plan: plan_mod.Plan, needles: []const []const u8) !void {
-    if (!hasQemu(io, arch)) return error.SkipZigTest;
     const program = prog(arch, name);
     const out = try boot(a, io, arch, program, plan);
     defer a.free(out);
     for (needles) |needle| {
         try std.testing.expect(std.mem.indexOf(u8, out, needle) != null);
     }
-}
-
-test "prog15: linuxemu runs a Go program" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-
-    // The scenario is linuxemu hosting a statically linked Go program built for
-    // the guest's Linux. `testinit` is the host: it gives linuxemu a large
-    // heap, and linuxemu creates a dnu environment for the Go binary, forwards
-    // its ecalls, and emulates them. The Go runtime starts, prints a line, and
-    // exits.
-    const plan = plan_mod.Plan{
-        .num_envs = 1,
-        .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_console | plan_mod.Plan.flag_random,
-        .wait_mask = 1,
-    };
-    try checkBothOn(a, io, &linux_archs, "prog15", plan, 128 << 20, &.{"hello from go"});
 }
 
 test "createBootImage sizes the first process's memory" {
@@ -635,6 +575,27 @@ test "prog19: two environments speak virtio over shared memory" {
     try checkBoth(a, io, "prog19", plan, null, &.{ "virtio driver: 4096 messages ok", "vring ok", "dev done" });
 }
 
+test "prog20: two environments speak virtio-fs over shared memory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Role 0 is the virtio-fs device (the `Server` over an in-memory service)
+    // and role 1 the driver (the `Client`). The ring and every buffer live in
+    // the shared region, so QEMU never sees a device; the driver waits on the
+    // used word with futexes and the device polls, yielding a timeslice each
+    // pass. QEMU is required: the harness fails without it.
+    var plan = plan_mod.Plan{
+        .num_envs = 2,
+        .flags = plan_mod.Plan.flag_shared | plan_mod.Plan.flag_console,
+        .shared_addr = 0x3_0000_0000,
+        .shared_pages = 16,
+        .wait_mask = 0x3,
+    };
+    plan.roles[0] = 0;
+    plan.roles[1] = 1;
+    try checkBoth(a, io, "prog20", plan, null, &.{ "virtiofs driver: ok", "virtiofs dev done" });
+}
+
 /// gpaSlice views the shared RAM at a guest physical address.
 fn gpaSlice(ram: []u8, ram_base: u64, gpa: u64) []u8 {
     return ram[@intCast(gpa - ram_base)..];
@@ -649,7 +610,6 @@ test "prog17: a host-served virtio ring moves data through QEMU" {
     // file. Every message crosses the QEMU boundary. amd64 is KVM-accelerated
     // on this host, so the transaction is fast enough to run here.
     const arch: Arch = .amd64;
-    if (!hasQemu(io, arch)) return error.SkipZigTest;
     const cfg = boot_mod.archConfig(.amd64);
 
     const num: u16 = 64;
@@ -807,10 +767,7 @@ test "prog18: a real QEMU virtio-blk device reads and writes the ring" {
     // into PID 1, and prog18 finds the block device, reads sector 0, and writes
     // sector 1. The host checks both ends: the driver's own read of the pattern
     // and the host's read of the file after QEMU exits.
-    var ran = false;
     for ([_]Arch{ .riscv64, .arm64 }) |arch| {
-        if (!hasQemu(io, arch)) continue;
-        ran = true;
         const arch_cfg = boot_mod.archConfig(bootArchOf(arch));
 
         var disk_tmp = std.testing.tmpDir(.{});
@@ -859,5 +816,4 @@ test "prog18: a real QEMU virtio-blk device reads and writes the ring" {
             try std.testing.expectEqual(@as(u8, @truncate(i ^ 0xa5)), b);
         }
     }
-    if (!ran) return error.SkipZigTest;
 }

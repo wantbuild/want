@@ -5,7 +5,13 @@
 build = (#import "want:build")
 paths = (#import "want:build/paths")
 zig   = (#import "want:lang/zig")
-go    = (#import "want:lang/go")
+linux = (#import "want:linux")
+qemu  = (#import "want:vm/qemu")
+
+// qemuHash pins the Alpine QEMU snapshot's checksum, so a moved release or a
+// changed package set faults instead of slipping through. Move it when
+// stdlib/vm/qemu's install script or the pinned Alpine release changes.
+qemuHash = (B256 @1a7b032b12bdfe3e25367a83f1c6c35b829c98c025364023e4c102fd0cd7d19e)
 
 // The source `zig build test` reads. Neither `tool/` nor `build/` is needed:
 // the tool scripts are compiled by tool/smoke.want in the real build, and the
@@ -30,17 +36,19 @@ go    = (#import "want:lang/go")
 	zigctx = (zig.new jc (build.budget jc) zig.x86_64_linux zig.LATEST)
 	pkgfs  = (build.pickRoot jc input "build/zig-pkg")
 	zigctx = (zig.withPkgfs zigctx pkgfs)
-	// `zig build test` shells out to `go` to build the Go guest that `prog15`
-	// embeds (stdlib/dnu/build.zig), so the hermetic Zig container needs a Go
-	// toolchain. Fetch the pinned distribution, put it in the source tree at
-	// /src/go, and put its bin first on PATH. A release `go` hardcodes
-	// GOROOT=/usr/local/go, so name GOROOT explicitly, and pin GOTOOLCHAIN so it
-	// never tries to fetch a toolchain the network-less container cannot reach.
-	gctx   = (go.new jc (build.budget jc) go.linux_amd64 go.LATEST)
-	gotool = (go.dist gctx)
-	gotree = (build.place jc gotool "go/")
-	input  = (build.merge jc [input, gotree])
-	zigctx = (zig.withEnv zigctx ["PATH=/src/go/bin:/git:/usr/bin:/bin", "GOROOT=/src/go", "GOTOOLCHAIN=local"])
+	// The dnu integration harness spawns qemu-system-* inside this container,
+	// so mount the Alpine QEMU snapshot at /qemu. The tests resolve QEMU by
+	// name (PATH) and by the WANT_QEMU_* variables; name both the wrappers'
+	// directory and their absolute paths, because the build runner does not
+	// necessarily pass PATH through to the test process.
+	qfs    = (qemu.snapshot jc qemuHash)
+	zigctx = (zig.withMounts zigctx [(linux.mount "/qemu" (linux.snapshot qfs))])
+	zigctx = (zig.withEnv zigctx [
+		"PATH=/qemu/bin:/git:/usr/bin:/bin",
+		"WANT_QEMU_RISCV64=/qemu/bin/qemu-system-riscv64",
+		"WANT_QEMU_AMD64=/qemu/bin/qemu-system-x86_64",
+		"WANT_QEMU_ARM64=/qemu/bin/qemu-system-aarch64",
+	])
 	res    = (zig.buildArgs zigctx input ["test"])
 	_ = (zig.checkExit (res 0))
 

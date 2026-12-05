@@ -272,6 +272,48 @@ test "await parks on a watched word and notify wakes it" {
     try testing.expect(!k.isWaiting(id));
 }
 
+test "await wakes on a word that changed before the park" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+    const id = try testCreate(&k, ctx(), null);
+
+    var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    const base: u64 = 0x1_0000_3000;
+    try k.mount(id, base, @intFromPtr(&page), Space.PAGE_BYTES);
+
+    // The word is already changed when the env parks: the re-check must wake it
+    // and leave no stale park entry behind.
+    std.mem.writeInt(u32, page[0..4], 0xfeed, .little);
+    const watch = faayn.Watch32.init(@ptrFromInt(base), 0).any();
+    @memcpy(page[16..32], std.mem.asBytes(&watch));
+
+    k.await(id, 1, base + 16);
+    try testing.expect(!k.isWaiting(id));
+}
+
+test "await re-parks on the same word after a notify" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+    const id = try testCreate(&k, ctx(), null);
+
+    var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    const base: u64 = 0x1_0000_5000;
+    try k.mount(id, base, @intFromPtr(&page), Space.PAGE_BYTES);
+
+    var i: u32 = 1;
+    while (i <= 4) : (i += 1) {
+        const belief: u32 = i - 1;
+        const watch = faayn.Watch32.init(@ptrFromInt(base), belief).any();
+        @memcpy(page[16..32], std.mem.asBytes(&watch));
+        k.await(id, 1, base + 16);
+        try testing.expect(k.isWaiting(id));
+
+        std.mem.writeInt(u32, page[0..4], i, .little);
+        k.notify(id, base, 1);
+        try testing.expect(!k.isWaiting(id));
+    }
+}
+
 test "getState/setState round-trip through the env mutex" {
     var k = try testKernel(testing.allocator);
     defer k.deinit();

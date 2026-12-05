@@ -137,15 +137,13 @@ is read from the monitor events, and QEMU is left running until the executor
 has an answer, then stopped. Without `-no-shutdown` QEMU exits before its
 events can be read, and a reset is indistinguishable from a clean poweroff.
 
-Virtio-fs is not built into QEMU, so each share is a separate `virtiofsd`
-daemon serving the share directory on a unix socket, which QEMU attaches as a
-`vhost-user-fs-pci` device with the share's tag. The executor starts one
-daemon per share under the job's socket directory, runs it with its default
-sandbox (a user namespace) and `--cache=auto`, waits for the socket, and
-releases it when the task ends. The virtiofsd binary is resolved in order:
-the executor's `virtiofsd_path`, `WANT_VIRTIOFSD`, `virtiofsd` on `PATH`, then
-the usual libexec locations (`/usr/libexec/virtiofsd`, `/usr/lib/virtiofsd`,
-`/usr/lib/qemu/virtiofsd`).
+Virtio-fs is not built into QEMU, so each share is served by the executor's
+own in-process vhost-user-fs backend (`vhost_fs.zig`) on a unix socket, which
+QEMU attaches as a `vhost-user-fs-pci` device with the share's tag. There is no
+external `virtiofsd` daemon to start, resolve, or wait for. The backend speaks
+the vhost-user protocol and serves FUSE requests out of the share directory;
+the first cut is read-only (enough for a snapshot or cache share, not yet for
+an output or drive share).
 
 Guest network interfaces are `-netdev vhost-user` devices, one `virtio-net-pci`
 per task entry, connected to the executor's in-process vhost-user-net backend
@@ -158,9 +156,9 @@ QEMU is only available on Linux. A guest that matches the host architecture
 (amd64 on amd64, arm64 on arm64, riscv64 on riscv64) runs under KVM, which
 needs a readable and writable `/dev/kvm` (membership in the `kvm` group is the
 usual setup). Every other guest runs under TCG emulation, which needs no KVM
-and is much slower. A missing QEMU, virtiofsd, or (for a KVM guest) an
-unusable `/dev/kvm` fails the task with an application error, so the failure is
-never cached.
+and is much slower. A missing QEMU or (for a KVM guest) an unusable
+`/dev/kvm` fails the task with an application error, so the failure is never
+cached.
 
 ## Security
 
@@ -173,10 +171,13 @@ filesystem. What it writes outside an output device is discarded when the job
 ends. Running QEMU inside a want container or under an external sandbox is
 future work.
 
-The virtiofsd daemons run with QEMU's default sandbox (a user namespace) and
-only see their share directory. The vhost-user backends (`vhost_net`,
-virtiofsd) are the only host processes the guest can influence, and they expose
-no host filesystem.
+The vhost-user backends (`vhost_net`, `vhost_fs`) are the only host processes
+the guest can influence, and they expose no host filesystem beyond the share
+directories. Unlike `virtiofsd`, the in-process `vhost_fs` backend does not run
+under a user-namespace sandbox: it runs with the executor's privileges and
+confines guest paths to the share root itself (lookup names are a single
+component; `..` and absolute paths are refused; read-only operations refuse
+non-regular files), but a hardened jail is still future work.
 
 ## Tests
 
@@ -192,7 +193,7 @@ them.
 
 ## Cache caveat
 
-A task's identity does not include the QEMU or virtiofsd build. Two hosts with
+A task's identity does not include the QEMU build. Two hosts with
 different versions can serve each other's cached results. The standard library
 can still build a pinned crosvm (`stdlib/vm/crosvm`, materialized by
 `build/crosvm.want`), but the executor no longer runs it, and the task key

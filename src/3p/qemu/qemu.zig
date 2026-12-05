@@ -3,13 +3,9 @@
 //! checking KVM, the shared-memory backend that vhost-user devices need, the
 //! block and virtio-fs argument shapes, and the virtio-serial ports that carry
 //! the guest's stdout and stderr. The vm executor owns staging, the
-//! task/result contract, the virtiofsd daemons, and process management.
+//! task/result contract, the vhost-user backends, and process management.
 const std = @import("std");
 const builtin = @import("builtin");
-
-/// virtiofsd is QEMU's external virtio-fs backend: QEMU has no built-in
-/// virtio-fs device, so each share is served by its own daemon.
-pub const virtiofsd = @import("virtiofsd.zig");
 
 /// qmp classifies why a VM stopped from QEMU's monitor: a guest shutdown is
 /// the success signal, a reset or panic is a failure.
@@ -93,8 +89,8 @@ pub const Block = struct {
 pub const Share = struct {
     /// path is the absolute host directory to share.
     path: []const u8,
-    /// socket is the absolute path of the virtiofsd vhost-user socket serving
-    /// this share. The daemon must be listening there before QEMU starts.
+    /// socket is the absolute path of the vhost-user-fs backend socket serving
+    /// this share. The backend must be listening there before QEMU starts.
     socket: []const u8,
     /// tag is the virtio-fs tag the guest mounts, by convention fs0, fs1, ...
     /// in task order (the root share is tagged `root`).
@@ -120,7 +116,7 @@ pub const RunSpec = struct {
     initrd: ?[]const u8 = null,
     blocks: []const Block = &.{},
     /// shares are absolute host directories to expose as virtio-fs devices,
-    /// each with the virtiofsd socket QEMU connects to and the tag the guest
+    /// each with the vhost-user-fs socket QEMU connects to and the tag the guest
     /// mounts.
     shares: []const Share = &.{},
     /// nets are the absolute paths of vhost-user-net backend sockets: QEMU
@@ -295,8 +291,8 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
         else
             try std.fmt.allocPrint(alloc, "file={s},format={s},if=virtio", .{ path, format }));
     }
-    // Each share is a vhost-user-fs device whose backend is the virtiofsd
-    // listening on `socket`. The daemon, not QEMU, owns the directory.
+    // Each share is a vhost-user-fs device whose backend is the executor's
+    // in-process server listening on `socket`.
     for (spec.shares, 0..) |share, i| {
         try argv.append(alloc, "-chardev");
         try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id=fs{d},path={s}", .{ i, share.socket }));

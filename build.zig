@@ -401,7 +401,7 @@ pub fn build(b: *std.Build) void {
     // `qemu` builds the command line for a QEMU `qemu-system-x86_64`
     // invocation: binary resolution, the KVM check, the shared-memory backend
     // vhost-user devices need, the block and virtio-fs argument shapes, and
-    // the virtiofsd daemons behind the shares. The vm executor owns the
+    // the vhost-user sockets behind the shares. The vm executor owns the
     // task/result contract, staging, and process management.
     const qemu_mod = b.addModule("qemu", .{
         .root_source_file = b.path("src/3p/qemu/qemu.zig"),
@@ -773,7 +773,7 @@ pub fn build(b: *std.Build) void {
         .{ .step = "exec-wasm", .desc = "Build and test the wasm executor", .filters = &.{"wasm."} },
         .{ .step = "exec-spore", .desc = "Build and test the spore executor", .filters = &.{"spore."} },
         .{ .step = "exec-want", .desc = "Build and test the want executor", .filters = &.{"want."} },
-        .{ .step = "exec-vm", .desc = "Build and test the vm executor", .filters = &.{"vm.root_test."} },
+        .{ .step = "exec-vm", .desc = "Build and test the vm executor", .filters = &.{ "vm.root_test.", "vm.vhost_fs." } },
         .{ .step = "exec-cache", .desc = "Build and test the task cache and single-flight", .filters = &.{ "cache.", "cache_dir.", "singleflight." } },
     };
     execTestFilterGuard(b, &exec_test_groups);

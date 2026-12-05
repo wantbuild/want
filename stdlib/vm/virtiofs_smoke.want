@@ -1,0 +1,68 @@
+// virtiofs_smoke boots an Alpine guest whose /init mounts two virtio-fs
+// shares served by the vm executor's in-process vhost-user-fs backend (there
+// is no virtiofsd): a read-only snapshot holding hello.txt, and a fresh output
+// share. The guest reads the snapshot and writes result.txt to the output, so
+// the run proves both the read and the write paths of the backend end to end:
+// the guest's virtio-fs driver talks FUSE over the vhost-user vrings, and the
+// backend serves it out of the host directories.
+//
+// `want cat stdlib/vm/virtiofs_smoke/result.txt` prints "virtiofs works".
+build = (#import "want:build")
+vm    = (#import "want:vm")
+
+// vmBudget is the ceiling the smoke's VM runs under: the guest just mounts and
+// copies a file, so it needs one core and only a little RAM.
+vmBudget = (build.Cost {
+	.memory  = 536870912
+	.cpu     = 1000000
+	.timeout = 600
+})
+
+// hello is the read-only snapshot the guest mounts as fs0.
+hello = (String `hello from the host
+`)
+
+// guestInit replaces the netboot initramfs's /init. virtio-fs and fuse are
+// modules in the Alpine kernel, so the guest loads them, mounts fs0 (the
+// snapshot) and fs1 (the output share), copies the snapshot's file to the
+// output, and powers off.
+guestInit = (String `#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sys /sys 2>/dev/null
+mount -t devtmpfs dev /dev 2>/dev/null
+for m in virtio virtio_ring virtio_pci virtiofs fuse; do
+	modprobe $m 2>/dev/null
+done
+mkdir -p /in /mnt
+mount -t virtiofs fs0 /in
+mount -t virtiofs fs1 /mnt
+cat /in/hello.txt > /mnt/result.txt
+sync
+poweroff -f
+`)
+
+.input = []
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc      = ctx.jobs
+	kernel  = (vm.kernel jc)
+	overlay = (build.fsAssemble jc [
+		(build.ent "init" (build.file jc guestInit 0o100755)),
+	])
+	initrd  = (vm.initrd jc overlay)
+	snapshot = (build.fsAssemble jc [
+		(build.ent "hello.txt" (build.file jc hello 0o100644)),
+	])
+	res = (vm.amd64 jc vmBudget {
+		.kernel  = kernel
+		.kargs   = []
+		.initrd  = (vm.some initrd)
+		.block   = []
+		.fs      = [(vm.snapshotShare snapshot), (vm.outputShare (B64 67108864))]
+		.network = []
+	})
+
+	(vm.outputTree res)
+}

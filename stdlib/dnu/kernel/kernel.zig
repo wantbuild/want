@@ -518,6 +518,11 @@ pub const Kernel = struct {
             const watch = readWatch(space, ptr, i) catch continue;
             const cur = space.loadW(@intCast(watch.address())) catch continue;
             if (watch.changed(cur)) {
+                // The env was never actually parked on the word (its change
+                // predates the registration), so drop every entry step 2 added
+                // before waking it. A stale entry would wake the env again on a
+                // later notify at an address it no longer watches.
+                self.locks.drop(self.a, caller);
                 env.wake();
                 break;
             }

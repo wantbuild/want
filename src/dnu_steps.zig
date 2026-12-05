@@ -82,33 +82,6 @@ pub fn add(
         .target = faayn_user_target,
     });
 
-    // The Go runtime is the real test of the emulator: it is a full-sized
-    // Linux program whose startup alone exercises mmap, sched, clocks, signals
-    // and clone. It is built here with the host's Go toolchain and embedded
-    // like the tiny guest, so `prog15` hosts it without a separate blob. The
-    // binary is a build artifact, not source: it lands in the cache (and, when
-    // `testdata/gotest/rebuild.sh` is run by hand, next to the source, where
-    // `.gitignore` keeps it out of the tree).
-    // `go` is not necessarily on the build runner's PATH: a hermetic container
-    // fixes PATH, and Zig's environment map keeps the last duplicate, so a
-    // caller cannot put `go` on PATH by prepending one. A caller that supplies
-    // a toolchain names its root in GOROOT, so prefer `<GOROOT>/bin/go` and
-    // fall back to a PATH lookup otherwise.
-    const go_exe = if (b.graph.environ_map.get("GOROOT")) |goroot|
-        b.fmt("{s}/bin/go", .{goroot})
-    else
-        "go";
-    const go_build = b.addSystemCommand(&.{ go_exe, "build", "-trimpath", "-ldflags=-s -w", "-o" });
-    const go_elf = go_build.addOutputFileArg("go_guest.elf");
-    go_build.setCwd(b.path("stdlib/linux/linuxemu/testdata/gotest"));
-    go_build.setEnvironmentVariable("GOOS", "linux");
-    go_build.setEnvironmentVariable("GOARCH", "riscv64");
-    const go_guest_wf = b.addWriteFiles();
-    _ = go_guest_wf.addCopyFile(go_elf, "go_guest.elf");
-    const go_guest = b.addModule("go_guest", .{
-        .root_source_file = go_guest_wf.add("go_guest.zig", "pub const elf = @embedFile(\"go_guest.elf\");\n"),
-        .target = faayn_user_target,
-    });
     // `linux` is the Linux/RISC-V ABI: the syscall table, the constants an
     // ecall carries, and the host `Service` interface the emulator implements.
     const linux_abi = b.addModule("linux", .{
@@ -163,7 +136,6 @@ pub fn add(
                     .{ .name = "dnu/svc", .module = svc },
                     .{ .name = "linuxemu", .module = linuxemu },
                     .{ .name = "linux_guest", .module = linux_guest },
-                    .{ .name = "go_guest", .module = go_guest },
                 },
             }),
         });
@@ -344,18 +316,6 @@ pub fn add(
         .target = amd64_user_target,
     });
 
-    const go_build_amd64 = b.addSystemCommand(&.{ go_exe, "build", "-trimpath", "-ldflags=-s -w", "-o" });
-    const go_elf_amd64 = go_build_amd64.addOutputFileArg("go_guest.elf");
-    go_build_amd64.setCwd(b.path("stdlib/linux/linuxemu/testdata/gotest"));
-    go_build_amd64.setEnvironmentVariable("GOOS", "linux");
-    go_build_amd64.setEnvironmentVariable("GOARCH", "amd64");
-    const go_guest_wf_amd64 = b.addWriteFiles();
-    _ = go_guest_wf_amd64.addCopyFile(go_elf_amd64, "go_guest.elf");
-    const go_guest_amd64 = b.addModule("go_guest_amd64", .{
-        .root_source_file = go_guest_wf_amd64.add("go_guest_amd64.zig", "pub const elf = @embedFile(\"go_guest.elf\");\n"),
-        .target = amd64_user_target,
-    });
-
     const linuxemu_amd64 = b.addModule("linuxemu_amd64", .{
         .root_source_file = b.path("stdlib/linux/linuxemu/linuxemu.zig"),
         .target = amd64_user_target,
@@ -403,7 +363,6 @@ pub fn add(
                     .{ .name = "dnu/svc", .module = svc },
                     .{ .name = "linuxemu", .module = linuxemu_amd64 },
                     .{ .name = "linux_guest", .module = linux_guest_amd64 },
-                    .{ .name = "go_guest", .module = go_guest_amd64 },
                 },
             }),
         });
@@ -437,15 +396,15 @@ pub fn add(
         .target = amd64_user_target,
     });
 
-    // The arm64 twins of the userspace programs and PID 1. `prog13` and
-    // `prog15` host a Linux binary, and the `linux` ABI and `linuxemu` only
-    // define the riscv64 and amd64 guest architectures, so they are left out
-    // here; the tests that run them stay riscv64/amd64.
+    // The arm64 twins of the userspace programs and PID 1. `prog13` hosts a
+    // Linux binary, and the `linux` ABI and `linuxemu` only define the riscv64
+    // and amd64 guest architectures, so it is left out here; the test that runs
+    // it stays riscv64/amd64.
     const arm64_guest_wf = b.addWriteFiles();
     var arm64_guest_source: std.ArrayList(u8) = .empty;
     defer arm64_guest_source.deinit(b.allocator);
     for (guest_stems.items) |stem| {
-        if (std.mem.eql(u8, stem, "prog13") or std.mem.eql(u8, stem, "prog15")) continue;
+        if (std.mem.eql(u8, stem, "prog13")) continue;
         const guest = b.addExecutable(.{
             .name = b.fmt("faayn-arm64-{s}", .{stem}),
             .root_module = b.createModule(.{
@@ -640,7 +599,9 @@ pub fn add(
     }
 
     // `faayn` is the riscv64 hart, its services, and the host-arch sandbox
-    // guests. It is the aggregate the root's test steps depend on.
+    // guests. It is the aggregate the root's test steps depend on, so it runs
+    // the kernel integration harness too; the container it runs in carries a
+    // QEMU snapshot (see build/test.want), so QEMU is a hard requirement.
     const faayn_step = b.step("faayn", "Build and test faayn: the riscv64 hart, its services, and the host-arch sandbox guests");
     faayn_step.dependOn(&b.addRunArtifact(dev_tests).step);
     faayn_step.dependOn(&b.addRunArtifact(linux_tests).step);
@@ -655,8 +616,10 @@ pub fn add(
     test_fast_step.dependOn(faayn_step);
 
     // `dnu-test` is the kernel integration harness: it boots the kernel with a
-    // userspace ELF under QEMU. It is its own step so the QEMU dependency is
-    // visible; the test skips without a usable qemu-system-riscv64.
+    // userspace ELF under QEMU. It is its own step because it needs a usable
+    // QEMU on the host (and, for the guest-booting scenarios, a kernel and
+    // initrd in the environment); those are hard requirements, so a host
+    // without them fails rather than skips.
     const dnu_test_step = b.step("dnu-test", "Boot the kernel with a userspace ELF under QEMU");
     dnu_test_step.dependOn(&b.addRunArtifact(test_tests).step);
 

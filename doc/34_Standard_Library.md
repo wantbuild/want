@@ -366,7 +366,7 @@ package): `Version`, `LATEST`, `v1_99_1`, `Platform`, `x86_64_linux`,
 ## `vm`
 Boots hardware virtual machines through the `vm.amd64` executor
 (see `doc/23_Executors.md`).  Runs need a KVM host and QEMU
-(`WANT_QEMU` or `PATH`; virtio-fs shares need virtiofsd, `WANT_VIRTIOFSD`).
+(`WANT_QEMU` or `PATH`).
 
 - `run jc task -> VmResult`: boot an `AMD64Task` and return crosvm's status
   and the run's output.  A non-zero status faults the build instead of

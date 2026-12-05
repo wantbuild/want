@@ -75,29 +75,6 @@ fn hasQemu(io: std.Io) bool {
     return hasQemuArch(io, .amd64);
 }
 
-/// hasVirtiofsd reports whether a usable virtiofsd exists. QEMU has no
-/// built-in virtio-fs, so tests that mount shares skip without one. virtiofsd
-/// backs each share with a FUSE mount, so it is unusable without `/dev/fuse`
-/// even when the binary itself runs.
-fn hasVirtiofsd(io: std.Io) bool {
-    const fuse = std.Io.Dir.openFileAbsolute(io, "/dev/fuse", .{ .mode = .read_write }) catch return false;
-    fuse.close(io);
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const path = qemu.virtiofsd.resolve(arena.allocator(), io, null) catch return false;
-    var child = std.process.spawn(io, .{
-        .argv = &.{ path, "--version" },
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    }) catch return false;
-    const term = child.wait(io) catch return false;
-    return switch (term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-}
-
 /// flagValue returns the argv element after `flag`, or null when absent.
 fn flagValue(argv: []const []const u8, flag: []const u8) ?[]const u8 {
     for (argv, 0..) |arg, i| {
@@ -502,11 +479,11 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     // Opt-in: a KVM host with a bootable kernel and initrd set in the
-    // environment, plus a real QEMU and virtiofsd to run (WANT_QEMU and
-    // WANT_VIRTIOFSD, or both on PATH).
+    // environment and a real QEMU to run (WANT_QEMU, or qemu-system-x86_64 on
+    // PATH). Shares are served in-process, so no virtiofsd is needed.
     const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
     const initrd_env = std.c.getenv("WANT_TEST_VM_INITRD") orelse return error.SkipZigTest;
-    if (!hasQemu(io) or !hasKvm(io) or !hasVirtiofsd(io)) return error.SkipZigTest;
+    if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
     const kernel_path = std.mem.span(kernel_env);
     const initrd_path = std.mem.span(initrd_env);
 
@@ -523,8 +500,7 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     const rw = system.store.rw();
     const wo = rw.wo();
 
-    // qemu_path and virtiofsd_path stay null: the executor resolves
-    // WANT_QEMU/WANT_VIRTIOFSD, then PATH.
+    // qemu_path stays null: the executor resolves WANT_QEMU, then PATH.
     const kernel = try wantfs.importPath(io, alloc, wo, kernel_path);
     const initrd = try wantfs.importPath(io, alloc, wo, initrd_path);
     try tmp.dir.writeFile(io, .{ .sub_path = "root.img", .data = "disk-bytes" });
@@ -788,7 +764,7 @@ test "vm.amd64 captures its output on a clean stop" {
     // kernel or QEMU reports that panic as a failure instead has no capture to
     // observe, and the test skips.
     const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
-    if (!hasQemu(io) or !hasKvm(io) or !hasVirtiofsd(io)) return error.SkipZigTest;
+    if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
     const kernel_path = std.mem.span(kernel_env);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -910,9 +886,8 @@ test "vm.amd64 drive and cache shares are not outputs" {
     // QEMU resolves nowhere, so a task that gets past selectOutput fails with
     // QemuNotFound rather than TooManyOutputs. A drive and a cache alongside
     // one output are allowed; a drive and a cache with no output are an
-    // output-less run. The virtiofsd daemons start before QEMU resolves, so
-    // the host needs one for the shares to be staged at all.
-    if (!hasVirtiofsd(io)) return error.SkipZigTest;
+    // output-less run. The vhost-user-fs listeners start before QEMU resolves,
+    // so a share is staged whether or not QEMU is present.
     exec_root.Executor.concrete(system.execs).vm.qemu_path = "/nonexistent/qemu-system-x86_64";
 
     const with_output = [_]vm.FSDev{
@@ -938,7 +913,7 @@ test "vm.amd64 shares a persistent cache and removes drive scratch" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
-    if (!hasQemu(io) or !hasKvm(io) or !hasVirtiofsd(io)) return error.SkipZigTest;
+    if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

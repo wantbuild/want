@@ -1,0 +1,49 @@
+// Runs the dnu kernel integration harness (`zig build dnu-test`) — every
+// scenario booted under QEMU — as its own build target, so the QEMU-dependent
+// part of the suite can be run and debugged without the rest of `zig build
+// test`. The container mounts the Alpine QEMU snapshot from stdlib/vm/qemu
+// (there is no external QEMU in the Debian root) and the tests resolve the
+// emulators through WANT_QEMU_*.
+build = (#import "want:build")
+paths = (#import "want:build/paths")
+zig   = (#import "want:lang/zig")
+linux = (#import "want:linux")
+qemu  = (#import "want:vm/qemu")
+
+// qemuHash pins the Alpine QEMU snapshot's checksum, so a moved release or a
+// changed package set faults instead of slipping through. Move it when
+// stdlib/vm/qemu's install script or the pinned Alpine release changes.
+qemuHash = (B256 @1a7b032b12bdfe3e25367a83f1c6c35b829c98c025364023e4c102fd0cd7d19e)
+
+// The source `zig build dnu-test` reads. `build/zig-pkg` is pulled in by the
+// prefix and mounted at /src/zig-pkg (ZIG_LOCAL_PKG_DIR).
+.input = [
+	(paths.unit "build.zig"),
+	(paths.unit "build.zig.zon"),
+	(paths.prefix "src/"),
+	(paths.prefix "stdlib/"),
+	(paths.prefix "vendor/"),
+	(paths.prefix "./zig-pkg/"),
+]
+.do    = \(ctx: build.Ctx) build.FS {
+	input  = ctx.input
+	jc     = ctx.jobs
+	zigctx = (zig.new jc (build.budget jc) zig.x86_64_linux zig.LATEST)
+	pkgfs  = (build.pickRoot jc input "build/zig-pkg")
+	zigctx = (zig.withPkgfs zigctx pkgfs)
+	// Mount the QEMU snapshot at /qemu and point the harness at the wrappers
+	// by absolute path: the build runner does not necessarily pass PATH
+	// through to the test process, and the wrappers name /qemu themselves.
+	qfs    = (qemu.snapshot jc qemuHash)
+	zigctx = (zig.withMounts zigctx [(linux.mount "/qemu" (linux.snapshot qfs))])
+	zigctx = (zig.withEnv zigctx [
+		"PATH=/qemu/bin:/git:/usr/bin:/bin",
+		"WANT_QEMU_RISCV64=/qemu/bin/qemu-system-riscv64",
+		"WANT_QEMU_AMD64=/qemu/bin/qemu-system-x86_64",
+		"WANT_QEMU_ARM64=/qemu/bin/qemu-system-aarch64",
+	])
+	res    = (zig.buildArgs zigctx input ["dnu-test"])
+	_ = (zig.checkExit (res 0))
+
+	((res 1) 1)
+}

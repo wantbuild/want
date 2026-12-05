@@ -224,12 +224,17 @@ pub const IO = struct {
     /// ignored (there is nothing to time it with) and the wait runs until the
     /// word moves.
     pub fn futexWait(self: *IO, ptr: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
-        if (@as(u32, @truncate(wordAt(ptr))) != expected) return; // already changed
+        // Read the word once and keep it: the watch must carry the value the
+        // check compared against, not a fresh read at the wait site. A
+        // fresh read would observe a change that landed between the check
+        // and the wait and then park on the already-advanced value forever.
+        const word = wordAt(ptr);
+        if (@as(u32, @truncate(word)) != expected) return; // already changed
         // Inside a task the wait parks the task, not the hart, so the deadline
         // is another watch the task blocks on rather than something the root
         // waits out itself.
         if (self.current != null) return self.futexWaitFiber(ptr, expected, timeout);
-        const clock = self.time orelse return waitUnit(ptr);
+        const clock = self.time orelse return waitUnit(ptr, word);
         const iface = self.io();
 
         // Where the reply will land: the sleep's answer moves this word, so it
@@ -238,21 +243,22 @@ pub const IO = struct {
         const reply_word = clock.wakeWord();
         const reply = reply_word.*;
         const id = switch (timeout) {
-            .none => return waitUnit(ptr),
+            .none => return waitUnit(ptr, word),
             .duration => |d| clock.submitSleepFor(iface, nanosToU64(d.raw.toNanoseconds())) catch
-                return waitUnit(ptr),
+                return waitUnit(ptr, word),
             .deadline => |t| clock.submitSleepUntil(iface, nanosToU64(t.raw.toNanoseconds())) catch
-                return waitUnit(ptr),
+                return waitUnit(ptr, word),
         };
-        waitWordOrSleep(clock, iface, ptr, id, reply);
+        waitWordOrSleep(clock, iface, ptr, word, id, reply);
     }
 
     /// futexWaitUncancelable is `futexWait` without a cancelation point, and so
     /// without a timeout.
     pub fn futexWaitUncancelable(self: *IO, ptr: *const u32, expected: u32) void {
-        if (@as(u32, @truncate(wordAt(ptr))) != expected) return;
+        const word = wordAt(ptr);
+        if (@as(u32, @truncate(word)) != expected) return;
         if (self.current != null) return self.futexWaitFiberUncancelable(ptr, expected);
-        waitUnit(ptr);
+        waitUnit(ptr, word);
     }
 
     /// futexWake wakes at most `max_waiters` of the waiters on `ptr`; as in
@@ -474,16 +480,18 @@ pub const IO = struct {
     fn futexWaitFiberNone(self: *IO, ptr: *const u32, expected: u32) std.Io.Cancelable!void {
         while (true) {
             try self.checkCancel();
-            if (@as(u32, @truncate(wordAt(ptr))) != expected) return;
-            self.blockOn(&.{watchOf(ptr)});
+            const word = wordAt(ptr);
+            if (@as(u32, @truncate(word)) != expected) return;
+            self.blockOn(&.{watchFrom(ptr, word)});
         }
     }
 
     /// futexWaitFiberUncancelable is `futexWaitFiber` without a cancelation point.
     fn futexWaitFiberUncancelable(self: *IO, ptr: *const u32, expected: u32) void {
         while (true) {
-            if (@as(u32, @truncate(wordAt(ptr))) != expected) return;
-            self.blockOn(&.{watchOf(ptr)});
+            const word = wordAt(ptr);
+            if (@as(u32, @truncate(word)) != expected) return;
+            self.blockOn(&.{watchFrom(ptr, word)});
         }
     }
 
@@ -1098,27 +1106,30 @@ fn fiberEntry(raw: *anyopaque) callconv(.c) noreturn {
     unreachable;
 }
 
-/// waitUnit blocks until the word at `ptr` changes.
-fn waitUnit(ptr: *const u32) void {
-    if (wideAt(ptr)) {
-        _ = user.awaitUnit(user.Watch64.init(@ptrFromInt(@intFromPtr(ptr)), wordAt(ptr)).any());
-    } else {
-        _ = user.awaitUnit(user.Watch32.init(@constCast(ptr), @truncate(wordAt(ptr))).any());
-    }
+/// waitUnit blocks until the word at `ptr` changes. `word` is the value the
+/// caller's check compared against, so a change that lands before the wait is
+/// still seen as a change rather than being mistaken for the starting value.
+fn waitUnit(ptr: *const u32, word: u64) void {
+    _ = user.awaitUnit(watchFrom(ptr, word));
+}
+
+/// watchFrom builds the width-correct watch for a word whose value was read at
+/// `word`. It is the counterpart of `watchOf`: the caller captured the value
+/// before checking, so the watch carries that value rather than a fresh read.
+fn watchFrom(ptr: *const u32, word: u64) WatchAny {
+    if (wideAt(ptr)) return user.Watch64.init(@ptrFromInt(@intFromPtr(ptr)), word).any();
+    return user.Watch32.init(@constCast(ptr), @truncate(word)).any();
 }
 
 /// waitWordOrSleep waits for the futex word at `ptr` or for the reply to the
 /// sleep `id`, whichever moves first, and then collects or drops the sleep.
+/// `word` is the value the caller's check compared against.
 ///
 /// Only one sleep is outstanding at a time (guest code here is sequential), so
 /// a reply lane that moves is this sleep's answer.
-fn waitWordOrSleep(clock: *time.Client, io: std.Io, ptr: *const u32, id: u64, reply: u64) void {
+fn waitWordOrSleep(clock: *time.Client, io: std.Io, ptr: *const u32, word: u64, id: u64, reply: u64) void {
     const reply_watch = user.Watch64.init(@constCast(clock.wakeWord()), reply).any();
-    if (wideAt(ptr)) {
-        waitPair(clock, io, user.Watch64.init(@ptrFromInt(@intFromPtr(ptr)), wordAt(ptr)).any(), reply_watch, id);
-    } else {
-        waitPair(clock, io, user.Watch32.init(@constCast(ptr), @truncate(wordAt(ptr))).any(), reply_watch, id);
-    }
+    waitPair(clock, io, watchFrom(ptr, word), reply_watch, id);
 }
 
 /// waitPair waits for either of two watches and then settles the parked sleep.

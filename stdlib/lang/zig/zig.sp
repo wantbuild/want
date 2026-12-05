@@ -28,6 +28,7 @@ downloadBudget = (b.Cost {
 	.version  = Version
 	.pkgfs    = b.FS
 	.env      = (#List String)
+	.mounts   = (#List linux.Mount)
 })
 
 /// new creates a new Ctx. `platform` and `version` select the toolchain to
@@ -43,6 +44,7 @@ downloadBudget = (b.Cost {
 		.version  = version
 		.pkgfs    = (b.emptyDir jc)
 		.env      = []
+		.mounts   = []
 	})
 }
 
@@ -58,6 +60,7 @@ downloadBudget = (b.Cost {
 		.version  = ctx.version
 		.pkgfs    = pkgfs
 		.env      = ctx.env
+		.mounts   = ctx.mounts
 	})
 }
 
@@ -72,6 +75,22 @@ downloadBudget = (b.Cost {
 		.version  = ctx.version
 		.pkgfs    = ctx.pkgfs
 		.env      = env
+		.mounts   = ctx.mounts
+	})
+}
+
+/// withMounts returns the context with extra mounts appended to every command
+/// container. Use it to bind a fetched tree (e.g. the QEMU snapshot) into the
+/// container and name it on PATH through withEnv.
+.withMounts = \(ctx: Ctx, mounts: (#List linux.Mount)) Ctx {
+	(Ctx {
+		.jc       = ctx.jc
+		.budget   = ctx.budget
+		.platform = ctx.platform
+		.version  = ctx.version
+		.pkgfs    = ctx.pkgfs
+		.env      = ctx.env
+		.mounts   = mounts
 	})
 }
 
@@ -239,7 +258,7 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 			"GIT_TEMPLATE_DIR=/tmp",
 		]))
 		.wd      = "/src"
-		.mounts  = [
+		.mounts  = (#concat [
 			// The root is writable: the snapshot is the read-only lower and a
 			// small tmpfs upper takes the container's rootfs writes.
 			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
@@ -270,7 +289,7 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 			(linux.mount "/dev/pts" (linux.devpts)),
 			(linux.mount "/dev/shm" (linux.tmpfs 268435456)),
 			(linux.mount "/run" (linux.emptyDir)),
-		]
+		] ctx.mounts)
 		.network = [
 			(linux.net "lo" (linux.loopback)),
 		]
