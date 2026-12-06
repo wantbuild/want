@@ -16,6 +16,7 @@
 //! every piece into a directory and returns the whole argument list.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const plan = @import("dnu/plan");
 const handoff = @import("handoff.zig");
 
@@ -25,6 +26,8 @@ const handoff = @import("handoff.zig");
 pub const Slice = handoff.Slice;
 pub const TokenSlice = handoff.TokenSlice;
 pub const InitConfig = handoff.InitConfig;
+pub const mountMemory = handoff.mountMemory;
+pub const max_memory_pieces = handoff.max_memory_pieces;
 
 /// plan_addr is where the host places the boot descriptor, and where the boot
 /// reads it. It sits above the boot image and below the arena.
@@ -222,6 +225,15 @@ pub const BootImage = struct {
             try argv.append(a, "-object");
             try argv.append(a, try std.fmt.allocPrint(a, "memory-backend-file,id=dnurm,size={d},mem-path={s},share=on", .{ self.ram_bytes, path }));
         }
+        // An amd64 guest on an amd64 host can run under KVM. Without it QEMU
+        // falls back to TCG, where the sandbox's cross-process service queues
+        // take tens of milliseconds per round trip and loading a guest image
+        // is impractical. Use KVM when the host exposes it.
+        const accelerated = self.arch == .amd64 and builtin.cpu.arch == .x86_64 and kvmAvailable(io);
+        if (accelerated) {
+            try argv.append(a, "-accel");
+            try argv.append(a, "kvm");
+        }
         try argv.append(a, "-machine");
         try argv.append(a, switch (self.arch) {
             .amd64 => "pc",
@@ -233,7 +245,7 @@ pub const BootImage = struct {
         try argv.append(a, "-cpu");
         try argv.append(a, switch (self.arch) {
             .riscv64 => "rv64,zkr=on,d=on,f=on",
-            .amd64 => "max",
+            .amd64 => if (accelerated) "host" else "max",
             .arm64 => "cortex-a57",
         });
         if (self.arch == .riscv64) {
@@ -281,6 +293,13 @@ pub const BootImage = struct {
 /// createBootImage is the one entry: it is `BootImage.create`.
 pub fn createBootImage(kernel: []const u8, program: []const u8, options: Options) !BootImage {
     return BootImage.create(kernel, program, options);
+}
+
+/// kvmAvailable reports whether the host exposes /dev/kvm to this process.
+fn kvmAvailable(io: std.Io) bool {
+    const f = std.Io.Dir.openFileAbsolute(io, "/dev/kvm", .{ .mode = .read_write }) catch return false;
+    f.close(io);
+    return true;
 }
 
 /// realPath resolves `sub_path` in `dir` to an absolute path owned by `a`.

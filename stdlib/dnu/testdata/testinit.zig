@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const boot = @import("dnu/boot");
 const svc = @import("dnu/svc");
 const cap = svc.cap;
 const ecall = svc.ecall;
@@ -327,7 +328,7 @@ fn main(init: user.Init) !void {
     // Map the memory capability the boot granted. The child stacks, service
     // pipes, and heaps are carved from this window.
     const me = caps.whoami(init.io) catch user.exit(0xa1);
-    const scratch_len = caps.mount(init.io, me.cap, .{ .start = mem_va, .log_size = 0 }, boot_cfg.memory, std.math.maxInt(u64)) catch user.exit(0xa1);
+    const scratch_len = boot.mountMemory(caps, init.io, me.cap, boot_cfg.memory, mem_va) catch user.exit(0xa1);
     const scratch_va = mem_va;
 
     const p: *const plan_mod.Plan = @ptrFromInt(scenario_va);

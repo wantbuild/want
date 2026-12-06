@@ -1,6 +1,6 @@
 //! sandbox is the host side of the usermode sandbox: the QEMU driver that boots
 //! a dnu guest with the want process serving its service queues
-//! (`src/sandbox/user.zig`), the filesystem service it hosts
+//! (`src/sandbox/user.zig`), the virtio-fs service it hosts
 //! (`src/sandbox/fs.zig`), and the host helper-process plumbing it shares with
 //! the vm executor (`src/sandbox/proc.zig`). It is Linux-only.
 
@@ -18,7 +18,7 @@ pub const Mount = user.Mount;
 pub const MountKind = user.MountKind;
 pub const UserOutcome = user.Outcome;
 
-/// fs is the host side of the dnu filesystem service.
+/// fs is the host side of the usermode sandbox's virtio-fs service.
 pub const fs = @import("fs.zig");
 
 test {

@@ -29,7 +29,10 @@ const std = @import("std");
 const user = @import("dnu/user");
 const svc = @import("dnu/svc");
 const cap = svc.cap;
-const fs = svc.fs;
+
+/// posix is the path/descriptor filesystem the guest's file syscalls go to,
+/// built on the virtio-fs FUSE protocol.
+pub const posix = @import("posix.zig");
 
 /// Process is the one emulated process, and Thread is one task in it.
 pub const Process = @import("Process.zig");
@@ -95,15 +98,18 @@ pub const Linux = struct {
     alloc: std.mem.Allocator,
     /// console is where the guest's stdout and stderr go; null discards them.
     console: ?*std.Io.Writer,
-    /// fs is the filesystem service client the guest's file syscalls go to, or
-    /// null when no filesystem was mounted (paths then answer `ENOENT`).
-    fs: ?*fs.Client = null,
+    /// fs is the filesystem client the guest's file syscalls go to, or null
+    /// when no filesystem was mounted (paths then answer `ENOENT`).
+    fs: ?*posix.Client = null,
     /// config is the environment configuration the emulator was given.
     config: Config,
-    /// root is the emulated process (`Process.root` is its main thread, the one
-    /// the kernel starts first). It starts null and is filled in by `run`,
-    /// once the `Linux` has a stable address for the process to point back at.
-    root: ?Process = null,
+    /// next_pid numbers Linux processes across the emulator; pid 1 is the
+    /// process the emulator started.
+    next_pid: u64 = 0,
+    /// guest_path is where the guest ELF sits in the mounted filesystem. The
+    /// emulator answers `/proc/self/exe` (open and readlink) with it, so a
+    /// program that looks up its own executable finds a real path.
+    guest_path: []const u8 = &.{},
 
     /// init builds the emulator's host state from the services a dnu program
     /// was given. The caller owns the environment: it turns the queue addresses
@@ -116,7 +122,7 @@ pub const Linux = struct {
         io: std.Io,
         alloc: std.mem.Allocator,
         console: ?*std.Io.Writer,
-        fs_client: ?*fs.Client,
+        fs_client: ?*posix.Client,
         config: Config,
     ) Linux {
         return .{
@@ -134,9 +140,83 @@ pub const Linux = struct {
     /// `env` are laid out on the guest's initial stack. It is `run` without the
     /// exit, so a caller can flush a captured console first.
     pub fn runCapture(self: *Linux, image: []const u8, argv: []const []const u8, env: []const []const u8) !u64 {
-        self.root = Process.init(self);
-        self.root.?.rand = self.config.seed;
-        return self.root.?.run(image, argv, env);
+        const root = Process.allocProcess(self) orelse return error.OutOfMemory;
+        root.rand = self.config.seed;
+        return root.run(image, argv, env);
+    }
+
+    /// runPath is `runCapture` for a guest ELF named by a filesystem path: the
+    /// emulator reads the image through its filesystem client instead of being
+    /// handed the bytes, so a multi-hundred-MiB compiler is never held twice.
+    pub fn runPath(self: *Linux, path: []const u8, argv: []const []const u8, env: []const []const u8) !u64 {
+        const root = Process.allocProcess(self) orelse return error.OutOfMemory;
+        root.rand = self.config.seed;
+        return root.runPath(path, argv, env);
+    }
+
+    /// nextPid numbers a new process. Pid 1 is the emulator's own process.
+    pub fn nextPid(self: *Linux) u64 {
+        self.next_pid += 1;
+        return self.next_pid;
+    }
+
+    /// servicePipes completes every parked pipe read that can now finish.
+    pub fn servicePipes(self: *Linux) void {
+        _ = self;
+        for (&Process.process_pool) |*p| {
+            if (!p.live) continue;
+            _ = p.servicePipeWaiters();
+        }
+    }
+
+    /// wakeWait4 replies to `parent_pid`'s parked `wait4` threads after one of
+    /// its children exits.
+    pub fn wakeWait4(self: *Linux, parent_pid: u64) void {
+        _ = self;
+        for (&Process.process_pool) |*p| {
+            if (p.live and p.pid == parent_pid) {
+                p.wakeWait4();
+                return;
+            }
+        }
+    }
+
+    /// runLoop services every live process's forwarded ecalls until they have
+    /// all exited, then returns the root process's status. A forked child is a
+    /// second process with its own address space; the loop is what makes parent
+    /// and child run together.
+    pub fn runLoop(self: *Linux) !u64 {
+        while (true) {
+            var live: usize = 0;
+            var progressed = false;
+            for (&Process.process_pool) |*p| {
+                if (!p.live) continue;
+                for (p.threads) |tm| {
+                    const t = tm orelse continue;
+                    if (t.exited) continue;
+                    live += 1;
+                    while (t.server.serveReady(self.io) catch false) progressed = true;
+                }
+            }
+            if (live == 0) break;
+            self.servicePipes();
+            if (progressed) continue;
+            var watches: [Process.max_threads_total]user.WatchAny = undefined;
+            var count: usize = 0;
+            for (&Process.process_pool) |*p| {
+                if (!p.live) continue;
+                for (p.threads) |tm| {
+                    const t = tm orelse continue;
+                    if (t.exited) continue;
+                    const head = t.server.pipe.lane(0).head;
+                    watches[count] = user.Watch64.init(@ptrFromInt(@intFromPtr(head)), head.*).any();
+                    count += 1;
+                }
+            }
+            if (count == 0) break;
+            _ = user.await(watches[0..count]);
+        }
+        return Process.process_pool[0].exit_status;
     }
 
     /// run is `runCapture` followed by exiting with the guest's status. It does

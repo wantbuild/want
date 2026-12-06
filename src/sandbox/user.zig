@@ -18,7 +18,7 @@ const sys = @import("sys");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const svc = @import("dnu/svc");
-const fs = svc.fs;
+const virtiofs = svc.virtiofs;
 const overlay_mod = @import("fs.zig");
 const boot = @import("dnu/boot");
 const qemu = @import("qemu");
@@ -125,6 +125,13 @@ fn runUserInner(jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: U
 
     const qemu_bin = try qemu.resolveBinary(alloc, io, arch, null);
     const argv = try image.qemuArgs(alloc, job_dir, io, qemu_bin);
+    {
+        var accel = false;
+        for (argv) |arg| {
+            if (std.mem.eql(u8, arg, "kvm")) accel = true;
+        }
+        logLine(vmm_log, "vm.*_u: kvm={}\n", .{accel}) catch {};
+    }
 
     const child = proc.spawnChild(io, alloc, argv, vmm_log, vmm_log) catch |err| switch (err) {
         error.FileNotFound => return error.QemuNotFound,
@@ -142,8 +149,10 @@ fn runUserInner(jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: U
     defer std.posix.munmap(ram);
     const ram_base = boot.archConfig(boot_arch).ram_base;
 
-    // One overlay per `.fs` mount. A `.net` mount is not implemented.
+    // One overlay (and its FUSE service) per `.fs` mount. A `.net` mount is
+    // not implemented.
     var overlays: std.ArrayListUnmanaged(overlay_mod.Overlay) = .empty;
+    var vfs_list: std.ArrayListUnmanaged(overlay_mod.Vfs) = .empty;
     var upper_dirs: std.ArrayListUnmanaged(std.Io.Dir) = .empty;
     var out_abs: ?[]const u8 = null;
     for (task.mounts, 0..) |m, i| {
@@ -160,15 +169,25 @@ fn runUserInner(jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: U
         }
     }
 
-    // Build the servers, then spawn them: taking pointers after every append
-    // keeps each `*fs.Server` stable for the task. `overlays` has one entry per
-    // `.fs` mount, in mount order.
-    var servers: std.ArrayListUnmanaged(fs.Server) = .empty;
+    // Build the FUSE services and servers after every overlay exists: a `Vfs`
+    // holds a `*Overlay`, and appending to `overlays` would invalidate it.
+    // `vfs_list` has one entry per `.fs` mount, in mount order.
+    for (overlays.items) |*ovl| {
+        try vfs_list.append(alloc, try overlay_mod.Vfs.init(alloc, ovl));
+    }
+    var servers: std.ArrayListUnmanaged(virtiofs.Server) = .empty;
     var fs_i: usize = 0;
     for (task.mounts) |m| {
         if (m.kind != .fs) continue;
-        const queue = ram[@intCast(m.addr - ram_base)..][0..@intCast(m.len)];
-        try servers.append(alloc, try fs.Server.init(overlays.items[fs_i].service(), queue));
+        if (m.len < virtiofs.Layout.total) return error.MountTooSmall;
+        const region = ram[@intCast(m.addr - ram_base)..][0..@intCast(m.len)];
+        try servers.append(alloc, try virtiofs.Server.initInRam(
+            vfs_list.items[fs_i].service(),
+            virtiofs.Layout.ring(region),
+            virtiofs.Layout.num,
+            ram,
+            ram_base,
+        ));
         fs_i += 1;
     }
 
@@ -177,20 +196,22 @@ fn runUserInner(jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: U
     for (servers.items) |*srv| group.async(io, serveFs, .{ io, srv });
 
     const term = try child.wait(io);
+    const exit_code: u8 = switch (term) {
+        .exited => |code| code,
+        .signal => 255,
+        else => 1,
+    };
+    logLine(vmm_log, "vm.*_u: exited {d}\n", .{exit_code}) catch {};
     group.cancel(io);
     group.await(io) catch {};
 
     // Capture the first filesystem's upper as the run's output tree, then
     // release the descriptors and the upper directories.
     const output: ?wantfs.Segment = if (out_abs) |abs| try wantfs.importPath(io, alloc, jc.store.wo(), abs) else null;
+    for (vfs_list.items) |*v| v.deinit();
     for (overlays.items) |*ovl| ovl.deinit();
     for (upper_dirs.items) |dir| dir.close(io);
 
-    const exit_code: u8 = switch (term) {
-        .exited => |code| code,
-        .signal => 255,
-        else => 1,
-    };
     return .{ .exit_code = exit_code, .output = output };
 }
 
@@ -201,14 +222,15 @@ fn logLine(file: std.Io.File, comptime fmt: []const u8, args: anytype) !void {
     _ = std.os.linux.write(file.handle, msg.ptr, msg.len);
 }
 
-/// serveFs drains one filesystem's queue until the group is cancelled. The
-/// guest is a separate process (QEMU) and the pipe's `wait`/`wake` are
-/// intra-process, so the server polls and yields instead of blocking. The
-/// sleep is a cancellation point, so `Group.cancel` still stops it once QEMU
-/// exits.
-fn serveFs(io: std.Io, server: *fs.Server) std.Io.Cancelable!void {
+/// serveFs drains one filesystem's virtio-fs ring until the group is
+/// cancelled. The guest is a separate process (QEMU) and the ring's wakeups
+/// are intra-process, so the server drains what it can and then yields instead
+/// of parking. The sleep is a cancellation point, so `Group.cancel` still stops
+/// it once QEMU exits.
+fn serveFs(io: std.Io, server: *virtiofs.Server) std.Io.Cancelable!void {
     while (true) {
-        const served = server.tryServeOne(io) catch return;
+        var served = false;
+        while (server.tryServeOne(io)) served = true;
         if (!served) {
             std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch return error.Canceled;
         }

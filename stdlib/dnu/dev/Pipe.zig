@@ -331,40 +331,62 @@ pub const Lane = struct {
         return self.buf.len;
     }
 
+    /// The cursors live in memory another process maps (the sandbox host and
+    /// its QEMU guest), so they are read and written atomically with acquire /
+    /// release ordering. A plain load could be hoisted out of the polling loop
+    /// and the peer's update would never be observed, and a plain store could
+    /// become visible before the ring bytes it publishes.
+    inline fn loadHead(self: Lane) u64 {
+        return @atomicLoad(u64, self.head, .acquire);
+    }
+    inline fn loadTail(self: Lane) u64 {
+        return @atomicLoad(u64, self.tail, .acquire);
+    }
+    inline fn storeHead(self: Lane, v: u64) void {
+        @atomicStore(u64, self.head, v, .release);
+    }
+    inline fn storeTail(self: Lane, v: u64) void {
+        @atomicStore(u64, self.tail, v, .release);
+    }
+
     /// tryProduce appends one element and returns false when the lane is full.
     /// For a fixed lane `data.len` must equal `element`. It never blocks; see
     /// `produce` for the blocking form.
     pub fn tryProduce(self: Lane, data: []const u8) bool {
+        const head = self.loadHead();
+        const tail = self.loadTail();
         if (self.spec.element >= 1) {
             const e: usize = @intCast(self.spec.element);
             if (data.len != e) return false;
             const cap = self.buf.len / e;
-            if (self.head.* - self.tail.* >= cap) return false;
-            const idx = self.head.* % cap;
+            if (head -% tail >= cap) return false;
+            const idx = head % cap;
             @memcpy(self.buf[@intCast(idx * e)..][0..e], data);
-            self.head.* +%= 1;
+            self.storeHead(head +% 1);
             return true;
         }
         const len_bytes: usize = @intCast(-self.spec.element);
         if (len_bytes > max_len_bytes) return false;
         const need = len_bytes + data.len;
-        if (self.head.* - self.tail.* + need > self.buf.len) return false;
+        if (head -% tail + need > self.buf.len) return false;
         var encoded: [max_len_bytes]u8 = @splat(0);
         std.mem.writeInt(u64, &encoded, @intCast(data.len), .little);
-        self.writeRing(self.head.*, encoded[0..len_bytes]);
-        self.writeRing(self.head.* + len_bytes, data);
-        self.head.* +%= need;
+        self.writeRing(head, encoded[0..len_bytes]);
+        self.writeRing(head + len_bytes, data);
+        self.storeHead(head +% need);
         return true;
     }
 
     /// peek returns the length of the next element, or null when empty.
     pub fn peek(self: Lane) ?usize {
-        if (self.head.* == self.tail.*) return null;
+        const head = self.loadHead();
+        const tail = self.loadTail();
+        if (head == tail) return null;
         if (self.spec.element >= 1) return @intCast(self.spec.element);
         const len_bytes: usize = @intCast(-self.spec.element);
         if (len_bytes > max_len_bytes) return null;
         var encoded: [max_len_bytes]u8 = @splat(0);
-        self.readRing(self.tail.*, encoded[0..len_bytes]);
+        self.readRing(tail, encoded[0..len_bytes]);
         return @intCast(std.mem.readInt(u64, &encoded, .little));
     }
 
@@ -373,24 +395,26 @@ pub const Lane = struct {
     /// (or when `out` is too small). It never blocks; see `consume` for the
     /// blocking form.
     pub fn tryConsume(self: Lane, out: []u8) ?usize {
-        if (self.head.* == self.tail.*) return null;
+        const head = self.loadHead();
+        const tail = self.loadTail();
+        if (head == tail) return null;
         if (self.spec.element >= 1) {
             const e: usize = @intCast(self.spec.element);
             if (out.len < e) return null;
             const cap = self.buf.len / e;
-            const idx = self.tail.* % cap;
+            const idx = tail % cap;
             @memcpy(out[0..e], self.buf[@intCast(idx * e)..][0..e]);
-            self.tail.* +%= 1;
+            self.storeTail(tail +% 1);
             return e;
         }
         const len_bytes: usize = @intCast(-self.spec.element);
         if (len_bytes > max_len_bytes) return null;
         var encoded: [max_len_bytes]u8 = @splat(0);
-        self.readRing(self.tail.*, encoded[0..len_bytes]);
+        self.readRing(tail, encoded[0..len_bytes]);
         const len: usize = @intCast(std.mem.readInt(u64, &encoded, .little));
         if (out.len < len) return null;
-        self.readRing(self.tail.* + len_bytes, out[0..len]);
-        self.tail.* +%= len_bytes + len;
+        self.readRing(tail + len_bytes, out[0..len]);
+        self.storeTail(tail +% len_bytes + len);
         return len;
     }
 
@@ -427,7 +451,7 @@ pub const Lane = struct {
         while (true) {
             // Capture the peer cursor before the full check so a consume that
             // races the wait leaves the futex with a stale value to compare.
-            const expect = self.tail.*;
+            const expect = self.loadTail();
             if (self.tryProduce(data)) {
                 self.wakeIO(io);
                 return;
@@ -440,7 +464,7 @@ pub const Lane = struct {
     /// cancelation point and returns the element length.
     pub fn consume(self: Lane, io: std.Io, out: []u8) IoError!usize {
         while (true) {
-            const expect = self.head.*;
+            const expect = self.loadHead();
             if (self.tryConsume(out)) |n| {
                 self.wakeIO(io);
                 return n;
@@ -459,13 +483,13 @@ pub const Lane = struct {
     pub fn wait(self: Lane, io: std.Io) void {
         switch (self.spec.direction) {
             .consumer => {
-                const expect = self.head.*;
-                if (self.head.* != self.tail.*) return;
+                const expect = self.loadHead();
+                if (self.loadHead() != self.loadTail()) return;
                 io.futexWaitUncancelable(u32, @ptrCast(self.head), @truncate(expect));
             },
             .producer => {
-                const expect = self.tail.*;
-                if (self.head.* - self.tail.* < self.capacity()) return;
+                const expect = self.loadTail();
+                if (self.loadHead() -% self.loadTail() < self.capacity()) return;
                 io.futexWaitUncancelable(u32, @ptrCast(self.tail), @truncate(expect));
             },
         }

@@ -332,12 +332,19 @@ str   = (#import "core:strings")
 // region.
 
 // configMagic identifies the blob for linuxemu's main.zig, which checks it.
-configMagic   = (B32 1481454163)
+// It is the little-endian "SBNX" (0x584e4253) that main.zig's Config.magic
+// spells; the two are a contract, so both must change together.
+configMagic   = (B32 1481523795)
 configVersion = (B32 1)
-// queueOff and queueLen place and size the service queue in the boot's scenario
-// region (8 MiB). The offset is page aligned and well clear of the config text.
+// queueOff and queueLen place and size the virtio-fs mount in the boot's
+// scenario region (8 MiB). The offset is page aligned and well clear of the
+// config text. The mount is the request ring followed by the request and
+// response buffers, matching `dnu/svc.virtiofs.Layout` (which linuxemu reads
+// and the sandbox host serves); 2107024 = 1680 ring + 2 * (1 MiB + 4096).
 queueOff = (B32 1048576)
-queueLen = (B32 65536)
+queueLen = (B32 2107024)
+// queueLen64 is queueLen widened for the mount descriptor's length field.
+queueLen64 = (B64 2107024)
 // queueAddr<arch> is the queue's guest physical address: the arch's scenario
 // base (0x0300_0000 on amd64, 0x8110_0000 on riscv64) plus queueOff.
 queueAddrAmd64   = (B64 51380224)
@@ -359,6 +366,7 @@ nulJoin = \(parts: (#List String)) String {
 /// lengths, then the queue offset, length, and the (unused) net queue.
 configHeader = \(guest_off: B32, guest_len: B32, argv_off: B32, argv_len: B32, env_off: B32, env_len: B32) String {
 	z = (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 "" configMagic) configVersion) guest_off) guest_len) argv_off) argv_len) env_off) env_len) queueOff) queueLen) (B32 0)) (B32 0))
+
 	z
 }
 
@@ -371,25 +379,35 @@ configHeader = \(guest_off: B32, guest_len: B32, argv_off: B32, argv_len: B32, e
 	guest_off = (B32 48)
 	argv_off  = (#add guest_off (str.len guest_b))
 	env_off   = (#add argv_off (str.len argv_b))
+
 	(#concat (configHeader guest_off (str.len guest_b) argv_off (str.len argv_b) env_off (str.len env_b)) (#concat (#concat guest_b argv_b) env_b))
+}
+
+/// sandboxFS assembles the vm.<arch>_u task from a whole rootfs: the prebuilt
+/// `payload` as PID 1, the config blob naming `guest`, and one filesystem
+/// whose read-only tree is `rootfs`. The guest path is absolute inside that
+/// tree, so a caller that mounts a toolchain and a source tree can name any
+/// executable in it, not just a single file. `queue_addr` is the queue's guest
+/// physical address.
+.sandboxFS = \(jc: build.JobCtx, arch: String, queue_addr: B64, payload: build.FS, rootfs: build.FS, guest: String, argv: (#List String), env: (#List String)) AnyValue {
+	prog = (build.fileAt jc payload (#concat "bin/linuxemu-" arch))
+	cfg  = (sandboxConfig guest argv env)
+	task = (#cast vm.AMD64UTask {
+		.program = prog
+		.config  = cfg
+		.mounts  = [
+			{.addr = queue_addr .len = queueLen64 .kind = {.fs = {}} .lower = (vm.some rootfs)},
+		]
+	})
+
+	(#anyValue task)
 }
 
 /// sandbox assembles the vm.<arch>_u task: the prebuilt `payload` as PID 1, the
 /// config blob, and one filesystem whose read-only tree holds the guest ELF at
 /// `/app`. `queue_addr` is the queue's guest physical address.
 .sandbox = \(jc: build.JobCtx, arch: String, queue_addr: B64, payload: build.FS, guest: String, elf: build.FS, argv: (#List String), env: (#List String)) AnyValue {
-	prog   = (build.fileAt jc payload (#concat "bin/linuxemu-" arch))
-	rootfs = (build.fsAssemble jc [(build.ent "app" elf)])
-	cfg    = (sandboxConfig guest argv env)
-	task   = (#cast vm.AMD64UTask {
-		.program = prog
-		.config  = cfg
-		.mounts  = [
-			{.addr = queue_addr .len = (B64 65536) .kind = {.fs = {}} .lower = (vm.some rootfs)},
-		]
-	})
-
-	(#anyValue task)
+	(sandboxFS jc arch queue_addr payload (build.fsAssemble jc [(build.ent "app" elf)]) guest argv env)
 }
 
 /// amd64_u runs the usermode sandbox for an amd64 guest.
@@ -400,4 +418,16 @@ configHeader = \(guest_off: B32, guest_len: B32, argv_off: B32, argv_len: B32, e
 /// riscv64_u runs the usermode sandbox for a riscv64 guest.
 .riscv64_u = \(jc: build.JobCtx, budget: build.Cost, payload: build.FS, guest: String, elf: build.FS, argv: (#List String), env: (#List String)) vm.VmResult {
 	(vm.riscv64_u jc budget (sandbox jc "riscv64" queueAddrRiscv64 payload guest elf argv env))
+}
+
+/// amd64_u_fs runs the usermode sandbox for an amd64 guest named by an
+/// absolute path in a whole `rootfs`.
+.amd64_u_fs = \(jc: build.JobCtx, budget: build.Cost, payload: build.FS, rootfs: build.FS, guest: String, argv: (#List String), env: (#List String)) vm.VmResult {
+	(vm.amd64_u jc budget (sandboxFS jc "amd64" queueAddrAmd64 payload rootfs guest argv env))
+}
+
+/// riscv64_u_fs runs the usermode sandbox for a riscv64 guest named by an
+/// absolute path in a whole `rootfs`.
+.riscv64_u_fs = \(jc: build.JobCtx, budget: build.Cost, payload: build.FS, rootfs: build.FS, guest: String, argv: (#List String), env: (#List String)) vm.VmResult {
+	(vm.riscv64_u jc budget (sandboxFS jc "riscv64" queueAddrRiscv64 payload rootfs guest argv env))
 }

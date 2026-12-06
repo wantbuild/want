@@ -40,7 +40,7 @@ const scenario_va: u64 = 0x6_0000_0000;
 
 /// pool backs the kernel's allocator, including its page tables, the pipe, and
 /// the userspace pages.
-var pool: [8 << 20]u8 align(4096) = undefined;
+var pool: [32 << 20]u8 align(4096) = undefined;
 
 /// fba_state backs the kernel's allocator. A `FixedBufferAllocator` is not
 /// thread-safe, so `locked_alloc` serializes every core's allocation; both are
@@ -234,7 +234,7 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
         .image = image,
         .arena = arena,
         .stack_top = 0x2_0000_0000,
-        .stack_pages = 64,
+        .stack_pages = 2048,
         .caps_addr = 0x1_0000_8000,
         .uart_addr = 0x3f8,
         .uart_pages = 1,

@@ -110,6 +110,89 @@ fn call6(userdata: ?*anyopaque, io: std.Io, req_id: u64, op: u64, a0: u64, a1: u
     };
 }
 
+
+fn mkdirat(ctx: ?*anyopaque, dirfd: u64, path: u64, mode: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysMkdirat(dirfd, path, mode));
+}
+
+fn unlinkat(ctx: ?*anyopaque, dirfd: u64, path: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysUnlinkat(dirfd, path, flags));
+}
+
+fn fork(ctx: ?*anyopaque) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFork(t));
+}
+
+fn vfork(ctx: ?*anyopaque) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFork(t));
+}
+
+fn wait4(ctx: ?*anyopaque, pid: u64, status: u64, options: u64, rusage: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysWait4(t, @bitCast(pid), status, options, rusage));
+}
+
+fn dup2(ctx: ?*anyopaque, oldfd: u64, newfd: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysDup2(oldfd, newfd));
+}
+
+fn pipe2(ctx: ?*anyopaque, fds: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysPipe2(fds, flags));
+}
+
+fn execve(ctx: ?*anyopaque, path: u64, argv: u64, envp: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysExecve(t, path, argv, envp));
+}
+
+fn execveat(ctx: ?*anyopaque, dirfd: u64, path: u64, argv: u64, envp: u64, flags: u64) linux.Result {
+    _ = dirfd;
+    _ = flags;
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysExecve(t, path, argv, envp));
+}
+
+fn mremap(ctx: ?*anyopaque, old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysMremap(old_addr, old_size, new_size, flags, new_addr));
+}
+
+fn munmap(ctx: ?*anyopaque, addr: u64, len: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysMunmap(addr, len));
+}
+
+fn pwritev(ctx: ?*anyopaque, fd: u64, iov: u64, count: u64, offset: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysPwritev(fd, iov, count, offset));
+}
+
+fn readv(ctx: ?*anyopaque, fd: u64, iov: u64, count: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysReadv(fd, iov, count));
+}
+
+fn preadv(ctx: ?*anyopaque, fd: u64, iov: u64, count: u64, offset: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysPreadv(fd, iov, count, offset));
+}
+
+fn statx(ctx: ?*anyopaque, dirfd: u64, path: u64, flags: u64, mask: u64, buf: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysStatx(dirfd, path, flags, mask, buf));
+}
+
+fn ftruncate(ctx: ?*anyopaque, fd: u64, len: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFtruncate(fd, len));
+}
+
 /// reply answers a syscall this thread deferred.
 pub fn reply(self: *Thread, io: std.Io, req_id: u64, value: u64) void {
     self.server.reply(io, req_id, ecall.RespBody.init(&.{value})) catch {};
@@ -126,33 +209,40 @@ const vtable = linux.Service.VTable{
     .write = write,
     .writev = writev,
     .read = read,
-    .readv = ok3,
+    .readv = readv,
     .pread = pread,
+    .preadv = preadv,
     .pwrite = pwrite,
+    .pwritev = pwritev,
     .eventfd2 = syntheticFd2,
     .epoll_create1 = epollCreate1,
     .epoll_ctl = ok4,
     .epoll_pwait = ok6,
     .close = close,
+    .ftruncate = ftruncate,
     .lseek = lseek,
     .openat = openat,
     .faccessat = faccessat,
+    .mkdirat = mkdirat,
+    .unlinkat = unlinkat,
     .chdir = chdir,
     .fchdir = noent1,
     .readlinkat = readlinkat,
     .fstatat = newfstatat,
     .fstat = fstat,
+    .statx = statx,
     .getdents64 = getdents64,
     .getcwd = getcwd,
+    .flock = ok2,
     .fcntl = ok3,
     .ioctl = einval3,
     .dup = arg0_1,
     .dup3 = arg0_3,
-    .pipe2 = enosys2,
+    .pipe2 = pipe2,
     .mmap = mmap,
-    .munmap = ok2,
+    .munmap = munmap,
     .mprotect = mprotect,
-    .mremap = enosys5,
+    .mremap = mremap,
     .msync = ok3,
     .mlock = ok2,
     .madvise = ok3,
@@ -195,8 +285,12 @@ const vtable = linux.Service.VTable{
     .uname = uname,
     .sysinfo = sysinfo,
     .clone = clone,
-    .execve = noent3,
-    .execveat = noent5,
+    .fork = fork,
+    .vfork = vfork,
+    .wait4 = wait4,
+    .dup2 = dup2,
+    .execve = execve,
+    .execveat = execveat,
     .exit = exit,
     .exit_group = exit_group,
 };
@@ -275,57 +369,6 @@ fn noent1(ctx: ?*anyopaque, a0: u64) linux.Result {
     _ = ctx;
     _ = a0;
     return .{ .value = errno(E.NOENT) };
-}
-
-fn noent2(ctx: ?*anyopaque, a0: u64, a1: u64) linux.Result {
-    _ = ctx;
-    _ = a0;
-    _ = a1;
-    return .{ .value = errno(E.NOENT) };
-}
-
-fn noent3(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) linux.Result {
-    _ = ctx;
-    _ = a0;
-    _ = a1;
-    _ = a2;
-    return .{ .value = errno(E.NOENT) };
-}
-
-fn noent4(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) linux.Result {
-    _ = ctx;
-    _ = a0;
-    _ = a1;
-    _ = a2;
-    _ = a3;
-    return .{ .value = errno(E.NOENT) };
-}
-
-fn noent5(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) linux.Result {
-    _ = ctx;
-    _ = a0;
-    _ = a1;
-    _ = a2;
-    _ = a3;
-    _ = a4;
-    return .{ .value = errno(E.NOENT) };
-}
-
-fn enosys2(ctx: ?*anyopaque, a0: u64, a1: u64) linux.Result {
-    _ = ctx;
-    _ = a0;
-    _ = a1;
-    return .{ .value = errno(E.NOSYS) };
-}
-
-fn enosys5(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) linux.Result {
-    _ = ctx;
-    _ = a0;
-    _ = a1;
-    _ = a2;
-    _ = a3;
-    _ = a4;
-    return .{ .value = errno(E.NOSYS) };
 }
 
 fn einval3(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) linux.Result {
@@ -417,7 +460,7 @@ fn getcwd(ctx: ?*anyopaque, buf: u64, size: u64) linux.Result {
 
 fn read(ctx: ?*anyopaque, fd: u64, buf: u64, len: u64) linux.Result {
     const t = threadOf(ctx);
-    return Process.result(t.process.sysRead(fd, buf, len));
+    return Process.result(t.process.sysRead(t, fd, buf, len));
 }
 
 fn close(ctx: ?*anyopaque, fd: u64) linux.Result {

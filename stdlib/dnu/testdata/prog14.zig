@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const boot = @import("dnu/boot");
 const user = @import("dnu/user");
 
 pub const std_options: std.Options = .{
@@ -35,7 +36,7 @@ fn main(init: user.Init) !void {
     const boot_cfg = init.boot orelse user.exit(0xee);
     const caps = init.caps orelse user.exit(0xee);
     const me = caps.whoami(init.io) catch user.exit(0xee);
-    const scratch_len = caps.mount(init.io, me.cap, .{ .start = window_va, .log_size = 0 }, boot_cfg.memory, std.math.maxInt(u64)) catch user.exit(0xee);
+    const scratch_len = boot.mountMemory(caps, init.io, me.cap, boot_cfg.memory, window_va) catch user.exit(0xee);
     if (scratch_len < want) {
         uart.write("small\n");
         user.exit(0x41);

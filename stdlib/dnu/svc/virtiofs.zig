@@ -33,6 +33,10 @@ const std = @import("std");
 const dev = @import("dnu/dev");
 const virtio = dev.virtio;
 
+/// Queue is re-exported so a caller that only needs to build one (a test, the
+/// guest driver setup) does not have to depend on `dnu/dev` directly.
+pub const Queue = virtio.Queue;
+
 /// device_id is the virtio device id of a virtio-fs device.
 pub const device_id: u32 = 26;
 
@@ -70,6 +74,46 @@ pub const max_write: u32 = 1 << 20;
 
 /// max_readahead is the readahead the server advertises.
 pub const max_readahead: u32 = 1 << 16;
+
+/// Layout is the fixed arrangement of a virtio-fs mount region in shared guest
+/// memory: the request ring, then the driver's request buffer, then the device's
+/// response buffer. The host and the guest agree on it so the host can find the
+/// buffers the descriptors name. The region is `total` bytes and must be
+/// 16-byte aligned.
+pub const Layout = struct {
+    /// num is the request ring's size in descriptors.
+    pub const num: u16 = 64;
+    /// ring_bytes is the ring's size, padded to keep the buffers aligned.
+    pub const ring_bytes: usize = std.mem.alignForward(usize, virtio.Queue.size(num), 16);
+    /// req_len is the request buffer's length: a write is the header plus the
+    /// write header plus `max_write` bytes.
+    pub const req_len: usize = max_write + 4096;
+    /// resp_len is the response buffer's length.
+    pub const resp_len: usize = max_write + 4096;
+    /// total is the whole region's length.
+    pub const total: usize = ring_bytes + req_len + resp_len;
+
+    pub const req_off: usize = ring_bytes;
+    pub const resp_off: usize = ring_bytes + req_len;
+
+    pub fn ring(region: []u8) []u8 {
+        return region[0..ring_bytes];
+    }
+    pub fn req(region: []u8) []u8 {
+        return region[req_off..][0..req_len];
+    }
+    pub fn resp(region: []u8) []u8 {
+        return region[resp_off..][0..resp_len];
+    }
+    /// reqAddr and respAddr are the guest physical addresses of the buffers
+    /// when the region starts at `base`.
+    pub fn reqAddr(base: u64) u64 {
+        return base + req_off;
+    }
+    pub fn respAddr(base: u64) u64 {
+        return base + resp_off;
+    }
+};
 
 /// Flags is the bit set of `fuse_init_in.flags`/`fuse_init_out.flags`.
 pub const Flags = struct {
@@ -522,13 +566,32 @@ pub const Server = struct {
     device: virtio.Device,
     service: Service,
     max_write: u32 = max_write,
+    /// ram, when set, is the host's view of the guest's physical memory and
+    /// ram_phys is the guest physical base it starts at. Descriptor addresses
+    /// are then guest physical, so `slice` translates them; the in-process
+    /// path leaves `ram` null and the addresses are plain pointers.
+    ram: ?[*]u8 = null,
+    ram_phys: u64 = 0,
 
     /// init attaches to the ring in `ring_mem`, which must hold `num`
-    /// descriptors and already be initialized by a `Client` or `Queue`.
+    /// descriptors and already be initialized by a `Client` or `Queue`. The
+    /// descriptor addresses are plain pointers (the two ends share memory).
     pub fn init(service: Service, ring_mem: []u8, num: u16) !Server {
         return .{
             .device = try virtio.Device.attach(ring_mem, num, 0),
             .service = service,
+        };
+    }
+
+    /// initInRam is `init` for a device that reaches the guest through copied
+    /// or mapped physical memory: descriptor addresses are guest physical and
+    /// translate through `ram` (whose base is `ram_phys`).
+    pub fn initInRam(service: Service, ring_mem: []u8, num: u16, ram: []u8, ram_phys: u64) !Server {
+        return .{
+            .device = try virtio.Device.attach(ring_mem, num, 0),
+            .service = service,
+            .ram = ram.ptr,
+            .ram_phys = ram_phys,
         };
     }
 
@@ -550,14 +613,19 @@ pub const Server = struct {
         return true;
     }
 
-    /// slice views the device-visible `addr`/`len` as a slice.
-    fn slice(addr: u64, len: u32) []u8 {
+    /// slice views the device-visible `addr`/`len` as a slice, translating a
+    /// guest physical address when the device reaches the guest through `ram`.
+    fn slice(self: *Server, addr: u64, len: u32) []u8 {
+        if (self.ram) |mem| {
+            const off: usize = @intCast(addr - self.ram_phys);
+            return mem[off..][0..len];
+        }
         return (@as([*]u8, @ptrFromInt(@as(usize, @intCast(addr)))))[0..len];
     }
 
     fn handle(self: *Server, head: u16) void {
         const req_desc = self.device.descAt(head);
-        const req = slice(req_desc.addr, req_desc.len);
+        const req = self.slice(req_desc.addr, req_desc.len);
         if (req.len < in_header_bytes) {
             self.device.pushUsed(head, 0);
             return;
@@ -591,7 +659,7 @@ pub const Server = struct {
         }
 
         const resp_desc = self.device.descAt(req_desc.next);
-        const resp = slice(resp_desc.addr, resp_desc.len);
+        const resp = self.slice(resp_desc.addr, resp_desc.len);
         if (resp.len < out_header_bytes) {
             self.device.pushUsed(head, 0);
             return;
@@ -831,7 +899,7 @@ pub const Server = struct {
     fn replyError(self: *Server, head: u16, unique: u64, code: i32) void {
         const req_desc = self.device.descAt(head);
         const resp_desc = self.device.descAt(req_desc.next);
-        const resp = slice(resp_desc.addr, resp_desc.len);
+        const resp = self.slice(resp_desc.addr, resp_desc.len);
         var len: u32 = 0;
         if (resp.len >= out_header_bytes) {
             const header = OutHeader{ .len = out_header_bytes, .err = code, .unique = unique };
@@ -870,9 +938,17 @@ pub const Client = struct {
     req_addr: u64,
     resp_addr: u64,
     event_idx: bool = false,
+    /// same_process is true when the device shares the address space and wakes
+    /// the driver through `usedWord`. When false (the device is another
+    /// process, e.g. the host), `wait` polls instead of parking on a futex the
+    /// device cannot reach.
+    same_process: bool = true,
     unique: u64 = 1,
     /// reply is the last completed reply, header included.
     reply: []const u8 = &.{},
+    /// last_err is the `fuse_out_header.error` of the last completed reply
+    /// (0 on success, negative errno otherwise).
+    last_err: i32 = 0,
     init_done: bool = false,
     negotiated: InitOut = .{},
     mutex: std.Io.Mutex = .init,
@@ -953,6 +1029,7 @@ pub const Client = struct {
         };
         put(InHeader, self.req, 0, hdr);
         @memcpy(self.req[in_payload_offset..][0..body.len], body);
+        self.last_err = 0;
         return in_header_bytes + body.len;
     }
 
@@ -986,6 +1063,7 @@ pub const Client = struct {
         const elem = self.queue.pop() orelse return null;
         self.queue.reclaim(@intCast(elem.id));
         self.reply = self.resp[0..elem.len];
+        self.last_err = if (self.reply.len >= out_header_bytes) get(OutHeader, self.reply, 0).err else 0;
         return self.reply;
     }
 
@@ -1000,12 +1078,18 @@ pub const Client = struct {
     }
 
     /// wait blocks on the used word until a reply arrives and returns its
-    /// payload.
+    /// payload. When the device is in another process it polls instead, since
+    /// the device cannot reach the driver's futex.
     fn wait(self: *Client, io: std.Io) ![]const u8 {
         while (true) {
-            const expect = @atomicLoad(u32, self.queue.usedWord(), .acquire);
-            if (self.poll()) |reply| return decode(reply);
-            io.futexWait(u32, self.queue.usedWord(), expect) catch {};
+            if (self.same_process) {
+                const expect = @atomicLoad(u32, self.queue.usedWord(), .acquire);
+                if (self.poll()) |reply| return decode(reply);
+                io.futexWait(u32, self.queue.usedWord(), expect) catch {};
+            } else {
+                if (self.poll()) |reply| return decode(reply);
+                std.atomic.spinLoopHint();
+            }
         }
     }
 
@@ -1136,6 +1220,30 @@ pub const Client = struct {
     pub fn statfs(self: *Client, io: std.Io, nodeid: u64) !StatfsOut {
         const payload = try self.call(io, .statfs, nodeid, &.{});
         return get(StatfsOut, payload, 0);
+    }
+
+    /// readlink returns the symlink target bytes.
+    pub fn readlink(self: *Client, io: std.Io, nodeid: u64) ![]const u8 {
+        return self.call(io, .readlink, nodeid, &.{});
+    }
+
+    /// access performs a permission check `mask` (R_OK|W_OK|X_OK).
+    pub fn access(self: *Client, io: std.Io, nodeid: u64, mask: u32) !void {
+        const ai = AccessIn{ .mask = mask };
+        _ = try self.call(io, .access, nodeid, std.mem.asBytes(&ai));
+    }
+
+    /// rename moves `name` under `parent` to `newname` under `newparent`.
+    pub fn rename(self: *Client, io: std.Io, parent: u64, name: []const u8, newparent: u64, newname: []const u8, flags: u32) !void {
+        var buf: [1088]u8 = undefined;
+        const need = @sizeOf(Rename2In) + name.len + 1 + newname.len + 1;
+        if (need > buf.len) return error.NameTooLong;
+        put(Rename2In, &buf, 0, .{ .newdir = newparent, .flags = flags });
+        @memcpy(buf[@sizeOf(Rename2In)..][0..name.len], name);
+        buf[@sizeOf(Rename2In) + name.len] = 0;
+        @memcpy(buf[@sizeOf(Rename2In) + name.len + 1 ..][0..newname.len], newname);
+        buf[@sizeOf(Rename2In) + name.len + 1 + newname.len] = 0;
+        _ = try self.call(io, .rename2, parent, buf[0..need]);
     }
 };
 

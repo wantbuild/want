@@ -2436,6 +2436,5 @@ fn randomTestDtb(buf: []u8, seed: svc.Entropy256) []u8 {
 }
 
 test {
-    _ = @import("fs.zig");
     _ = @import("virtiofs.zig");
 }

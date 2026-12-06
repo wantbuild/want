@@ -131,15 +131,6 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
     // is test logic; the first process decides what to do with them.
     const free_start: u64 = @intCast(@intFromPtr(arena.ptr) + cursor);
     const free_len: u64 = @intCast(arena.len - cursor);
-    const memory_cap: cap.Cap = .{
-        .target = .{ .shared = .{
-            .prefix = floorPrefix(free_start - config.phys_offset, free_len),
-            .read = true,
-            .write = true,
-            .execute = false,
-        } },
-        .tag = .mem,
-    };
     const uart_cap: cap.Cap = .{
         .target = .{ .shared = .{
             .prefix = prefix(config.uart_addr, config.uart_pages * page_bytes),
@@ -152,17 +143,44 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
 
     // The `InitConfig` and the capability tokens it names live at the top of
     // the first process's stack, just below the guard the register save needs.
-    // The span holds the struct plus one token per core, the UART, and one per
-    // interrupt line.
+    // The span holds the struct plus one token per memory piece, one per core,
+    // the UART, and one per interrupt line.
+    const tok_base: u64 = boot.max_memory_pieces;
+    const tok_count: u64 = tok_base + @as(u64, config.cores) + 1 + config.virtio_irq_count;
     const cfg_span: u64 = std.mem.alignForward(
         u64,
-        @as(u64, @sizeOf(InitConfig)) + (@as(u64, config.cores) + 1 + config.virtio_irq_count) * @as(u64, @sizeOf(cap.Cap.Token)),
+        @as(u64, @sizeOf(InitConfig)) + tok_count * @as(u64, @sizeOf(cap.Cap.Token)),
         16,
     );
     const cfg_va = config.stack_top - cfg_span;
     const cfg: *InitConfig = @ptrFromInt(@intFromPtr(stack.ptr) + stack_len - cfg_span);
     const tokens_va: [*]cap.Cap.Token = @ptrFromInt(cfg_va + @sizeOf(InitConfig));
     const tokens_phys: [*]cap.Cap.Token = @ptrFromInt(@intFromPtr(cfg) + @sizeOf(InitConfig));
+    // The free arena tail is one range, but a capability names only an aligned
+    // power-of-two prefix. Decompose the tail into such prefixes and mint one
+    // capability each, so the first process gets the whole tail instead of the
+    // largest single prefix that fits.
+    var mem_n: u64 = 0;
+    var at = std.mem.alignForward(u64, free_start, page_bytes);
+    var rem: u64 = free_len - (at - free_start);
+    while (rem >= page_bytes and mem_n < boot.max_memory_pieces) {
+        var log: u6 = @intCast(std.math.log2_int(u64, rem));
+        while (log > 12 and (at & ((@as(u64, 1) << log) - 1)) != 0) log -= 1;
+        const bytes = @as(u64, 1) << log;
+        const mem_cap: cap.Cap = .{
+            .target = .{ .shared = .{
+                .prefix = .{ .start = @intCast(at - config.phys_offset), .log_size = log },
+                .read = true,
+                .write = true,
+                .execute = false,
+            } },
+            .tag = .mem,
+        };
+        tokens_phys[mem_n] = k.mint(mem_cap, id);
+        mem_n += 1;
+        at += bytes;
+        rem -= bytes;
+    }
     // One full-core time slice per core, then the UART.
     var core_i: u32 = 0;
     while (core_i < config.cores) : (core_i += 1) {
@@ -174,9 +192,9 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
             } },
             .tag = .time,
         };
-        tokens_phys[core_i] = k.mint(core_cap, id);
+        tokens_phys[tok_base + core_i] = k.mint(core_cap, id);
     }
-    tokens_phys[config.cores] = k.mint(uart_cap, id);
+    tokens_phys[tok_base + config.cores] = k.mint(uart_cap, id);
     // Seed the first process's random service from a fresh draw, domain-hashed
     // so it is never the kernel's capability secret even when the boot's
     // entropy source is deterministic (the amd64/arm64 test boot).
@@ -193,17 +211,17 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
                 .target = .{ .irq = .{ .irq = config.virtio_irq_base + irq_i } },
                 .tag = .irq,
             };
-            tokens_phys[config.cores + 1 + irq_i] = k.mint(irq_cap, id);
+            tokens_phys[tok_base + config.cores + 1 + irq_i] = k.mint(irq_cap, id);
         }
     }
     cfg.* = .{
         .cap_queue = Slice(u8).init(@as([*]u8, @ptrFromInt(config.caps_addr))[0..cap.Client.pipe_config.size()]),
-        .memory = k.mint(memory_cap, id),
+        .memory = boot.TokenSlice.init(tokens_va[0..mem_n]),
         .entropy = handoff_entropy,
-        .cores = Slice(cap.Cap.Token).init(tokens_va[0..config.cores]),
-        .uarts = Slice(cap.Cap.Token).init(tokens_va[config.cores .. config.cores + 1]),
-        .timers = Slice(cap.Cap.Token).empty(),
-        .irqs = Slice(cap.Cap.Token).init(tokens_va[config.cores + 1 .. config.cores + 1 + config.virtio_irq_count]),
+        .cores = boot.Slice(cap.Cap.Token).init(tokens_va[tok_base .. tok_base + config.cores]),
+        .uarts = boot.Slice(cap.Cap.Token).init(tokens_va[tok_base + config.cores .. tok_base + config.cores + 1]),
+        .timers = boot.Slice(cap.Cap.Token).empty(),
+        .irqs = boot.Slice(cap.Cap.Token).init(tokens_va[tok_base + config.cores + 1 .. tok_base + config.cores + 1 + config.virtio_irq_count]),
     };
 
     // Start the hart: the entry, the stack, a pointer to the `InitConfig` in
@@ -224,14 +242,6 @@ pub fn launch(k: *Kernel, config: Config) !u64 {
 /// a power of two, so `mount` may map a few trailing pages of the region.
 fn prefix(start: u64, bytes: u64) cap.MemPrefix {
     const log_size: u6 = @intCast(std.math.log2_int_ceil(u64, bytes));
-    return .{ .start = @intCast(start), .log_size = log_size };
-}
-
-/// floorPrefix names the largest power-of-two span that fits in
-/// `[start, start + bytes)`, so a capability never names memory past the region.
-fn floorPrefix(start: u64, bytes: u64) cap.MemPrefix {
-    if (bytes < page_bytes) return .{ .start = @intCast(start), .log_size = 12 };
-    const log_size: u6 = @intCast(std.math.log2_int(u64, bytes));
     return .{ .start = @intCast(start), .log_size = log_size };
 }
 

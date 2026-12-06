@@ -30,6 +30,7 @@ pub const Errno = struct {
     pub const INTR: i64 = 4;
     pub const IO: i64 = 5;
     pub const NXIO: i64 = 6;
+    pub const CHILD: i64 = 10;
     pub const BADF: i64 = 9;
     pub const AGAIN: i64 = 11;
     pub const NOMEM: i64 = 12;
@@ -42,6 +43,8 @@ pub const Errno = struct {
     pub const ISDIR: i64 = 21;
     pub const INVAL: i64 = 22;
     pub const NOSPC: i64 = 28;
+    pub const ROFS: i64 = 30;
+    pub const PIPE: i64 = 32;
     pub const RANGE: i64 = 34;
     pub const NOSYS: i64 = 38;
     pub const NOTEMPTY: i64 = 39;
@@ -172,10 +175,16 @@ pub const Service = struct {
         read: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
         /// `readv` (3 args).
         readv: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `preadv` (4 args).
+        preadv: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
         /// `pread64` (4 args).
         pread: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
         /// `pwrite64` (4 args).
         pwrite: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `pwritev` (4 args).
+        pwritev: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `ftruncate` (2 args).
+        ftruncate: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
         /// `close` (1 args).
         close: *const fn (ctx: ?*anyopaque, a0: u64) Result,
         /// `lseek` (3 args).
@@ -184,6 +193,10 @@ pub const Service = struct {
         openat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
         /// `faccessat` (4 args).
         faccessat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `mkdirat` (3 args).
+        mkdirat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `unlinkat` (3 args).
+        unlinkat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
         /// `chdir` (1 args).
         chdir: *const fn (ctx: ?*anyopaque, a0: u64) Result,
         /// `fchdir` (1 args).
@@ -194,10 +207,14 @@ pub const Service = struct {
         fstatat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
         /// `fstat` (2 args).
         fstat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `statx` (5 args).
+        statx: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) Result,
         /// `getdents64` (3 args).
         getdents64: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
         /// `getcwd` (2 args).
         getcwd: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `flock` (2 args).
+        flock: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
         /// `fcntl` (3 args).
         fcntl: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
         /// `ioctl` (3 args).
@@ -308,6 +325,14 @@ pub const Service = struct {
         sysinfo: *const fn (ctx: ?*anyopaque, a0: u64) Result,
         /// `clone` (5 args).
         clone: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) Result,
+        /// `fork` (0 args).
+        fork: *const fn (ctx: ?*anyopaque) Result,
+        /// `vfork` (0 args).
+        vfork: *const fn (ctx: ?*anyopaque) Result,
+        /// `wait4` (4 args).
+        wait4: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `dup2` (2 args).
+        dup2: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
         /// `execve` (3 args).
         execve: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
         /// `execveat` (5 args).
@@ -335,28 +360,39 @@ pub const Service = struct {
         if (builtin.cpu.arch == .x86_64 and op == @backingInt(SYS.arch_prctl)) {
             return self.vtable.arch_prctl(self.userdata, args[0], args[1]);
         }
+        // riscv64 has no `fork`/`vfork`; a libc forks with `clone` instead.
+        if (builtin.cpu.arch == .x86_64 and op == @backingInt(SYS.fork)) return self.vtable.fork(self.userdata);
+        if (builtin.cpu.arch == .x86_64 and op == @backingInt(SYS.vfork)) return self.vtable.vfork(self.userdata);
+        if (builtin.cpu.arch == .x86_64 and op == @backingInt(SYS.dup2)) return self.vtable.dup2(self.userdata, args[0], args[1]);
         return switch (op) {
             @backingInt(SYS.write) => self.vtable.write(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.writev) => self.vtable.writev(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.read) => self.vtable.read(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.readv) => self.vtable.readv(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.preadv) => self.vtable.preadv(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.eventfd2) => self.vtable.eventfd2(self.userdata, args[0], args[1]),
             @backingInt(SYS.epoll_create1) => self.vtable.epoll_create1(self.userdata, args[0]),
             @backingInt(SYS.epoll_ctl) => self.vtable.epoll_ctl(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.epoll_pwait) => self.vtable.epoll_pwait(self.userdata, args[0], args[1], args[2], args[3], args[4], args[5]),
             @backingInt(SYS.pread64) => self.vtable.pread(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.pwrite64) => self.vtable.pwrite(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.pwritev) => self.vtable.pwritev(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.ftruncate) => self.vtable.ftruncate(self.userdata, args[0], args[1]),
             @backingInt(SYS.close) => self.vtable.close(self.userdata, args[0]),
             @backingInt(SYS.lseek) => self.vtable.lseek(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.openat) => self.vtable.openat(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.faccessat) => self.vtable.faccessat(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.mkdirat) => self.vtable.mkdirat(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.unlinkat) => self.vtable.unlinkat(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.chdir) => self.vtable.chdir(self.userdata, args[0]),
             @backingInt(SYS.fchdir) => self.vtable.fchdir(self.userdata, args[0]),
             @backingInt(SYS.readlinkat) => self.vtable.readlinkat(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.newfstatat) => self.vtable.fstatat(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.fstat) => self.vtable.fstat(self.userdata, args[0], args[1]),
+            @backingInt(SYS.statx) => self.vtable.statx(self.userdata, args[0], args[1], args[2], args[3], args[4]),
             @backingInt(SYS.getdents64) => self.vtable.getdents64(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.getcwd) => self.vtable.getcwd(self.userdata, args[0], args[1]),
+            @backingInt(SYS.flock) => self.vtable.flock(self.userdata, args[0], args[1]),
             @backingInt(SYS.fcntl) => self.vtable.fcntl(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.ioctl) => self.vtable.ioctl(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.dup) => self.vtable.dup(self.userdata, args[0]),
@@ -406,6 +442,7 @@ pub const Service = struct {
             @backingInt(SYS.uname) => self.vtable.uname(self.userdata, args[0]),
             @backingInt(SYS.sysinfo) => self.vtable.sysinfo(self.userdata, args[0]),
             @backingInt(SYS.clone) => self.vtable.clone(self.userdata, args[0], args[1], args[2], args[3], args[4]),
+            @backingInt(SYS.wait4) => self.vtable.wait4(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.execve) => self.vtable.execve(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.execveat) => self.vtable.execveat(self.userdata, args[0], args[1], args[2], args[3], args[4]),
             @backingInt(SYS.exit) => self.vtable.exit(self.userdata, args[0]),

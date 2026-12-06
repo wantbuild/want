@@ -223,7 +223,7 @@ export fn bootMain(hartid: u64) callconv(.c) noreturn {
         .image = image,
         .arena = arena,
         .stack_top = 0x2_0000_0000,
-        .stack_pages = 64,
+        .stack_pages = 2048,
         .caps_addr = 0x1_0000_8000,
         .uart_addr = uart0,
         .uart_pages = 1,

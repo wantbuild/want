@@ -134,6 +134,7 @@ pub fn add(
                 .imports = &.{
                     .{ .name = "dnu/user", .module = user },
                     .{ .name = "dnu/svc", .module = svc },
+                    .{ .name = "dnu/boot", .module = boot_mod },
                     .{ .name = "linuxemu", .module = linuxemu },
                     .{ .name = "linux_guest", .module = linux_guest },
                 },
@@ -185,6 +186,7 @@ pub fn add(
                 .{ .name = "dnu/user", .module = user },
                 .{ .name = "dnu/svc", .module = svc },
                 .{ .name = "dnu/plan", .module = plan_mod },
+                .{ .name = "dnu/boot", .module = boot_mod },
             },
         }),
     });
@@ -361,6 +363,7 @@ pub fn add(
                 .imports = &.{
                     .{ .name = "dnu/user", .module = user },
                     .{ .name = "dnu/svc", .module = svc },
+                    .{ .name = "dnu/boot", .module = boot_mod },
                     .{ .name = "linuxemu", .module = linuxemu_amd64 },
                     .{ .name = "linux_guest", .module = linux_guest_amd64 },
                 },
@@ -385,6 +388,7 @@ pub fn add(
                 .{ .name = "dnu/user", .module = user },
                 .{ .name = "dnu/svc", .module = svc },
                 .{ .name = "dnu/plan", .module = plan_mod },
+                .{ .name = "dnu/boot", .module = boot_mod },
             },
         }),
     });
@@ -414,6 +418,7 @@ pub fn add(
                 .imports = &.{
                     .{ .name = "dnu/user", .module = user },
                     .{ .name = "dnu/svc", .module = svc },
+                    .{ .name = "dnu/boot", .module = boot_mod },
                 },
             }),
         });
@@ -436,6 +441,7 @@ pub fn add(
                 .{ .name = "dnu/user", .module = user },
                 .{ .name = "dnu/svc", .module = svc },
                 .{ .name = "dnu/plan", .module = plan_mod },
+                .{ .name = "dnu/boot", .module = boot_mod },
             },
         }),
     });

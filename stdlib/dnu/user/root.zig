@@ -11,11 +11,12 @@ const faayn = @import("dnu/faayn");
 const svc = @import("dnu/svc");
 const caps = svc.caps;
 const mem = svc.mem;
+const virtiofs = svc.virtiofs;
+const virtio = @import("dnu/dev").virtio;
 const time = svc.time;
 const socket = svc.socket;
 const bytestream = svc.bytestream;
 const boot = @import("dnu/boot");
-const fs = svc.fs;
 
 /// ECall and the watch types are the ABI: they live in the faayn module, so
 /// the guest wrappers and the host decoder share one definition.
@@ -51,6 +52,11 @@ pub const page_size = PageAllocator.page_size;
 
 pub const dev = @import("dnu/dev");
 
+/// mountMemory mounts a boot handoff's memory capability list at a window; see
+/// `dnu/boot/handoff.zig`. It is re-exported so a guest that only imports
+/// `dnu/user` can still mount its memory.
+pub const mountMemory = boot.mountMemory;
+
 /// Init is what the host passes to a guest's `main`.
 pub const Init = struct {
     /// regs is the hart's register file at entry: x0..x31, exactly as the host
@@ -70,9 +76,9 @@ pub const Init = struct {
     /// pipe for it. Its buffers must be memory the program owns: it grants them
     /// to the service through the same capability client the heap uses.
     socket: ?*socket.Client = null,
-    /// fs is the filesystem service client, when `Config.fs_queue` named a pipe
+    /// fs is the virtio-fs driver, when `Config.fs_queue` named a mount region
     /// for it.
-    fs: ?*fs.Client = null,
+    fs: ?*virtiofs.Client = null,
     /// stderr is the console writer, when `Config.console_queue` named a pipe
     /// for it: buffered, and the same sink `io.lockStderr` logs into. It is null
     /// when the program has no console, in which case logging is discarded.
@@ -110,8 +116,11 @@ pub const Config = struct {
     random_queue: ?[]const u8 = null,
     /// socket_queue is the queue memory of the socket service pipe.
     socket_queue: ?[]const u8 = null,
-    /// fs_queue is the queue memory of the filesystem service pipe.
-    fs_queue: ?[]const u8 = null,
+    /// fs_queue is a virtio-fs mount region (the request ring followed by the
+    /// request and response buffers); fs_base is its guest physical base, which
+    /// the device-visible descriptor addresses are relative to.
+    fs_queue: ?[]u8 = null,
+    fs_base: u64 = 0,
     /// console_queue is the queue memory of the console's bytestream lane.
     console_queue: ?[]const u8 = null,
 };
@@ -146,7 +155,7 @@ const Services = struct {
     io: std.Io = undefined,
     alloc: std.mem.Allocator = std.mem.Allocator.failing,
     sock: ?*socket.Client = null,
-    fs: ?*fs.Client = null,
+    fs: ?*virtiofs.Client = null,
 
     caps_ask: caps.proto.FixedClient(8) = undefined,
     caps_client: caps.Client = undefined,
@@ -162,7 +171,6 @@ const Services = struct {
 
     socket_ask: socket.proto.FixedClient(4) = undefined,
     socket_client: socket.Client = undefined,
-    fs_client: fs.Client = undefined,
 
     /// console_pipe is the bytestream lane's memory, and console_sink is the
     /// writing end over it. The sink owns its own output buffer; `Init.stderr`
@@ -223,9 +231,22 @@ const Services = struct {
             self.socket_client = .init(self.socket_ask.service(), &self.caps_client);
             self.sock = &self.socket_client;
         }
-        if (config.fs_queue) |queue_mem| {
-            self.fs_client = fs.Client.init(queue_mem) catch unreachable;
-            self.fs = &self.fs_client;
+        if (config.fs_queue) |region| {
+            // The client's request/response buffers are large, so keep it on
+            // the heap the services above built. The device is another process,
+            // so the driver polls instead of parking on a futex.
+            const client = self.alloc.create(virtiofs.Client) catch exit(0xee);
+            const queue = virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch exit(0xee);
+            client.* = virtiofs.Client.init(
+                queue,
+                virtiofs.Layout.req(region),
+                virtiofs.Layout.resp(region),
+                virtiofs.Layout.reqAddr(config.fs_base),
+                virtiofs.Layout.respAddr(config.fs_base),
+            );
+            client.same_process = false;
+            client.start(self.io) catch exit(0xee);
+            self.fs = client;
         }
     }
 

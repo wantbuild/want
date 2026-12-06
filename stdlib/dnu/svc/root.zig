@@ -59,8 +59,6 @@ pub const ByteSink = bytestream.Sink;
 pub const ByteSource = bytestream.Source;
 
 pub const socket = @import("socket.zig");
-/// fs is the POSIX-shaped filesystem service.
-pub const fs = @import("fs.zig");
 /// virtiofs is the FUSE protocol over a virtio split ring: a `Client` driver,
 /// a `Server` device, and the `Service` a filesystem implements.
 pub const virtiofs = @import("virtiofs.zig");

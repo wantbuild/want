@@ -323,6 +323,75 @@ const FileAgg = struct {
     }
 };
 
+/// File is an open file on a segment: the metadata needed to serve range
+/// reads without materializing the whole file. It is `readFileAlloc` made
+/// lazy, for a host that serves a file's bytes a window at a time. `scratch`
+/// holds an extent prefix when a read begins partway into a blob, because the
+/// store reads a blob from its start; it is reused across reads.
+pub const File = struct {
+    agg: FileAgg,
+    /// cache holds the bytes of the extent named by `cache_index`. The store
+    /// reads a blob only from its start, so a partial read of an extent goes
+    /// through this buffer; caching one extent at a time makes a sequential
+    /// walk read each blob once.
+    cache: []u8 = &.{},
+    cache_index: ?usize = null,
+
+    /// open resolves `path` in `seg` and collects its extents. It reads no
+    /// file data.
+    pub fn open(io: std.Io, a: std.mem.Allocator, ro: stores.RO, seg: Segment, path: []const u8) !File {
+        return .{ .agg = try FileAgg.init(io, a, ro, seg, path) };
+    }
+
+    /// close frees the extent list and cache buffer. The segment is owned by
+    /// the caller.
+    pub fn close(self: *File, a: std.mem.Allocator) void {
+        self.agg.deinit(a);
+        if (self.cache.len != 0) a.free(self.cache);
+    }
+
+    /// size is the file's length in bytes.
+    pub fn size(self: *const File) u64 {
+        return @intCast(self.agg.size);
+    }
+
+    /// mode is the file's mode from its info entry.
+    pub fn mode(self: *const File) u32 {
+        return self.agg.info.mode;
+    }
+
+    /// read copies at most `buf.len` bytes starting at `offset` into `buf` and
+    /// returns how many it copied (0 at EOF). It reads only the extents that
+    /// overlap the requested range.
+    pub fn read(self: *File, io: std.Io, a: std.mem.Allocator, ro: stores.RO, offset: u64, buf: []u8) !usize {
+        if (buf.len == 0) return 0;
+        var base: u64 = 0;
+        var out: usize = 0;
+        for (self.agg.extents.items, 0..) |ext, i| {
+            const ext_start = base;
+            const ext_end = base + ext.len;
+            base = ext_end;
+            if (ext_end <= offset) continue;
+            const skip: usize = if (offset > ext_start) @intCast(offset - ext_start) else 0;
+            const take: usize = @intCast(@min(@as(u64, buf.len - out), ext_end - offset));
+            if (take == 0) break;
+            if (self.cache_index == null or self.cache_index.? != i) {
+                if (self.cache.len < ext.len) {
+                    if (self.cache.len != 0) a.free(self.cache);
+                    self.cache = try a.alloc(u8, ext.len);
+                }
+                const n = try ro.get(io, ext.ref, self.cache[0..ext.len]);
+                if (n != ext.len) return error.InvalidLoadSize;
+                self.cache_index = i;
+            }
+            @memcpy(buf[out .. out + take], self.cache[skip .. skip + take]);
+            out += take;
+            if (out == buf.len) break;
+        }
+        return out;
+    }
+};
+
 /// readFileAlloc reads all file data from a path (which can be "" for the root) and returns it as an owned
 /// slice.
 /// In general, the keyspace under path must contain 1 Info entry for a file, and
