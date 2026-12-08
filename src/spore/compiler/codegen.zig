@@ -1711,7 +1711,17 @@ pub fn expandFuncMacro(
 fn compileBodyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, body: ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
     var elems = try decodeBody(gen, body);
     defer elems.deinit(gen.alloc);
-    const result_idx = lastLooseIndex(elems.items) orelse return error.EmptyBody;
+    const result_idx = lastLooseIndex(elems.items) orelse {
+        // A body with no bare final expression but with `.field = value`
+        // exports is a Struct literal. Without an expected Distinct to name
+        // the layout, lower it as an anonymous Struct (see
+        // compileInferredStructLiteral), so `s = {.x = v}` is an ordinary
+        // binding.
+        if (expected == null and hasExportBinds(gen.ab.tree(), elems.items)) {
+            return compileInferredStructLiteral(io, wo, gen, scope, diags, body, expected);
+        }
+        return error.EmptyBody;
+    };
 
     var body_scope = Scope.init(gen.alloc, scope);
     defer body_scope.deinit();
@@ -1741,6 +1751,95 @@ fn compileBodyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
     // dropped as dead code (see sequenceStatements).
     if (stmts.items.len > 0 and code.ty != null) return sequenceStatements(io, wo, gen, stmts.items, code);
     return code;
+}
+
+/// hasExportBinds reports whether a body's assignments include an export
+/// (`.field = value`), the field syntax of a Struct/TaggedUnion literal.
+fn hasExportBinds(tree: astx.Tree, elems: []const ast_mod.Spore.Element) bool {
+    for (elems) |elem| switch (elem) {
+        .bind => |b| if (classifyLabel(tree, b.label) == .@"export") return true,
+        .loose => {},
+    };
+    return false;
+}
+
+/// compileInferredStructLiteral lowers a Struct literal that has no expected
+/// Distinct type into an anonymous Struct. The body's `.field = value`
+/// exports name the fields in source order and the values' natural types give
+/// the field types; the result is a Distinct carrying a synthesized TypeInfo,
+/// so `s.field` still reads by name. This makes a standalone `s = {.x = v}`
+/// binding compile like any other value instead of failing with EmptyBody.
+fn compileInferredStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
+    const tree = gen.ab.tree();
+    var elems = try decodeBody(gen, value);
+    defer elems.deinit(gen.alloc);
+
+    var body_scope = Scope.init(gen.alloc, scope);
+    defer body_scope.deinit();
+    var stmts: std.ArrayList(Code) = .empty;
+    defer stmts.deinit(gen.alloc);
+
+    // Pass one: bind the body's locals and discarded statements, so every
+    // field value (compiled below) sees them regardless of source order.
+    for (elems.items) |elem| switch (elem) {
+        .bind => |b| switch (classifyLabel(tree, b.label)) {
+            .@"export", .qualifier_error => {},
+            .discard, .local => {
+                if (try compileBinding(io, wo, gen, &body_scope, diags, b, null)) |discarded| {
+                    try stmts.append(gen.alloc, discarded);
+                }
+            },
+        },
+        .loose => {},
+    };
+
+    // Pass two: compile the exported field values and collect their natural
+    // types in source order.
+    var fields: std.ArrayList(StructLayoutField) = .empty;
+    defer fields.deinit(gen.alloc);
+    var codes: std.ArrayList(Code) = .empty;
+    defer codes.deinit(gen.alloc);
+    for (elems.items) |elem| switch (elem) {
+        .bind => |b| switch (classifyLabel(tree, b.label)) {
+            .@"export" => {
+                if (fields.items.len == MaxParams) return error.StructTooManyFields;
+                const nm = tree.labelName(b.label);
+                if (std.mem.eql(u8, nm, "_")) return error.ExportQualifier;
+                for (fields.items) |f| {
+                    if (std.mem.eql(u8, f.name, nm)) return error.StructDuplicateField;
+                }
+                const res = compileAST(io, wo, gen, &body_scope, diags, b.value, null) catch |e| {
+                    try recordNodeErr(diags, gen, e, b.value);
+                    return error.CompileFailed;
+                };
+                const ty = res.ty orelse return error.CannotInfer;
+                try fields.append(gen.alloc, .{ .name = nm, .ty = ty });
+                try codes.append(gen.alloc, res);
+            },
+            .discard, .local => {},
+            .qualifier_error => return error.ExportQualifier,
+        },
+        .loose => |node| {
+            if (!ast_mod.isLayout(node)) return error.StructBodyStatement;
+        },
+    };
+    if (fields.items.len == 0) return error.EmptyBody;
+
+    const built = try buildStructType(gen.alloc, io, wo, .{ .fields = fields.items });
+    var bits: ?myc.Builder.Node = null;
+    for (codes.items) |c| {
+        const ty = c.ty.?;
+        var node = c.node;
+        if (concatCellNeedsWrap(ty)) node = try wrapCellAsUnit(io, wo, gen, node, ty);
+        bits = if (bits) |b| try gen.pb.concat(b, node) else node;
+    }
+    const type_node = try gen.typeNode(io, wo, built.at);
+    const cast = try gen.pb.cast(type_node, bits.?);
+    try reportUnusedLocals(&body_scope, diags, gen.alloc);
+
+    var result: Code = .{ .node = cast, .ty = .{ .distinct = built.d } };
+    if (stmts.items.len > 0) result = try sequenceStatements(io, wo, gen, stmts.items, result);
+    return conform(io, wo, gen, scope, diags, result, expected, value);
 }
 
 /// compileNumber lowers a number literal. When no expected type is given,
@@ -3655,16 +3754,219 @@ fn lowerMatchArms(gen: *Gen, gates: []const myc.Builder.Node, arms: []const myc.
     return acc;
 }
 
-/// compileMatch lowers `(match <input> { value => <expr>, ... })` to
-/// cond/condNot/concat/unite. The input is compared against each case's
-/// value in order; the first case whose value equals the input is
-/// selected; a `_` case is a catch-all matching anything. Each arm lowers to
-/// `cond(eq(input, v_i), e_i)` with the "not already matched" condition
-/// folded in via `condNot`, and the arms are united. All arm expressions
-/// must be the same type. The case list must be a LUT; the removed
-/// `value: expr` table form is rejected.
+/// PatternBinding is one name a #match pattern binds, together with the Code
+/// that extracts its value from the match input.
+const PatternBinding = struct {
+    name: []const u8,
+    code: Code,
+    beg: u32,
+    end: u32,
+};
+
+/// matchAnd combines a pattern's accumulated gate with another Bit condition
+/// (null when there is none yet) as a short-circuit AND whose result carries
+/// no conditional context. A gate built from COND directly would leak its
+/// inner gate into the enclosing UNITE's residual conditions (the analyzer
+/// reports ResultConditional); the UNITE here cancels its own two conds.
+fn matchAnd(gen: *Gen, gate: ?myc.Builder.Node, cond: myc.Builder.Node) !myc.Builder.Node {
+    const lhs = gate orelse return cond;
+    // A short-circuit AND: `cond(lhs, cond)` evaluates `cond` only when
+    // `lhs` holds, and the complementary `condNot(lhs, 0)` makes UNITE accept
+    // it. Its two operands' conditions cancel (uniteConds), so the result is
+    // an unconditional Bit and does not leak `lhs` into the enclosing match's
+    // residual conditions (which would be ResultConditional). This keeps an
+    // unsafe operand (e.g. a FIELD of an inactive Sum case) unevaluated when
+    // `lhs` is false.
+    const zero = try gen.pb.zero();
+    const on_true = try gen.pb.cond(lhs, cond);
+    const on_false = try gen.pb.condNot(lhs, zero);
+    return gen.pb.unite(on_true, on_false);
+}
+
+/// matchBaseValue casts a Distinct value down to its base Product/Sum so a
+/// FIELD can extract a member; a non-Distinct value is returned unchanged.
+fn matchBaseValue(io: std.Io, wo: stores.WO, gen: *Gen, value: Code) !Code {
+    const t = value.ty orelse return value;
+    if (t != .distinct) return value;
+    const base_ty = try gen.loadDynType(io, wo, t.distinct.base);
+    const exemplar = try gen.typeNode(io, wo, t.distinct.base);
+    return .{ .node = try gen.pb.cast(exemplar, value.node), .bits = dynTypeBits(base_ty), .ty = base_ty };
+}
+
+/// matchMember extracts field/case `index` from a product/sum value (casting
+/// a Distinct to its base first).
+fn matchMember(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, value: Code, field_at: myc.AnyType, index: u32) !Code {
+    const base = try matchBaseValue(io, wo, gen, value);
+    return (try fieldAccessCode(io, wo, gen, scope, diags, node, base, field_at, index, null)).?;
+}
+
+/// matchWhich evaluates the active Sum case index of a Sum/TaggedUnion value.
+fn matchWhich(io: std.Io, wo: stores.WO, gen: *Gen, value: Code) !myc.Builder.Node {
+    const base = try matchBaseValue(io, wo, gen, value);
+    return gen.pb.which(base.node);
+}
+
+/// bindPattern matches `pattern` against `value`, appending every name it
+/// binds to `bindings` and ANDing the conditions under which the pattern
+/// matches into `gate` (null means it always matches).
+///
+/// Patterns are: `_` (match anything); `'name` (bind the value); a bare
+/// symbol (pin: match when the value equals that symbol's current value); a
+/// number (literal equality); `[...]` (array/list elements); a positional
+/// `{a, b}` product; and a named `{.field = p}` Struct/TaggedUnion pattern.
+/// Subpatterns recurse so fields and elements can be destructured, pinned, or
+/// bound.
+fn bindPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, value: Code, pattern: ast_mod.Node, bindings: *std.ArrayList(PatternBinding), gate: *?myc.Builder.Node) anyerror!void {
+    const tree = gen.ab.tree();
+    switch (tree.asUnion(pattern)) {
+        // `'name` binds the value to `name` in the arm's scope.
+        .Quote => |q| {
+            const nm = switch (tree.asUnion(q.body)) {
+                .Symbol => |s| s,
+                else => return error.MatchPatternUnsupported,
+            };
+            if (std.mem.eql(u8, nm, "_")) return;
+            const sp = tree.diagSpan(q.body);
+            try bindings.append(gen.alloc, .{ .name = nm, .code = value, .beg = sp[0], .end = sp[1] });
+        },
+        // A bare symbol is a pin: the arm matches when the value equals the
+        // symbol's current value (a local, def, or imported constant).
+        .Symbol => |s| {
+            if (std.mem.eql(u8, s, "_")) return;
+            const pinned = try compileAST(io, wo, gen, scope, diags, pattern, null);
+            gate.* = try matchAnd(gen, gate.*, try gen.pb.eq(value.node, pinned.node));
+        },
+        .Number => |n| {
+            const v = try astx.parseInt(u16, n, 0);
+            const cwidth: u8 = if (value.bits) |ib|
+                if (ib <= 24) @intCast(ib) else 32
+            else
+                numWidth(v);
+            const c = try gen.imm(io, wo, cwidth, v);
+            gate.* = try matchAnd(gen, gate.*, try gen.pb.eq(value.node, c));
+        },
+        .Tuple => |items| try bindProductPattern(io, wo, gen, scope, diags, node, value, items, bindings, gate),
+        .Array => |items| try bindElementPattern(io, wo, gen, scope, diags, node, value, items, bindings, gate),
+        .Spore => |body| try bindNamedPattern(io, wo, gen, scope, diags, node, value, body, bindings, gate),
+        else => return error.MatchPatternUnsupported,
+    }
+}
+
+/// bindProductPattern handles a positional `{a, b, ...}` pattern against a
+/// Product or Struct (fields in declaration order). An empty `{}` matches
+/// anything without binding, the shape a Unit or a don't-care Struct uses.
+fn bindProductPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, value: Code, items: []const ast_mod.Node, bindings: *std.ArrayList(PatternBinding), gate: *?myc.Builder.Node) anyerror!void {
+    if (items.len == 0) return;
+    const t = value.ty orelse return error.MatchPatternNeedsType;
+    const base = switch (t) {
+        .distinct => try gen.loadDynType(io, wo, t.distinct.base),
+        else => t,
+    };
+    const fields: []align(1) const myc.AnyType = switch (base) {
+        .product => |fs| fs,
+        else => return error.MatchPatternNonContainer,
+    };
+    if (items.len != fields.len) return error.MatchPatternArity;
+    for (items, 0..) |sub, i| {
+        const code = try matchMember(io, wo, gen, scope, diags, node, value, fields[i], @intCast(i));
+        try bindPattern(io, wo, gen, scope, diags, node, code, sub, bindings, gate);
+    }
+}
+
+/// bindElementPattern handles a `[a, b, ...]` pattern against an Array or
+/// List. The pattern length must equal an Array's static length; a List's
+/// runtime length is compared for equality, so list patterns are exact-length
+/// (use `_` subpatterns for ignored elements).
+fn bindElementPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, value: Code, items: []const ast_mod.Node, bindings: *std.ArrayList(PatternBinding), gate: *?myc.Builder.Node) anyerror!void {
+    const t = value.ty orelse return error.MatchPatternNeedsType;
+    switch (t) {
+        .array => |a| {
+            if (items.len != a.len) return error.MatchPatternArity;
+            const elem = try gen.loadDynType(io, wo, a.elem);
+            for (items, 0..) |sub, i| {
+                const idx = try gen.imm(io, wo, 32, @intCast(i));
+                const code = Code{ .node = try gen.pb.slot(value.node, idx), .bits = dynTypeBits(elem), .ty = elem };
+                try bindPattern(io, wo, gen, scope, diags, node, code, sub, bindings, gate);
+            }
+        },
+        .list => |l| {
+            const len = try gen.listLenNode(io, wo, value.node, t);
+            const want = try gen.imm(io, wo, 32, @intCast(items.len));
+            gate.* = try matchAnd(gen, gate.*, try gen.pb.eq(len, want));
+            const elem = try gen.loadDynType(io, wo, l.elem);
+            for (items, 0..) |sub, i| {
+                const idx = try gen.imm(io, wo, 32, @intCast(i));
+                const code = Code{ .node = try gen.pb.listSlot(value.node, idx), .bits = dynTypeBits(elem), .ty = elem };
+                try bindPattern(io, wo, gen, scope, diags, node, code, sub, bindings, gate);
+            }
+        },
+        else => return error.MatchPatternNonContainer,
+    }
+}
+
+/// bindNamedPattern handles a `{.field = p, ...}` pattern. Against a Struct
+/// each name selects a field; against a TaggedUnion exactly one name selects
+/// the active case, gating on `which` and binding the payload.
+fn bindNamedPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, value: Code, body: ast_mod.Spore, bindings: *std.ArrayList(PatternBinding), gate: *?myc.Builder.Node) anyerror!void {
+    const tree = gen.ab.tree();
+    const t = value.ty orelse return error.MatchPatternNeedsType;
+    if (t != .distinct) return error.MatchPatternShape;
+    const base = try gen.loadDynType(io, wo, t.distinct.base);
+    switch (base) {
+        .product => |fields| {
+            var it = astx.ElementIterator{ .tree = tree, .spore = body };
+            while (it.next()) |elem| switch (elem) {
+                .bind => |b| switch (classifyLabel(tree, b.label)) {
+                    .@"export" => {
+                        const nm = tree.labelName(b.label);
+                        const si = try resolveMemberIndex(io, gen, t.distinct, nm, error.StructUnknownField);
+                        if (si >= fields.len) return error.StructUnknownField;
+                        const code = try matchMember(io, wo, gen, scope, diags, node, value, fields[si], si);
+                        try bindPattern(io, wo, gen, scope, diags, node, code, b.value, bindings, gate);
+                    },
+                    .qualifier_error => return error.ExportQualifier,
+                    .discard, .local => return error.MatchPatternUnsupported,
+                },
+                .loose => |n| if (!ast_mod.isLayout(n)) return error.MatchPatternUnsupported,
+            };
+        },
+        .sum => |cases| {
+            var it = astx.ElementIterator{ .tree = tree, .spore = body };
+            var matched_case = false;
+            while (it.next()) |elem| switch (elem) {
+                .bind => |b| switch (classifyLabel(tree, b.label)) {
+                    .@"export" => {
+                        if (matched_case) return error.UnionNotSingleCase;
+                        matched_case = true;
+                        const nm = tree.labelName(b.label);
+                        const si = try resolveMemberIndex(io, gen, t.distinct, nm, error.UnionUnknownCase);
+                        if (si >= cases.len) return error.UnionUnknownCase;
+                        const which = try matchWhich(io, wo, gen, value);
+                        const want = try gen.imm(io, wo, 32, si);
+                        gate.* = try matchAnd(gen, gate.*, try gen.pb.eq(which, want));
+                        const payload = try matchMember(io, wo, gen, scope, diags, node, value, cases[si], si);
+                        try bindPattern(io, wo, gen, scope, diags, node, payload, b.value, bindings, gate);
+                    },
+                    .qualifier_error => return error.ExportQualifier,
+                    .discard, .local => return error.MatchPatternUnsupported,
+                },
+                .loose => |n| if (!ast_mod.isLayout(n)) return error.MatchPatternUnsupported,
+            };
+            if (!matched_case) return error.MatchPatternUnsupported;
+        },
+        else => return error.MatchPatternShape,
+    }
+}
+
+/// compileMatch lowers `(match <input> { pattern => <expr>, ... })` to
+/// cond/condNot/concat/unite. Arms are tried in order and the first whose
+/// pattern binds is selected; a `_` case is a catch-all matching anything.
+/// A numeric pattern compares the input for equality; a binding, `[...]`, or
+/// `{.field = p}` pattern destructures (see bindPattern) and scopes the names
+/// it binds over the arm body. All arm expressions must be the same type.
+/// The case list must be a LUT; the removed `value: expr` table form is
+/// rejected.
 pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
-    _ = node;
     const input = try compileAST(io, wo, gen, scope, diags, children[1], null);
     const raw_cases = switch (gen.ab.tree().asUnion(children[2])) {
         .LUT => |t| t,
@@ -3672,12 +3974,12 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     };
     if (raw_cases.len == 0) return error.EmptyMatch;
 
-    // Compile each arm, recording its node, its constant value, and its
-    // static bit width so we can enforce that all arms have the same type.
-    // A `_` key is the catch-all default arm; the pre-lowering check has
-    // already validated that it is last.
+    // Compile each arm, recording its node and gate and its static bit width
+    // so we can enforce that all arms have the same type. A `_` key is the
+    // catch-all default arm; the pre-lowering check has already validated
+    // that it is last.
     var arms: [MaxParams]Code = undefined;
-    var values: [MaxParams]u16 = undefined;
+    var gates: [MaxParams]myc.Builder.Node = undefined;
     var ref_bits: ?u16 = null;
     var default_arm: ?Code = null;
     // Comment cases are layout; only key/value cases are match arms. Arms
@@ -3692,37 +3994,79 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     }
     const cases = cases_buf[0..n_cases];
     if (cases.len == 0) return error.EmptyMatch;
+    // Numeric arms keep the original lowering (a constant gate built after
+    // the arms); a pattern arm carries its own gate and binds names in a
+    // child scope over its body.
+    var values: [MaxParams]u16 = undefined;
+    var is_pattern: [MaxParams]bool = undefined;
     var n_arms: usize = 0;
     for (cases) |case| {
-        const arm = try compileAST(io, wo, gen, scope, diags, case[1], expected);
-        // If the arm's width is statically known, it must agree with the
-        // first statically-known arm.
-        if (arm.bits) |b| {
-            if (ref_bits) |r| {
-                if (r != b) return error.MatchTypeMismatch;
-            } else {
-                ref_bits = b;
-            }
-        }
         if (isCatchAll(gen.ab.tree(), case[0])) {
+            const arm = try compileAST(io, wo, gen, scope, diags, case[1], expected);
+            if (arm.bits) |b| {
+                if (ref_bits) |r| {
+                    if (r != b) return error.MatchTypeMismatch;
+                } else {
+                    ref_bits = b;
+                }
+            }
             default_arm = arm;
             continue;
         }
-        const v = switch (gen.ab.tree().asUnion(case[0])) {
-            .Number => |s| try astx.parseInt(u16, s, 0),
-            else => return error.MatchValueNotConstant,
-        };
-        arms[n_arms] = arm;
-        values[n_arms] = v;
-        n_arms += 1;
+        switch (gen.ab.tree().asUnion(case[0])) {
+            .Number => |s| {
+                const arm = try compileAST(io, wo, gen, scope, diags, case[1], expected);
+                if (arm.bits) |b| {
+                    if (ref_bits) |r| {
+                        if (r != b) return error.MatchTypeMismatch;
+                    } else {
+                        ref_bits = b;
+                    }
+                }
+                values[n_arms] = try astx.parseInt(u16, s, 0);
+                is_pattern[n_arms] = false;
+                arms[n_arms] = arm;
+                n_arms += 1;
+            },
+            else => {
+                // The pattern's bound names are scoped over the arm body.
+                var arm_scope = Scope.init(gen.alloc, scope);
+                defer arm_scope.deinit();
+                var bindings: std.ArrayList(PatternBinding) = .empty;
+                defer bindings.deinit(gen.alloc);
+                var gate: ?myc.Builder.Node = null;
+                try bindPattern(io, wo, gen, &arm_scope, diags, node, input, case[0], &bindings, &gate);
+                for (bindings.items) |b| try arm_scope.put(b.name, b.code, false, b.beg, b.end);
+                const arm = try compileAST(io, wo, gen, &arm_scope, diags, case[1], expected);
+                // If the arm's width is statically known, it must agree with
+                // the first statically-known arm.
+                if (arm.bits) |b| {
+                    if (ref_bits) |r| {
+                        if (r != b) return error.MatchTypeMismatch;
+                    } else {
+                        ref_bits = b;
+                    }
+                }
+                // An always-match pattern (no guard) makes every later arm
+                // unreachable, so it becomes the fold's base: the enclosing
+                // UNITE is then unconditional rather than gated on constant
+                // truth (which the analyzer reports as ResultConditional).
+                if (gate) |g| {
+                    gates[n_arms] = g;
+                    is_pattern[n_arms] = true;
+                    arms[n_arms] = arm;
+                    n_arms += 1;
+                } else {
+                    default_arm = arm;
+                    break;
+                }
+            },
+        }
     }
 
-    // Build gates: g_i = eq(input, const_i). The constant is emitted at
-    // the input's width when known (so byte-length-sensitive eq compares
-    // equal-length values, e.g. a B32 WHICH result), else at its own
-    // natural width.
-    var gates: [MaxParams]myc.Builder.Node = undefined;
+    // Numeric gates: g_i = eq(input, const_i), sized to the input when known.
     for (0..n_arms) |i| {
+        if (is_pattern[i]) continue;
         const v = values[i];
         const cwidth: u8 = if (input.bits) |ib|
             if (ib <= 24) @intCast(ib) else 32
@@ -3736,12 +4080,17 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     // to, else the arms' common static type when they agree.
     const result_ty: ?myc.DynType = expected orelse blk: {
         var common: ?myc.DynType = null;
+        var any_dynamic = false;
         var mismatch = false;
         for (arms[0..n_arms]) |a| {
             const at = a.ty orelse {
                 mismatch = true;
                 break;
             };
+            if (std.meta.activeTag(at) == .any_value) {
+                any_dynamic = true;
+                continue;
+            }
             if (common) |c| {
                 if (!typesMatch(c, at)) {
                     mismatch = true;
@@ -3754,7 +4103,9 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         if (!mismatch) {
             if (default_arm) |d| {
                 if (d.ty) |dt| {
-                    if (common) |c| {
+                    if (std.meta.activeTag(dt) == .any_value) {
+                        any_dynamic = true;
+                    } else if (common) |c| {
                         if (!typesMatch(c, dt)) mismatch = true;
                     } else {
                         common = dt;
@@ -3764,15 +4115,46 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 }
             }
         }
-        break :blk if (mismatch) null else common;
+        if (mismatch) break :blk null;
+        // A dynamically-typed (AnyValue) arm cannot share a concrete UNITE
+        // operand. The Unit convention erases a Unit-returning call to an
+        // AnyValue, so an arm such as `{}` (a Unit literal) against one is a
+        // genuine Unit-vs-Unit match: unify on AnyValue and erase the
+        // concrete arms into cells so both UNITE operands agree.
+        if (any_dynamic) break :blk myc.DynType{ .any_value = .{} };
+        break :blk common;
     };
     var arm_nodes: [MaxParams]myc.Builder.Node = undefined;
-    // UNITE requires its operands to share one analyzed type. A one-bit
-    // result can be represented as the leaf Bit or Array[Bit, 1] depending
-    // on how each arm compiled (a literal is an array, an EQ or self-apply
-    // is the leaf), so cast every arm to the result's one-bit descriptor.
+    // UNITE requires its operands to share one analyzed type. When the
+    // result is dynamic, every concrete arm is erased into an AnyValue cell;
+    // a one-bit result can otherwise be represented as the leaf Bit or
+    // Array[Bit, 1] depending on how each arm compiled (a literal is an
+    // array, an EQ or self-apply is the leaf), so cast every arm to the
+    // result's one-bit descriptor.
     if (result_ty) |rty| {
-        if (isOneBit(rty)) {
+        if (std.meta.activeTag(rty) == .any_value) {
+            // A bottom (`#panic`) arm is left alone: it never produces a
+            // value, and UNITE already accepts a bottom operand alongside a
+            // concrete one. Boxing it would needlessly reference the panic.
+            for (arms[0..n_arms]) |*a| {
+                if (a.ty) |at| {
+                    if (std.meta.activeTag(at) != .any_value and !isBottom(at)) {
+                        a.node = try anyValueCell(io, wo, gen, a.*);
+                        a.ty = rty;
+                        a.bits = null;
+                    }
+                }
+            }
+            if (default_arm) |*d| {
+                if (d.ty) |dt| {
+                    if (std.meta.activeTag(dt) != .any_value and !isBottom(dt)) {
+                        d.node = try anyValueCell(io, wo, gen, d.*);
+                        d.ty = rty;
+                        d.bits = null;
+                    }
+                }
+            }
+        } else if (isOneBit(rty)) {
             const ex = try gen.typeNode(io, wo, try anyTypeFor(io, wo, rty));
             for (arms[0..n_arms]) |*a| a.node = try gen.pb.cast(ex, a.node);
             if (default_arm) |*d| d.node = try gen.pb.cast(ex, d.node);
@@ -3780,7 +4162,11 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     }
     for (0..n_arms) |i| arm_nodes[i] = arms[i].node;
     const result = try lowerMatchArms(gen, gates[0..n_arms], arm_nodes[0..n_arms], if (default_arm) |d| d.node else null);
-    return .{ .node = result, .bits = ref_bits, .ty = result_ty };
+    const out_bits: ?u16 = if (result_ty) |rt|
+        (if (std.meta.activeTag(rt) == .any_value) null else ref_bits)
+    else
+        ref_bits;
+    return .{ .node = result, .bits = out_bits, .ty = result_ty };
 }
 
 /// compileLut compiles a lookup table to a Proc value: keys are matched

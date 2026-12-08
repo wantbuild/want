@@ -2479,3 +2479,91 @@ test "#brace returns a List result as case 0" {
     const hi = try myc.String.init(r.io(), r.wo(), "hi");
     try expectValue(&r, result, Out, Out.init(myc.String, 0, hi));
 }
+
+test "a #match of a Unit literal and a Unit-returning call unifies" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The empty `{}` arm is a Unit (empty product); the `del` call's declared
+    // return is Unit, which the Unit convention lowers to an AnyValue. Before
+    // the fix the two arms collided in UNITE with an internal UniteMismatch.
+    const output = try compileSource(&d.store, &d.diags,
+        \\.M = (Maybe B32)
+        \\.del = \(x: B32) Unit { {} }
+        \\.f = \(m: M) Unit {
+        \\    _ = (#match (#which m) {
+        \\        1 => (del (m 1)),
+        \\        0 => {},
+        \\    })
+        \\    {}
+        \\}
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 3), output.ns.len);
+}
+
+test "an untyped struct literal binding lowers to an anonymous struct" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // `s = {.x = "a"}` has no expected Distinct to name the layout; it must
+    // lower as an anonymous Struct whose fields are the `.field` exports and
+    // still support `.x` access by name.
+    const output = try compileSource(&d.store, &d.diags,
+        \\.f = \() Unit {
+        \\    s = {.x = "a"}
+        \\    (#check (#eq s.x "a"))
+        \\}
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "#match patterns bind TaggedUnion cases, fields and elements" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags,
+        \\.M = (#TaggedUnion {.nothing = Unit .just = B32})
+        \\.S = (#Struct {.x = B32 .y = B32})
+        \\.f = \(m: M, s: S, l: (#List B32)) B32 {
+        \\    a = (#match m {
+        \\        {.just = 'v}   => v,
+        \\        {.nothing = _} => (B32 0),
+        \\        _              => (B32 0),
+        \\    })
+        \\    b = (#match s { {.x = 'x .y = 'y} => (#add x y) })
+        \\    c = (#match l {
+        \\        []         => (B32 0),
+        \\        ['x, 'y]   => (#add x y),
+        \\        _          => a,
+        \\    })
+        \\    (#add (#add a b) c)
+        \\}
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 3), output.ns.len);
+}
+
+test "a #match pattern on a non-Distinct records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = compileSource(&d.store, &d.diags,
+        \\.f = \() B32 {
+        \\    (#match 5 {
+        \\        {.x = v} => v,
+        \\        _        => 0,
+        \\    })
+        \\}
+        \\
+    ) catch {};
+    var found = false;
+    for (d.diags.items.items) |dd| {
+        if (std.mem.eql(u8, dd.msg, "#match pattern requires a #Struct or #TaggedUnion input")) found = true;
+    }
+    try std.testing.expect(found);
+}

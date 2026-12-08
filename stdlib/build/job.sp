@@ -179,9 +179,10 @@ failJob = \(av: AnyValue) Unit {
 /// carrying the error payload on a failed job. Its return type is left to the
 /// Unit convention (AnyValue output), so the fault arm erases.
 jobResultValue = \(r: JobResult) Unit {
-	(#match (#which r) {
-		0 => (r 0),
-		1 => (#apply failJob (r 1)),
+	(#match r {
+		{.ok = 'v}  => v,
+		{.err = 'e} => (#apply failJob e),
+		_           => {},
 	})
 }
 
@@ -192,8 +193,9 @@ jobResultValue = \(r: JobResult) Unit {
 	done_id = (awaitAny jc [id])
 	st      = (inspect jc done_id)
 
-	(#match (#which st) {
-		0 => (#apply failJob (#anyValue st)),
-		1 => (jobResultValue (st 1)),
+	(#match st {
+		{.running = _}  => (#apply failJob (#anyValue st)),
+		{.done = 'r}    => (jobResultValue r),
+		_               => {},
 	})
 }

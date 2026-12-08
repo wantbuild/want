@@ -58,6 +58,23 @@ pub const CompileError = ParseError || error{
     MatchValueNotConstant,
     MatchTypeMismatch,
     MatchTypeUnknown,
+    /// MatchPatternNeedsType is raised when a #match brace/bracket pattern
+    /// needs the input's statically-known type to resolve its fields.
+    MatchPatternNeedsType,
+    /// MatchPatternUnsupported is raised when a #match pattern is not one of
+    /// the supported forms (a binding, a constant, or a brace/bracket
+    /// destructuring pattern).
+    MatchPatternUnsupported,
+    /// MatchPatternArity is raised when a positional product or array
+    /// pattern's element count differs from the input's field/element count.
+    MatchPatternArity,
+    /// MatchPatternNonContainer is raised when a pattern's form does not fit
+    /// the input's type (e.g. a brace pattern on a list).
+    MatchPatternNonContainer,
+    /// MatchPatternShape is raised when a pattern extracts through a distinct
+    /// shape that has no field names or case names (a non-Struct/TaggedUnion
+    /// Distinct).
+    MatchPatternShape,
     ExpectedInit,
     /// TestArity is raised when a `(test ...)` directive does not take exactly
     /// two arguments: a description String and a test Proc.
@@ -337,6 +354,13 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.MatchTypeMismatch => "match arm types differ",
         error.ExpectedMatchCases => "match requires a `{key => value, ...}` case list",
         error.EmptyMatch => "match requires at least one arm",
+        error.MatchPatternNeedsType => "a #match pattern needs the input's statically-known type",
+        error.MatchPatternUnsupported => "unsupported #match pattern",
+        error.MatchPatternArity => "#match pattern must name every field or element",
+        error.MatchPatternNonContainer => "#match pattern does not fit the input's type",
+        error.MatchPatternShape => "#match pattern requires a #Struct or #TaggedUnion input",
+        error.MatchValueNotConstant => "match case must be a constant, a binding, or a destructuring pattern",
+        error.MatchTypeUnknown => "match arm type is not statically known",
         error.AddTypeMismatch => "add requires two equally-sized #Array[#Bit, n] arguments",
         error.AddWidthUnsupported => "add currently supports only #Array[#Bit, 32]",
         error.XorTypeMismatch => "xor requires two matching operands: two Bits, or two #Array[#Bit, n] values of the same width",
