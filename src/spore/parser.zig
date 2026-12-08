@@ -554,35 +554,57 @@ fn parseLut(c: *Ctx, index: *usize) ParseError!ast.Node {
     return mkNode(.LUT, beg, c.nodes.items.len, trailing_comma);
 }
 
-/// parseLambda reads a `\` token followed by three nodes: the inputs list
-/// `(name: Type, ...)`, the return type expression, and the body Spore.
+/// parseLambda reads a `\` token. When the next value is an inputs list
+/// `(name: Type, ...)` it is a Lambda: inputs, return type, body. Otherwise it
+/// is a Lazy: an output type and a body (e.g. `\B32 { 1234 }`).
 fn parseLambda(c: *Ctx, index: *usize) ParseError!ast.Node {
     if (index.* >= c.buf.len or c.buf[index.*] != '\\') return error.ExpectedLambda;
     index.* += 1;
 
     skipWhitespace(c.buf, index);
-    const input = try parseLambdaInputs(c, index);
+    // The removed brace form `\{name: Type}` is diagnosed with a pointer to
+    // the replacement; a Lazy's output type never starts with `{`.
+    if (index.* < c.buf.len and c.buf[index.*] == '{') {
+        try record(c, error.RemovedLambdaInputs, index.*, index.* + 1);
+        return error.RemovedLambdaInputs;
+    }
+    // A leading `(` is a lambda's inputs list; anything else is a Lazy's
+    // output type.
+    if (index.* >= c.buf.len or c.buf[index.*] != '(') {
+        const out_type = try parseExpr(c, index);
+        skipWhitespace(c.buf, index);
+        const body = try parseLambdaBody(c, index);
+        const beg = c.nodes.items.len;
+        try c.append(out_type);
+        try c.append(body);
+        return mkNode(.Lazy, beg, c.nodes.items.len, false);
+    }
 
+    const input = try parseLambdaInputs(c, index);
     skipWhitespace(c.buf, index);
     const out_type = try parseExpr(c, index);
-
     skipWhitespace(c.buf, index);
-    // A `{`-delimited body is a Spore block, except that a table with
-    // top-level `=>` cases is a LUT body (a table-defined proc). Any other
-    // value is a bare single-expression body, e.g. `\(x: B8) B8 x`.
-    const body = if (index.* < c.buf.len and c.buf[index.*] == '{')
-        switch (braceKind(c.buf, index.*)) {
-            .lut => try parseLut(c, index),
-            else => try parseSpore(c, index),
-        }
-    else
-        try parseExpr(c, index);
+    const body = try parseLambdaBody(c, index);
 
     const beg = c.nodes.items.len;
     try c.append(input);
     try c.append(out_type);
     try c.append(body);
     return mkNode(.Lambda, beg, c.nodes.items.len, false);
+}
+
+/// parseLambdaBody parses the body shared by Lambda and Lazy nodes. A
+/// `{`-delimited body is a Spore block, except that a table with top-level
+/// `=>` cases is a LUT body (a table-defined proc). Any other value is a bare
+/// single-expression body, e.g. `\(x: B8) B8 x`.
+fn parseLambdaBody(c: *Ctx, index: *usize) ParseError!ast.Node {
+    if (index.* < c.buf.len and c.buf[index.*] == '{') {
+        return switch (braceKind(c.buf, index.*)) {
+            .lut => try parseLut(c, index),
+            else => try parseSpore(c, index),
+        };
+    }
+    return try parseExpr(c, index);
 }
 
 /// parseLambdaInputs parses a lambda's input list: `(name: Type, ...)`.

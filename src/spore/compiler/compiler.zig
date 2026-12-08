@@ -1002,6 +1002,13 @@ pub const Compiler = struct {
     /// descriptor; without one the value takes its natural (inferred) type.
     /// The value is evaluated now, so the result is a constant in the store.
     fn compileValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.Node, asts: *const AstIndex, expected_at: ?myc.AnyType) anyerror!myc.AnyValue {
+        // A Lazy is already a concrete (delayed) value: its body compiles to
+        // a zero-input program wrapped as a runtime Lazy carrying the
+        // annotated output type. The consumer decides when to force it.
+        switch (self.treeView().asUnion(node)) {
+            .Lazy => return self.compileLazyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, node, asts),
+            else => {},
+        }
         // A lambda, a lookup table compiled to a proc, or a value reference
         // is already a concrete value: compile it directly so its exact
         // descriptor survives (notably a Proc's type2.data calling-convention
@@ -1023,6 +1030,33 @@ pub const Compiler = struct {
         // the bits are layout-compatible, so re-tag the value with the exact
         // descriptor the caller expects.
         return .{ .ref = got.ref, ._type = at };
+    }
+
+    /// compileLazyValue compiles a parsed Lazy node (`\T { ... }`) into a
+    /// runtime Lazy value. Its body becomes a zero-input program and its
+    /// annotation fixes the Lazy's output descriptor, unlike compileLazy
+    /// (which compiles an SExpr entry against the package's expected type).
+    fn compileLazyValue(
+        self: *Self,
+        zctx: *zmyc.Ctx,
+        io: std.Io,
+        wo: stores.WO,
+        diags: *Diagnostics,
+        values_index: *const ValueIndex,
+        builtins: *const ValueIndex,
+        macro_index: *const MacroIndex,
+        scope: *const FileScope,
+        node: ast_mod.Node,
+        asts: *const AstIndex,
+    ) anyerror!myc.AnyValue {
+        const lazy = self.treeView().asUnion(node).Lazy;
+        const ty: ?myc.DynType = resolveType(self.arena.allocator(), io, wo, self.ro, scope, asts, self.treeView(), lazy.out_type) catch |e| switch (e) {
+            error.InvalidTypeExpr => null,
+            else => return e,
+        };
+        const expected_at: ?myc.AnyType = if (ty) |t| try anyTypeFor(io, wo, t) else null;
+        const spans = self.treeView().diagSpan(node);
+        return codegen.compileScriptProgramAt(self.ro, zctx, io, wo, self.arena.allocator(), diags, &self.builder, lazy.body, spans[0], spans[1], values_index, builtins, scope, macro_index, asts, expected_at, &self.analyzer, expected_at == null, self.mvm);
     }
 
     /// compileLazy compiles one expression node into a Lazy value. With an

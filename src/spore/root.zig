@@ -39,6 +39,7 @@ pub const LocalEval = @import("eval.zig").LocalEval;
 pub const Package = @import("package.zig");
 
 test {
+    _ = @import("test.zig");
     _ = @import("compilation.zig");
     _ = @import("eval.zig");
     _ = @import("compiler/compiler_test.zig");

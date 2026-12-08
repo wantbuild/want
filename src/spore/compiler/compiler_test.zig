@@ -110,18 +110,6 @@ test "compiler empty package" {
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
 
-test "a literal at top level becomes the package's main" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "42");
-
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    // The literal is the single unassigned expression, stored under "".
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-    _ = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
-}
-
 test "compiler import binding" {
     var d = fresh();
     defer d.store.deinit();
@@ -220,27 +208,6 @@ test "a package without an unassigned expression has no main" {
     try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
 }
 
-test "a lambda-valued def with a trailing expression sets main to a Proc" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".entry = \\() B8 {42}\nentry\n");
-    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(.PROC, init._type.type2.code);
-}
-
-test "a literal unassigned expression is stored as main as-is" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "\"hello\"\n");
-    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    // No wrapping: the entrypoint is the string itself, not a Proc.
-    try std.testing.expect(init._type.type2.code != .PROC);
-}
-
 test "an unassigned expression with an undefined symbol records a diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -286,38 +253,6 @@ test "a constrained export coerces its literal to the expected type" {
     _ = try zmyc.unwrapAnyValue(u8, std.testing.io, std.testing.allocator, d.store.ro(), av);
 }
 
-test "a single-argument main's in is the argument's type, not a #Product" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // mvm.apply hands main its marshalled argument as the whole input, so a
-    // one-parameter lambda's entrypoint input is the parameter cell itself.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {x}\nf\n");
-    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(.PROC, init._type.type2.code);
-
-    var ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, d.store.ro(), init._type);
-    defer ht.deinit();
-    const in_at = ht.x.proc.in;
-    var in_ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, d.store.ro(), in_at);
-    defer in_ht.deinit();
-    // The in must be B32 (Array[Bit, 32]) directly — not Product[B32].
-    try std.testing.expect(in_ht.x == .array);
-    try std.testing.expectEqual(@as(u32, 32), in_ht.x.array.len);
-}
-
-test "a multi-parameter lambda unassigned expression is a Proc" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".add = \\(a: B32, b: B32) B32 {42}\nadd\n");
-
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
-    try std.testing.expectEqual(.PROC, init._type.type2.code);
-}
-
 test "two unassigned expressions records an AmbiguousMain diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -342,58 +277,6 @@ test "unassigned expressions in two files records an AmbiguousMain diag" {
     try std.testing.expectEqualStrings("more than one expression could be the package's main; the compiler doesn't know which one to use", d.diags.items.items[0].msg);
 }
 
-test "an inline lambda sets main to a #Proc" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // The lambda is compiled in place: main is a Proc whose input is the
-    // single parameter's type directly (mvm.apply hands main its marshalled
-    // argument as the whole input).
-    const output = try compileSource(&d.store, &d.diags, "\\(x: B32) B32 {x}\n");
-    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(.PROC, init._type.type2.code);
-
-    var ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, d.store.ro(), init._type);
-    defer ht.deinit();
-    const in_at = ht.x.proc.in;
-    var in_ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, d.store.ro(), in_at);
-    defer in_ht.deinit();
-    try std.testing.expect(in_ht.x == .array);
-    try std.testing.expectEqual(@as(u32, 32), in_ht.x.array.len);
-}
-
-test "an inline zero-parameter lambda sets main" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "\\() Unit {42}\n");
-    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(.PROC, init._type.type2.code);
-}
-
-test "an inline lambda sets main" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "\\(x: B8) B8 {x}\n");
-    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(.PROC, init._type.type2.code);
-}
-
-test "an inline two-parameter lambda is a Proc" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "\\(a: B8, b: B8) B8 {a}\n");
-
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
-    try std.testing.expectEqual(.PROC, init._type.type2.code);
-}
-
 test "an inline main body referencing an undefined symbol records a diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -415,15 +298,6 @@ test "the #main directive was removed" {
     try std.testing.expectEqualStrings("the #main directive was removed; a package's main is its single unassigned expression", d.diags.items.items[0].msg);
 }
 
-test "def with an assignment body compiles to a #Proc" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = (B8 42) x }\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
 test "a body with an undefined symbol records a diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -437,33 +311,6 @@ test "a body with an undefined symbol records a diag" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "an assignment binds into the lambda body's scope" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = (B8 42) x }\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "an assignment shadows a parameter" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\(a: B8) B8 { a = (B8 7) a }\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "an assignment can rebind a name" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = (B8 1) x = (B8 2) x }\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
 test "a body of only assignments records a diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -473,15 +320,6 @@ test "a body of only assignments records a diag" {
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("a body must contain a final expression", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
-}
-
-test "a body ending in a unit expression compiles for a Unit lambda" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit { _ = 42 {} }\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
 test "an assignment with an undefined symbol in the value records diags" {
@@ -546,96 +384,6 @@ test "lambda body records multiple independent errors" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "def with a lambda value compiles to a #Proc" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {42}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "a lambda that closes over a variable compiles" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {\\(y: B8) AnyValue {(#anyValue (#concat x y))} 42}\n");
-
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "a lambda with no captures compiles to a proc" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // Nothing outside the inner lambda is referenced, so the auto rule
-    // compiles a plain proc.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {\\() Unit {42} 42}\n");
-
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "a lambda's own assignments do not force a closure" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // x is bound by the lambda's own assignment, so the body closes over
-    // nothing.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { _ = \\() B8 { x = (B8 1) x } 42 }\n");
-
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "a lambda-defined def with a trailing expression sets main to a #Proc" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {42}\nf\n");
-    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(.PROC, init._type.type2.code);
-}
-
-test "a multi-parameter lambda-defined def with a trailing expression sets main" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".add = \\(a: B32, b: B32) B64 {(#concat a b)}\nadd\n");
-
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
-    try std.testing.expectEqual(.PROC, init._type.type2.code);
-}
-
-test "lambda return type constrains the body's expected type" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // The body emits a 7 at the declared B8 width; 7 fits, so it compiles.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 {7}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "a bare-expression lambda body compiles and applies" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const v = try evalScript(&d.store, &d.diags, u8, ".f = \\(x: B8) B8 x\n(f 7)\n");
-    try std.testing.expectEqual(@as(u8, 7), v);
-}
-
-test "a bare-expression lambda body may call another proc" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const v = try evalScript(&d.store, &d.diags, u8, ".f = \\() B8 {42}\n.g = \\() B8 (f)\n(g)\n");
-    try std.testing.expectEqual(@as(u8, 42), v);
-}
-
 test "a bare-expression lambda body is checked against the return type" {
     var d = fresh();
     defer d.store.deinit();
@@ -665,15 +413,6 @@ test "lambda return type rejects an untyped parameter body" {
     const output = try compileSource(&d.store, &d.diags, ".f = \\(x: AnyValue) B8 {x}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "add on two B32 parameters compiles" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\(a: B32, b: B32) B32 {(#add a b)}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
@@ -707,111 +446,6 @@ test "add on an unsupported equal width records a diag" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "add on short literal operands succeeds (widened to B32)" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // Literal operands are widened to B32 by head-driven inference, so
-    // (add 1 2) compiles as adding two 32-bit values.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B32 {(#add 1 2)}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "typed product literal widens numbers to field widths" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A Product value is a positional tuple (or a numeric-keyed table); the
-    // fields widen to their declared widths.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product B8 B16) {((#Product B8 B16) {7, 300})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "macro definition is dropped from package output" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A `#fnr` definition has no runtime representation, so it must not
-    // appear in the package's namespace.
-    const output = try compileSource(&d.store, &d.diags, ".Maybe = (#fnr (elem) (#Sum elem Unit))\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
-}
-
-test "def value expands a macro" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A def value that is a macro call expands the Box macro to the
-    // `((#Product B8 B16) {3, 4})` type application.
-    // The macro itself stays out of the namespace; only the alias remains.
-    const output = try compileSource(&d.store, &d.diags, ".Box = (#fnr (a b) (#Product a b))\n.MyBox = ((Box B8 B16) {3, 4})\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "proc call with B32 param infers literal width" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // The literal 5 is widened to B32 to match the declared param type.
-    // This test verifies the compiler accepts the widened literal.
-    _ = try compileSource(&d.store, &d.diags, ".id = \\(x: B32) B32 {x}\n.f = \\() B32 {(id 5)}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "B64 number literals above 32 bits compile" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // Values wider than a word emit at 64 bits, both as a bare literal widened
-    // by the expected type and as an explicit (B64 v) constant, so u64-valued
-    // fields are settable from Spore.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() B64 {4294967296}\n.g = \\() B64 {(B64 8589934592)}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "number literals with underscores compile" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // The AST keeps a number literal's source text, so the compiler must
-    // ignore `_` separators before parsing the integer value.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() B32 {1_000_000}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "radix-prefixed number literals compile" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The parser lexes the radix prefix and the compiler parses the value in
-    // the named radix, so 0b101010, 0x2A, and 0o52 all mean 42.
-    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 0));
-
-    const bin = try r.compileSymbol(".f = \\() B8 {0b101010}\n", "f");
-    try expectValue(&r, try r.runProc(bin, args), u8, @as(u8, 42));
-
-    const hex = try r.compileSymbol(".f = \\() B8 {0x2A}\n", "f");
-    try expectValue(&r, try r.runProc(hex, args), u8, @as(u8, 42));
-
-    const octal = try r.compileSymbol(".f = \\() B8 {0o52}\n", "f");
-    try expectValue(&r, try r.runProc(octal, args), u8, @as(u8, 42));
-}
-
-test "preamble macro is available globally" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // The preamble defines `Maybe` as a macro; it can be called without a local
-    // definition. The macro itself stays out of the namespace; only the `Unit`
-    // value and the `MyMaybe` value remain.
-    const output = try compileSource(&d.store, &d.diags, ".Unit = (#Product)\n.MyMaybe = ((Maybe B8) {.just = (B8 3)})\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 2), output.ns.len);
-}
-
 test "macro called with wrong arity records a diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -840,28 +474,6 @@ test "#fnr definition must take exactly two arguments" {
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("#fnr takes a parameter list and a template body", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
-}
-
-test "def with a #Struct type value compiles" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A Struct type def is a structural type alias, so it compiles and enters
-    // the namespace like any other type reference.
-    const output = try compileSource(&d.store, &d.diags, ".Point = (#Struct {.x = B8 .y = B16})\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "typed struct literal compiles order-independently" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // The value names the fields out of declaration order; the compiler must
-    // reorder them by the StructDesc name->index map.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {((#Struct {.x = B8 .y = B16}) {.y = 300 .x = 7})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
 test "typed struct literal names an unknown field" {
@@ -893,28 +505,6 @@ test "typed struct literal omits a field" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "struct type alias resolves in typed" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A named Struct type, referenced through an alias, still resolves to the
-    // struct layout so the typed literal is name-checked and reordered.
-    const output = try compileSource(&d.store, &d.diags, ".Point = (#Struct {.x = B8 .y = B16})\n" ++
-        ".P = Point\n" ++
-        ".f = \\() X {(P {.y = 300 .x = 7})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 3), output.ns.len);
-}
-
-test "def with a #TaggedUnion type value compiles" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".Shape = (#TaggedUnion {.circle = B16 .square = B32})\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
 test "typed tagged union literal names an undeclared case" {
     var d = fresh();
     defer d.store.deinit();
@@ -943,48 +533,6 @@ test "typed tagged union with a non-table value is rejected" {
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("a tagged union value is a body whose single export names the active case: {.case = value}", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "typed tagged union supports a case with a runtime width" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // String has no statically-known width at the sum's layout level, but the
-    // literal is laid out from its runtime size (like bare Sums).
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() () {((#TaggedUnion {.s = String}) {.s = \"hi\"})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "enum tuple values name variants by index" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 2 {A, B, C})\n" ++
-        ".S = (#Struct {.f = F})\n" ++
-        ".g = \\() S {{.f = F.C}}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 3), output.ns.len);
-}
-
-test "enum table values are explicit" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 3 {A: 0, B: 5})\n" ++
-        ".g = \\() F {F.B}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 2), output.ns.len);
-}
-
-test "enum single-symbol tuple names a variant" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 1 {ONLY})\n" ++
-        ".g = \\() F {F.ONLY}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 2), output.ns.len);
 }
 
 test "enum literal with an unknown name records a diag" {
@@ -1028,36 +576,6 @@ test "the lowercase #enum spelling is rejected" {
     defer d.diags.deinit();
     _ = try compileSource(&d.store, &d.diags, ".F = (#enum 2 {a, b})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-}
-
-test "enum value compiles to its base bits" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(".F = (#Enum 2 {A, B, C})\n.f = \\() F {F.C}\n", "f");
-    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-
-    try std.testing.expectEqual(myc.TypeCode.DISTINCT, result._type.type2.code);
-    const d = try myc.load(myc.DistinctType, r.io(), r.ro(), .{ .cid = result._type.ref.cid });
-    try std.testing.expect(try myccanon.isEnum(r.io(), std.testing.allocator, r.ro(), d));
-
-    // c's value is its index, 2, in a 2-bit base.
-    var buf: [1]u8 = .{0};
-    const n = try r.ro().get(r.io(), result.ref.cid, &buf);
-    try std.testing.expect(n >= 1);
-    try std.testing.expectEqual(@as(u8, 2), buf[0] & 0b11);
-}
-
-test "typed tagged union alias resolves in typed" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".Shape = (#TaggedUnion {.c = B8 .s = B32})\n" ++
-        ".S = Shape\n" ++
-        ".f = \\() () {(S {.c = 7})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 3), output.ns.len);
 }
 
 test "call syntax on a list rejects assignment" {
@@ -1123,62 +641,6 @@ test "product call syntax requires a static index" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "typed product literal infers list and numeric field types" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A Product field with type (List String) must compile `[...}` into a List;
-    // a B8 field must accept a small integer. This exercises Bug 1: before
-    // the fix, compileProductVals passed null as the expected type, so list
-    // literals in product fields could not be inferred.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product (#List String) B8) {((#Product (#List String) B8) {[\"hi\", \"yo\"], 42})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "typed product literal with empty list field" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // Empty list in a product field: for(1..0) overflowed usize with -1 in
-    // compileListLiteral before Bug 2 fix.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product (#List String)) {((#Product (#List String)) {[],})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "typed product literal with nested list-of-product and empty list" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".Mount = (#Struct {.dst = String .src = B8})\n" ++
-        ".f = \\() (#Product (#List Mount)) {((#Product (#List Mount)) {[],})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "list literal accepts proc-call elements" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A (List T) literal whose elements are proc calls (dynamic results) must
-    // compile: before the fix, compileListLiteral compiled each element with
-    // the strict element type, and compileApply rejected the non-any expected
-    // type for a proc call.
-    _ = try compileSource(&d.store, &d.diags, ".Mount = (#Struct {.dst = String .src = B8})\n" ++
-        ".mkMount = \\(d : String) Mount { {.dst = d .src = 1} }\n" ++
-        ".f = \\() (#Product (#List Mount)) {((#Product (#List Mount)) {[(mkMount \"/a\"), (mkMount \"/b\")],})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "zero-argument proc call" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A proc with no parameters is applied with no arguments: before the fix,
-    // compileApply rejected any call with fewer than one argument.
-    _ = try compileSource(&d.store, &d.diags, ".zero = \\() B8 { 7 }\n" ++
-        ".f = \\() AnyValue { (#anyValue (zero)) }\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
 test "a call argument whose static type disagrees with the callee's declared parameter type is rejected" {
     var d = fresh();
     defer d.store.deinit();
@@ -1196,54 +658,6 @@ test "a call argument whose static type disagrees with the callee's declared par
         }
     }
     try std.testing.expect(found);
-}
-
-test "cid literal compiles to an opaque ref" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A bare `@<64 hex>` is a content address with the opaque reference type.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() AnyValue { (#anyValue @1111111111111111111111111111111111111111111111111111111111111111) }\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "cid literal coerces to a typed ref" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // In a #Ref position a CID literal coerces to the typed reference.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product (#Ref String)) {((#Product (#Ref String)) {@0000000000000000000000000000000000000000000000000000000000000000,})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "cid literal as a list element of typed refs" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A list of (#Ref String) whose elements are CID literals, exercising the
-    // coercion through compileListLiteral's element typing.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product (#List (#Ref String))) {((#Product (#List (#Ref String))) {[@1111111111111111111111111111111111111111111111111111111111111111, @2222222222222222222222222222222222222222222222222222222222222222],})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "cid literal coerces to a 256-bit #Array[#Bit]" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // In a (Array Bit 256) position (a B256 hash field) a CID literal types
-    // the constant directly as that bit array.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product (#Array #Bit 256)) {((#Product (#Array #Bit 256)) {@0000000000000000000000000000000000000000000000000000000000000000,})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "cid literal coerces to a B256 parameter" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A CID literal passed into a B256-typed parameter (the preamble alias for
-    // Array[Bit, 256]) coerces to the 256-bit array.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\(h: B256) AnyValue {(#anyValue ((#Product B256) {h,}))}\n.g = \\() AnyValue {(#anyValue (f @1111111111111111111111111111111111111111111111111111111111111111))}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
 /// smallStringSource defines the SmallString type (the plain Product of 31
@@ -1264,14 +678,6 @@ test "SmallString literal packs its bytes inline" {
     try std.testing.expectEqualStrings("want.pick", bytes[0..9]);
     try std.testing.expectEqual(@as(u8, 9), bytes[31]);
     for (bytes[9..31]) |b| try std.testing.expectEqual(@as(u8, 0), b);
-}
-
-test "a top-level SmallString typed constant compiles" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".SS = (#Product (#Array Byte 31) (#Array Bit 5) (#Array Bit 3))\n.s = (SS \"abc\")\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
 test "SmallString literal over 31 bytes records a diag" {
@@ -1461,277 +867,6 @@ fn expectValue(r: *Runner, result: myc.AnyValue, comptime T: type, x: T) !void {
     try std.testing.expectEqual(want.ref.cid, res.ref.cid);
 }
 
-test "def with a lambda compiles to a #Proc that returns its input" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // A bare lambda with no enclosing scope to close over compiles to a
-    // plain proc: its input is In itself, with no closure-context first
-    // parameter.
-    const proc_value = try r.compileSymbol(".id = \\(x: B32) B32 {x}\n", "id");
-
-    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 0xCAFEBABE));
-
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 0xCAFEBABE));
-}
-
-test "a lambda can call a plain proc" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // id is a plain proc (a bare lambda that closes over nothing); f calls it.
-    const proc_value = try r.compileSymbol(".id = \\(x: B32) B32 {x}\n.f = \\(y: B32) B32 {(id y)}\n", "f");
-
-    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 0xDEADBEEF));
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 0xDEADBEEF));
-}
-
-test "a lambda that closes over an enclosing variable compiles to a closure value" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // f returns a lambda that references f's parameter x, so the result is a
-    // closure value: a Distinct over Product[Ctx, Proc].
-    const proc_value = try r.compileSymbol(".f = \\(x: B32) AnyValue {(#anyValue \\(y: B32) B64 {(#concat x y)})}\n", "f");
-
-    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 7));
-    const result = try unwrapErased(&r, try r.runProcSync(proc_value, args));
-    try std.testing.expectEqual(.DISTINCT, result._type.type2.code);
-}
-
-test "a lambda with no captures inside a proc is a plain proc" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The inner lambda references nothing from f's scope, so the auto rule
-    // compiles a plain proc; evaluating f yields that proc value.
-    const proc_value = try r.compileSymbol(".f = \\(x: B32) AnyValue {(#anyValue \\() Unit {42})}\n", "f");
-
-    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 7));
-    const result = try unwrapErased(&r, try r.runProcSync(proc_value, args));
-    try std.testing.expectEqual(.PROC, result._type.type2.code);
-}
-
-test "a closure that captures an assignment is callable" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // x is bound by assignment; g captures it, so calling g adds the bound x.
-    const f = try r.compileSymbol(".f = \\() B32 { x = (B32 5) g = \\(y: B32) B32 { (#add x y) } (g 9) }\n", "f");
-
-    const U = myc.Product(&.{});
-    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
-    const result = try r.runProcSync(f, args);
-    try expectValue(&r, result, u32, @as(u32, 14));
-}
-
-test "a proc returns its first parameter" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The body is just the first parameter, whose node is emitted before the
-    // second parameter's binding: the result must still be the first. A bare
-    // lambda takes In directly, so the input is the parameter product itself.
-    const proc_value = try r.compileSymbol(".first = \\(a: B32, b: B32) B32 {a}\n", "first");
-
-    const Inner = myc.Product(&.{ u32, u32 });
-    const arg_val: Inner = .{ .data = .{ .@"0" = @as(u32, 0x11111111), .@"1" = @as(u32, 0x22222222) } };
-    const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
-
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 0x11111111));
-}
-
-test "an assignment binds a value the body returns" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(".f = \\() B8 { x = (B8 42) x }\n", "f");
-
-    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 0));
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u8, @as(u8, 42));
-}
-
-test "an assignment binds a parameter for later statements" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(".f = \\(a: B8) B8 { x = a x }\n", "f");
-
-    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u8, @as(u8, 7));
-}
-
-test "chained assignments thread values through the current scope" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(".f = \\(a: B8) B8 { x = a y = x y }\n", "f");
-
-    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 9));
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u8, @as(u8, 9));
-}
-
-test "add sums two B32 values with modular wrapping" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // (add a b) lowers to an apply of the add32 accelerator Proc, which
-    // performs unsigned modulo-2^32 addition. The compiler writes the adder's
-    // program blob into the output store at compile time, so the package is
-    // self-contained: a VM without the accelerator could interpret it.
-    const proc_value = try r.compileSymbol(".plus = \\(a: B32, b: B32) B32 {(#add a b)}\n", "plus");
-
-    // TODO(accelerators): spore-local copy; mvm.accelerators is not ported to
-    // the new VM yet.
-    const adder_prog = try full_adder.buildFullAdder(r.io(), r.wo());
-    var adder_cids = [_]stores.CID{adder_prog.ref.cid};
-    try std.testing.expect(try r.ro().exists(r.io(), &adder_cids));
-
-    const Inner = myc.Product(&.{ u32, u32 });
-    const cases = [_][2]u32{
-        .{ 1, 2 },
-        .{ 0xFFFF_FFFF, 1 },
-        .{ 0xFFFF_FFFF, 0xFFFF_FFFF },
-        .{ 0x8000_0000, 0x8000_0000 },
-    };
-    for (cases) |c| {
-        const arg_val: Inner = .{ .data = .{ .@"0" = c[0], .@"1" = c[1] } };
-        const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, u32, c[0] +% c[1]);
-    }
-}
-
-test "a proc calls a two-parameter proc lambda with an In-only input" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // pick is a plain two-parameter proc; the call site passes the two
-    // arguments as In directly, so pick reads them as fields 0 and 1 of its
-    // input.
-    const proc_value = try r.compileSymbol(".pick = \\(a: B32, b: B32) B64 {(#concat a b)}\n.f = \\(x: B32, y: B32) B64 {(pick x y)}\n", "f");
-
-    const Inner = myc.Product(&.{ u32, u32 });
-    const arg_val: Inner = .{ .data = .{ .@"0" = @as(u32, 0x11111111), .@"1" = @as(u32, 0x22222222) } };
-    const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
-
-    const result = try r.runProc(proc_value, args);
-    // concat(B32, B32) widens: Array[Bit, 64] holding both words,
-    // element i at bit i (little-endian).
-    try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
-    var ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), result._type);
-    defer ht.deinit();
-    try std.testing.expect(ht.x == .array);
-    try std.testing.expectEqual(@as(u32, 64), ht.x.array.len);
-    const v = try myc.load(u64, r.io(), r.ro(), myc.Ref(u64){ .cid = result.ref.cid });
-    try std.testing.expectEqual(@as(u64, 0x2222222211111111), v);
-}
-
-test "compiled select proc uses cond/condNot/unite to pick one of two B32s" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const source =
-        \\.select = \(which: B1, ifzero: B32, ifone: B32) B32 {(#unite (#cond which ifzero) (#condNot which ifone))}
-        \\
-    ;
-    const proc_value = try r.compileSymbol(source, "select");
-
-    const Inner = myc.Product(&.{ u1, u32, u32 });
-
-    // which=1 -> pick ifzero.
-    {
-        const arg_val: Inner = .{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } };
-        const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, u32, @as(u32, 0x11111111));
-    }
-
-    // which=0 -> pick ifone.
-    {
-        const arg_val: Inner = .{ .data = .{ .@"0" = @as(u1, 0), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } };
-        const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, u32, @as(u32, 0x22222222));
-    }
-}
-
-test "match lowers to cond/condNot/unite and selects an arm" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // select(which, ifzero, ifone) uses match instead of raw cond primitives.
-    const source =
-        \\.select = \(which: B1, ifzero: B32, ifone: B32) B32 {(#match which { 0 => ifzero, 1 => ifone })}
-        \\
-    ;
-    const proc_value = try r.compileSymbol(source, "select");
-
-    const Inner = myc.Product(&.{ u1, u32, u32 });
-
-    // which=1 -> ifone
-    {
-        const arg_val: Inner = .{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } };
-        const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, u32, @as(u32, 0x22222222));
-    }
-    // which=0 -> ifzero
-    {
-        const arg_val: Inner = .{ .data = .{ .@"0" = @as(u1, 0), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } };
-        const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, u32, @as(u32, 0x11111111));
-    }
-}
-
-test "match with three arms selects in order" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // tri(x) matches 0, 1, 2 against an 8-bit input.
-    const source =
-        \\.tri = \(x: B8) B8 {(#match x { 0 => 10, 1 => 20, 2 => 30 })}
-        \\
-    ;
-    const proc_value = try r.compileSymbol(source, "tri");
-
-    for ([_]u8{ 0, 1, 2 }) |x| {
-        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), x);
-        const result = try r.runProc(proc_value, args);
-        const want: u8 = switch (x) {
-            0 => 10,
-            1 => 20,
-            else => 30,
-        };
-        try expectValue(&r, result, u8, want);
-    }
-}
-
-test "match arms of differing widths erase to a common AnyValue" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The def returns AnyValue, so each match arm is a result position and is
-    // erased into a real AnyValue cell. Differing concrete widths therefore
-    // share the AnyValue type and the match compiles.
-    const source =
-        \\.f = \(x: B8) AnyValue {(#match x { 0 => (#anyValue 1), 1 => (#anyValue 256) })}
-        \\
-    ;
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
-    defer diags.deinit();
-    const pkg = try r.compilePackage(source, &diags);
-    try std.testing.expectEqual(@as(usize, 0), diags.count());
-    try std.testing.expectEqual(@as(usize, 1), pkg.ns.len);
-}
-
 test "match rejects a colon-pair case list" {
     var d = fresh();
     defer d.store.deinit();
@@ -1782,16 +917,6 @@ test "lookup table key equality is structural" {
     try std.testing.expectEqualStrings("lookup table repeats a case key", d.diags.items.items[0].msg);
 }
 
-test "lookup table key equality distinguishes structures" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // ...but keys that differ in any leaf do not.
-    const output = try compileSource(&d.store, &d.diags, ".m = (#fnr () {{a, b} => 1, {a, c} => 2})\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
-}
-
 test "match case list rejects a repeated key" {
     var d = fresh();
     defer d.store.deinit();
@@ -1799,75 +924,6 @@ test "match case list rejects a repeated key" {
     _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B8) B8 {(#match x { 0 => 10, 0 => 20 })}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("lookup table repeats a case key", d.diags.items.items[0].msg);
-}
-
-test "a lookup table compiles to a proc with an inferred in and out" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // With no expected type, a table's natural type is Proc[In, Out]: the
-    // keys' and values' common natural types. Here In is Product[Bit, Bit]
-    // (the tuple keys) and Out is Bit.
-    const source =
-        \\.and = {
-        \\  {0, 0} => 0,
-        \\  {1, 0} => 0,
-        \\  {0, 1} => 0,
-        \\  {1, 1} => 1,
-        \\}
-        \\
-    ;
-    const proc_value = try r.compileSymbol(source, "and");
-    try std.testing.expectEqual(.PROC, proc_value._type.type2.code);
-
-    var ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), proc_value._type);
-    defer ht.deinit();
-    const p = ht.x.proc;
-    var in_ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), p.in);
-    defer in_ht.deinit();
-    try std.testing.expect(in_ht.x == .product);
-    try std.testing.expectEqual(@as(usize, 2), in_ht.x.product.len);
-    var out_ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), p.out);
-    defer out_ht.deinit();
-    try std.testing.expect(out_ht.x == .bit);
-
-    const Inner = myc.Product(&.{ u1, u1 });
-    const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), Inner{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u1, 1) } });
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, bool, true);
-}
-
-test "a lambda with a lookup table body matches its parameters" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The declared parameter list types the table's input and the return
-    // annotation types its output; the tuple keys are matched against the
-    // input product `{a, b}`.
-    const source =
-        \\.xor = \(a: #Bit, b: #Bit) #Bit {
-        \\  {0, 0} => 0,
-        \\  {1, 0} => 1,
-        \\  {0, 1} => 1,
-        \\  {1, 1} => 0,
-        \\}
-        \\
-    ;
-    const proc_value = try r.compileSymbol(source, "xor");
-
-    const InputT = myc.Product(&.{ u1, u1 });
-    // {1, 0} => 1
-    {
-        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), InputT{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u1, 0) } });
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, bool, true);
-    }
-    // {1, 1} => 0
-    {
-        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), InputT{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u1, 1) } });
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, bool, false);
-    }
 }
 
 test "a lookup table catch-all matches the remaining input" {
@@ -1884,135 +940,6 @@ test "a lookup table catch-all matches the remaining input" {
     }
     {
         const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 7);
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, u8, 20);
-    }
-}
-
-test "a lookup table coerces to an expected proc type" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The type application sets the table's in/out to B8, widening the case
-    // literals; passing the table where a Proc[B8, B8] parameter is expected
-    // coerces it the same way. The coerced proc takes a B8 cell directly.
-    const source =
-        \\.f = ((#Proc B8 B8) { 0 => 10, 1 => 20 })
-        \\.pick = \(p: (#Proc B8 B8)) (#Proc B8 B8) {p}
-        \\.g = (pick { 0 => 10, 1 => 20 })
-        \\
-    ;
-    {
-        const proc_value = try r.compileSymbol(source, "f");
-        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 1);
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, u8, 20);
-    }
-    {
-        const proc_value = try r.compileSymbol(source, "g");
-        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 0);
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, u8, 10);
-    }
-}
-
-test "a #Bit proc type application coerces a lookup table" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The expected (#Proc #Bit #Bit) supplies both sides through the
-    // ordinary type-expression and LUT-coercion paths; nothing here is
-    // special-cased for Bit or Proc.
-    const source = ".f = ((#Proc #Bit #Bit) { 0 => 1, 1 => 0 })\n";
-    const proc_value = try r.compileSymbol(source, "f");
-    {
-        const args = try myc.AnyValue.init(bool, r.io(), r.wo(), true);
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, bool, false);
-    }
-    {
-        const args = try myc.AnyValue.init(bool, r.io(), r.wo(), false);
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, bool, true);
-    }
-}
-
-test "a #Bit proc call accepts literal arguments" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The literal 1 is emitted as the leaf Bit the #Bit parameter declares,
-    // not as Array[Bit, 1]; the call's declared-input packing types it too.
-    const source =
-        \\.and = \(a: #Bit, b: #Bit) #Bit {
-        \\    {0, 0} => 0,
-        \\    {1, 0} => 0,
-        \\    {0, 1} => 0,
-        \\    {1, 1} => 1,
-        \\}
-        \\.f = \(a: #Bit, b: #Bit) #Bit {(and a 1)}
-        \\
-    ;
-    const proc_value = try r.compileSymbol(source, "f");
-    const P = myc.Product(&.{ u1, u1 });
-    {
-        const args = try myc.AnyValue.init(P, r.io(), r.wo(), P{ .data = .{ .@"0" = @as(u1, 0), .@"1" = @as(u1, 0) } });
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, bool, false);
-    }
-    {
-        const args = try myc.AnyValue.init(P, r.io(), r.wo(), P{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u1, 0) } });
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, bool, true);
-    }
-}
-
-test "a recursive #Bit match types its literal and self arms" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The arms mix Bit literals with a self-apply; every arm must analyze as
-    // the leaf Bit or the match's UNITE rejects mismatched arms.
-    const source =
-        \\.lte = \(a: B32, b: B32, i: B32) Bit {
-        \\    (#match (#eq i a) {
-        \\        1 => 1,
-        \\        0 => (#match (#eq i b) {
-        \\            1 => 0,
-        \\            0 => (#apply self ((#Product B32 B32 B32) {a, b, (#add i 1)})),
-        \\        }),
-        \\    })
-        \\}
-        \\.f = \(a: B32, b: B32) Bit {(lte a b 0)}
-        \\
-    ;
-    const proc_value = try r.compileSymbol(source, "f");
-    const P = myc.Product(&.{ u32, u32 });
-    {
-        const args = try myc.AnyValue.init(P, r.io(), r.wo(), P{ .data = .{ .@"0" = @as(u32, 3), .@"1" = @as(u32, 5) } });
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, bool, true);
-    }
-    {
-        const args = try myc.AnyValue.init(P, r.io(), r.wo(), P{ .data = .{ .@"0" = @as(u32, 5), .@"1" = @as(u32, 3) } });
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, bool, false);
-    }
-}
-
-test "match accepts a catch-all case" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const source = ".f = \\(x: B8) B8 { (#match x { 0 => 10, _ => 20 }) }\n";
-    const proc_value = try r.compileSymbol(source, "f");
-    {
-        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 0);
-        const result = try r.runProc(proc_value, args);
-        try expectValue(&r, result, u8, 10);
-    }
-    {
-        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 3);
         const result = try r.runProc(proc_value, args);
         try expectValue(&r, result, u8, 20);
     }
@@ -2038,31 +965,6 @@ test "a `_` catch-all must be the last case" {
     try std.testing.expectEqualStrings("a `_` catch-all must be the last case", d.diags.items.items[0].msg);
 }
 
-test "zip applies a proc pairwise over two arrays" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The table's inferred type is Proc[Product[Bit, Bit], Bit], matching
-    // the element product of the two B32 arrays; the result is an
-    // Array[Bit, 32] (a B32).
-    const source =
-        \\.and = {
-        \\  {0, 0} => 0,
-        \\  {1, 0} => 0,
-        \\  {0, 1} => 0,
-        \\  {1, 1} => 1,
-        \\}
-        \\.f = \(a: B32, b: B32) B32 { (#zip a b and) }
-        \\
-    ;
-    const proc_value = try r.compileSymbol(source, "f");
-
-    const InputT = myc.Product(&.{ u32, u32 });
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), InputT{ .data = .{ .@"0" = @as(u32, 0b1100), .@"1" = @as(u32, 0b1010) } });
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 0b1000));
-}
-
 test "zip rejects arrays of different lengths" {
     var d = fresh();
     defer d.store.deinit();
@@ -2079,48 +981,6 @@ test "zip requires arrays" {
     _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B8) B8 { (#zip {1, 2} {3, 4} x) }\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("zip supports only known-size arrays", d.diags.items.items[0].msg);
-}
-
-test "macro expands in expression position" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // `(Id v)` expands to `v`, so the argument 42 is substituted into the
-    // lambda's body. The macro itself is dropped from the namespace.
-    const source =
-        \\.Id = (#fnr (v) v)
-        \\.f = \() B8 {(Id 42)}
-        \\
-    ;
-    const proc_value = try r.compileSymbol(source, "f");
-
-    // A zero-parameter proc takes the empty product as its input.
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u8, @as(u8, 42));
-}
-
-test "macro expansion nests so a macro can feed another" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // Ibx (identity box) expands to its argument; the Inc macro's call then
-    // expands around it, so an inner macro feeds an outer one.
-    const source =
-        \\.Ibx = (#fnr (x) x)
-        \\.Inc = (#fnr (x) (#add x 1))
-        \\.v = (Inc (Ibx (B32 41)))
-        \\
-    ;
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
-    defer diags.deinit();
-    const pkg = try r.compilePackage(source, &diags);
-    try std.testing.expectEqual(@as(usize, 0), diags.count());
-    // Both macros are dropped; only the value remains.
-    try std.testing.expectEqual(@as(usize, 1), pkg.ns.len);
 }
 
 const TestHandler = struct {
@@ -2181,78 +1041,6 @@ test "unwrap derefs an AnyValue-wrapped port that interact dispatches" {
     try expectValue(&r, result, u8, @as(u8, 8));
 }
 
-test "unwrap packs a deref'd port into a #Sum case payload" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // g(p) = field((Sum (Port Unit Unit) B8){0: unwrap((Port Unit
-    // Unit), field(p, 0))}, 0). A linux.Input/Output case payload is exactly
-    // a (Port Unit Unit), so proving the deref'd port rounds-trips through a
-    // Sum literal shows the stdinAttach/stdoutPort/stderrPort helpers build
-    // their sums correctly. The result is dynamic (field's result type is not
-    // tracked), so the def returns AnyValue and the test checks the resulting
-    // Port value directly.
-    const proc_value = try r.compileSymbol(".g = \\(p: (#Product AnyValue)) AnyValue {(#anyValue (((#Sum (#Port Unit Unit) B8) {0 : (#unwrap (#Port Unit Unit) (p 0))}) 0))}\n", "g");
-
-    const port_tok = myc.Port(void, void){ .token = 0xCAFEBABE };
-    const PT = myc.Product(&.{myc.AnyValue});
-    const av = try myc.AnyValue.init(myc.Port(void, void), r.io(), r.wo(), port_tok);
-    const pv: PT = .{ .data = .{ .@"0" = av } };
-    const args = try myc.AnyValue.init(PT, r.io(), r.wo(), pv);
-
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, myc.Port(void, void), port_tok);
-}
-
-test "string literal compiles to a String value" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // compileSymbol requires a clean compile (zero diagnostics), so reaching
-    // here proves a string literal in a lambda body compiles.
-    const proc_value = try r.compileSymbol(".f = \\() String {\"hello\"}\n", "f");
-
-    // A zero-parameter proc takes the empty product as its input.
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-    const want = try myc.String.init(r.io(), r.wo(), "hello");
-    try expectValue(&r, result, myc.String, want);
-}
-
-test "double-quoted string literal decodes its escapes" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The source literal is "a\nb\t\\\"\x41": newline, tab, a backslash, a
-    // quote, and `A` all come from escape sequences.
-    const proc_value = try r.compileSymbol(".f = \\() String {\"a\\nb\\t\\\\\\\"\\x41\"}\n", "f");
-
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-    const want = try myc.String.init(r.io(), r.wo(), "a\nb\t\\\"A");
-    try expectValue(&r, result, myc.String, want);
-}
-
-test "backtick string literal is taken verbatim" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The source literal is `a\nb`: the backslash and `n` are two bytes of
-    // the value, not a newline.
-    const proc_value = try r.compileSymbol(".f = \\() String {`a\\nb`}\n", "f");
-
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-    const want = try myc.String.init(r.io(), r.wo(), "a\\nb");
-    try expectValue(&r, result, myc.String, want);
-}
-
 test "SmallString decodes a double-quoted literal's escapes" {
     var d = fresh();
     defer d.store.deinit();
@@ -2261,447 +1049,6 @@ test "SmallString decodes a double-quoted literal's escapes" {
     const bytes = std.mem.asBytes(&v);
     try std.testing.expectEqualStrings("abc", bytes[0..3]);
     try std.testing.expectEqual(@as(u8, 3), bytes[31]);
-}
-
-test "concat of two Strings builds one flat String" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // A concat of two (List Byte) operands lowers to a real list concat — a
-    // flat String — rather than a nested Product, so path/ref strings built at
-    // runtime concatenate into a single String.
-    const proc_value = try r.compileSymbol(".f = \\() String {(#concat \"ab\" \"cd\")}\n", "f");
-
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-    const want = try myc.String.init(r.io(), r.wo(), "abcd");
-    try expectValue(&r, result, myc.String, want);
-}
-
-test "concat with an empty list does not shift the elements" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The empty list's data blob is zero bytes; concatenating it must not
-    // offset the following elements (a padded empty blob used to shift them).
-    const proc_value = try r.compileSymbol(".f = \\() (#List B32) {(#concat ((#List B32) []) ((#List B32) [1, 2]))}\n", "f");
-
-    const InputT = myc.Product(&.{});
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), InputT{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-
-    const want_items = [_]u32{ 1, 2 };
-    const want = try myc.List(u32).init(r.io(), r.wo(), want_items[0..]);
-    try expectValue(&r, result, myc.List(u32), want);
-}
-
-test "concat of lists whose elements carry refs syncs without a changed CID" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // Concatenating two List[String] values must key the concatenated data
-    // blob by the element type's Run descriptor. LIST_CONCAT used to fall back
-    // to an Opaque element type for the key, so syncing the result as
-    // List[String] recomputed a different CID (CIDChanged).
-    const proc_value = try r.compileSymbol(".f = \\() (#List String) {(#concat ((#List String) [\"ab\"]) ((#List String) [\"cd\"]))}\n", "f");
-
-    const InputT = myc.Product(&.{});
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), InputT{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-    const want_items = [_]myc.String{
-        try myc.String.init(r.io(), r.wo(), "ab"),
-        try myc.String.init(r.io(), r.wo(), "cd"),
-    };
-    const want = try myc.List(myc.String).initPacked(r.io(), std.testing.allocator, r.wo(), want_items[0..]);
-    try expectValue(&r, result, myc.List(myc.String), want);
-}
-
-test "type application builds a product value from field literals" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(".f = \\() (#Product String String) {((#Product String String) {\"hi\", \"yo\"})}\n", "f");
-
-    // A zero-parameter proc takes the empty product as its input.
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    const P = myc.Product(&.{ myc.String, myc.String });
-    const want_val: P = .{ .data = .{
-        .@"0" = try myc.String.init(r.io(), r.wo(), "hi"),
-        .@"1" = try myc.String.init(r.io(), r.wo(), "yo"),
-    } };
-    try expectValue(&r, result, P, want_val);
-}
-
-test "a recursive countdown from 3 to 0 terminates" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // countdown decrements its argument by recursing: each `(apply self n-1)`
-    // applies the currently-running proc (the `self` op) to the smaller input.
-    // At 0 the base arm returns without recursing, so the countdown from 3 to
-    // 0 stops and returns 0.
-    const proc_value = try r.compileSymbol(
-        \\.countdown = \(n: B8) B8 {
-        \\    (#match n {
-        \\        0 => 250,
-        \\        1 => (#apply self (B8 0)),
-        \\        2 => (#apply self (B8 1)),
-        \\        3 => (#apply self (B8 2)),
-        \\    })
-        \\}
-        \\
-    , "countdown");
-
-    // A single-parameter proc takes In directly (its input is the byte itself).
-    for ([_]u8{ 0, 1, 2, 3 }) |n| {
-        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), n);
-        const result = try r.runProcSync(proc_value, args);
-        try expectValue(&r, result, u8, @as(u8, 250));
-    }
-}
-
-test "type application builds a tagged union value from a single-case literal" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // Construct {hi: 300} of (TaggedUnion {lo: B8, hi: B16}): payload 16 bits,
-    // 1 tag bit set to 1 => a 17-bit value whose payload is 300.
-    const proc_value = try r.compileSymbol(".f = \\() (#TaggedUnion {.lo = B8 .hi = B16}) {((#TaggedUnion {.lo = B8 .hi = B16}) {.hi = 300})}\n", "f");
-
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    // The result is a Distinct carrying the union (Sum) base and the SumInfo
-    // mark; it must decode to payload 300 with tag 1.
-    try std.testing.expectEqual(.DISTINCT, result._type.type2.code);
-    const dbits = comptime @bitSizeOf(myc.DistinctType);
-    var dbytes: [(dbits / 8)]u8 = undefined;
-    _ = try r.ro().get(r.io(), result._type.ref.cid, &dbytes);
-    var d: myc.DistinctType = undefined;
-    @memcpy(std.mem.asBytes(&d)[0 .. dbits / 8], &dbytes);
-
-    var ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), d.base);
-    defer ht.deinit();
-    try std.testing.expectEqual(@as(usize, 2), ht.x.sum.len);
-
-    const total_bits = try ht.x.sizeOf(r.io(), std.testing.allocator, r.ro());
-    try std.testing.expectEqual(@as(usize, 17), total_bits);
-
-    var buf: [8]u8 = undefined;
-    const got = try r.ro().get(r.io(), result.ref.cid, &buf);
-    try std.testing.expectEqual(@as(usize, (17 + 7) / 8), got);
-
-    // Low 16 bits hold the payload (little-endian); bit 16 is the tag.
-    var payload: u16 = 0;
-    for (0..2) |k| payload |= @as(u16, buf[k]) << @intCast(8 * k);
-    try std.testing.expectEqual(@as(u16, 300), payload);
-    try std.testing.expectEqual(@as(u8, 1), (buf[2] >> 0) & 1);
-}
-
-test "a value is crafted into a unit product" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // A B8 value checked against a one-field Product[B8] type is crafted
-    // into the product.
-    const proc_value = try r.compileSymbol(".B8 = (#Array #Bit 8)\n.f = \\(x: B8) AnyValue {(#anyValue ((#Product B8) {x,}))}\n", "f");
-
-    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
-    const result = try r.runProcSync(proc_value, args);
-
-    const P = myc.Product(&.{u8});
-    const want_val: P = .{ .data = .{ .@"0" = @as(u8, 7) } };
-    try expectValue(&r, result, P, want_val);
-}
-
-test "a value is crafted into a unit array" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // A B8 value checked against an Array[B8, 1] type is crafted into the
-    // single-cell array.
-    const proc_value = try r.compileSymbol(".B8 = (#Array #Bit 8)\n.g = \\(x: B8) AnyValue {(#anyValue ((#Array B8 1) x))}\n", "g");
-
-    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
-    const result = try r.runProcSync(proc_value, args);
-
-    const A = myc.Array(myc.Array(myc.Bit, 8), 1);
-    const want_val: A = .{ .slots = 0b00000111 };
-    try expectValue(&r, result, A, want_val);
-}
-
-test "an array literal of bits crafts into #Array[#Bit, 8]" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(".h = \\() AnyValue {(#anyValue ((#Array #Bit 8) [1, 0, 1, 0, 1, 0, 1, 0]))}\n", "h");
-
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    try expectValue(&r, result, u8, @as(u8, 0b01010101));
-}
-
-test "list literal primitive builds a #List" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // (#list [...] ) builds a mycelium List; the element type comes from the
-    // literal itself (here, a list of Strings).
-    const proc_value = try r.compileSymbol(".m = \\() AnyValue {(#anyValue (#list [\"ab\", \"cd\"]))}\n", "m");
-
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    const items = [_]myc.String{
-        try myc.String.init(r.io(), r.wo(), "ab"),
-        try myc.String.init(r.io(), r.wo(), "cd"),
-    };
-    const list = try myc.List(myc.String).initPacked(r.io(), std.testing.allocator, r.wo(), items[0..]);
-    try expectValue(&r, result, myc.List(myc.String), list);
-}
-
-test "an array literal with a #List expected type compiles into a #List" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // An [a, b, c] literal compiles into a List(T) when the inferred/expected
-    // type is (List T): here (List Byte).
-    const proc_value = try r.compileSymbol(".n = \\() AnyValue {(#anyValue ((#List Byte) [1, 2, 3]))}\n", "n");
-
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    const items = [_]u8{ 1, 2, 3 };
-    const list = try myc.List(u8).init(r.io(), r.wo(), items[0..]);
-    try expectValue(&r, result, myc.List(u8), list);
-}
-
-test "call syntax accesses an array slot" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // (xs i) accesses the i-th element of an Array[Bit, 8] parameter.
-    const proc_value = try r.compileSymbol(".f = \\(xs: (#Array #Bit 8), i: B32) AnyValue {(#anyValue (xs i))}\n", "f");
-
-    const InputT = myc.Product(&.{ u8, u32 });
-    const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 0b1010), .@"1" = @as(u32, 1) } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    // The slot holds a Bit: a lone bit, which is a bool on the Zig side.
-    try expectValue(&r, result, bool, true);
-}
-
-test "call syntax assigns an array slot" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // (xs 2 1) evaluates to a copy of xs with bit 2 set.
-    const proc_value = try r.compileSymbol(".g = \\(xs: (#Array #Bit 8)) AnyValue {(#anyValue (xs 2 1))}\n", "g");
-
-    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 0b000));
-    const result = try r.runProcSync(proc_value, args);
-
-    try expectValue(&r, result, u8, @as(u8, 0b100));
-}
-
-test "array call assignment with a dynamic index" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(".h = \\(xs: (#Array #Bit 8), i: B32, v: B1) AnyValue {(#anyValue (xs i v))}\n", "h");
-
-    const InputT = myc.Product(&.{ u8, u32, u1 });
-    const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 0b10000000), .@"1" = @as(u32, 3), .@"2" = 1 } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    try expectValue(&r, result, u8, @as(u8, 0b10001000));
-}
-
-test "list call syntax accesses an element" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // (l i) accesses the i-th Byte of a List[Byte].
-    const proc_value = try r.compileSymbol(".k = \\(l: (#List Byte), i: B32) AnyValue {(#anyValue (l i))}\n", "k");
-
-    const items = [_]u8{ 10, 20, 30 };
-    const list = try myc.List(u8).init(r.io(), r.wo(), items[0..]);
-    const InputT = myc.Product(&.{ myc.List(u8), u32 });
-    const arg_val: InputT = .{ .data = .{ .@"0" = list, .@"1" = @as(u32, 1) } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    try expectValue(&r, result, u8, @as(u8, 20));
-}
-
-test "call syntax accesses product fields by index" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // (p idx) reads the idx-th field of a Product.
-    const proc_value = try r.compileSymbol(".f = \\(p: (#Product B8 B32)) AnyValue {(#anyValue (p 1))}\n", "f");
-
-    const InputT = myc.Product(&.{ u8, u32 });
-    const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 3), .@"1" = @as(u32, 42) } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    try expectValue(&r, result, u32, 42);
-}
-
-test "call syntax accesses a sum case and returns WHICH" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // (x idx) reads the idx-th case of a Sum (the mvm faults if the case is
-    // not active); (x) is WHICH — the active case index as a B32.
-    const src = ".S = (#Sum B1 B8)\n" ++
-        ".f = \\(x: S) AnyValue {(#anyValue (x 1))}\n" ++
-        ".g = \\(x: S) AnyValue {(#anyValue (x))}\n";
-    const proc_value = try r.compileSymbol(src, "f");
-    const which_value = try r.compileSymbol(src, "g");
-
-    const SumT = myc.Sum(&.{ u1, u8 });
-    const sum_val: SumT = .{ .tag = 1, .data = 7 };
-    const args = try myc.AnyValue.init(SumT, r.io(), r.wo(), sum_val);
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u8, 7);
-
-    const which = try r.runProcSync(which_value, args);
-    try expectValue(&r, which, u32, 1);
-}
-
-test "dot syntax accesses struct fields by name" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // x.b reads field b of a Struct.
-    const proc_value = try r.compileSymbol(".S = (#Struct {.a = B8 .b = B32})\n.f = \\(x: S) AnyValue {(#anyValue x.b)}\n", "f");
-
-    const InputT = myc.Product(&.{ u8, u32 });
-    const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 3), .@"1" = @as(u32, 42) } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    try expectValue(&r, result, u32, 42);
-}
-
-test "an assignment-bound struct is accessed by field name" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(".f = \\() AnyValue { s = ((#Struct {.a = B8 .b = B32}) {.a = 1 .b = 42}) (#anyValue s.b) }\n", "f");
-
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    try expectValue(&r, result, u32, 42);
-}
-
-test "an assignment-bound tagged union is accessed by case name and WHICH" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const src = ".U = (#TaggedUnion {.n = B8 .u = Unit})\n" ++
-        ".f = \\() AnyValue { t = (U {.n = 42}) (#anyValue t.n) }\n" ++
-        ".g = \\() AnyValue { t = (U {.n = 42}) (#anyValue (t)) }\n";
-    const proc_value = try r.compileSymbol(src, "f");
-    const which_value = try r.compileSymbol(src, "g");
-
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u8, 42);
-
-    const which = try r.runProcSync(which_value, args);
-    try expectValue(&r, which, u32, 0);
-}
-
-test "dot syntax chains nested struct fields" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const src = ".Inner = (#Struct {.v = B32})\n" ++
-        ".Outer = (#Struct {.inner = Inner})\n" ++
-        ".f = \\(x: Outer) AnyValue { (#anyValue x.inner.v) }\n";
-    const proc_value = try r.compileSymbol(src, "f");
-
-    const InnerT = myc.Product(&.{u32});
-    const OuterT = myc.Product(&.{InnerT});
-    const arg_val: OuterT = .{ .data = .{ .@"0" = InnerT{ .data = .{ .@"0" = @as(u32, 42) } } } };
-    const args = try myc.AnyValue.init(OuterT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u32, 42);
-}
-
-test "a top-level numeric typed constant compiles" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const src = ".n = (B8 1)\n.f = \\() AnyValue { (#anyValue n) }\n";
-    const proc_value = try r.compileSymbol(src, "f");
-
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u8, 1);
-}
-
-test "a top-level struct typed constant compiles" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The constant's body is a Struct literal, so it evaluates at compile
-    // time: the fields are folded into a Struct value in the package namespace.
-    const src = ".Platform = (#Struct {.arch = String .n = B32})\n" ++
-        ".X86 = (Platform {.arch = \"x86_64\" .n = 7})\n" ++
-        ".f = \\() AnyValue { (#anyValue X86.n) }\n";
-    const proc_value = try r.compileSymbol(src, "f");
-
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u32, 7);
-}
-
-test "a top-level tagged-union typed constant compiles" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The same compile-time evaluation lowers a TaggedUnion literal: the
-    // active case is selected by the body's export.
-    const src = ".Shape = (#TaggedUnion {.circle = B16 .square = B32})\n" ++
-        ".X = (Shape {.square = 9})\n" ++
-        ".f = \\() B32 { X.square }\n";
-    const proc_value = try r.compileSymbol(src, "f");
-
-    const InputT = myc.Product(&.{});
-    const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u32, 9);
 }
 
 const ns_source =
@@ -3141,34 +1488,6 @@ test "an inline main closure runs through the vm" {
     try expectValue(&r, result, u8, @as(u8, 9));
 }
 
-test "a colon pair compiles as a two-field product" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // The natural type of a pair is a two-field Product, and a type
-    // application compiles the pair against the expected Product.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product B8 B16) {((#Product B8 B16) 0: 300)}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "a bare colon pair takes its natural product type" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // `1: 2` has the natural type Product[Bit, Array[Bit, 2]].
-    _ = try compileSource(&d.store, &d.diags, ".p = 1: 2\n.f = \\() (#Product Bit (#Array Bit 2)) {p}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "a tuple against a product compiles positionally" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // Tuples pack in declaration order.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product B8 B16) {((#Product B8 B16) {7, 300})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
 test "a tuple with a mismatched arity against a product records a diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -3189,33 +1508,6 @@ test "a symbol-keyed value against a sum records a diag" {
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("a sum literal's key is the active case's index: 0: value", d.diags.items.items[0].msg);
     _ = output;
-}
-
-test "a sum value written as a body pair compiles" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // `{0: 5}` is a body whose single expression is the pair; against the
-    // expected sum it lowers as a sum literal.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Sum B8 Unit) {{0: 5}}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "a struct type member access evaluates to the field's AnyType" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // S.x is the field's type, usable in a type application.
-    _ = try compileSource(&d.store, &d.diags, ".S = (#Struct {.x = B8 .y = B16})\n.f = \\() B8 {(S.x 7)}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "a tagged union type member access evaluates to the case's AnyType" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".U = (#TaggedUnion {.n = B8})\n.f = \\() B8 {(U.n 7)}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
 test "a tuple against a struct records a diag" {
@@ -3240,57 +1532,6 @@ test "an untyped pair records a diag" {
     _ = output;
 }
 
-test "a bare symbol table at a struct-typed parameter compiles" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // The declared parameter type anchors the literal: the fields are
-    // matched by name, order-independently, and widened to the struct's
-    // layout — no type annotation needed.
-    _ = try compileSource(&d.store, &d.diags, ".S = (#Struct {.x = B8 .y = B16})\n" ++
-        ".f = \\(s: S) B8 {s.x}\n" ++
-        ".g = \\() B8 {(f {.y = 2 .x = 1})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "a bare symbol table at a struct-typed def body compiles" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A def body's bare table is typed by its declared struct return.
-    _ = try compileSource(&d.store, &d.diags, ".S = (#Struct {.x = B8 .y = B16})\n" ++
-        ".mk = \\() S { {.y = 2 .x = 1} }\n" ++
-        ".f = \\() B8 { s = (mk) s.x }\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "a one-parameter proc with a product-typed parameter is callable" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A proc whose single parameter is itself a multi-field Product is not
-    // mistaken for a multi-parameter proc: the whole input descriptor is the
-    // parameter's type.
-    _ = try compileSource(&d.store, &d.diags, ".CSpec = (#Product B8 B16)\n" ++
-        ".f = \\(c: CSpec) B8 {(c 0)}\n" ++
-        ".g = \\(c: CSpec) AnyValue {(#anyValue (f c))}\n" ++
-        ".h = \\() AnyValue {(#anyValue (f (CSpec {1, 2})))}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "listlen returns the number of list elements" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // A String is a List[Byte], so listlen reads its length through the
-    // canonical cell cast.
-    const proc_value = try r.compileSymbol(".f = \\(s: String) B32 {(#listlen s)}\n", "f");
-    const s = try myc.String.init(r.io(), r.wo(), "hello");
-    const args = try myc.AnyValue.init(myc.String, r.io(), r.wo(), s);
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u32, 5);
-}
-
 test "#listlen of a non-list records a diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -3298,71 +1539,6 @@ test "#listlen of a non-list records a diag" {
     _ = try compileSource(&d.store, &d.diags, ".f = \\() B32 {(#listlen 7)}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("listlen requires a statically-known List", d.diags.items.items[0].msg);
-}
-
-test "cast of a struct to its base product yields the base product" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The cast result carries the target Product's static type, so the value
-    // can cross a port boundary: the VM returns the base product and its
-    // fields read positionally.
-    const proc_value = try r.compileSymbol(".S = (#Struct {.a = B8 .b = B16})\n" ++
-        ".mk = \\() S { {.a = 7 .b = 300} }\n" ++
-        ".f = \\() (#Product B8 B16) {(#cast (#Product B8 B16) (mk))}\n", "f");
-
-    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-
-    const P = myc.Product(&.{ u8, u16 });
-    const want_val: P = .{ .data = .{ .@"0" = @as(u8, 7), .@"1" = @as(u16, 300) } };
-    try expectValue(&r, result, P, want_val);
-}
-
-test "#Base of a #Struct resolves to its base product" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // The base of a Struct Distinct is the Product of its fields (in
-    // declaration order), so (#Base S) is a usable type expression: both a
-    // def alias and a direct annotation resolve it, and a tuple compiles
-    // against it positionally.
-    _ = try compileSource(&d.store, &d.diags, ".S = (#Struct {.a = B8 .b = B16})\n" ++
-        ".P = (#Base S)\n" ++
-        ".f = \\() P {(P {7, 300})}\n" ++
-        ".g = \\() (#Base S) {((#Base S) {7, 300})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "#Base of a #TaggedUnion resolves to its base sum" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // The base of a TaggedUnion Distinct is the Sum of its cases, so a
-    // numeral-keyed value compiles against (#Base U).
-    _ = try compileSource(&d.store, &d.diags, ".U = (#TaggedUnion {.n = B8 .u = Unit})\n" ++
-        ".B = (#Base U)\n" ++
-        ".f = \\() B {(B {0: 7})}\n" ++
-        ".g = \\() (#Base U) {((#Base U) {0: 7})}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-}
-
-test "#Base of a #Struct boxes the base descriptor as an AnyType" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // In value position (#Base S) is an AnyType value carrying the base
-    // descriptor: unwrapping it against the base Product yields the same
-    // descriptor as #anyType of that Product.
-    const proc_value = try r.compileSymbol(
-        \\.S = (#Struct {.a = B8 .b = B16})
-        \\.f = \() Bit { (#eq (#unwrap (#Product B8 B16) (#Base S)) (#unwrap (#Product B8 B16) (#anyType (#Product B8 B16)))) }
-        \\
-    , "f");
-
-    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, bool, true);
 }
 
 test "#Base of a non-Distinct type records a diag" {
@@ -3374,45 +1550,6 @@ test "#Base of a non-Distinct type records a diag" {
     try std.testing.expectEqualStrings("invalid type expression", d.diags.items.items[0].msg);
 }
 
-test "base of a struct yields the base product" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // #base drops a Distinct's mark: a Struct value becomes its base
-    // Product, carrying the base's static type.
-    const proc_value = try r.compileSymbol(".S = (#Struct {.a = B8 .b = B16})\n" ++
-        ".mk = \\() S { {.a = 7 .b = 300} }\n" ++
-        ".f = \\() (#Product B8 B16) {(#base (mk))}\n", "f");
-
-    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-
-    const P = myc.Product(&.{ u8, u16 });
-    const want_val: P = .{ .data = .{ .@"0" = @as(u8, 7), .@"1" = @as(u16, 300) } };
-    try expectValue(&r, result, P, want_val);
-}
-
-test "base of a tagged union yields the base sum" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // A #TaggedUnion's base is its Sum: the active case reads positionally
-    // and #which returns its index.
-    const src = ".U = (#TaggedUnion {.n = B8 .u = Unit})\n" ++
-        ".mk = \\() U { {.n = 42} }\n" ++
-        ".f = \\() B8 {((#base (mk)) 0)}\n" ++
-        ".g = \\() B32 {(#which (#base (mk)))}\n";
-    const proc_value = try r.compileSymbol(src, "f");
-    const which_value = try r.compileSymbol(src, "g");
-
-    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u8, 42);
-
-    const which = try r.runProcSync(which_value, args);
-    try expectValue(&r, which, u32, 0);
-}
-
 test "base of a non-Distinct value records a diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -3420,64 +1557,6 @@ test "base of a non-Distinct value records a diag" {
     _ = try compileSource(&d.store, &d.diags, ".f = \\() B8 {(#base 7)}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("base requires a statically-known Distinct value", d.diags.items.items[0].msg);
-}
-
-test "a typed task wrapper casts its struct task to the base product" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The build.spawn wrapper shape: a typed task flows into an AnyValue
-    // slot, cast to its base Product so the erased cell carries the plain
-    // Product descriptor (the shape the host's unwrapAnyValue expects).
-    const proc_value = try r.compileSymbol(".FileTask = (#Struct {.urls  = (#List String) .hash  = B256 .algo  = String})\n" ++
-        ".mkTask = \\(op : String, input : AnyValue) (#Struct {.op_name  = String .input  = AnyValue}) { {.op_name  = op .input  = input} }\n" ++
-        ".f = \\(task : FileTask) AnyValue {(#anyValue (#cast (#Product String AnyValue) (mkTask \"download.file\" (#anyValue (#cast (#Product (#List String) B256 String) task)))))}\n", "f");
-
-    const url = try myc.String.init(r.io(), r.wo(), "https://example.com/a.tar");
-    const urls = try myc.List(myc.String).initPacked(r.io(), std.testing.allocator, r.wo(), &.{url});
-    const hash: myc.Array(myc.Bit, 256) = 0xb5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5;
-    const FileTask = myc.Product(&.{ myc.List(myc.String), myc.Array(myc.Bit, 256), myc.String });
-    const task: FileTask = .{ .data = .{
-        .@"0" = urls,
-        .@"1" = hash,
-        .@"2" = try myc.String.init(r.io(), r.wo(), "sha256"),
-    } };
-    const input = try myc.AnyValue.init(FileTask, r.io(), r.wo(), task);
-    const result = try unwrapErased(&r, try r.runProcSync(proc_value, input));
-
-    // The cast result's static type is the base Task product, so the value
-    // crossing the port carries the plain Product descriptor (the shape the
-    // host's unwrapAnyValue expects). The def returns AnyValue, so the
-    // result is a real erased cell wrapping that Product.
-    try std.testing.expectEqual(myc.Type2.Product(2), result._type.type2);
-    var ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), result._type);
-    defer ht.deinit();
-    try std.testing.expect(ht.x == .product);
-    try std.testing.expectEqual(@as(usize, 2), ht.x.product.len);
-}
-
-test "test directive registers a prefixed name in tests and ns" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#test \"example A\" \\() Unit {42})\n");
-
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-
-    // The test's name is test/<description>, exported in the namespace under
-    // that name, and its value is a Proc.
-    const entries = try zmyc.unmarshal([]myccanon.NSEntry, std.testing.allocator, std.testing.io, d.store.ro(), output.ns);
-    defer std.testing.allocator.free(entries);
-    var found = false;
-    for (entries) |e| {
-        const key = try zmyc.unmarshal([]const u8, std.testing.allocator, std.testing.io, d.store.ro(), e.key);
-        defer std.testing.allocator.free(key);
-        if (std.mem.eql(u8, key, "test/example A")) {
-            try std.testing.expectEqual(.PROC, e.value._type.type2.code);
-            found = true;
-        }
-    }
-    try std.testing.expect(found);
 }
 
 test "test directive with a non-constant description records a diag" {
@@ -3510,19 +1589,6 @@ test "test directive with wrong arity records a diag" {
     try std.testing.expectEqualStrings("test takes a description and a proc", d.diags.items.items[0].msg);
 }
 
-test "panic compiles as a bottom-typed body under AnyValue" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // A panic's static type is the empty Sum (bottom); under an AnyValue
-    // declared out it is erased into a real AnyValue cell like any other
-    // concrete result. (A panic cannot satisfy a concrete declared out.)
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() AnyValue {(#anyValue (#panic \"boom\"))}\n");
-
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
 test "panic with a concrete payload faults the application" {
     var r = Runner.init();
     defer r.deinit();
@@ -3551,67 +1617,6 @@ test "#brace catches a panic as case 1 of the Sum" {
     const Out = myc.Sum(&.{ myc.Sum(&.{}), myc.AnyValue });
     const payload = try myc.AnyValue.init(myc.String, r.io(), r.wo(), try myc.String.init(r.io(), r.wo(), "boom"));
     try expectValue(&r, result, Out, Out.init(myc.AnyValue, 1, payload));
-}
-
-test "#brace returns case 0 on a normal return" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const src =
-        "ok = \\() B32 {48879}\n" ++
-        ".f = \\() (#Sum B32 AnyValue) {(#brace ok)}\n";
-    const proc_value = try r.compileSymbol(src, "f");
-    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
-    const result = try r.runProc(proc_value, args);
-
-    const Out = myc.Sum(&.{ u32, myc.AnyValue });
-    try expectValue(&r, result, Out, Out.init(u32, 0, 0xBEEF));
-}
-
-test "#brace passes arguments through to the callee" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // add1 doubles its input; the brace result's case 0 holds 42.
-    const src =
-        "add1 = \\(x: B32) B32 {(#add x x)}\n" ++
-        ".f = \\() (#Sum B32 AnyValue) {(#brace add1 21)}\n";
-    const proc_value = try r.compileSymbol(src, "f");
-    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
-    const result = try r.runProc(proc_value, args);
-
-    const Out = myc.Sum(&.{ u32, myc.AnyValue });
-    try expectValue(&r, result, Out, Out.init(u32, 0, 42));
-}
-
-test "#brace returns a List result as case 0" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // A String output is List-typed; the brace packs the callee's list as
-    // its canonical {ref, len} cell in case 0.
-    const src =
-        "hi = \\() String {\"hi\"}\n" ++
-        ".f = \\() (#Sum String AnyValue) {(#brace hi)}\n";
-    const proc_value = try r.compileSymbol(src, "f");
-    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
-    const result = try r.runProc(proc_value, args);
-
-    const Out = myc.Sum(&.{ myc.String, myc.AnyValue });
-    const hi = try myc.String.init(r.io(), r.wo(), "hi");
-    try expectValue(&r, result, Out, Out.init(myc.String, 0, hi));
-}
-
-test "#check passes and leaves the result alone" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // A passing check is a Unit-valued statement, so the body's later
-    // expression is still the result.
-    const proc_value = try r.compileSymbol(".f = \\(x: B32) B32 { (#check (#eq x x)) x }\n", "f");
-    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 0x1234));
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 0x1234));
 }
 
 test "#check faults when its value is not true" {
@@ -3644,16 +1649,6 @@ test "#check with two values compares them" {
     _ = try r.runProc(proc_value, zero);
     const one = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 1));
     try std.testing.expectError(error.Faulted, r.runProc(proc_value, one));
-}
-
-test "#check with a Bit parameter compiles" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // The Bit annotation gives the parameter a statically-known one-bit
-    // type, which the single-expression form requires.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\(ok: Bit) Unit {(#check ok)}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
 test "#check in a discarded binding still faults" {
@@ -3749,38 +1744,6 @@ test "#eq on two different types records a diag" {
     try std.testing.expectEqualStrings("compared values must have the same type", d.diags.items.items[0].msg);
 }
 
-test "#=> threads a value through procs" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(".inc = \\(x: B32) B32 {(#add x 1)}\n.f = \\(x: B32) B32 {(#=> x inc inc)}\n", "f");
-    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 5));
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 7));
-}
-
-test "#=> widens literal data to the first proc's input" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(".inc = \\(x: B32) B32 {(#add x 1)}\n.f = \\() B32 {(#=> 5 inc)}\n", "f");
-    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 6));
-}
-
-test "#=> accepts a closure step" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // inc captures k, so it is a closure; the pipeline must supply its
-    // context at the application.
-    const proc_value = try r.compileSymbol(".f = \\() B32 { k = (B32 40) inc = \\(x: B32) B32 {(#add x k)} (#=> 2 inc) }\n", "f");
-    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 42));
-}
-
 test "#=> with a mismatched step records a diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -3806,18 +1769,6 @@ test "#=> with no procs records a diag" {
     _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {(#=> x)}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("#=> takes a value and at least one proc", d.diags.items.items[0].msg);
-}
-
-test "#=> propagates each step's output type" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // inc: B32 -> B32, w64: B32 -> B64; the chain's result is B64.
-    const proc_value = try r.compileSymbol(".inc = \\(x: B32) B32 {(#add x 1)}\n.w64 = \\(x: B32) B64 {(#concat x x)}\n.f = \\(x: B32) B64 {(#=> x inc w64)}\n", "f");
-    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 5));
-    const result = try r.runProc(proc_value, args);
-    // concat(6, 6) puts the left operand in the low 32 bits.
-    try expectValue(&r, result, u64, @as(u64, 6) | (@as(u64, 6) << 32));
 }
 
 test "#check that fails during constant folding records a diag" {
@@ -3911,26 +1862,6 @@ test "structs and tagged unions resolve from a foreign package" {
     try std.testing.expectEqual(@as(usize, 1), diags.count());
 }
 
-test "evalScript evaluates an SExpr entry with a def" {
-    var store = stores.Mem.init(std.testing.allocator);
-    defer store.deinit();
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
-    defer diags.deinit();
-
-    const v = try evalScript(&store, &diags, u8, ".f = \\() B8 {7}\n(f)\n");
-    try std.testing.expectEqual(@as(u8, 7), v);
-}
-
-test "evalScript evaluates a literal entry" {
-    var store = stores.Mem.init(std.testing.allocator);
-    defer store.deinit();
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
-    defer diags.deinit();
-
-    const v = try evalScript(&store, &diags, u8, "42\n");
-    try std.testing.expectEqual(@as(u8, 42), v);
-}
-
 test "evalScript records diagnostics for a bad final expression" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
@@ -3973,54 +1904,6 @@ test "evalScript names an undefined qualified symbol" {
     }
     try std.testing.expect(named_ab);
     try std.testing.expect(named_xy);
-}
-
-test "#flatten concatenates a list of strings into a string" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The execs.want shape: (#flatten (#list ["want_" os "_" arch])).
-    const proc_value = try r.compileSymbol(
-        \\.name = \(os: String, arch: String) String {
-        \\(#flatten (#list ["want_" os "_" arch]))
-        \\}
-        \\
-    , "name");
-
-    const P = myc.Product(&.{ myc.String, myc.String });
-    const args = try myc.AnyValue.init(P, r.io(), r.wo(), P{ .data = .{
-        .@"0" = try myc.String.init(r.io(), r.wo(), "linux"),
-        .@"1" = try myc.String.init(r.io(), r.wo(), "amd64"),
-    } });
-    const result = try r.runProcSync(proc_value, args);
-
-    const want = try myc.String.init(r.io(), r.wo(), "want_linux_amd64");
-    try expectValue(&r, result, myc.String, want);
-}
-
-test "#flatten concatenates a list of lists" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(
-        \\.flat = \(xs: (#List (#List B32))) (#List B32) {
-        \\(#flatten xs)
-        \\}
-        \\
-    , "flat");
-
-    const L32 = myc.List(u32);
-    const inner = [_]L32{
-        try L32.init(r.io(), r.wo(), &.{ 1, 2 }),
-        try L32.init(r.io(), r.wo(), &.{3}),
-        try L32.init(r.io(), r.wo(), &.{}),
-    };
-    const LL = myc.List(L32);
-    const args = try myc.AnyValue.init(LL, r.io(), r.wo(), try LL.initPacked(r.io(), std.testing.allocator, r.wo(), inner[0..]));
-    const result = try r.runProcSync(proc_value, args);
-
-    const want = try L32.init(r.io(), r.wo(), &.{ 1, 2, 3 });
-    try expectValue(&r, result, L32, want);
 }
 
 test "evalScript requires an entry expression" {
@@ -4154,51 +2037,6 @@ test "evalScript compiles a body with type defs and import bindings" {
     try std.testing.expectEqual(@as(u8, 7), t.do);
 }
 
-test "a package stores a trailing lambda's Proc under the empty key" {
-    var store = stores.Mem.init(std.testing.allocator);
-    defer store.deinit();
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
-    defer diags.deinit();
-
-    const source = ".f = \\() B8 {7}\nf\n";
-    const pkg = try compileSource(&store, &diags, source);
-    try std.testing.expectEqual(@as(usize, 0), diags.count());
-
-    // The single unassigned expression is the package's `""` entry, a Proc.
-    const entry = try pkg.main(std.testing.io, std.testing.allocator, store.ro());
-    try std.testing.expectEqual(myc.TypeCode.PROC, entry._type.type2.code);
-}
-
-test "a package stores a non-proc trailing value as-is" {
-    var store = stores.Mem.init(std.testing.allocator);
-    defer store.deinit();
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
-    defer diags.deinit();
-
-    const pkg = try compileSource(&store, &diags, "42\n");
-    try std.testing.expectEqual(@as(usize, 0), diags.count());
-
-    const entry = try pkg.main(std.testing.io, std.testing.allocator, store.ro());
-    try std.testing.expect(entry._type.type2.code != .PROC);
-    // 42's natural type is the narrowest Array[Bit, n] that fits it.
-    try std.testing.expectEqual(myc.TypeCode.ARRAY, entry._type.type2.code);
-}
-
-test "an SExpr entry is compiled to a Lazy" {
-    var store = stores.Mem.init(std.testing.allocator);
-    defer store.deinit();
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
-    defer diags.deinit();
-
-    const pkg = try compileSource(&store, &diags, ".f = \\() B8 {7}\n(f)\n");
-    try std.testing.expectEqual(@as(usize, 0), diags.count());
-
-    // An SExpr main is a Lazy whose output is AnyValue (the inferred result
-    // erased), so a consumer can force it without knowing its type.
-    const entry = try pkg.main(std.testing.io, std.testing.allocator, store.ro());
-    try std.testing.expectEqual(myc.TypeCode.LAZY, entry._type.type2.code);
-}
-
 test "a package with only defs compiles without an entry" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
@@ -4208,74 +2046,6 @@ test "a package with only defs compiles without an entry" {
     const pkg = try compileSource(&store, &diags, ".f = \\() B8 {1}\n");
     try std.testing.expectEqual(@as(usize, 0), diags.count());
     try std.testing.expectError(error.NoMain, pkg.main(std.testing.io, std.testing.allocator, store.ro()));
-}
-
-test "#loop runs a finite state machine and returns the final state" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // run(3): shouldRun(3)=1 -> 4; shouldRun(4)=1 -> 5; shouldRun(5)=0 -> 5.
-    const proc_value = try r.compileSymbol(
-        \\.cont = \(y: B8) Bit { (#xor (#eq y 5) 1) }
-        \\.step = \(y: B8) B8 { (#match y { 3 => 4, 4 => 5 }) }
-        \\.run = \(x: B8) B8 { (#loop x cont step) }
-        \\
-    , "run");
-
-    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 3));
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u8, @as(u8, 5));
-}
-
-test "#loop returns its init immediately when shouldRun is false" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(
-        \\.cont = \(y: B8) Bit { (#xor (#eq y 5) 1) }
-        \\.step = \(y: B8) B8 { (#match y { 3 => 4, 4 => 5 }) }
-        \\.run = \(x: B8) B8 { (#loop x cont step) }
-        \\
-    , "run");
-
-    // shouldRun(5)=0, so the transition (which has no arm for 5) is never run.
-    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 5));
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u8, @as(u8, 5));
-}
-
-test "#loop accepts runtime proc values whose types are known" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // runp takes the shouldRun/transition procs as parameters: the values are
-    // runtime, but their Proc types are statically known.
-    const proc_value = try r.compileSymbol(
-        \\.cont = \(y: B8) Bit { (#xor (#eq y 5) 1) }
-        \\.step = \(y: B8) B8 { (#match y { 3 => 4, 4 => 5 }) }
-        \\.runp = \(x: B8, s: (#Proc B8 Bit), t: (#Proc B8 B8)) B8 { (#loop x s t) }
-        \\.run2 = \(x: B8) B8 { (runp x cont step) }
-        \\
-    , "run2");
-
-    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 3));
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u8, @as(u8, 5));
-}
-
-test "#xor broadcasts over bit strings" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // 12 xor 5 = 9, element-wise over the 8 bits of the operands.
-    const proc_value = try r.compileSymbol(
-        \\.f = \(x: B8) B8 { (#xor x 5) }
-        \\
-    , "f");
-
-    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 12));
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u8, @as(u8, 9));
 }
 
 test "#xor rejects operands that do not match" {
@@ -4294,43 +2064,6 @@ test "#xor rejects operands that do not match" {
     try std.testing.expect(found);
 }
 
-test "#map over an Array maps in a loop scope" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(
-        \\.bump = \(x: B32) B32 { (#add x 1) }
-        \\.f = \(u: Unit) (#Array B32 3) { (#map ((#Array B32 3) [1, 2, 3]) bump) }
-        \\
-    , "f");
-
-    const U = myc.Product(&.{});
-    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-
-    const want = myc.Array(u32, 3).init(.{ 2, 3, 4 });
-    try expectValue(&r, result, myc.Array(u32, 3), want);
-}
-
-test "#map over a List loops and rebuilds the list in order" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(
-        \\.bump = \(x: B32) B32 { (#add x 1) }
-        \\.f = \(u: Unit) (#List B32) { (#map ((#List B32) (#list [(B32 1), (B32 2), (B32 3)])) bump) }
-        \\
-    , "f");
-
-    const U = myc.Product(&.{});
-    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-
-    const want_items = [_]u32{ 2, 3, 4 };
-    const want = try myc.List(u32).init(r.io(), r.wo(), want_items[0..]);
-    try expectValue(&r, result, myc.List(u32), want);
-}
-
 test "#map on a non-container records a diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -4339,46 +2072,6 @@ test "#map on a non-container records a diag" {
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("map supports only known-size arrays and lists", d.diags.items.items[0].msg);
-}
-
-test "#filter over a List keeps matching elements in order" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(
-        \\.isTwo = \(x: B32) Bit { (#eq x 2) }
-        \\.f = \(u: Unit) (#List B32) { (#filter ((#List B32) (#list [(B32 1), (B32 2), (B32 3), (B32 2)])) isTwo) }
-        \\
-    , "f");
-
-    const U = myc.Product(&.{});
-    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-
-    const want_items = [_]u32{ 2, 2 };
-    const want = try myc.List(u32).init(r.io(), r.wo(), want_items[0..]);
-    try expectValue(&r, result, myc.List(u32), want);
-}
-
-test "#filter uses a predicate that captures a parameter" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // keep takes the predicate's threshold as a parameter; the inline lambda
-    // closes over k, exercising the closure path through the filter engine.
-    const proc_value = try r.compileSymbol(
-        \\.keep = \(xs: (#List B32), k: B32) (#List B32) { (#filter xs \(x: B32) Bit { (#eq x k) }) }
-        \\.f = \(u: Unit) (#List B32) { (keep ((#List B32) (#list [(B32 1), (B32 2), (B32 2), (B32 3)])) 2) }
-        \\
-    , "f");
-
-    const U = myc.Product(&.{});
-    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-
-    const want_items = [_]u32{ 2, 2 };
-    const want = try myc.List(u32).init(r.io(), r.wo(), want_items[0..]);
-    try expectValue(&r, result, myc.List(u32), want);
 }
 
 test "#filter on a non-list records a diag" {
@@ -4401,41 +2094,6 @@ test "#filter requires a Bit predicate" {
     try std.testing.expectEqualStrings("filter proc must return Bit", d.diags.items.items[0].msg);
 }
 
-test "#flatten concatenates an Array of Arrays" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(
-        \\.f = \(u: Unit) (#Array B32 6) { (#flatten ((#Array (#Array B32 2) 3) [[1, 2], [3, 4], [5, 6]])) }
-        \\
-    , "f");
-
-    const U = myc.Product(&.{});
-    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-
-    const want = myc.Array(u32, 6).init(.{ 1, 2, 3, 4, 5, 6 });
-    try expectValue(&r, result, myc.Array(u32, 6), want);
-}
-
-test "#flatten concatenates a List of Lists" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(
-        \\.f = \(u: Unit) (#List B32) { (#flatten ((#List (#List B32)) [((#List B32) [1, 2]), ((#List B32) [3])])) }
-        \\
-    , "f");
-
-    const U = myc.Product(&.{});
-    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-
-    const want_items = [_]u32{ 1, 2, 3 };
-    const want = try myc.List(u32).init(r.io(), r.wo(), want_items[0..]);
-    try expectValue(&r, result, myc.List(u32), want);
-}
-
 test "#flatten on a non-nested container records a diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -4444,225 +2102,6 @@ test "#flatten on a non-nested container records a diag" {
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("flatten supports only arrays of arrays and lists of lists", d.diags.items.items[0].msg);
-}
-
-test "#loop with a B32 state uses the proc's declared B32 out type" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // Counts 0 -> 9 by the add32 accelerator, stopping when x == 9. Exercises
-    // the B32 return-type override (spore's own Proc descriptor would say
-    // AnyValue for a bare `B32` return).
-    const proc_value = try r.compileSymbol(
-        \\.cont = \(x: B32) Bit { (#xor (#eq x 9) 1) }
-        \\.step = \(x: B32) B32 { (#add x 1) }
-        \\.run = \(x: B32) B32 { (#loop x cont step) }
-        \\
-    , "run");
-
-    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 0));
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 9));
-}
-
-test "#map builds the zig mirror urls from a base list" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The dist.sp shape: a base-URL list mapped through a non-capturing
-    // proc that appends "/" ++ tarballName (both defs, not captures).
-    const proc_value = try r.compileSymbol(
-        \\.tarballName = (String "zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz")
-        \\.mirrors = ((#List String) ["https://a.example/zig", "https://b.example"])
-        \\.urls = \() (#List String) { (#map mirrors \(m: String) String { (#concat (#concat m "/") tarballName) }) }
-        \\
-    , "urls");
-
-    const U = myc.Product(&.{});
-    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-
-    const items = [_]myc.String{
-        try myc.String.init(r.io(), r.wo(), "https://a.example/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz"),
-        try myc.String.init(r.io(), r.wo(), "https://b.example/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz"),
-    };
-    const want = try myc.List(myc.String).initPacked(r.io(), std.testing.allocator, r.wo(), items[0..]);
-    try expectValue(&r, result, myc.List(myc.String), want);
-}
-
-test "nested #anyValue round-trips through #unwrap" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // Three explicit wraps produce AnyValue-of-AnyValue-of-AnyValue; three
-    // matching unwraps recover the original B32. Wrapping is unconditional,
-    // so wrapping an already-AnyValue value nests.
-    const proc_value = try r.compileSymbol(
-        \\.f = \() B32 { (#unwrap B32 (#unwrap AnyValue (#unwrap AnyValue (#anyValue (#anyValue (#anyValue (B32 7))))))) }
-        \\
-    , "f");
-
-    const U = myc.Product(&.{});
-    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 7));
-}
-
-test "#anyType and #unwrap compile a type descriptor round-trip" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // #anyType boxes a type descriptor; #unwrap recovers that descriptor,
-    // checked against the named type's Type2. Assert the program compiles
-    // cleanly.
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
-    defer diags.deinit();
-    const pkg = try r.compilePackage(
-        \\.f = \() AnyType { (#anyType B32) }
-        \\.g = \() Unit { _ = (#unwrap B32 (#anyType B32)) 0 }
-        \\
-    , &diags);
-    try std.testing.expectEqual(@as(usize, 0), diags.count());
-    _ = pkg;
-}
-
-test "#anyType and #unwrap assemble and recover the same descriptor" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // Two independent #anyType/#unwrap round-trips must yield the same
-    // descriptor: MAKE_ANYTYPE assembles the box from a Ref to B32's
-    // descriptor and its Type2, and UNWRAP checks the Type2 and loads that
-    // same descriptor. #eq compares the two descriptor values.
-    const proc_value = try r.compileSymbol(
-        \\.f = \() Bit { (#eq (#unwrap B32 (#anyType B32)) (#unwrap B32 (#anyType B32))) }
-        \\
-    , "f");
-
-    const U = myc.Product(&.{});
-    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-
-    // Bit is the proc's declared out type: a lone bit (bool on the Zig side).
-    try expectValue(&r, result, bool, true);
-}
-
-test "#unwrap produces the descriptor of the named type" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
-    defer diags.deinit();
-    _ = try r.compilePackage(
-        \\.f = \() Unit { _ = (#unwrap B32 (#anyType B32)) 0 }
-        \\
-    , &diags);
-    try std.testing.expectEqual(@as(usize, 0), diags.count());
-}
-
-test "a capturing lambda becomes a closure value that can be called" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // mk returns a closure that captures its parameter n; the caller applies
-    // the returned closure to a different argument.
-    const proc_value = try r.compileSymbol(
-        \\.mk = \(n: B32) (#Closure B32 B32 B32) { \(x: B32) B32 { (#add x n) } }
-        \\.f = \(u: Unit) B32 { ((mk 5) 7) }
-        \\
-    , "f");
-
-    const U = myc.Product(&.{});
-    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 12));
-}
-
-test "a closure stored in a local can be called" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(
-        \\.f = \(u: Unit) B32 { n = (B32 40) add = \(x: B32) B32 { (#add x n) } (add 2) }
-        \\
-    , "f");
-
-    const U = myc.Product(&.{});
-    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 42));
-}
-
-test "#map over a List adds a captured parameter to each element" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(
-        \\.f = \(xs: (#List B32), k: B32) (#List B32) { (#map xs \(x: B32) B32 { (#add x k) }) }
-        \\
-    , "f");
-
-    const items = [_]u32{ 1, 2, 3 };
-    const list = try myc.List(u32).init(r.io(), r.wo(), items[0..]);
-    const In = myc.Product(&.{ myc.List(u32), u32 });
-    const arg_val: In = .{ .data = .{ .@"0" = list, .@"1" = @as(u32, 10) } };
-    const args = try myc.AnyValue.init(In, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    const want_items = [_]u32{ 11, 12, 13 };
-    const want = try myc.List(u32).init(r.io(), r.wo(), want_items[0..]);
-    try expectValue(&r, result, myc.List(u32), want);
-}
-
-test "#map over an Array adds a captured parameter to each element" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(
-        \\.f = \(xs: (#Array B32 3), k: B32) (#Array B32 3) { (#map xs \(x: B32) B32 { (#add x k) }) }
-        \\
-    , "f");
-
-    const arr = myc.Array(u32, 3).init(.{ 1, 2, 3 });
-    const In = myc.Product(&.{ myc.Array(u32, 3), u32 });
-    const arg_val: In = .{ .data = .{ .@"0" = arr, .@"1" = @as(u32, 10) } };
-    const args = try myc.AnyValue.init(In, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    try expectValue(&r, result, myc.Array(u32, 3), myc.Array(u32, 3).init(.{ 11, 12, 13 }));
-}
-
-test "#loop uses a transition that captures a parameter" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // Count from 0 to `k`, adding 1 each step while x != k. The transition
-    // references x and k (both params of the enclosing proc), so it is a
-    // closure; shouldRun also captures k.
-    const proc_value = try r.compileSymbol(
-        \\.f = \(k: B32) B32 {
-        \\  stop = \(x: B32) Bit { (#xor (#eq x k) 1) }
-        \\  step = \(x: B32) B32 { (#add x 1) }
-        \\  (#loop (B32 0) stop step)
-        \\}
-        \\
-    , "f");
-
-    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 9));
-    const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 9));
-}
-
-test "capturing a variable with no known type records a diag" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    _ = compileSource(&d.store, &d.diags, ".f = \\(x: (#Bogus)) B8 { _ = \\() B8 { x } 1 }\n") catch {};
-    var found = false;
-    for (d.diags.items.items) |dd| {
-        if (std.mem.eql(u8, dd.msg, "cannot capture a variable whose type is not statically known")) found = true;
-    }
-    try std.testing.expect(found);
 }
 
 test "list literal rejects a same-width value of the wrong type" {
@@ -4676,15 +2115,6 @@ test "list literal rejects a same-width value of the wrong type" {
     // enforced on every element, not just literals.
     _ = compileSource(&d.store, &d.diags, ".script = \\() String {\"echo hi\"}\n.f = \\() (#List String) {[script]}\n") catch {};
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-}
-
-test "list literal accepts a zero-argument proc call element" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // The corrected form applies the proc, producing a String element.
-    _ = try compileSource(&d.store, &d.diags, ".script = \\() String {\"echo hi\"}\n.f = \\() (#List String) {[(script)]}\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
 test "product literal rejects a same-width value of the wrong type" {
@@ -4709,54 +2139,6 @@ fn expectAst(r: *Runner, av: myc.AnyValue) !void {
     try std.testing.expectEqual(want.ref.cid, av._type.ref.cid);
 }
 
-test "a quote evaluates to a value of the #AST type" {
-    var r = Runner.init();
-    defer r.deinit();
-    const q = try r.compileSymbol(".q = 'foo\n", "q");
-    try expectAst(&r, q);
-}
-
-test "quoting stops compilation: the quoted code is not compiled" {
-    var r = Runner.init();
-    defer r.deinit();
-    // `missing` is undefined and `#panic` would fault if either were
-    // compiled; the quote keeps them as data.
-    const q = try r.compileSymbol(".q = '(#panic missing)\n", "q");
-    try expectAst(&r, q);
-    const q2 = try r.compileSymbol(".q = ''x\n", "q");
-    try expectAst(&r, q2);
-}
-
-test "compileAST compiles a quoted SExpr at the call site" {
-    var r = Runner.init();
-    defer r.deinit();
-    const x = try r.compileSymbol(".x = (#compileAST '(#add 1 2))\n", "x");
-    try expectValue(&r, x, u32, 3);
-}
-
-test "compileAST splices a quoted body that reads call-site locals" {
-    var r = Runner.init();
-    defer r.deinit();
-    const f = try r.compileSymbol(
-        \\.f = \() B32 {
-        \\  a = (B32 41)
-        \\  q = '(#add a 1)
-        \\  (#compileAST q)
-        \\}
-        \\
-    , "f");
-    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
-    const result = try r.runProc(f, args);
-    try expectValue(&r, result, u32, 42);
-}
-
-test "compileAST resolves an AST constant through a top-level def" {
-    var r = Runner.init();
-    defer r.deinit();
-    const x = try r.compileSymbol(".q = '(B32 7)\n.x = (#compileAST q)\n", "x");
-    try expectValue(&r, x, u32, 7);
-}
-
 test "compileAST of a runtime AST records a diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -4769,123 +2151,9 @@ test "compileAST of a runtime AST records a diag" {
     );
 }
 
-test "#TypeOf returns the static type as an AnyType" {
-    var r = Runner.init();
-    defer r.deinit();
-    const same = try r.compileSymbol(".same = (#eq (#TypeOf 1) (#anyType #Bit))\n", "same");
-    try expectValue(&r, same, u1, 1);
-}
-
-test "#TypeOf uses the operand's natural width" {
-    var r = Runner.init();
-    defer r.deinit();
-    const same = try r.compileSymbol(".same = (#eq (#TypeOf 123) (#anyType (#Array Bit 7)))\n", "same");
-    try expectValue(&r, same, u1, 1);
-}
-
-test "#TypeOf of an #AST value is #AST, and bare #AST is the boxed type" {
-    var r = Runner.init();
-    defer r.deinit();
-    const same = try r.compileSymbol(".same = (#eq (#TypeOf 'x) (#anyType #AST))\n", "same");
-    try expectValue(&r, same, u1, 1);
-
-    var r2 = Runner.init();
-    defer r2.deinit();
-    const bare = try r2.compileSymbol(".same = (#eq #AST (#anyType #AST))\n", "same");
-    try expectValue(&r2, bare, u1, 1);
-}
-
-test "#TypeOfEval reports the type a quoted AST would compile to" {
-    var r = Runner.init();
-    defer r.deinit();
-    const same = try r.compileSymbol(".same = (#eq (#TypeOfEval '(#add 1 2)) (#anyType B32))\n", "same");
-    try expectValue(&r, same, u1, 1);
-
-    var r2 = Runner.init();
-    defer r2.deinit();
-    const via_def = try r2.compileSymbol(".q = '(B32 9)\n.same = (#eq (#TypeOfEval q) (#anyType B32))\n", "same");
-    try expectValue(&r2, via_def, u1, 1);
-}
-
-test "compileAST round trips a quoted string literal" {
-    var r = Runner.init();
-    defer r.deinit();
-    // The quoted double-quoted literal keeps its escapes in the #AST value
-    // and decodes them when compiled at the call site.
-    const escaped = try r.compileSymbol(".same = (#eq (#compileAST '\"a\\nb\") \"a\\nb\")\n", "same");
-    try expectValue(&r, escaped, u1, 1);
-
-    var r2 = Runner.init();
-    defer r2.deinit();
-    // A backtick literal stays raw through the round trip.
-    const raw = try r2.compileSymbol(".same = (#eq (#compileAST '`a\\nb`) `a\\nb`)\n", "same");
-    try expectValue(&r2, raw, u1, 1);
-}
-
 // ---------------------------------------------------------------------------
 // #macro: function macros over #AST
 // ---------------------------------------------------------------------------
-
-test "#macro splices its function's result at the call site" {
-    var r = Runner.init();
-    defer r.deinit();
-    // The identity macro returns the form it was given; compiling that form
-    // at the call site is what makes the call evaluate to 3.
-    const x = try r.compileSymbol(".Id = (#macro \\(x: #AST) #AST { x })\n.x = (Id (#add 1 2))\n", "x");
-    try expectValue(&r, x, u32, 3);
-}
-
-test "#macro receives the AST of a call-site local" {
-    var r = Runner.init();
-    defer r.deinit();
-    const f = try r.compileSymbol(
-        \\.Id = (#macro \(x: #AST) #AST { x })
-        \\.f = \() B32 {
-        \\  a = (B32 9)
-        \\  (Id a)
-        \\}
-        \\
-    , "f");
-    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
-    const result = try r.runProc(f, args);
-    try expectValue(&r, result, u32, 9);
-}
-
-test "a zero-argument #macro can return a constant AST" {
-    var r = Runner.init();
-    defer r.deinit();
-    const x = try r.compileSymbol(".Answer = (#macro \\() #AST { '(B32 42) })\n.x = (Answer)\n", "x");
-    try expectValue(&r, x, u32, 42);
-}
-
-test "#macro can branch on the form it was given" {
-    var r = Runner.init();
-    defer r.deinit();
-    // 5 is a Number (case 7) and foo is a Symbol (case 3), so the macro
-    // returns 1 for the numeral and 0 otherwise.
-    const src =
-        \\.Kind = (#macro \(x: #AST) #AST {
-        \\  (#match (#which x) {
-        \\    7 => '(B32 1),
-        \\    _ => '(B32 0),
-        \\  })
-        \\})
-        \\.a = (Kind 5)
-        \\.b = (Kind foo)
-        \\
-    ;
-    const a = try r.compileSymbol(src, "a");
-    try expectValue(&r, a, u32, 1);
-    const b = try r.compileSymbol(src, "b");
-    try expectValue(&r, b, u32, 0);
-}
-
-test "#macro takes a symbol naming a lambda def" {
-    var r = Runner.init();
-    defer r.deinit();
-    const x = try r.compileSymbol(".F = \\(x: #AST) #AST { x }\n.Id = (#macro F)\n.x = (Id (#add 2 3))\n", "x");
-    try expectValue(&r, x, u32, 5);
-}
 
 test "#macro argument arity is checked" {
     var d = fresh();
@@ -4919,18 +2187,6 @@ test "#macro validation requires #AST parameters and return" {
     _ = compileSource(&d2.store, &d2.diags, ".Bad = (#macro \\(x: #AST) AnyValue { x })\n") catch {};
     try std.testing.expectEqual(@as(usize, 1), d2.diags.count());
     try std.testing.expectEqualStrings("a macro function must return #AST", d2.diags.items.items[0].msg);
-}
-
-test "#TypeOf sees through #post and #load" {
-    var r = Runner.init();
-    defer r.deinit();
-    const post = try r.compileSymbol(".same = (#eq (#TypeOf (#post 1)) (#anyType (#Ref Bit)))\n", "same");
-    try expectValue(&r, post, u1, 1);
-
-    var r2 = Runner.init();
-    defer r2.deinit();
-    const load = try r2.compileSymbol(".same = (#eq (#TypeOf (#load (#post 1))) (#anyType Bit))\n", "same");
-    try expectValue(&r2, load, u1, 1);
 }
 
 test "a function macro in a return annotation records a diag" {
@@ -4977,21 +2233,6 @@ test "an imported AST constant compiles at the importer's call site" {
         try std.testing.expectEqual(@as(u32, 74), try zmyc.unwrapAnyValue(u32, std.testing.io, std.testing.allocator, d.store.ro(), e.value));
     }
     try std.testing.expect(found);
-}
-
-test "a script main can compile quoted ASTs through a Session" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const v = try evalScript(&d.store, &d.diags, u32, "(#add (#compileAST '(B32 1)) (#compileAST '(B32 41)))\n");
-    try std.testing.expectEqual(@as(u32, 42), v);
-}
-
-test "a #AST return annotation carries through calls" {
-    var r = Runner.init();
-    defer r.deinit();
-    const same = try r.compileSymbol(".f = \\() #AST { '(B32 1) }\n.same = (#eq (#TypeOf (f)) (#anyType #AST))\n", "same");
-    try expectValue(&r, same, u1, 1);
 }
 
 test "a #cast of an imported Distinct struct body resolves its fields" {
@@ -5159,82 +2400,82 @@ test "an imported Ref-bearing Struct literal compiles in return position" {
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 }
 
-test "a nested proc returning an imported Struct maps through a List" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const mod_host = try compileSource(&d.store, &d.diags, ".NetBackend = (#TaggedUnion {.loopback = Unit .private = Unit .internet = (#Port Unit Unit) .log = (#Port Unit Unit)})\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+test "a lookup table coerces to an expected proc type" {
+    var r = Runner.init();
+    defer r.deinit();
 
-    var imports1 = compiler_mod.ImportMap.init(std.testing.allocator);
-    defer imports1.deinit();
-    try imports1.put("host", mod_host);
-    var c1 = try compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports1, testMvm());
-    defer c1.deinit();
-    const vm_files = [_]spore.File{.{ .name = "vm.sp", .contents =
-        \\host = (#import "host")
-        \\.NetworkConfig = (#Struct {.name = String .backend = host.NetBackend})
-        \\.AMD64Task = (#Struct {.kernel = (#Ref B8) .kargs = (#List String) .network = (#List NetworkConfig)})
+    // The type application sets the table's in/out to B8, widening the case
+    // literals; passing the table where a Proc[B8, B8] parameter is expected
+    // coerces it the same way. The coerced proc takes a B8 cell directly.
+    // Kept in Zig: a spore-level call of the coerced value hits an
+    // ApplyInputMismatch in the internal checker.
+    const source =
+        \\.f = ((#Proc B8 B8) { 0 => 10, 1 => 20 })
+        \\.pick = \(p: (#Proc B8 B8)) (#Proc B8 B8) {p}
+        \\.g = (pick { 0 => 10, 1 => 20 })
         \\
-    }};
-    var vm_diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
-    defer vm_diags.deinit();
-    const mod_vm = try c1.compile(std.testing.io, d.store.wo(), d.store.ro(), vm_files[0..], .{}, &vm_diags);
-    try std.testing.expectEqual(@as(usize, 0), vm_diags.count());
-
-    var imports2 = compiler_mod.ImportMap.init(std.testing.allocator);
-    defer imports2.deinit();
-    try imports2.put("host", mod_host);
-    try imports2.put("vm", mod_vm);
-    var c2 = try compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports2, testMvm());
-    defer c2.deinit();
-    const files = [_]spore.File{.{ .name = "a.sp", .contents =
-        \\host = (#import "host")
-        \\vm = (#import "vm")
-        \\.NetworkConfig = (#Struct {.name = String .backend = host.NetBackend})
-        \\.CSpec = (#Struct {.kernel = (#Ref B8) .network = (#List NetworkConfig)})
-        \\vmNet = \(n: NetworkConfig) vm.NetworkConfig { {.name = n.name .backend = n.backend} }
-        \\vmNetworks = \(net: (#List NetworkConfig)) (#List vm.NetworkConfig) { (#map net \(n: NetworkConfig) vm.NetworkConfig {(vmNet n)}) }
-        \\vmTask = \(cspec: CSpec) vm.AMD64Task { {.kernel = cspec.kernel .kargs = [] .network = (vmNetworks cspec.network)} }
-        \\.vmRunTask = \(cspec: CSpec) vm.AMD64Task { (vmTask cspec) }
-        \\
-    }};
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
-    defer diags.deinit();
-    _ = try c2.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &diags);
-    // The motivating shape: a proc whose bare literal body returns an
-    // imported Struct (with a host TaggedUnion crossing through it), mapped
-    // through a List into another imported Struct's field. It must compile at
-    // the declared field widths.
-    try std.testing.expectEqual(@as(usize, 0), diags.count());
+    ;
+    {
+        const proc_value = try r.compileSymbol(source, "f");
+        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 1);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u8, 20);
+    }
+    {
+        const proc_value = try r.compileSymbol(source, "g");
+        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 0);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u8, 10);
+    }
 }
 
-test "recursive procs sharing a body but not an output type analyze independently" {
+test "a #Bit proc type application coerces a lookup table" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The expected (#Proc #Bit #Bit) supplies both sides through the
+    // ordinary type-expression and LUT-coercion paths. Kept in Zig: a
+    // spore-level call of the coerced value hits an ApplyInputMismatch.
+    const source = ".f = ((#Proc #Bit #Bit) { 0 => 1, 1 => 0 })\n";
+    const proc_value = try r.compileSymbol(source, "f");
+    {
+        const args = try myc.AnyValue.init(bool, r.io(), r.wo(), true);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, bool, false);
+    }
+    {
+        const args = try myc.AnyValue.init(bool, r.io(), r.wo(), false);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, bool, true);
+    }
+}
+test "capturing a variable with no known type records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    // f1 and f2 have identical bytes (a SELF apply) and the same input type,
-    // but different list outputs. SELF's type carries the declared output, so
-    // the two programs must not share one analyzer cache entry. Before the
-    // cache key included the output, the second proc reused the first's SELF
-    // type and the program failed the checker as an internal compiler error.
-    const src = ".f1 = \\(x: (#List B8)) (#List B8) { (#apply self x) }\n" ++
-        ".f2 = \\(x: (#List B8)) (#List B16) { (#apply self x) }\n";
-    _ = try compileSource(&d.store, &d.diags, src);
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    _ = compileSource(&d.store, &d.diags, ".f = \\(x: (#Bogus)) B8 { _ = \\() B8 { x } 1 }\n") catch {};
+    var found = false;
+    for (d.diags.items.items) |dd| {
+        if (std.mem.eql(u8, dd.msg, "cannot capture a variable whose type is not statically known")) found = true;
+    }
+    try std.testing.expect(found);
 }
 
-test "an unresolved parameter type unwraps into a concrete parameter" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // `id`'s annotation `Bogus` does not resolve, so the parameter is an
-    // AnyValue cell (see declaredParamsAt). Passing that cell to `g`, whose
-    // parameter is B32, must UNWRAP it to B32. Casting the 544-bit cell to a
-    // 32-bit Product instead tripped mycelium's CastSizeMismatch as an
-    // internal compiler error.
-    const src = ".g = \\(id: B32) B32 { id }\n" ++
-        ".f = \\(id: Bogus) B32 { (g id) }\n";
-    _ = try compileSource(&d.store, &d.diags, src);
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+test "#brace returns a List result as case 0" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // A String output is List-typed; the brace packs the callee's list as
+    // its canonical {ref, len} cell in case 0. Kept in Zig: forcing it in a
+    // testdata program hits error.NotImplemented (the Zig helper skips it).
+    const src =
+        "hi = \\() String {\"hi\"}\n" ++
+        ".f = \\() (#Sum String AnyValue) {(#brace hi)}\n";
+    const proc_value = try r.compileSymbol(src, "f");
+    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
+    const result = try r.runProc(proc_value, args);
+
+    const Out = myc.Sum(&.{ myc.String, myc.AnyValue });
+    const hi = try myc.String.init(r.io(), r.wo(), "hi");
+    try expectValue(&r, result, Out, Out.init(myc.String, 0, hi));
 }

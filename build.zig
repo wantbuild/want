@@ -150,6 +150,25 @@ pub fn build(b: *std.Build) void {
         .root_source_file = stdlib_mod,
         .target = target,
     });
+    // Generate a Zig source holding the src/spore/testdata corpus as a JSON
+    // object of file name -> contents. The spore test suite iterates it; like
+    // the stdlib, embedding it makes an edit to (or file added under)
+    // src/spore/testdata re-run the spore tests instead of hitting a cached
+    // test binary.
+    const testdata_json = embedDirJSON(b, "src/spore/testdata") catch |err| {
+        std.debug.print("failed to generate the spore testdata: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    const testdata_wf = b.addWriteFiles();
+    const testdata_mod = testdata_wf.add("spore_testdata.zig", std.fmt.allocPrint(
+        b.allocator,
+        "pub const json = \\\\{s}\n;\n",
+        .{testdata_json},
+    ) catch @panic("OOM"));
+    const spore_testdata_mod = b.addModule("spore_testdata", .{
+        .root_source_file = testdata_mod,
+        .target = target,
+    });
     const spore_mod = b.addModule("spore", .{
         .root_source_file = b.path("src/spore/root.zig"),
         .target = target,
@@ -160,6 +179,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "mvm", .module = mvm_mod },
             .{ .name = "spore_stdlib", .module = spore_stdlib_mod },
+            .{ .name = "spore_testdata", .module = spore_testdata_mod },
             .{ .name = "myccanon", .module = myccanon_mod },
         },
     });
@@ -893,6 +913,9 @@ pub fn build(b: *std.Build) void {
 
     const spore_step = b.step("spore", "Build and test the spore module");
     spore_step.dependOn(&b.addRunArtifact(spore_tests).step);
+    // The test suite iterates the embedded testdata corpus; regenerate it
+    // (and so re-run the tests) when src/spore/testdata changes.
+    spore_step.dependOn(&testdata_wf.step);
 
     const zigcelium_step = b.step("zigcelium", "Build and test the zigcelium module");
     zigcelium_step.dependOn(&b.addRunArtifact(zigcelium_tests).step);

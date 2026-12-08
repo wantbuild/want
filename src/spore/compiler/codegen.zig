@@ -3446,7 +3446,19 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 const ty = x.ty orelse return error.TypeUnknown;
                 return conform(io, wo, gen, scope, diags, try anyTypeBox(io, wo, gen, ty), expected, node);
             },
-            else => return error.UnsupportedBody,
+            else => {
+                // A bare type-constructor expression in value position
+                // denotes its boxed descriptor, like a bare `#AST`: e.g.
+                // `(#Proc Bit Bit)` is `(#anyType (#Proc Bit Bit))`. A head
+                // that does not resolve as a type is an unsupported form.
+                if (resolveType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), node)) |ty| {
+                    const at = try anyTypeFor(io, wo, ty);
+                    const box_ty: myc.DynType = .{ .any_type = .{} };
+                    const box_node = try gen.addConst(tightBytes(myc.AnyType, &at), try anyTypeFor(io, wo, box_ty));
+                    return conform(io, wo, gen, scope, diags, .{ .node = box_node, .bits = null, .ty = box_ty }, expected, node);
+                } else |_| {}
+                return error.UnsupportedBody;
+            },
         }
     } else if (kids.len > 0 and kids[0].tag == .Prim) {
         // A `#name` head that resolves to no primitive names an unknown
@@ -5004,6 +5016,25 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             return compileClosureApply(io, wo, gen, scope, diags, node, children, callee_code.node, parts, expected, kind);
         }
         if (try compileContainerCall(io, wo, gen, scope, diags, node, children, callee_code, expected)) |code| return code;
+    }
+    // A def'd or imported container (a List, Array, Product, or Sum) called
+    // with an index/slot: `(xs i)` accesses element i. These values live in
+    // the values/builtins indexes or the file scope, not as Codes in the
+    // lexical scope, so synthesize a Code from the constant and let
+    // compileContainerCall lower the access. A Proc triggers a normal apply
+    // (compileContainerCall returns null for a non-container type).
+    if (children.len >= 2) {
+        if (gen.values.get(head) orelse gen.file_scope.get(head)) |v| {
+            if (typeFromAnyType(gen.alloc, io, gen.ro, v._type)) |t| {
+                switch (t) {
+                    .array, .list, .product, .sum => {
+                        const code = Code{ .node = try gen.refConst(io, v), .bits = dynTypeBits(t), .ty = t };
+                        if (try compileContainerCall(io, wo, gen, scope, diags, node, children, code, expected)) |c| return c;
+                    },
+                    else => {},
+                }
+            } else |_| {}
+        }
     }
     // Resolve the callee as a plain function: a primitive/def'd Proc in
     // the builtin or values indexes, or an imported symbol (`ns.get`)

@@ -388,22 +388,6 @@ test "the bits stdlib source is canonically formatted" {
     try std.testing.expectEqualStrings(files[0].contents, canonical);
 }
 
-test "the bits stdlib B32 zip helpers run" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-
-    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
-    defer session.deinit();
-
-    // b32AND zips the AND table over two B32s: 0b1100 & 0b1010 = 0b1000.
-    const v = try evalScript(&session, u32, std.testing.io, allocator, "bits = (#import \"core:bits\")\n(bits.b32AND (B32 12) (B32 10))\n");
-    try std.testing.expectEqual(@as(u32, 0b1000), v);
-}
-
 test "evalScript optional config fields are optional exports" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -622,36 +606,6 @@ fn buildExpectCleanTest(session: *spore.Session, path: []const u8) !spore.Packag
     return pkg;
 }
 
-test "session evalScript evaluates the package entry" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-
-    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
-    defer session.deinit();
-
-    const v = try evalScript(&session, u8, std.testing.io, allocator, ".f = \\() B8 {7}\n(f)\n");
-    try std.testing.expectEqual(@as(u8, 7), v);
-}
-
-test "session evalScript resolves stdlib imports" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-
-    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
-    defer session.deinit();
-
-    const v = try evalScript(&session, u8, std.testing.io, allocator, "bits = (#import \"core:bits\")\n.f = \\() bits.B8 {9}\n(f)\n");
-    try std.testing.expectEqual(@as(u8, 9), v);
-}
-
 test "session prelude bindings resolve in value and type positions" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -678,74 +632,6 @@ test "session prelude bindings resolve in value and type positions" {
     // value binding as the proc's argument.
     const v = try evalScript(&session, u8, io, allocator, ".f = \\(x: Byte) Byte x\n(f ANSWER)\n");
     try std.testing.expectEqual(@as(u8, 41), v);
-}
-
-test "session evalScript unmarshals a trailing list literal" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-
-    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
-    defer session.deinit();
-
-    const strs = try evalScript(&session, []const []const u8, std.testing.io, allocator, "[\"a\", \"b\", \"c\"]\n");
-    try std.testing.expectEqual(@as(usize, 3), strs.len);
-    try std.testing.expectEqualStrings("a", strs[0]);
-    try std.testing.expectEqualStrings("b", strs[1]);
-    try std.testing.expectEqualStrings("c", strs[2]);
-}
-
-test "session evalScript decodes double-quoted escapes and keeps backticks raw" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-
-    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
-    defer session.deinit();
-
-    const strs = try evalScript(&session, []const []const u8, std.testing.io, allocator, "[\"a\\nb\", `c\\nd`, \"\\x41\"]\n");
-    try std.testing.expectEqual(@as(usize, 3), strs.len);
-    try std.testing.expectEqualStrings("a\nb", strs[0]);
-    try std.testing.expectEqualStrings("c\\nd", strs[1]);
-    try std.testing.expectEqualStrings("A", strs[2]);
-}
-
-test "sync a proc whose body boxes a zero-width value" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-
-    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
-    defer session.deinit();
-
-    const P = myc.Proc(myc.AnyValue, myc.AnyValue);
-    const v = try evalScript(&session, P, std.testing.io, allocator, "\\(x: AnyValue) AnyValue { (#anyValue {}) }\n");
-    _ = v;
-}
-
-test "sync a proc whose body boxes a type descriptor" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-
-    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
-    defer session.deinit();
-
-    const P = myc.Proc(myc.AnyValue, myc.AnyType);
-    const v = try evalScript(&session, P, std.testing.io, allocator, "\\(x: AnyValue) AnyType { (#anyType B32) }\n");
-    _ = v;
 }
 
 test "session build compiles a file path as a script" {

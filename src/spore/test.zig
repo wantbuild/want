@@ -3,7 +3,11 @@ const stores = @import("stores");
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const compiler = @import("compiler/compiler.zig");
+const codegen = @import("compiler/codegen.zig");
 const Package = @import("package.zig");
+const spore = @import("root.zig");
+const mvm = @import("mvm");
+const spore_testdata = @import("spore_testdata");
 
 /// TestOutcomeT is the marshalled form of the spore `testing.TestOutcome` type:
 /// a `(Sum {pass: Unit, fail: AnyValue})`. A passing test is case 0 with a
@@ -194,4 +198,167 @@ fn failAny(io: std.Io, wo: stores.WO, msg: []const u8) !TestOutcomeT {
     const s = try myc.String.init(io, wo, msg);
     const av = try zmyc.makeAnyValue(myc.String, io, wo, s);
     return TestOutcomeT.init(myc.AnyValue, 1, av);
+}
+
+test "testdata scripts compile and run their lazy main" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    // The corpus is embedded at build time (src/spore/testdata -> JSON), so
+    // an edit to it re-runs this test instead of hitting a cached binary.
+    // Each file is a one-file package whose entry is the unassigned
+    // expression under the empty namespace key; that entry is a Lazy, which
+    // the test forces. Every file here must compile and run clean, except
+    // `err.sp`, the harness's self-check: it must compile but its forced Lazy
+    // must fault. Programs that should fail otherwise stay in Zig.
+    var json_src = spore.JSONSource.init(spore_testdata.json);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, spore_testdata.json, .{});
+    defer parsed.deinit();
+    const corpus = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return error.NotJSONObject,
+    };
+
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(allocator);
+    var corpus_it = corpus.iterator();
+    while (corpus_it.next()) |entry| {
+        if (!std.mem.endsWith(u8, entry.key_ptr.*, ".sp")) continue;
+        try names.append(allocator, entry.key_ptr.*);
+    }
+    std.mem.sort([]const u8, names.items, {}, lessThanName);
+
+    const Outcome = struct { err: ?anyerror = null };
+    const outcomes = try allocator.alloc(Outcome, names.items.len);
+    defer allocator.free(outcomes);
+    @memset(outcomes, .{});
+
+    const Job = struct {
+        io: std.Io,
+        source: spore.Source,
+        corpus: std.json.ObjectMap,
+        name: []const u8,
+        out: *Outcome,
+
+        fn run(job: *@This()) std.Io.Cancelable!void {
+            job.runInner() catch |e| {
+                job.out.err = e;
+                return;
+            };
+        }
+
+        fn runInner(job: *@This()) !void {
+            const job_io = job.io;
+            const alloc = std.testing.allocator;
+
+            // Each file gets its own store and session so the builds run
+            // independently and concurrently.
+            var store = stores.Mem.init(alloc);
+            defer store.deinit();
+
+            const srcs = [_]spore.Source{job.source};
+            var session = try spore.Session.init(alloc, &srcs, .{ .store = store.rw() });
+            defer session.deinit();
+
+            var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+            defer diags.deinit();
+            const src = job.corpus.get(job.name).?.string;
+            const pkg = session.build(job_io, job.name, &diags) catch |e| {
+                reportDiags(job.name, src, &diags);
+                return e;
+            };
+            if (diags.count() != 0) {
+                reportDiags(job.name, src, &diags);
+                return error.CompileFailed;
+            }
+
+            // If there is an entry under "", exercise it: a Lazy is forced; a
+            // Proc whose input is the empty product is applied to Unit. A
+            // constant entry, a Proc with a non-Unit input, or no entry at all
+            // just has to compile cleanly.
+            if (!try pkg.hasMain(job_io, alloc, store.ro())) return;
+            const entry = try pkg.main(job_io, alloc, store.ro());
+            switch (entry._type.type2.code) {
+                .LAZY => {
+                    const prog = try myc.load(myc.AnyProg, job_io, store.ro(), entry.ref.cast(myc.AnyProg));
+                    const desc = try myc.load(myc.LazyType, job_io, store.ro(), entry._type.ref.cast(myc.LazyType));
+                    const evaluated = mvm.doEvalAny(job_io, alloc, store.ro(), store.wo(), .{ .prog = prog, .out = desc.out });
+
+                    // `err.sp` is the corpus's negative case: it must compile
+                    // but its forced Lazy must fault. Every other file runs
+                    // clean.
+                    if (std.mem.eql(u8, job.name, "err.sp")) {
+                        _ = evaluated catch return;
+                        return error.ExpectedFailure;
+                    }
+                    _ = try evaluated;
+                },
+                .PROC => {
+                    var ht = try myc.ManagedType.init(job_io, alloc, store.ro(), entry._type);
+                    defer ht.deinit();
+                    const pd = switch (ht.x) {
+                        .proc => |p| p,
+                        else => return,
+                    };
+                    // Only a Unit-input proc has an argument we can supply;
+                    // anything else is compile-only here.
+                    if (pd.in.type2.code != .PRODUCT or pd.in.type2.data != 0) return;
+                    const unit_at = try zmyc.deriveAnyType(myc.Unit, job_io, store.wo());
+                    const wrapper = try codegen.wrapAnyValue(store.ro(), job_io, store.wo(), alloc, entry, unit_at);
+                    const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = wrapper };
+                    const unit = try myc.AnyValue.init(myc.Unit, job_io, store.wo(), myc.Unit{ .data = .{} });
+                    _ = try mvm.doApply(myc.AnyValue, myc.AnyValue, job_io, alloc, store.ro(), store.wo(), proc, unit);
+                },
+                else => {},
+            }
+        }
+    };
+
+    const jobs = try allocator.alloc(Job, names.items.len);
+    defer allocator.free(jobs);
+
+    var group: std.Io.Group = .init;
+    for (names.items, 0..) |name, i| {
+        jobs[i] = .{
+            .io = io,
+            .source = json_src.source(),
+            .corpus = corpus,
+            .name = name,
+            .out = &outcomes[i],
+        };
+        group.async(io, Job.run, .{&jobs[i]});
+    }
+    try group.await(io);
+
+    var first_err: ?anyerror = null;
+    for (names.items, 0..) |name, i| {
+        if (outcomes[i].err) |e| {
+            std.debug.print("testdata/{s} failed: {s}\n", .{ name, @errorName(e) });
+            if (first_err == null) first_err = e;
+        }
+    }
+    if (first_err) |e| return e;
+}
+
+fn lessThanName(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// reportDiags prints each diagnostic with the source line its span points
+/// at, so a failing testdata file's location is visible in the test log.
+/// Spans may be zero when the error was recorded without a node.
+fn reportDiags(name: []const u8, src: []const u8, diags: *const spore.Diagnostics) void {
+    for (diags.items.items) |d| {
+        std.debug.print("testdata/{s}: {s} at `{s}`\n", .{ name, d.msg, sourceLine(src, d.beg) });
+    }
+}
+
+/// sourceLine returns the text of the line containing byte offset `at`,
+/// trimmed of surrounding horizontal whitespace.
+fn sourceLine(src: []const u8, at: usize) []const u8 {
+    const i = @min(at, src.len);
+    const beg = if (std.mem.lastIndexOfScalar(u8, src[0..i], '\n')) |j| j + 1 else 0;
+    const end = std.mem.indexOfScalarPos(u8, src, i, '\n') orelse src.len;
+    return std.mem.trim(u8, src[beg..end], " \t\r");
 }
