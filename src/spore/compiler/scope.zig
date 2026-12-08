@@ -435,9 +435,32 @@ pub const CaptureWalker = struct {
             },
             .LUT => |cases| for (cases) |case| try self.walkNode(case[1]),
             .Inputs => |rows| for (rows) |pair| try self.walkNode(pair[1]),
-            // A nested lambda compiles to its own Proc value; its own body is
-            // analyzed (against this scope) when it is compiled.
-            .Lambda => {},
+            // A nested lambda is compiled against the enclosing scope when it
+            // is reached, so the variables it closes over must be captured by
+            // every lambda between their binding and the nested lambda. Walk
+            // its body with its own parameters shadowed; locals are handled by
+            // the Spore case. Without this, an intermediate lambda that itself
+            // references nothing would compile as a flat proc and the nested
+            // lambda's free variables would be undefined.
+            .Lambda => |lam| {
+                const params = self.tree.inputs(lam.input);
+                var added: [MaxParams][]const u8 = undefined;
+                var n_added: usize = 0;
+                for (params) |pair| switch (pair[0].asUnion(self.tree.buf, self.tree.nodes)) {
+                    .Symbol => |s| {
+                        if (!self.bound.contains(s) and n_added < added.len) {
+                            try self.bound.put(s, {});
+                            added[n_added] = s;
+                            n_added += 1;
+                        }
+                    },
+                    else => {},
+                };
+                try self.walkNode(lam.body);
+                for (added[0..n_added]) |nm| {
+                    _ = self.bound.remove(nm);
+                }
+            },
             else => {},
         }
     }

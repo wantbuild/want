@@ -145,16 +145,31 @@ fn dotSegments(alloc: std.mem.Allocator, tree: astx.Tree, node: ast_mod.Node, ou
     }
 }
 
+/// resolveAnnotation resolves a lambda parameter's type annotation, expanding
+/// a syntactic macro (`(Maybe T)`) first. Parameter annotations previously
+/// skipped macro expansion, so a macro-typed parameter fell back to an erased
+/// AnyValue cell even though the same annotation worked as a return type;
+/// that made `#base`/`#which` on the parameter fail and forced callers to
+/// wrap a distinct-typed argument in `#anyValue`.
+fn resolveAnnotation(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, ab: *astx.Builder, macros: *const MacroIndex, annot: ast_mod.Node) anyerror!myc.DynType {
+    var ast = annot;
+    if (annot.tag == .SExpr) {
+        if (try expandMacroSyntax(ab, macros, annot)) |expanded| ast = expanded;
+    }
+    return resolveType(alloc, io, wo, ro, file_scope, asts, ab.tree(), ast);
+}
+
 /// declaredParamsAt builds the declared parameter product of a lambda: each
 /// parameter resolves via resolveType to its real type (String, FS, Port,
 /// ...), and a parameter whose annotation fails to resolve (or is AnyValue)
 /// becomes an opaque 544-bit AnyValue cell. It is the user-visible In of a
 /// multi-parameter proc (and of a closure's In field).
-pub fn declaredParamsAt(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, params: []const [2]ast_mod.Node) !myc.AnyType {
+pub fn declaredParamsAt(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, ab: *astx.Builder, macros: *const MacroIndex, tree: astx.Tree, params: []const [2]ast_mod.Node) !myc.AnyType {
+    _ = tree;
     const fields = try alloc.allocWithOptions(myc.AnyType, params.len, std.mem.Alignment.@"1", null);
     defer alloc.free(fields);
     for (params, 0..) |pair, k| {
-        const ty = resolveType(alloc, io, wo, ro, file_scope, asts, tree, pair[1]) catch myc.DynType{ .any_value = .{} };
+        const ty = resolveAnnotation(alloc, io, wo, ro, file_scope, asts, ab, macros, pair[1]) catch myc.DynType{ .any_value = .{} };
         fields[k] = try anyTypeFor(io, wo, ty);
     }
     return structAnyType(alloc, io, wo, .product, fields);
@@ -165,8 +180,9 @@ pub fn declaredParamsAt(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro:
 /// mvm apply hands the marshalled argument as the proc's whole input), so the
 /// "product" is not nested for a single parameter. A parameter whose annotation
 /// fails to resolve (or is AnyValue) becomes an opaque AnyValue cell.
-pub fn paramCellAt(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, pair: [2]ast_mod.Node) !myc.AnyType {
-    const ty = resolveType(alloc, io, wo, ro, file_scope, asts, tree, pair[1]) catch myc.DynType{ .any_value = .{} };
+pub fn paramCellAt(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, ab: *astx.Builder, macros: *const MacroIndex, tree: astx.Tree, pair: [2]ast_mod.Node) !myc.AnyType {
+    _ = tree;
+    const ty = resolveAnnotation(alloc, io, wo, ro, file_scope, asts, ab, macros, pair[1]) catch myc.DynType{ .any_value = .{} };
     return anyTypeFor(io, wo, ty);
 }
 
@@ -178,11 +194,11 @@ pub fn paramCellAt(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stor
 /// captured variables' types (the empty product when nothing is captured).
 /// A parameter whose annotation fails to resolve (or is AnyValue) becomes an
 /// opaque AnyValue cell.
-pub fn declaredInputAt(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, params: []const [2]ast_mod.Node, closure: bool, captures: []const Capture) !myc.AnyType {
+pub fn declaredInputAt(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, ab: *astx.Builder, macros: *const MacroIndex, tree: astx.Tree, params: []const [2]ast_mod.Node, closure: bool, captures: []const Capture) !myc.AnyType {
     const in_at = if (params.len == 1)
-        try paramCellAt(alloc, io, wo, ro, file_scope, asts, tree, params[0])
+        try paramCellAt(alloc, io, wo, ro, file_scope, asts, ab, macros, tree, params[0])
     else
-        try declaredParamsAt(alloc, io, wo, ro, file_scope, asts, tree, params);
+        try declaredParamsAt(alloc, io, wo, ro, file_scope, asts, ab, macros, tree, params);
     if (!closure) return in_at;
     const k = captures.len;
     const ctx_fields = try alloc.allocWithOptions(myc.AnyType, k, std.mem.Alignment.@"1", null);
@@ -267,6 +283,16 @@ pub const Expect = union(enum) {
     bitwidth: u16,
     other,
 };
+
+/// isBottom reports whether `ty` is the bottom type: the empty Sum, the type
+/// of a `#panic` that never returns a value. It conforms to any expected type
+/// because no value is ever produced.
+fn isBottom(ty: myc.DynType) bool {
+    return switch (ty) {
+        .sum => |fs| fs.len == 0,
+        else => false,
+    };
+}
 
 /// classifyExpected maps a mycelium type descriptor to an Expect.
 pub fn classifyExpected(exp: myc.DynType) Expect {
@@ -577,12 +603,13 @@ pub fn typeFromAnyType(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, at: 
 /// parameter types, or null when any annotation is unresolvable. Call sites of
 /// 3+ parameter procs cast their concat-built input into this shape so the
 /// callee's FIELD parameter bindings (flat indices) resolve correctly.
-pub fn flatParamType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: astx.Tree, params: []const [2]ast_mod.Node) ?myc.AnyType {
+pub fn flatParamType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, ab: *astx.Builder, macros: *const MacroIndex, tree: astx.Tree, params: []const [2]ast_mod.Node) ?myc.AnyType {
+    _ = tree;
     if (params.len < 2) return null;
     const fields = alloc.allocWithOptions(myc.AnyType, params.len, std.mem.Alignment.@"1", null) catch return null;
     defer alloc.free(fields);
     for (params, 0..) |pair, k| {
-        const ty = resolveType(alloc, io, wo, ro, file_scope, ast_index, tree, pair[1]) catch return null;
+        const ty = resolveAnnotation(alloc, io, wo, ro, file_scope, ast_index, ab, macros, pair[1]) catch return null;
         fields[k] = anyTypeFor(io, wo, ty) catch return null;
     }
     return structAnyType(alloc, io, wo, .product, fields) catch null;
@@ -603,7 +630,7 @@ pub fn fitsWidth(v: u64, w: u16) bool {
 /// resolve to their container type; a Port annotation carries the Port type
 /// so the token can be used as an Input/Output sum payload. Any other (or
 /// unresolvable) annotation leaves the binding untyped.
-pub fn boundParam(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, node: myc.Builder.Node, annot: ast_mod.Node) !Code {
+pub fn boundParam(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, ab: *astx.Builder, macros: *const MacroIndex, tree: astx.Tree, node: myc.Builder.Node, annot: ast_mod.Node) !Code {
     const bits = paramWidth(tree, annot);
     if (bits) |w| {
         return .{ .node = node, .bits = w, .ty = try bitWidthTy(io, wo, w) };
@@ -614,7 +641,7 @@ pub fn boundParam(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: store
     // structs and tagged unions.
     // The resolved type closure outlives the binding; allocate from the
     // page allocator so per-test leak checking does not flag it.
-    const ty = resolveType(alloc, io, wo, ro, file_scope, asts, tree, annot) catch return .{ .node = node, .bits = null, .ty = null, .erased = true };
+    const ty = resolveAnnotation(alloc, io, wo, ro, file_scope, asts, ab, macros, annot) catch return .{ .node = node, .bits = null, .ty = null, .erased = true };
     return switch (ty) {
         // A Bit annotation carries the leaf Bit (its width is 1), so
         // `#check`, `#eq` and call sites can see the parameter's type.
@@ -623,9 +650,10 @@ pub fn boundParam(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: store
         // known, so the binding checks against typed slots instead of being
         // rejected as untyped. A Proc binding in particular lets `#loop`/`#map`
         // take a runtime proc value whose descriptor is known at compile time.
-        // AnyValue and opaque are real types too: a captured variable of one
-        // of these types has a known (if erased) layout.
-        .port, .proc, .ref, .lazy, .any_value, .opaque_ => .{ .node = node, .bits = null, .ty = ty },
+        // AnyValue, AnyType and opaque are real types too: a captured or
+        // passed variable of one of these types has a known (if erased)
+        // layout, and `#unwrap T (#anyType T)` needs the AnyType binding.
+        .port, .proc, .ref, .lazy, .any_value, .any_type, .any_lazy, .opaque_ => .{ .node = node, .bits = null, .ty = ty },
         else => .{ .node = node, .bits = null, .ty = null },
     };
 }
@@ -1314,7 +1342,7 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
     // output, and the table's keys are matched against that input. The
     // parameters name the input fields but are not otherwise referenced.
     if (lam.body.tag == .LUT) {
-        const in_at = try declaredInputAt(alloc, io, wo, ro, file_scope, asts, ab.tree(), params, false, &.{});
+        const in_at = try declaredInputAt(alloc, io, wo, ro, file_scope, asts, ab, macros, ab.tree(), params, false, &.{});
         // The return annotation is mandatory. `resolveRetType` handles named
         // types, B<n>, and macros; the fallback resolves a bare type Prim
         // (`#Bit`) and the AnyValue/Unit special symbols.
@@ -1368,7 +1396,7 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
     gen.mvm = mvm;
     gen.ret_ty = ret_ty;
     if (!closure and n >= 2) {
-        gen.input_flat = flatParamType(gen.alloc, io, wo, gen.ro, gen.file_scope, asts, ab.tree(), params);
+        gen.input_flat = flatParamType(gen.alloc, io, wo, gen.ro, gen.file_scope, asts, ab, macros, ab.tree(), params);
     }
     defer gen.deinit();
 
@@ -1406,7 +1434,7 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
                     else
                         try pb.field(in_prod, try pb.indexConst(@intCast(k)));
                     // Parameters are exempt from the usage check.
-                    try scope.put(nm, try boundParam(gen.alloc, io, wo, gen.ro, gen.file_scope, asts, tree, nd, pair[1]), false, 0, 0);
+                    try scope.put(nm, try boundParam(gen.alloc, io, wo, gen.ro, gen.file_scope, asts, ab, macros, tree, nd, pair[1]), false, 0, 0);
                 }
             }
         } else {
@@ -1417,14 +1445,14 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
                     input_node
                 else
                     try pb.field(input_node, try pb.indexConst(@intCast(k)));
-                try scope.put(nm, try boundParam(gen.alloc, io, wo, gen.ro, gen.file_scope, asts, tree, nd, pair[1]), false, 0, 0);
+                try scope.put(nm, try boundParam(gen.alloc, io, wo, gen.ro, gen.file_scope, asts, ab, macros, tree, nd, pair[1]), false, 0, 0);
             }
         }
     }
 
     // The declared input/output descriptors. Callers cast their inputs
     // against `in_at`, and `ctx` types the program's SELF and recursion.
-    const in_at = try declaredInputAt(gen.alloc, io, wo, gen.ro, gen.file_scope, asts, ab.tree(), params, closure, captures);
+    const in_at = try declaredInputAt(gen.alloc, io, wo, gen.ro, gen.file_scope, asts, ab, macros, ab.tree(), params, closure, captures);
     const out_at = try lambdaOutType(io, wo, ret_ty, expected);
     const ctx: myc.ProgCtx = .{ .proc = .{ .in = in_at, .out = out_at } };
     // When neither the simple expected type nor the resolved return type
@@ -2073,6 +2101,16 @@ pub fn layoutsAgree(io: std.Io, wo: stores.WO, gen: *Gen, a: myc.DynType, b: myc
 pub fn conform(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, result: Code, expected: ?myc.DynType, node: ast_mod.Node) anyerror!Code {
     _ = .{ scope, diags, node };
     const exp = expected orelse return result;
+    // A bottom-typed result (the empty Sum a `#panic` produces) never yields
+    // a value, so it conforms to any expected type, including AnyValue. Adopt
+    // the expected type and width so the surrounding context (a `#match` arm,
+    // a declared return) sees a consistent static shape; the node itself is
+    // unreachable.
+    if (result.ty) |got| {
+        if (isBottom(got)) {
+            return .{ .node = result.node, .bits = result.bits orelse dynTypeBits(exp), .ty = exp };
+        }
+    }
     // There is no implicit conversion to AnyValue, except under the Unit
     // convention (a lambda with no resolved return type): a concrete value
     // used where an explicitly-declared AnyValue is expected must be wrapped
@@ -3297,15 +3335,23 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 if (kids.len != 3) return error.UnsupportedBody;
                 const ty = try resolveType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), kids[1]);
                 const x = try compileAST(io, wo, gen, scope, diags, kids[2], null);
-                // The output type is exactly the type arg0 denotes, like CAST.
-                // An AnyValue is unwrapped as the named type T; an AnyType is
-                // unwrapped as T's descriptor type (`Type2.List` for `List`).
-                const result_ty: myc.DynType = switch (x.ty orelse return error.CannotInfer) {
+                const x_ty = x.ty orelse return error.CannotInfer;
+                // The type operand denotes what arg0 names: T for an AnyValue
+                // (the value type) and desc(T) for an AnyType (T's descriptor
+                // type). The result is a value of type T for AnyValue, but the
+                // boxed AnyType itself for AnyType: `#unwrap T (#anyType T)`
+                // recovers the descriptor, round-tripping `#anyType`.
+                const operand_ty: myc.DynType = switch (x_ty) {
                     .any_value => ty,
                     .any_type => .{ .type2 = ty.mtype() },
                     else => return error.CannotInfer,
                 };
-                const type_node = try gen.typeNode(io, wo, try anyTypeFor(io, wo, result_ty));
+                const result_ty: myc.DynType = switch (x_ty) {
+                    .any_value => ty,
+                    .any_type => .{ .any_type = .{} },
+                    else => unreachable,
+                };
+                const type_node = try gen.typeNode(io, wo, try anyTypeFor(io, wo, operand_ty));
                 const result: Code = .{ .node = try gen.pb.unwrap(type_node, x.node), .bits = dynTypeBits(result_ty), .ty = result_ty };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
@@ -5290,7 +5336,7 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
 pub fn calleeFlatInput(io: std.Io, wo: stores.WO, gen: *Gen, head: []const u8) ?myc.AnyType {
     const lam = calleeLambda(gen.asts, head) orelse return null;
     const tree = gen.ab.tree();
-    return flatParamType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, tree, tree.inputs(tree.lambda(lam).input));
+    return flatParamType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab, gen.macros, tree, tree.inputs(tree.lambda(lam).input));
 }
 
 /// argsFlatType builds the flat Product descriptor from the compiled

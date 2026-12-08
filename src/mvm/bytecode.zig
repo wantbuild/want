@@ -913,21 +913,25 @@ pub const IX = packed struct(u72) {
         }
     }
 
-    /// doUnwrap pops an AnyValue cell or AnyType box and pushes the Ref to the
-    /// content it holds, after checking it against the expected type. For an
-    /// AnyValue the check is against the full interned AnyType; for an AnyType
-    /// it is against the Type2 code. The result value is recovered by a
-    /// following `load`.
+    /// doUnwrap pops an AnyValue cell or AnyType box. For an AnyValue it
+    /// checks the full interned AnyType and pushes the Ref to the content
+    /// (recovered by a following `load`); for an AnyType it checks the Type2
+    /// code and pushes the AnyType box itself, so `#unwrap T (#anyType T)`
+    /// recovers the descriptor.
     fn doUnwrap(vm: *VM, func: *const Func, data: Unwrap) !void {
         if (data.is_type) {
             const want: myc.Type2 = @bitCast(data.operand);
             const raw = try vm.pop();
-            defer vm.values.incrRC(Pool.Index(.ANYTYPE){ .data = raw }, -1);
             const at = vm.values.anytypes.get(raw);
-            if (at.type2 != want) return error.AnyTypeUnwrapFail;
-            const slot = try vm.values.refs.create(vm.alloc, at.ref.cid);
-            errdefer vm.values.incrRC(Pool.Index(.REF){ .data = slot }, -1);
-            try vm.push(slot);
+            if (at.type2 != want) {
+                vm.values.incrRC(Pool.Index(.ANYTYPE){ .data = raw }, -1);
+                return error.AnyTypeUnwrapFail;
+            }
+            // An AnyType unwraps to the boxed AnyType itself: the runtime
+            // check proved the descriptor names T, and `#unwrap` recovers the
+            // descriptor. Ownership transfers back to the stack, so the RC is
+            // not decremented here.
+            try vm.push(raw);
         } else {
             if (data.operand >= func.types.len) return error.BadInstruction;
             const want = func.types[data.operand];

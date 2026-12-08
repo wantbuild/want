@@ -133,6 +133,11 @@ pub const NodeInfo = ana.NodeInfo;
 pub const Cond = ana.Cond;
 pub const ProgCtx = ana.ProgCtx;
 pub const analyze = ana.analyze;
+/// staticType resolves a statically-known type-operand node (CAST/UNWRAP's
+/// target, PROC's In/Out, ...) to the mycelium type it describes. The
+/// bytecode translator needs it to recover a UNWRAP's target Type2 code from
+/// the descriptor node's interpreted type.
+pub const staticType = ana.staticType;
 /// checkProg runs the static analyzer's post-analysis validation over a
 /// program. The value-level check is exported as `check`.
 pub const checkProg = ana.check;

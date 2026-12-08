@@ -806,7 +806,20 @@ fn checkResult(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, in
         .lazy => |l| l.out,
     };
     const out_ty = try loadType(io, a, rw, out_at);
-    if (!last.type_.eql(out_ty)) return error.ResultTypeMismatch;
+    // A bottom-typed result (the empty Sum a `#panic` produces) never yields a
+    // value, so it conforms to any declared output; the surrounding context
+    // (e.g. a `#match` arm) supplies the type the value would have had.
+    if (!last.type_.eql(out_ty) and !isBottomType(last.type_)) return error.ResultTypeMismatch;
+}
+
+/// isBottomType reports whether `ty` is the bottom type: the empty Sum, the
+/// type of a `#panic`. It conforms to any expected type because no value is
+/// ever produced.
+fn isBottomType(ty: myc.DynType) bool {
+    return switch (ty) {
+        .sum => |fs| fs.len == 0,
+        else => false,
+    };
 }
 
 /// checkOne runs check's per-instruction constraints on node `i`.
@@ -1501,10 +1514,16 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
                 if (pt != .port) return error.AskNonPort;
                 break :blk try loadType(io, a, rw, pt.port.sensor);
             },
-            // UNWRAP (static R: Type, x: AnyValue | AnyType) => R: the output
-            // type is exactly the type arg0 denotes, the same rule as CAST.
-            // The cell's kind only selects the runtime check.
-            .UNWRAP => try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg0)),
+            // UNWRAP (static R: Type, x: AnyValue | AnyType) => R. For an
+            // AnyValue the output type is exactly the type arg0 denotes (the
+            // value type T), the same rule as CAST. For an AnyType the output
+            // is the boxed AnyType again (arg0 denotes desc(T) and names the
+            // descriptor to check), so `#unwrap T (#anyType T)` round-trips.
+            .UNWRAP => blk: {
+                const xt = try argType(infos, i, inst.arg1);
+                if (xt == .any_type) break :blk myc.DynType{ .any_type = .{} };
+                break :blk try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg0));
+            },
             // MAKE_ANYTYPE assembles an AnyType cell.
             .MAKE_ANYTYPE => myc.DynType{ .any_type = .{} },
             .DO => blk: {
@@ -1521,6 +1540,11 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
             .UNITE => blk: {
                 const ta = try argType(infos, i, inst.arg0);
                 const tb = try argType(infos, i, inst.arg1);
+                // A bottom operand (a `#panic` arm) conforms to the other
+                // operand's type; the result is that type. At runtime the
+                // bottom arm never produces a value.
+                if (isBottomType(ta)) break :blk tb;
+                if (isBottomType(tb)) break :blk ta;
                 if (!ta.eql(tb)) return error.UniteMismatch;
                 break :blk ta;
             },

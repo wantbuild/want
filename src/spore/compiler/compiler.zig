@@ -899,7 +899,31 @@ pub const Compiler = struct {
         if (ast_index.contains(name)) {
             return error.DuplicateSymbol;
         }
-        try ast_index.put(alloc, name, .{ .node = value, .scope = scope });
+        // A definition whose value is a syntactic macro call (e.g. a type
+        // alias `.M = (Maybe B32)`) is stored expanded. resolveTypeSym
+        // rebuilds a type alias by re-evaluating its def AST, and that path
+        // has no macro index, so an unexpanded macro there would fail and the
+        // alias would silently fall back to AnyValue at every use site.
+        // Macro *definitions* (`#fnr`/`#macro`) are left untouched.
+        const treeBefore = self.treeView();
+        const prim: ?Prim = switch (treeBefore.asUnion(value)) {
+            .SExpr => |c| resolveHeadPrim(treeBefore, c),
+            else => null,
+        };
+        const is_macro_def = if (prim) |p| (p == .fnr or p == .macro) else false;
+        var stored = value;
+        if (!is_macro_def) {
+            const expanded = sc.expandMacroSyntax(&self.builder, macro_index, value) catch |e| switch (e) {
+                // Expansion failure (a function macro needing the compiler
+                // MVM, a wrong-arity call that the compile phase diagnoses, a
+                // non-AST macro parameter, ...) leaves the node unexpanded;
+                // the normal path reports it. OOM is fatal.
+                error.OutOfMemory => return e,
+                else => null,
+            };
+            if (expanded) |e| stored = e;
+        }
+        try ast_index.put(alloc, name, .{ .node = stored, .scope = scope });
         try def_order.append(alloc, .{ .name = name, .beg = beg, .end = end });
 
         // A value whose SExpr head resolves to `#fnr` or `#macro` defines a
@@ -907,10 +931,6 @@ pub const Compiler = struct {
         // dropped from the runtime namespace (a macro has no runtime
         // representation).
         const tree = self.treeView();
-        const prim: ?Prim = switch (tree.asUnion(value)) {
-            .SExpr => |c| resolveHeadPrim(tree, c),
-            else => null,
-        };
         const md: MacroDef = switch (prim orelse return) {
             .fnr => .{ .fnr = try fnrDefn(self.arena.allocator(), tree, value) },
             .macro => .{ .func = try macroFnDefn(alloc, io, wo, ro, tree, scope, ast_index, value) },

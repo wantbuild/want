@@ -932,10 +932,11 @@ const Lowerer = struct {
             .FIELD => try self.lowerField(rel(abs, ix.arg0), rel(abs, ix.arg1)),
             .UNWRAP => {
                 // (static T, x: AnyValue | AnyType) => R: arg0 is a compile-time
-                // type operand naming T, arg1 the cell to check. The result
-                // type R (ninfo.type_) is T for an AnyValue and T's descriptor
-                // type for an AnyType. UNWRAP evaluates to the loaded content,
-                // so it lowers to the check plus a load of R.
+                // type operand naming T, arg1 the cell to check. For an
+                // AnyValue the result type R is T and is loaded from the
+                // checked cell. For an AnyType the result is the boxed AnyType
+                // itself (arg0 denotes desc(T) and supplies the Type2 code the
+                // runtime check compares against).
                 switch (self.info.nodes[rel(abs, ix.arg1)].type_) {
                     .any_value => {
                         const typeidx = try self.internType(ninfo.type_);
@@ -944,9 +945,13 @@ const Lowerer = struct {
                             .operand = typeidx,
                             .is_type = false,
                         }) });
+                        try self.lowerLoad(ninfo);
                     },
                     .any_type => {
-                        const x = switch (ninfo.type_) {
+                        // The Type2 code to check is the interpreted type of
+                        // arg0 (the descriptor node), i.e. `.type2 = T.mtype()`.
+                        const arg0_ty = try myc.staticType(self.io, self.alloc, self.rw, self.info.input.data, self.info.input.nodes, self.info.nodes, rel(abs, ix.arg0));
+                        const x = switch (arg0_ty) {
                             .type2 => |t2| t2,
                             else => return error.NotImplemented,
                         };
@@ -958,7 +963,6 @@ const Lowerer = struct {
                     },
                     else => return error.NotImplemented,
                 }
-                try self.lowerLoad(ninfo);
             },
             .LIST_SLOT => try self.lowerListSlot(rel(abs, ix.arg0), rel(abs, ix.arg1)),
             .LIST_APPEND => try self.lowerListAppend(rel(abs, ix.arg0), rel(abs, ix.arg1)),

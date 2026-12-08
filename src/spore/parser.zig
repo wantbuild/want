@@ -128,7 +128,16 @@ fn parseFileSpore(c: *Ctx, index: *usize) ParseError!ast.Node {
 /// loose elements (layout) so the printer can place them back where they
 /// were. Returns the Spore Node unappended.
 fn parseSpore(c: *Ctx, index: *usize) ParseError!ast.Node {
-    try expectChar(c.buf, index, '{');
+    return parseBody(c, index, '{', '}');
+}
+
+/// parseBody parses a delimited statement block: `{...}` for a Spore and
+/// `(...)` for the parenthesized body form (see parenKind). Statements are
+/// separated only by whitespace; comments are kept as loose elements
+/// (layout) so the printer can place them back where they were. Returns the
+/// Spore Node unappended.
+fn parseBody(c: *Ctx, index: *usize, open: u8, close: u8) ParseError!ast.Node {
+    try expectChar(c.buf, index, open);
 
     var elems = std.ArrayList(ast.Node).empty;
     defer elems.deinit(c.gpa);
@@ -139,7 +148,7 @@ fn parseSpore(c: *Ctx, index: *usize) ParseError!ast.Node {
             try elems.append(c.gpa, n);
             continue;
         }
-        if (consumeIf(c.buf, index, '}')) break;
+        if (consumeIf(c.buf, index, close)) break;
 
         const item_beg = index.*;
         const stmt = parseStatement(c, index) catch |err| {
@@ -148,16 +157,16 @@ fn parseSpore(c: *Ctx, index: *usize) ParseError!ast.Node {
             if (index.* <= item_beg) break;
             skipWhitespace(c.buf, index);
             if (consumeIf(c.buf, index, ',')) return error.UnexpectedCommaInBody;
-            if (consumeIf(c.buf, index, '}')) break;
+            if (consumeIf(c.buf, index, close)) break;
             continue;
         };
         try appendStatement(c, &elems, stmt);
         skipWhitespace(c.buf, index);
 
-        // A Spore has no commas; a top-level comma would make it a Tuple.
+        // A body has no commas; a top-level comma would make it a Tuple.
         if (consumeIf(c.buf, index, ',')) return error.UnexpectedCommaInBody;
 
-        if (consumeIf(c.buf, index, '}')) break;
+        if (consumeIf(c.buf, index, close)) break;
     }
 
     return finishSpore(c, elems.items);
@@ -261,7 +270,15 @@ fn parseValue(c: *Ctx, index: *usize) ParseError!ast.Node {
         };
     }
 
-    if (ch == '(') return parseSExpr(c, index);
+    if (ch == '(') {
+        // A parenthesized group with a top-level assignment is a body, not a
+        // call: `(y = v y)` in a `#match` arm is a multi-statement body. Any
+        // other group is an SExpr (a call or tuple).
+        return switch (parenKind(c.buf, index.*)) {
+            .body => parseBody(c, index, '(', ')'),
+            .call => parseSExpr(c, index),
+        };
+    }
     if (ch == '[') return parseArray(c, index);
     if (ch == '"') return parseString(c, index);
     if (ch == '`') return parseBacktickString(c, index);
@@ -1000,6 +1017,63 @@ fn braceKind(source: []const u8, brace_index: usize) BraceKind {
     }
 
     return .body;
+}
+
+/// parenKind classifies a `(`-delimited group by its top-level content: a
+/// plain `=` (not a `=>`) at depth 0 makes it a body — the parenthesized
+/// multi-statement form, e.g. `(y = e y)` as a `#match` arm — while any
+/// other content makes it a call (`(f x)`) or tuple. Unlike braces, a
+/// parenthesized group defaults to a call because that is the common form.
+const ParenKind = enum { body, call };
+
+fn parenKind(source: []const u8, paren_index: usize) ParenKind {
+    var i = paren_index + 1;
+    var depth: usize = 0;
+    // The delimiter of the string currently being scanned (0 outside one):
+    // both `"` and backtick strings hide their contents from the scan.
+    var quote: u8 = 0;
+
+    while (i < source.len) : (i += 1) {
+        const ch = source[i];
+
+        if (quote != 0) {
+            if (quote == '"' and ch == '\\') {
+                if (i + 1 < source.len) {
+                    i += 1;
+                }
+                continue;
+            }
+            if (ch == quote) {
+                quote = 0;
+            }
+            continue;
+        }
+
+        // A comment is layout: an `=` inside it says nothing.
+        if (ch == '/' and i + 1 < source.len and source[i + 1] == '/') {
+            i += 2;
+            while (i < source.len and source[i] != '\n') : (i += 1) {}
+            continue;
+        }
+
+        switch (ch) {
+            '"', '`' => quote = ch,
+            '{', '[', '(' => depth += 1,
+            '}', ']', ')' => {
+                if (depth == 0) return .call;
+                depth -= 1;
+            },
+            '=' => {
+                // A `=>` is a LUT separator, not an assignment.
+                if (depth == 0 and !(i + 1 < source.len and source[i + 1] == '>')) {
+                    return .body;
+                }
+            },
+            else => {},
+        }
+    }
+
+    return .call;
 }
 
 fn isDelimiter(ch: u8) bool {
