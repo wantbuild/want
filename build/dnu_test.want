@@ -13,7 +13,7 @@ qemu  = (#import "want:vm/qemu")
 // qemuHash pins the Alpine QEMU snapshot's checksum, so a moved release or a
 // changed package set faults instead of slipping through. Move it when
 // stdlib/vm/qemu's install script or the pinned Alpine release changes.
-qemuHash = (B256 @1a7b032b12bdfe3e25367a83f1c6c35b829c98c025364023e4c102fd0cd7d19e)
+qemuHash = (B256 @76c1e0f9766ee7104b079448b3683e990051b10062c7069b9d0594dba234c1b4)
 
 // The source `zig build dnu-test` reads. `build/zig-pkg` is pulled in by the
 // prefix and mounted at /src/zig-pkg (ZIG_LOCAL_PKG_DIR).

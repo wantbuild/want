@@ -9,17 +9,22 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
-    const lmdb_dep = b.dependency("lmdb", .{});
+    // The C sources are vendored under `c/` rather than fetched from the
+    // upstream GitHub tag archive: GitHub regenerates `archive/refs/tags/...`
+    // tarballs, so both their content hash and their extracted layout can
+    // change under us (the regenerated archive kept the `lmdb-LMDB_1.0.1/`
+    // top-level directory, which broke `lmdb_dep.path("libraries/liblmdb")`).
+    const c_dir = b.path("c");
 
-    lmdb.addIncludePath(lmdb_dep.path("libraries/liblmdb"));
+    lmdb.addIncludePath(c_dir);
     lmdb.addCSourceFiles(.{
-        .root = lmdb_dep.path("libraries/liblmdb"),
+        .root = c_dir,
         .flags = &.{},
         .files = &.{ "mdb.c", "midl.c" },
     });
 
     const lmdb_c = b.addTranslateC(.{
-        .root_source_file = lmdb_dep.path("libraries/liblmdb/lmdb.h"),
+        .root_source_file = b.path("c/lmdb.h"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

@@ -8,7 +8,9 @@
     // (nDimensional/zig-lmdb) is vendored with its build.zig stripped to the
     // `lmdb` module only (the upstream test/example/benchmark steps reference
     // files outside its `.paths` and use the removed `.ReleaseFast` enum
-    // literal). `sqlite` is vendored zig-sqlite with a wholesale-rewritten
+    // literal), and its LMDB 1.0.1 C sources are vendored under
+    // `vendor/lmdb/c` rather than fetched from GitHub's mutable tag archive.
+    // `sqlite` is vendored zig-sqlite with a wholesale-rewritten
     // build.zig for the 0.17 Build API and translate-c; it fetches the SQLite
     // amalgamation from sqlite.org (hash-pinned in its own zon) and enables the
     // session extension.
