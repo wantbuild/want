@@ -104,6 +104,9 @@ modcfg: ?models.ModuleConfig = null,
 /// secret_grants is the root WANT's optional `.secrets` export: which files
 /// may access which named secrets. Empty when the WANT exports no `.secrets`.
 secret_grants: []const models.Secret = &.{},
+/// http_grants is the root WANT's optional `.http` export: which files may
+/// access which named HTTP clients. Empty when the WANT exports no `.http`.
+http_grants: []const models.Http = &.{},
 /// budget is the root WANT's optional `.budget` ceiling: the total resource
 /// ceiling for this module's build (see models.Plan.budget). Null when the
 /// WANT exports no `.budget`.
@@ -242,6 +245,8 @@ pub fn deinit(self: *Self) void {
     if (self.modcfg) |*cfg| cfg.deinit(alloc);
     for (self.secret_grants) |s| s.deinit(alloc);
     alloc.free(self.secret_grants);
+    for (self.http_grants) |s| s.deinit(alloc);
+    alloc.free(self.http_grants);
     for (self.diagnostics.items) |diag| alloc.free(diag);
     self.diagnostics.deinit();
 }
@@ -296,10 +301,11 @@ fn isPlanningFile(path: []const u8) bool {
 }
 
 /// Config is parseConfig's result: the parsed module config, the root WANT's
-/// optional `.secrets` grants, and its optional `.budget` ceiling.
+/// optional `.secrets` and `.http` grants, and its optional `.budget` ceiling.
 const Config = struct {
     modcfg: models.ModuleConfig,
     secrets: []const models.Secret,
+    http: []const models.Http,
     budget: ?sys.Cost = null,
 };
 
@@ -335,15 +341,15 @@ fn parseConfig(self: *Self) anyerror!Config {
     };
 }
 
-/// evalConfig compiles and assembles the root WANT into its config and secret
 /// evalConfig compiles and assembles the root WANT into its config, secret
-/// grants, and budget ceiling. The `.secrets` and `.budget` exports are seeded
-/// with expected types and read back from the package namespace as plain
-/// exports (like the config directory's `.budget`, see cmd/config.zig), never
-/// as ModuleConfig fields: the WANT may be a struct literal, whose body must
-/// name every declared field, so separate exports leave existing WANTs valid.
-/// `result_alloc` (the plan arena) owns the assembled config, grants, and
-/// budget; the package lives in the session's store.
+/// and HTTP grants, and budget ceiling. The `.secrets`, `.http`, and `.budget`
+/// exports are seeded with expected types and read back from the package
+/// namespace as plain exports (like the config directory's `.budget`, see
+/// cmd/config.zig), never as ModuleConfig fields: the WANT may be a struct
+/// literal, whose body must name every declared field, so separate exports
+/// leave existing WANTs valid. `result_alloc` (the plan arena) owns the
+/// assembled config, grants, and budget; the package lives in the session's
+/// store.
 fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, src: []const u8, diags: *spore.Diagnostics) !Config {
     const session = self.cfg_session;
     const ro = session.ro();
@@ -353,6 +359,10 @@ fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc:
         .{
             .name = "secrets",
             .ty = try zigcelium.deriveAnyType(SecretsWire, io, session.wo()),
+        },
+        .{
+            .name = "http",
+            .ty = try zigcelium.deriveAnyType(M.typeOfMarshal([]const models.Http), io, session.wo()),
         },
         .{
             .name = "budget",
@@ -375,6 +385,15 @@ fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc:
             return error.CompileFailed;
         };
     }
+    var http: []const models.Http = &.{};
+    if (try myccanon.nsGet(io, scratch, ro, pkg.ns, "http")) |av| {
+        http = M.unwrapAnyValue([]const models.Http, io, result_alloc, ro, av) catch |err| {
+            const msg = try std.fmt.allocPrint(scratch, "invalid .http: {s}", .{@errorName(err)});
+            defer scratch.free(msg);
+            try diags.append(msg, 0, 0);
+            return error.CompileFailed;
+        };
+    }
     var budget: ?sys.Cost = null;
     if (try myccanon.nsGet(io, scratch, ro, pkg.ns, "budget")) |av| {
         budget = M.unwrapAnyValue(sys.Cost, io, result_alloc, ro, av) catch |err| {
@@ -384,7 +403,7 @@ fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc:
             return error.CompileFailed;
         };
     }
-    return .{ .modcfg = modcfg, .secrets = secrets, .budget = budget };
+    return .{ .modcfg = modcfg, .secrets = secrets, .http = http, .budget = budget };
 }
 
 /// parseScript is the plan-time evaluation of one planning input: the file's
@@ -505,6 +524,7 @@ pub fn run(self: *Self) !models.Plan {
     };
     self.modcfg = cfg.modcfg;
     self.secret_grants = cfg.secrets;
+    self.http_grants = cfg.http;
     self.budget = cfg.budget;
 
     // Phase 2: run the deps and create the planning session over their
@@ -633,6 +653,7 @@ pub fn run(self: *Self) !models.Plan {
     const plan = models.Plan{
         .modcfg = modcfg,
         .secret_grants = self.secret_grants,
+        .http_grants = self.http_grants,
         .budget = self.budget,
         .targets = owned,
         .sinks = owned_sinks,

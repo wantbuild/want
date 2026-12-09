@@ -5,6 +5,9 @@ pub const System = sys.System;
 pub const Config = sys.Config;
 pub const Executor = sys.Executor;
 pub const Capability = sys.Capability;
+pub const http = @import("http.zig");
+pub const HTTPClient = http.HTTPClient;
+pub const ClientSpec = http.ClientSpec;
 pub const FQJobID = sys.FQJobID;
 pub const compareFQJobIDs = sys.compareFQJobIDs;
 

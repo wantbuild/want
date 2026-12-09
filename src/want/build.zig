@@ -798,6 +798,11 @@ pub const Build = struct {
     /// `.secrets` grant matches, and every name a directly queried target
     /// needs must be present or the build fails (see checkSecrets).
     secrets: []const exec.want_exec.NamedSecret = &.{},
+    /// http are the named HTTP clients supplied for a publish build, in
+    /// command line order. Like secrets they are only consulted on publish: a
+    /// granted name resolves to the client spec a sink's http client is built
+    /// from, and a missing one fails the build (see checkHttp).
+    http: []const exec.want_exec.NamedHttp = &.{},
     /// metadata is the build's metadata namespace, carried into every
     /// BuildCtx and SinkCtx this build (and its sub-builds) hands out. It is
     /// empty for a workspace build and carries the "git" GitInfo entry for
@@ -845,6 +850,10 @@ pub const Build = struct {
     /// job's result: which planning files may access which named secrets. Set
     /// by plan; consulted only by publish builds.
     secret_grants: []const models.Secret = &.{},
+    /// http_grants is this module's planned HTTP client grants, from the plan
+    /// job's result: which planning files may access which named HTTP
+    /// clients. Set by plan; consulted only by publish builds.
+    http_grants: []const models.Http = &.{},
     /// target_states holds one entry per planned target, in plan order: a
     /// target's progress during run's target phase. makeTarget waits on the
     /// entries of the targets it needs before it starts. Set by run.
@@ -868,7 +877,7 @@ pub const Build = struct {
     meta_lock: std.Io.Mutex = .init,
     // End Build state
 
-    pub fn init(system: *sys.System, jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret, metadata: myccanon.NS) Build {
+    pub fn init(system: *sys.System, jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret, http: []const exec.want_exec.NamedHttp, metadata: myccanon.NS) Build {
         const modules = std.StringHashMap(wantfs.Segment).init(state);
         return .{
             .jc = jc,
@@ -878,6 +887,7 @@ pub const Build = struct {
             .query = query,
             .publish = publish,
             .secrets = secrets,
+            .http = http,
             .metadata = metadata,
             .modules = modules,
             .submodules = std.array_list.Managed(Submodule).init(state),
@@ -921,7 +931,10 @@ pub const Build = struct {
         // A publish build must be able to grant every secret its directly
         // queried files are configured to receive. Fail before any target
         // runs, so a missing secret never produces a partial publish.
-        if (self.publish) try self.checkSecrets(planned);
+        if (self.publish) {
+            try self.checkSecrets(planned);
+            try self.checkHttp(planned);
+        }
 
         // Start the submodule builds this build needs: the submodule the query
         // reaches (with the query restricted to it), plus any submodule a
@@ -1120,12 +1133,15 @@ pub const Build = struct {
             const raw = self.target_states[i].raw orelse continue;
             const secrets = if (self.publish) try self.secretPorts(alloc, t.defined_at.path) else &.{};
             defer alloc.free(secrets);
+            const http_specs = if (self.publish) try self.httpSpecsFor(alloc, t.defined_at.path) else &.{};
+            defer alloc.free(http_specs);
             const task = sys.Task{
                 .op_name = try myccanon.SmallString.init(exec.want_exec.OP_SINK),
                 .input = try self.system.makeAnyValue(exec.want_exec.SinkTask, io, .{
                     .sink = work,
                     .input = raw,
                     .secrets = secrets,
+                    .http_specs = http_specs,
                     .metadata = self.metadata,
                 }),
             };
@@ -1210,6 +1226,60 @@ pub const Build = struct {
             if (std.mem.eql(u8, s.name, name)) return s.port;
         }
         return null;
+    }
+
+    /// MissingHttp is one declared HTTP client a directly queried file needs
+    /// but the command line did not supply, for reporting.
+    const MissingHttp = struct { file: []const u8, name: []const u8 };
+
+    /// checkHttp fails a publish build when an HTTP client name granted to a
+    /// directly queried target's planning file was not supplied on the command
+    /// line, mirroring checkSecrets.
+    fn checkHttp(self: *Build, planned: []const Target) !void {
+        const alloc = self.jc.allocator;
+
+        var missing = std.array_list.Managed(MissingHttp).init(alloc);
+        defer missing.deinit();
+        for (planned, 0..) |t, i| {
+            if (!self.direct[i]) continue;
+            const names = try models.secretNamesFor(self.http_grants, alloc, t.defined_at.path);
+            defer alloc.free(names);
+            for (names) |name| {
+                if (self.httpSpec(name) != null) continue;
+                try missing.append(.{ .file = t.defined_at.path, .name = name });
+            }
+        }
+        if (missing.items.len == 0) return;
+        for (missing.items) |m| {
+            logErr("build: {s}: missing http client \"{s}\"; pass --http {s}:<path>", .{ m.file, m.name, m.name });
+        }
+        return error.MissingHttp;
+    }
+
+    /// httpSpec resolves a supplied HTTP client name to its spec, or null
+    /// when the name was not supplied.
+    fn httpSpec(self: *const Build, name: []const u8) ?sys.http.ClientSpec {
+        for (self.http) |h| {
+            if (std.mem.eql(u8, h.name, name)) return h.spec;
+        }
+        return null;
+    }
+
+    /// httpSpecsFor returns the client specs granted to the planning file at
+    /// `path`, in WANT declaration order. The result is owned by `alloc` (empty
+    /// when the file has no grants). Every granted name is expected to have
+    /// been supplied; a publish build checks that before targets run (see
+    /// checkHttp).
+    fn httpSpecsFor(self: *Build, alloc: std.mem.Allocator, path: []const u8) ![]const sys.http.ClientSpec {
+        const names = try models.secretNamesFor(self.http_grants, alloc, path);
+        defer alloc.free(names);
+        if (names.len == 0) return &.{};
+        const specs = try alloc.alloc(sys.http.ClientSpec, names.len);
+        errdefer alloc.free(specs);
+        for (names, 0..) |name, i| {
+            specs[i] = self.httpSpec(name) orelse return error.MissingHttp;
+        }
+        return specs;
     }
 
     /// secretPorts returns the secret ports granted to the planning file at
@@ -1497,6 +1567,7 @@ pub const Build = struct {
                 const pl = try self.system.unwrapAnyValue(Plan, io, self.state, ok.value);
                 self.modcfg = pl.modcfg;
                 self.secret_grants = pl.secret_grants;
+                self.http_grants = pl.http_grants;
                 self.targets = pl.targets;
                 self.sinks = pl.sinks;
                 // Validate before any target runs: a plan that writes into a

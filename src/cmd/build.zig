@@ -21,6 +21,7 @@ const tui = @import("tui");
 
 const run_cmd = @import("run.zig");
 const secrets_cmd = @import("secrets.zig");
+const http_cmd = @import("http.zig");
 const serve_http_cmd = @import("serve_http.zig");
 const jsonout = @import("jsonout.zig");
 const sqliteout = @import("sqliteout.zig");
@@ -60,7 +61,9 @@ pub fn build(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Al
     defer ws.deinit(io, system.alloc);
     const named = loadSecrets(system, aalloc, bargs.publish, bargs.secret_specs, config_path);
     defer secrets_cmd.unload(system, named);
-    var out = try runBuild(system, aalloc, ws.source(), query, bargs.publish, named, output, null, sqlite_out);
+    const named_http = loadHttp(system, aalloc, bargs.publish, bargs.http_specs, config_path);
+    defer http_cmd.unload(aalloc, named_http);
+    var out = try runBuild(system, aalloc, ws.source(), query, bargs.publish, named, named_http, output, null, sqlite_out);
     out.modcfg.deinit(aalloc);
 }
 
@@ -91,6 +94,8 @@ pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     const query = try parseQuery(aalloc, rest);
     const named = loadSecrets(system, aalloc, bargs.publish, bargs.secret_specs, config_path);
     defer secrets_cmd.unload(system, named);
+    const named_http = loadHttp(system, aalloc, bargs.publish, bargs.http_specs, config_path);
+    defer http_cmd.unload(aalloc, named_http);
 
     const git_src = gitSource(io, aalloc, dir, system, ref) catch |err| switch (err) {
         error.NotAGitRepository => {
@@ -107,7 +112,7 @@ pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     // reads it from ctx.metadata under the key "git".
     const rw = system.store.rw();
     const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
-    var out = try runBuild(system, aalloc, git_src.source, query, bargs.publish, named, output, metadata, sqlite_out);
+    var out = try runBuild(system, aalloc, git_src.source, query, bargs.publish, named, named_http, output, metadata, sqlite_out);
     out.modcfg.deinit(aalloc);
 }
 
@@ -169,7 +174,7 @@ pub fn generate(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
 
     var ws = try openWorkspace(io, dir, system);
     defer ws.deinit(io, system.alloc);
-    var out = try runBuild(system, aalloc, ws.source(), query, false, &.{}, output, null, null);
+    var out = try runBuild(system, aalloc, ws.source(), query, false, &.{}, &.{}, output, null, null);
     defer out.modcfg.deinit(aalloc);
 
     const rw = system.store.rw();
@@ -900,19 +905,23 @@ const BuildArgs = struct {
     no_tty: bool = false,
     sqlite_dsn: ?[]const u8 = null,
     secret_specs: []const secrets_cmd.Spec = &.{},
+    http_specs: []const http_cmd.Spec = &.{},
     positionals: []const []const u8 = &.{},
 };
 
 /// parseBuildArgs parses `build`/`build-git`'s arguments: the flags
 /// (`--publish`, `--json`, `--sqlite DSN`, `--no-tty`, `--secret NAME:PATH`,
-/// `--secrets NAME:PATH`) and every other argument as a positional, in order.
-/// `--flag=value` is accepted too. Secret flags may be repeated and mixed; a
-/// name supplied twice is error.DuplicateSecretName. `--sqlite` takes exactly
-/// one DSN.
+/// `--secrets NAME:PATH`, `--http NAME:PATH`) and every other argument as a
+/// positional, in order. `--flag=value` is accepted too. Secret and http flags
+/// may be repeated and mixed; a name supplied twice is
+/// error.DuplicateSecretName / error.DuplicateHttpName. `--sqlite` takes
+/// exactly one DSN.
 fn parseBuildArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !BuildArgs {
     var out = BuildArgs{};
     var specs = std.array_list.Managed(secrets_cmd.Spec).init(alloc);
     errdefer specs.deinit();
+    var http_specs = std.array_list.Managed(http_cmd.Spec).init(alloc);
+    errdefer http_specs.deinit();
     var positionals = std.array_list.Managed([]const u8).init(alloc);
     errdefer positionals.deinit();
 
@@ -961,6 +970,16 @@ fn parseBuildArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !BuildAr
             try specs.append(try secrets_cmd.parseSpec(arg["--secret=".len..], false));
             continue;
         }
+        if (std.mem.eql(u8, arg, "--http")) {
+            i += 1;
+            if (i >= args.len) return error.MissingHttpValue;
+            try http_specs.append(try http_cmd.parseSpec(args[i]));
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--http=")) {
+            try http_specs.append(try http_cmd.parseSpec(arg["--http=".len..]));
+            continue;
+        }
         try positionals.append(arg);
     }
     if (out.json and out.no_tty) return error.ConflictingOutputFlags;
@@ -971,7 +990,13 @@ fn parseBuildArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !BuildAr
             if (std.mem.eql(u8, prior.name, spec.name)) return error.DuplicateSecretName;
         }
     }
+    for (http_specs.items, 0..) |spec, si| {
+        for (http_specs.items[0..si]) |prior| {
+            if (std.mem.eql(u8, prior.name, spec.name)) return error.DuplicateHttpName;
+        }
+    }
     out.secret_specs = try specs.toOwnedSlice();
+    out.http_specs = try http_specs.toOwnedSlice();
     out.positionals = try positionals.toOwnedSlice();
     return out;
 }
@@ -992,6 +1017,22 @@ fn loadSecrets(system: *sys.System, alloc: std.mem.Allocator, publish: bool, spe
     };
 }
 
+/// loadHttp loads the specs for a build: only a publish build consumes HTTP
+/// sessions, so a plain build warns and ignores them (keeping its build task,
+/// and so the whole-build cache key, free of base URLs). `config_path` is the
+/// config directory `@` specs resolve against (see http.load). A load failure
+/// has already been reported by http.load; the CLI exits non-zero.
+fn loadHttp(system: *sys.System, alloc: std.mem.Allocator, publish: bool, specs: []const http_cmd.Spec, config_path: []const u8) []const http_cmd.NamedHttp {
+    if (specs.len == 0) return &.{};
+    if (!publish) {
+        std.log.warn("build: --http is only used with --publish; ignoring", .{});
+        return &.{};
+    }
+    return http_cmd.load(system, alloc, specs, config_path) catch {
+        std.process.exit(1);
+    };
+}
+
 /// printBuildUsage reports a build/build-git argument error with usage.
 fn printBuildUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
     var buf: [4096]u8 = undefined;
@@ -1007,11 +1048,16 @@ fn printBuildUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
         error.SecretNameEmpty => "the secret name before ':' must not be empty",
         error.SecretPathEmpty => "the secret path after ':' must not be empty",
         error.DuplicateSecretName => "a secret name was supplied twice",
+        error.MissingHttpValue => "--http needs a value: NAME:PATH",
+        error.HttpSpecMissingColon => "--http takes NAME:PATH",
+        error.HttpNameEmpty => "the http session name before ':' must not be empty",
+        error.HttpPathEmpty => "the http session path after ':' must not be empty",
+        error.DuplicateHttpName => "an http session name was supplied twice",
         else => "invalid arguments",
     };
     try w.print("error: {s}\n\n", .{reason});
-    try w.print("usage: {s} build [path...] [--publish] [--json|--no-tty] [--sqlite DSN] [--secret NAME:PATH] [--secrets NAME:PATH]\n", .{program_name});
-    try w.print("       {s} build-git [ref] [path...] [--publish] [--json|--no-tty] [--sqlite DSN] [--secret NAME:PATH] [--secrets NAME:PATH]\n", .{program_name});
+    try w.print("usage: {s} build [path...] [--publish] [--json|--no-tty] [--sqlite DSN] [--secret NAME:PATH] [--secrets NAME:PATH] [--http NAME:PATH]\n", .{program_name});
+    try w.print("       {s} build-git [ref] [path...] [--publish] [--json|--no-tty] [--sqlite DSN] [--secret NAME:PATH] [--secrets NAME:PATH] [--http NAME:PATH]\n", .{program_name});
     try fw.interface.flush();
 }
 
@@ -1072,7 +1118,7 @@ fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sy
     var ws = try openWorkspace(io, dir, bys);
     defer ws.deinit(io, bys.alloc);
 
-    var out = try runBuild(bys, alloc, ws.source(), query, false, &.{}, output, null, sqlite);
+    var out = try runBuild(bys, alloc, ws.source(), query, false, &.{}, &.{}, output, null, sqlite);
     defer out.modcfg.deinit(alloc);
     // A query sees the whole built module: the original files overlaid with
     // the files the build produced (the two are disjoint).
@@ -1110,7 +1156,7 @@ fn isBuildFailure(err: anyerror) bool {
     return err == error.NotAModule or err == error.InvalidModuleConfig or
         err == error.PlanFailed or err == error.InvalidPlan or
         err == error.BuildFailed or err == error.DuplicateOutput or
-        err == error.MissingSecrets;
+        err == error.MissingSecrets or err == error.MissingHttp;
 }
 
 /// runBuild spawns the workspace build for `source` as a root want.build job
@@ -1121,20 +1167,21 @@ fn isBuildFailure(err: anyerror) bool {
 /// `query` selects the targets to build (empty selects the whole plan);
 /// `publish` makes the build run the plan's sinks once it is green; `secrets`
 /// are the named secret ports a publish build may grant to the files a WANT
-/// `.secrets` grant matches; `metadata` is the build's metadata namespace
-/// (null for a workspace build's empty namespace; `build-git` passes the
-/// source revision's GitInfo). Build failures the builder has already reported
-/// exit non-zero with the frozen tree left on screen; any other error
+/// `.secrets` grant matches; `http` are the named HTTP sessions it may grant
+/// to the files a `.http` grant matches; `metadata` is the build's metadata
+/// namespace (null for a workspace build's empty namespace; `build-git` passes
+/// the source revision's GitInfo). Build failures the builder has already
+/// reported exit non-zero with the frozen tree left on screen; any other error
 /// propagates to the caller. Outputs stay in the store; nothing is
 /// materialized on disk. When `sqlite` is set, job transitions are also
 /// recorded in its database.
-fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, secrets: []const secrets_cmd.NamedSecret, output: OutputOpts, metadata: ?myccanon.NS, sqlite: ?*sqliteout.Exporter) !want.Output {
+fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, secrets: []const secrets_cmd.NamedSecret, http: []const http_cmd.NamedHttp, output: OutputOpts, metadata: ?myccanon.NS, sqlite: ?*sqliteout.Exporter) !want.Output {
     const io = system.io;
     const rw = system.store.rw();
     const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
 
     const md = metadata orelse try myccanon.makeNS(io, rw.wo(), &.{});
-    const spawned = try want.launch(system, source.segment, query, publish, secrets, md);
+    const spawned = try want.launch(system, source.segment, query, publish, secrets, http, md);
     const job = spawned[1];
 
     const rep = if (output.json) null else startReporter(system, job, started_ms, output);
@@ -1409,7 +1456,7 @@ test "build-git imports a revision's tree and builds it" {
     }
     try std.testing.expect(found_tag);
     const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
-    const spawned = try want.launch(&system, git_src.source.segment, &.{}, false, &.{}, metadata);
+    const spawned = try want.launch(&system, git_src.source.segment, &.{}, false, &.{}, &.{}, metadata);
     const res = try spawned[1].await();
     const val = switch (res) {
         .ok => |v| v.value,
@@ -1859,7 +1906,7 @@ test "generate writes a built file into the worktree" {
     defer ws.deinit(sio, system.alloc);
 
     const query = try parseQuery(alloc, &.{"hello.txt"});
-    var out = try runBuild(&system, alloc, ws.source(), query, false, &.{}, .{ .enabled = false, .color = false }, null, null);
+    var out = try runBuild(&system, alloc, ws.source(), query, false, &.{}, &.{}, .{ .enabled = false, .color = false }, null, null);
     defer out.modcfg.deinit(alloc);
 
     const rw = system.store.rw();

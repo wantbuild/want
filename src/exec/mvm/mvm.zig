@@ -6,6 +6,10 @@ const myccanon = @import("myccanon");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const mvm = @import("mvm");
+const http = @import("http.zig");
+
+/// HttpPort is the typed mvm HTTP port a VM program holds (see http.zig).
+pub const HttpPort = http.HttpPort;
 
 /// The marshaled JobReq/JobResp the sys port carries: the spore-side
 /// (Port JobReq JobResp) descriptor names exactly these shapes.
@@ -519,6 +523,7 @@ fn serveIO(vm: *mvm.VM, jc: *sys.Ctx, do_not_cache: *bool) !void {
         },
         .stdout => |w| try serveWrite(vm, jc, w),
         .stderr => |w| try serveWrite(vm, jc, w),
+        .http_client => |client| try http.serve(vm, jc, client),
         // stdin stays inert until a payload type is wired for it.
         .stdin => try serveInert(vm),
         else => return error.UnsupportedPort,
@@ -1012,4 +1017,343 @@ test "serveIO writes stdout strings and is inert on Unit ports" {
     var buf: [64]u8 = undefined;
     const written = try tmp.dir.readFile(io, "out.txt", &buf);
     try std.testing.expectEqualStrings("hi-out\n", written);
+}
+
+/// httpServeClient runs one request through serveIO and returns the response.
+/// The VM is primed exactly as the ASK instruction leaves it: a marshaled
+/// ClientReq motor on the stack for the client port, waiting for IO.
+fn httpServeClient(system: *sys.System, vm: *mvm.VM, jc: *sys.Ctx, port: sys.System.MycPort, req: http.ClientReq) !http.ClientResp {
+    const io = std.testing.io;
+    const rw = system.store.rw();
+    const alloc = std.testing.allocator;
+    var do_not_cache = false;
+
+    const Motor = exec_root.task_marshaller.typeOfMarshal(http.ClientReq);
+    const Sensor = exec_root.task_marshaller.typeOfMarshal(http.ClientResp);
+    const motor = try exec_root.task_marshaller.marshal(http.ClientReq, io, rw.wo(), req);
+    try vm.pushT(Motor, motor);
+    vm.status = .IO;
+    vm.io_state = .{
+        .wait_on = port.token,
+        .motor_bits = @bitSizeOf(Motor),
+        .sensor_bits = @bitSizeOf(Sensor),
+    };
+    try serveIO(vm, jc, &do_not_cache);
+    try std.testing.expectEqual(mvm.Status.RUNNING, vm.status);
+
+    const sensor = try vm.popT(Sensor);
+    const resp = try exec_root.task_marshaller.unmarshal(http.ClientResp, alloc, io, rw.ro(), sensor);
+    vm.status = .RESET;
+    return resp;
+}
+
+test "serveIO serves an http client port" {
+    const mock = @import("../io/http_mock.zig");
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // A loopback server answers every path with "pong". The client allows
+    // only the server's origin, so the request URL is the only host reachable.
+    var server = try mock.MockServer.init(alloc, io, "127.0.0.1", "pong");
+    defer server.deinit();
+    try server.start();
+
+    var std_http = std.http.Client{ .allocator = alloc, .io = io };
+    defer std_http.deinit();
+    var client = sys.HTTPClient{ .client = &std_http, .prefixes = &.{server.base_host}, .headers = &.{} };
+    const port = try system.add_port(.{ .http_client = &client });
+    defer system.drop_port(port);
+
+    // A parent job supplies the Ctx serveIO resolves capabilities through.
+    const parent_task = sys.Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = try zigcelium.makeAnyValue(u8, io, system.store.rw().wo(), @as(u8, 0)),
+    };
+    var jc = (try system.spawn(system.store.rw().ro(), parent_task))[1].ctx();
+
+    var domain = try mvm.Domain.init(io, alloc, system.store.rw());
+    defer domain.deinit();
+    var vm = mvm.VM.init(domain, alloc, system.store.rw());
+    defer vm.deinit();
+    vm.next.handle = null;
+
+    const resp = try httpServeClient(&system, &vm, &jc, port, .{ .ReqString = .{
+        .url = server.base_host,
+        .method = .GET,
+        .path = "/hello",
+        .headers = &.{},
+        .body = "",
+    } });
+    switch (resp) {
+        .RespString => |r| {
+            defer r.deinit(alloc);
+            try std.testing.expectEqual(@as(u16, 200), r.status);
+            try std.testing.expectEqualStrings("pong", r.body);
+            try std.testing.expect(r.headers.len > 0);
+        },
+        else => return error.UnexpectedResponse,
+    }
+}
+
+test "serveIO reads an FS request body from the store" {
+    const mock = @import("../io/http_mock.zig");
+    const wantfs = @import("wantfs");
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rw = system.store.rw();
+
+    var server = try mock.MockServer.init(alloc, io, "127.0.0.1", "pong");
+    defer server.deinit();
+    try server.start();
+
+    var std_http = std.http.Client{ .allocator = alloc, .io = io };
+    defer std_http.deinit();
+    var client = sys.HTTPClient{ .client = &std_http, .prefixes = &.{server.base_host}, .headers = &.{} };
+    const port = try system.add_port(.{ .http_client = &client });
+    defer system.drop_port(port);
+
+    // A flat single-file segment: the root file (path "") is the upload body.
+    var w = try wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    try w.putFile(io, "", 0o100644, "asset-bytes");
+    const seg = try (try w.flush(io)).clone(alloc);
+    defer seg.deinit(alloc);
+
+    const parent_task = sys.Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
+    };
+    var jc = (try system.spawn(rw.ro(), parent_task))[1].ctx();
+
+    var domain = try mvm.Domain.init(io, alloc, rw);
+    defer domain.deinit();
+    var vm = mvm.VM.init(domain, alloc, rw);
+    defer vm.deinit();
+    vm.next.handle = null;
+
+    // The mock answers non-GET methods with 405 and an empty body; reaching
+    // that response proves the FS body was read and the request was sent.
+    const resp = try httpServeClient(&system, &vm, &jc, port, .{ .ReqFS = .{
+        .url = server.base_host,
+        .method = .POST,
+        .path = "/upload",
+        .headers = &.{},
+        .fs = seg,
+    } });
+    switch (resp) {
+        .RespString => |r| {
+            defer r.deinit(alloc);
+            try std.testing.expectEqual(@as(u16, 405), r.status);
+            try std.testing.expectEqualStrings("", r.body);
+        },
+        else => return error.UnexpectedResponse,
+    }
+}
+
+test "serveIO decodes a JSON response into the supplied type" {
+    const mock = @import("../io/http_mock.zig");
+    const JsonResp = struct { id: u64, name: []const u8 };
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rw = system.store.rw();
+
+    var server = try mock.MockServer.init(alloc, io, "127.0.0.1", "{\"id\":42,\"name\":\"hello\"}");
+    defer server.deinit();
+    try server.start();
+
+    var std_http = std.http.Client{ .allocator = alloc, .io = io };
+    defer std_http.deinit();
+    var client = sys.HTTPClient{ .client = &std_http, .prefixes = &.{server.base_host}, .headers = &.{} };
+    const port = try system.add_port(.{ .http_client = &client });
+    defer system.drop_port(port);
+
+    const parent_task = sys.Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
+    };
+    var jc = (try system.spawn(rw.ro(), parent_task))[1].ctx();
+
+    var domain = try mvm.Domain.init(io, alloc, rw);
+    defer domain.deinit();
+    var vm = mvm.VM.init(domain, alloc, rw);
+    defer vm.deinit();
+    vm.next.handle = null;
+
+    const out_at = try zigcelium.deriveAnyType(exec_root.task_marshaller.typeOfMarshal(JsonResp), io, rw.wo());
+    const resp = try httpServeClient(&system, &vm, &jc, port, .{ .StringJSON = .{
+        .url = server.base_host,
+        .method = .GET,
+        .path = "/json",
+        .headers = &.{},
+        .body = "",
+        .out_type = out_at,
+    } });
+    switch (resp) {
+        .JSONResult => |res| switch (res) {
+            .ok => |av| {
+                const got = try exec_root.task_marshaller.unwrapAnyValue(JsonResp, io, alloc, rw.ro(), av);
+                defer alloc.free(got.name);
+                try std.testing.expectEqual(@as(u64, 42), got.id);
+                try std.testing.expectEqualStrings("hello", got.name);
+            },
+            .err => return error.JsonDecodeFailed,
+        },
+        else => return error.UnexpectedResponse,
+    }
+}
+
+test "serveIO decodes an FS-body JSON request" {
+    const mock = @import("../io/http_mock.zig");
+    const wantfs = @import("wantfs");
+    const JsonResp = struct { id: u64, name: []const u8 };
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rw = system.store.rw();
+
+    var server = try mock.MockServer.init(alloc, io, "127.0.0.1", "{\"id\":7,\"name\":\"asset\"}");
+    defer server.deinit();
+    try server.start();
+
+    var std_http = std.http.Client{ .allocator = alloc, .io = io };
+    defer std_http.deinit();
+    var client = sys.HTTPClient{ .client = &std_http, .prefixes = &.{server.base_host}, .headers = &.{} };
+    const port = try system.add_port(.{ .http_client = &client });
+    defer system.drop_port(port);
+
+    // An empty single-file segment: GET takes no body, so the mock can answer
+    // with its JSON content while the FS body is still read and sent.
+    var w = try wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    try w.putFile(io, "", 0o100644, "");
+    const seg = try (try w.flush(io)).clone(alloc);
+    defer seg.deinit(alloc);
+
+    const parent_task = sys.Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
+    };
+    var jc = (try system.spawn(rw.ro(), parent_task))[1].ctx();
+
+    var domain = try mvm.Domain.init(io, alloc, rw);
+    defer domain.deinit();
+    var vm = mvm.VM.init(domain, alloc, rw);
+    defer vm.deinit();
+    vm.next.handle = null;
+
+    // The mock answers every GET with its JSON content, so this exercises the
+    // FS-body read and the JSON decode together.
+    const out_at = try zigcelium.deriveAnyType(exec_root.task_marshaller.typeOfMarshal(JsonResp), io, rw.wo());
+    const resp = try httpServeClient(&system, &vm, &jc, port, .{ .FSJSON = .{
+        .url = server.base_host,
+        .method = .GET,
+        .path = "/asset",
+        .headers = &.{},
+        .fs = seg,
+        .out_type = out_at,
+    } });
+    switch (resp) {
+        .JSONResult => |res| switch (res) {
+            .ok => |av| {
+                const got = try exec_root.task_marshaller.unwrapAnyValue(JsonResp, io, alloc, rw.ro(), av);
+                defer alloc.free(got.name);
+                try std.testing.expectEqual(@as(u64, 7), got.id);
+                try std.testing.expectEqualStrings("asset", got.name);
+            },
+            .err => return error.JsonDecodeFailed,
+        },
+        else => return error.UnexpectedResponse,
+    }
+}
+
+test "serveIO decodes a JSON array of structs" {
+    const mock = @import("../io/http_mock.zig");
+    const JsonItem = struct { id: u64, name: []const u8 };
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rw = system.store.rw();
+
+    var server = try mock.MockServer.init(alloc, io, "127.0.0.1", "[{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":\"b\"}]");
+    defer server.deinit();
+    try server.start();
+
+    var std_http = std.http.Client{ .allocator = alloc, .io = io };
+    defer std_http.deinit();
+    var client = sys.HTTPClient{ .client = &std_http, .prefixes = &.{server.base_host}, .headers = &.{} };
+    const port = try system.add_port(.{ .http_client = &client });
+    defer system.drop_port(port);
+
+    const parent_task = sys.Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
+    };
+    var jc = (try system.spawn(rw.ro(), parent_task))[1].ctx();
+
+    var domain = try mvm.Domain.init(io, alloc, rw);
+    defer domain.deinit();
+    var vm = mvm.VM.init(domain, alloc, rw);
+    defer vm.deinit();
+    vm.next.handle = null;
+
+    const out_at = try zigcelium.deriveAnyType(exec_root.task_marshaller.typeOfMarshal([]const JsonItem), io, rw.wo());
+    const resp = try httpServeClient(&system, &vm, &jc, port, .{ .StringJSON = .{
+        .url = server.base_host,
+        .method = .GET,
+        .path = "/list",
+        .headers = &.{},
+        .body = "",
+        .out_type = out_at,
+    } });
+    switch (resp) {
+        .JSONResult => |res| switch (res) {
+            .ok => |av| {
+                const got = try exec_root.task_marshaller.unwrapAnyValue([]const JsonItem, io, alloc, rw.ro(), av);
+                defer {
+                    for (got) |item| alloc.free(item.name);
+                    alloc.free(got);
+                }
+                try std.testing.expectEqual(@as(usize, 2), got.len);
+                try std.testing.expectEqual(@as(u64, 1), got[0].id);
+                try std.testing.expectEqualStrings("a", got[0].name);
+                try std.testing.expectEqual(@as(u64, 2), got[1].id);
+                try std.testing.expectEqualStrings("b", got[1].name);
+            },
+            .err => return error.JsonDecodeFailed,
+        },
+        else => return error.UnexpectedResponse,
+    }
 }

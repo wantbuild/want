@@ -37,14 +37,15 @@ const BudgetConfig = struct {
 /// root budget alone; the build itself reports a broken WANT with the
 /// planner's diagnostics. `query` selects the targets to build (empty selects
 /// the whole plan), `publish` runs the plan's sinks, `secrets` are the named
-/// secret ports a publish build may grant, and `metadata` is the build's
-/// metadata namespace.
+/// secret ports a publish build may grant, `http` are the named HTTP clients
+/// it may grant, and `metadata` is the build's metadata namespace.
 pub fn launch(
     system: *sys.System,
     rootfs: wantfs.Segment,
     query: []const pathset.PathSet,
     publish: bool,
     secrets: []const exec.want_exec.NamedSecret,
+    http: []const exec.want_exec.NamedHttp,
     metadata: myccanon.NS,
 ) !struct { sys.FQJobID, *sys.Job } {
     const io = system.io;
@@ -58,6 +59,7 @@ pub fn launch(
             .query = query,
             .publish = @intFromBool(publish),
             .secrets = if (publish) secrets else &.{},
+            .http = if (publish) http else &.{},
             .metadata = metadata,
         }),
     };
@@ -109,15 +111,16 @@ fn moduleBudget(system: *sys.System, rootfs: wantfs.Segment) !sys.Cost {
     var session = try spore.Session.init(alloc, srcs, .{ .store = rw, .prelude = prelude });
     defer session.deinit();
 
-    // A WANT assigns `.deps` and may assign `.secrets`; those exports must be
-    // declared for the body to compile, but launch assembles only `.budget`, so
-    // they are extra expected entries rather than BudgetConfig fields. Their
-    // wire types are derived under ModuleConfig's marshaller, exactly as the
-    // planner derives them.
+    // A WANT assigns `.deps` and may assign `.secrets` and `.http`; those
+    // exports must be declared for the body to compile, but launch assembles
+    // only `.budget`, so they are extra expected entries rather than
+    // BudgetConfig fields. Their wire types are derived under ModuleConfig's
+    // marshaller, exactly as the planner derives them.
     const M = comptime zigcelium.marshallerOf(models.ModuleConfig);
     const extra = [_]spore.Expected.Entry{
         .{ .name = "deps", .ty = try zigcelium.deriveAnyType(M.typeOfMarshal([]const models.Dep), io, rw.wo()) },
         .{ .name = "secrets", .ty = try zigcelium.deriveAnyType(M.typeOfMarshal([]const models.Secret), io, rw.wo()) },
+        .{ .name = "http", .ty = try zigcelium.deriveAnyType(M.typeOfMarshal([]const models.Http), io, rw.wo()) },
     };
 
     const pkg = try session.buildScriptExtra(BudgetConfig, null, io, alloc, src, &extra);

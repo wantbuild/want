@@ -272,6 +272,7 @@ const build_flags = [_]Flag{
     .{ .name = "--sqlite", .value = "DSN", .help = "Open and initialize a SQLite database for the build's job events" },
     .{ .name = "--secret", .value = "NAME:PATH", .help = "Supply a raw secret for a --publish build" },
     .{ .name = "--secrets", .value = "NAME:PATH", .help = "Supply a spore map of named values for a --publish build" },
+    .{ .name = "--http", .value = "NAME:PATH", .help = "Supply a host-pinned HTTP session (a base URL) for a --publish build" },
 };
 
 const generate_flags = [_]Flag{

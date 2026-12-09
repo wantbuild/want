@@ -39,6 +39,11 @@ pub const JobPort = myc.Port(
     task_marshaller.typeOfMarshal(mvm.JobResp),
 );
 
+/// HttpPort is the typed mvm HTTP port: the mycelium Port whose motor is
+/// ClientReq and sensor ClientResp. It is the descriptor the spore stdlib's
+/// `want:http` package names as `http.Client`.
+pub const HttpPort = mvm.HttpPort;
+
 /// sysPortAnyValue wraps a Ctx (`sys`) port token in an AnyValue typed as
 /// the canonical `(Port JobReq JobResp)`. build.sp's `jobctx` unwraps the sys
 /// context entry with that type, and AnyValue unwrap checks the carried

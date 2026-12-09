@@ -27,6 +27,7 @@ const gc_mod = @import("gc.zig");
 const btree_branching_factor = 8;
 
 const Ctx = @import("ctx.zig");
+const http = @import("http.zig");
 
 /// runtime_options is the zio configuration every want process shares: the
 /// executors and main-thread policy, plus the coroutine stack ceiling.
@@ -777,6 +778,12 @@ pub const Capability = union(enum) {
     /// (the map plus every key and value, never the content store) and
     /// get_port resolves the token back to it. The port is inert.
     secrets: std.StringHashMap([]const u8),
+    /// http_client is a capability to speak HTTP to a set of allowed URL
+    /// prefixes. The client (and the std.http.Client and prefix/header lists
+    /// it borrows) is caller-owned: the caller keeps it alive for as long as
+    /// the port exists and drops the port when it is done. Nothing executes on
+    /// the client except through the mvm http port (see exec/mvm/http.zig).
+    http_client: *http.HTTPClient,
 };
 
 // RootJobs (no parent), have a distinct ID, which is the timestamp

@@ -71,6 +71,16 @@ pub const NamedSecret = struct {
     port: myc.Port(void, void),
 };
 
+/// NamedHttp is one HTTP client supplied on the command line: the name a
+/// WANT's `.http` grant refers to, and the ClientSpec its spec file evaluated
+/// to. The spec's prefixes and headers are plain strings, so they travel in
+/// the build task (which is never cached for a publish run) and are copied
+/// into each sink that receives the grant.
+pub const NamedHttp = struct {
+    name: []const u8,
+    spec: sys.http.ClientSpec,
+};
+
 /// BuildTask builds the module rooted at `srcfs`: the whole tree is the build
 /// input (planning files, module sources, and everything the plan reaches).
 /// `srcfs` is a Segment, not a Root: a submodule's srcfs is picked out of its
@@ -93,6 +103,9 @@ pub const BuildTask = struct {
     /// line order. Empty for a plain build, which keeps the task (and so the
     /// whole-build cache key) deterministic.
     secrets: []const NamedSecret = &.{},
+    /// http are the named HTTP clients supplied for a publish build, in
+    /// command line order. Empty for a plain build, like secrets.
+    http: []const NamedHttp = &.{},
     /// metadata is the build's metadata namespace, carried into every
     /// BuildCtx and SinkCtx this build hands out (see want.BuildCtx). It is
     /// empty for a workspace build; `build-git` fills it with the source
@@ -106,9 +119,10 @@ pub const BuildTask = struct {
 /// watch it like any other root job. `srcfs` is the build's source tree;
 /// `query` is the build query (empty selects every target); `publish` makes
 /// the build run its sinks; `secrets` are the named secrets a publish build
-/// may grant; `metadata` is the build's metadata namespace (empty for a
-/// workspace build); the compiled-in build environment is filled in here.
-pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, secrets: []const NamedSecret, metadata: myccanon.NS) !struct { sys.FQJobID, *sys.Job } {
+/// may grant; `http` are the named HTTP clients it may grant; `metadata` is
+/// the build's metadata namespace (empty for a workspace build); the
+/// compiled-in build environment is filled in here.
+pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, secrets: []const NamedSecret, http: []const NamedHttp, metadata: myccanon.NS) !struct { sys.FQJobID, *sys.Job } {
     _ = wo;
     const task = sys.Task{
         .op_name = try myccanon.SmallString.init(OP_BUILD),
@@ -118,6 +132,7 @@ pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, s
             .query = query,
             .publish = @intFromBool(publish),
             .secrets = if (publish) secrets else &.{},
+            .http = if (publish) http else &.{},
             .metadata = metadata,
         }),
     };
@@ -237,17 +252,22 @@ pub const MergeTask = struct {
 };
 
 /// SinkTask is the input to the want.sink operator: a unit wantfile's .sink
-/// proc, the FS its target's do proc produced, and the secrets granted to the
-/// unit file. The op sets up a SinkCtx (its own jobs port, a fresh internet
-/// capability, `input`, and `secrets`) and applies the proc to it on this
-/// executor's VM, in-process. Because a sink has side effects, the op's
-/// successful result is marked do_not_cache, so a task cache never serves it.
+/// proc, the FS its target's do proc produced, the HTTP clients it may use,
+/// and the secrets granted to the unit file. The op sets up a SinkCtx (its own
+/// jobs port, a fresh internet capability, one HTTP client port per granted
+/// spec, `input`, and `secrets`) and applies the proc to it on this executor's
+/// VM, in-process. Because a sink has side effects, the op's successful result
+/// is marked do_not_cache, so a task cache never serves it.
 pub const SinkTask = struct {
     /// sink is the unit wantfile's sink proc: `Proc[build.SinkCtx] Unit`.
     sink: want.SinkWork,
     /// input is the FS the target's do proc produced, handed to the sink as
     /// SinkCtx.input.
     input: wantfs.Segment,
+    /// http_specs are the HTTP client specs the sink may use, in grant order.
+    /// Each becomes one capability port in SinkCtx.http. Empty for a plain
+    /// build.
+    http_specs: []const sys.http.ClientSpec = &.{},
     /// secrets are the named secret ports granted to the unit file, in WANT
     /// declaration order. Empty for a plain build.
     secrets: []const myc.Port(void, void) = &.{},
@@ -361,7 +381,7 @@ pub const Executor = struct {
         // it is produced.
         var state = Arena.init(jc.io, jc.allocator);
         defer state.deinit();
-        var b = want.Build.init(system, jc.*, state.allocator(), task.srcfs, task.query, task.publish == 1, task.secrets, task.metadata);
+        var b = want.Build.init(system, jc.*, state.allocator(), task.srcfs, task.query, task.publish == 1, task.secrets, task.http, task.metadata);
         const out = try b.run();
         const av = try system.makeAnyValue(want.Output, jc.io, out);
         if (!out.all_ok) return .{ .err = av };
@@ -373,25 +393,46 @@ pub const Executor = struct {
     }
 
     /// execSink runs one unit wantfile's sink: it interns this job's jobs
-    /// port and a fresh internet capability, builds the SinkCtx carrying the
-    /// target's do output as `input` and the file's secret ports as `secrets`,
-    /// and applies the sink proc to it on the shared mvm executor, in-process
-    /// (no mvm.apply child). The internet port is dropped as soon as the proc
-    /// returns, so the capability cannot leak past this op. The successful
-    /// result is marked do_not_cache: a sink has side effects, so the cache
-    /// must never serve it.
+    /// port, a fresh internet capability, and one HTTP client per granted spec;
+    /// builds the SinkCtx carrying the target's do output as `input` and the
+    /// file's secret ports as `secrets`; and applies the sink proc to it on the
+    /// shared mvm executor, in-process (no mvm.apply child). The internet and
+    /// HTTP ports are dropped as soon as the proc returns, so the capabilities
+    /// cannot leak past this op. The successful result is marked do_not_cache:
+    /// a sink has side effects, so the cache must never serve it.
     pub fn execSink(self: *Executor, system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: SinkTask) !sys.Result {
-        _ = alloc;
         const io = jc.io;
         const wo = jc.store.wo();
 
         const internet = try system.add_port(.{ .internet = {} });
         defer system.drop_port(internet);
         const sys_port = try system.add_port(.sys);
+
+        // One HTTP client capability per granted spec. The clients borrow the
+        // single std.http.Client below (the connection pool is keyed by host,
+        // so one client serves them all) and each allows a set of URL
+        // prefixes, so a sink can only reach the hosts it was granted.
+        var client = std.http.Client{ .allocator = jc.allocator, .io = io };
+        defer client.deinit();
+        const clients = try alloc.alloc(sys.HTTPClient, task.http_specs.len);
+        const http_ports = try alloc.alloc(exec_root.HttpPort, task.http_specs.len);
+        var http_tokens = try alloc.alloc(sys.System.MycPort, task.http_specs.len);
+        var started: usize = 0;
+        errdefer for (http_tokens[0..started]) |t| system.drop_port(t);
+        for (task.http_specs, 0..) |spec, i| {
+            const headers = try clientHeaders(jc, alloc, spec, task.secrets);
+            clients[i] = .{ .client = &client, .prefixes = spec.allowed_prefixes, .headers = headers };
+            http_tokens[i] = try system.add_port(.{ .http_client = &clients[i] });
+            started = i + 1;
+            http_ports[i] = .{ .token = http_tokens[i].token };
+        }
+        defer for (http_tokens) |t| system.drop_port(t);
+
         const ctx = want.SinkCtx{
             .jobs = .{ .token = sys_port.token },
             .input = task.input,
             .internet = internet,
+            .http = http_ports,
             .secrets = task.secrets,
             .metadata = task.metadata,
         };
@@ -403,6 +444,38 @@ pub const Executor = struct {
             .ok => |ok| .{ .ok = .{ .value = ok.value, .do_not_cache = true } },
             .err => res,
         };
+    }
+
+    /// clientHeaders builds one client's header list: the spec's static
+    /// headers, then one header per credential resolved from the sink's
+    /// granted secrets. The secret values are read host-side and copied into
+    /// `alloc` (the sink's arena), so they never enter the VM. Returns the
+    /// spec's own list when it has no credentials.
+    fn clientHeaders(jc: *sys.Ctx, alloc: std.mem.Allocator, spec: sys.http.ClientSpec, secrets: []const myc.Port(void, void)) ![]const sys.http.Header {
+        if (spec.credentials.len == 0) return spec.headers;
+        var out = std.array_list.Managed(sys.http.Header).init(alloc);
+        errdefer out.deinit();
+        for (spec.headers) |h| try out.append(h);
+        for (spec.credentials) |cred| {
+            const value = try resolveCredential(jc, alloc, secrets, cred);
+            try out.append(.{ .key = cred.header, .value = value });
+        }
+        return out.toOwnedSlice();
+    }
+
+    /// resolveCredential looks `cred.key` up in every secret map the sink was
+    /// granted and returns `cred.prefix ++ value`, allocated from `alloc`.
+    fn resolveCredential(jc: *sys.Ctx, alloc: std.mem.Allocator, secrets: []const myc.Port(void, void), cred: sys.http.Credential) ![]const u8 {
+        for (secrets) |port| {
+            const cap = jc.lookupPort(port) orelse continue;
+            switch (cap) {
+                .secrets => |map| if (map.get(cred.key)) |token| {
+                    return try std.fmt.allocPrint(alloc, "{s}{s}", .{ cred.prefix, token });
+                },
+                else => {},
+            }
+        }
+        return error.MissingHttpCredential;
     }
 
     /// execPick shifts the selected path to the root of a new filesystem. It

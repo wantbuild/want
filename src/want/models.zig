@@ -51,6 +51,15 @@ pub const Secret = struct {
     }
 };
 
+/// Http is one WANT `.http` grant: a pattern selecting the planning files
+/// that may access a set of named HTTP clients. It has exactly the shape of
+/// Secret: the names are supplied on the command line (`--http NAME:PATH`,
+/// where a PATH starting with `@` names a client spec in the config's http
+/// directory) and resolve to host-granted `HTTPClient`s. On the wire it is
+/// the plain product `(#Product paths.Set (#List String))`, so `Secret` and
+/// `Http` are the same type and share `secretNamesFor`.
+pub const Http = Secret;
+
 /// ModuleConfig is the parsed form of a module's root WANT file. Path
 /// filtering is configured separately by the root `.wantignore` file.
 pub const ModuleConfig = struct {
@@ -171,17 +180,22 @@ pub const Work = myc.Proc(MycBuildCtx, myc.AnyValue);
 
 /// SinkCtx is the context handed to a unit wantfile's .sink proc: the build's
 /// job port (so the sink can spawn child ops), the FS the target's do proc
-/// produced (as `input`), an internet capability port, the named secrets
-/// granted to the unit file, and the build's metadata namespace. It mirrors
-/// the spore stdlib's build.SinkCtx (`(#Struct {.jobs = JobCtx .input = FS
-/// .internet = (#Port Unit Unit) .secrets = (#List (#Port Unit Unit))
-/// .metadata = ns.NS})`). By convention the jobs port comes first, matching
-/// build.Ctx and download.DownloadCtx. secrets is empty unless the build is
-/// publishing and the file has grants.
+/// produced (as `input`), an internet capability port, the HTTP client ports
+/// granted to the unit file, the named secrets granted to the unit file, and
+/// the build's metadata namespace. It mirrors the spore stdlib's build.SinkCtx
+/// (`(#Struct {.jobs = JobCtx .input = FS .internet = (#Port Unit Unit) .http =
+/// http.Clients .secrets = (#List (#Port Unit Unit)) .metadata = ns.NS})`). By
+/// convention the jobs port comes first, matching build.Ctx and
+/// download.DownloadCtx. http and secrets are empty unless the build grants
+/// them.
 pub const SinkCtx = struct {
     jobs: exec.JobPort,
     input: wantfs.Segment,
     internet: myc.Port(void, void),
+    /// http is the list of HTTP client ports granted to the unit file: one
+    /// per `--http` client, in grant order. Each is the typed `http.Client`
+    /// from want:http.
+    http: []const exec.HttpPort = &.{},
     /// secrets is the list of named secret ports granted to the unit file,
     /// in WANT declaration order.
     secrets: []const myc.Port(void, void) = &.{},
@@ -293,6 +307,12 @@ pub const Plan = struct {
     /// is sometimes a struct literal, whose body must name every declared
     /// field; keeping it a separate export leaves existing WANTs valid.
     secret_grants: []const Secret = &.{},
+    /// http_grants is the root WANT's optional `.http` export: which planning
+    /// files may access which named HTTP clients. Empty when the WANT exports
+    /// no `.http`. Like secret_grants it lives outside ModuleConfig because
+    /// the WANT is sometimes a struct literal, whose body must name every
+    /// declared field.
+    http_grants: []const Http = &.{},
     /// budget is the root WANT's optional `.budget` export: the total resource
     /// ceiling for this module's whole build, including everything its child
     /// jobs claim. It is a `build.Cost` (`sys.Cost`). It is null when the

@@ -259,6 +259,7 @@ pub const Executor = struct {
                         .stdout => return error.StdoutPortNotForMounts,
                         .stderr => return error.StderrPortNotForMounts,
                         .internet => return error.InternetPortNotForMounts,
+                        .http_client => return error.HttpPortNotForMounts,
                         .secret => return error.SecretPortNotForMounts,
                         // A secrets port becomes a directory of files inside
                         // the container: materialize the map into a staging dir

@@ -113,7 +113,7 @@ test "want stdlib packages compile cleanly" {
     // same way, exercising the release upload wrapper. The list covers every
     // package the build's planning files reach, so a package that only a
     // planning file imports cannot rot unseen.
-    for ([_][]const u8{ "want:build", "want:build/paths", "want:host", "want:docker", "want:linux", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:appimage", "want:mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian", "want:vm/crosvm", "want:vm/qemu" }) |pkg| {
+    for ([_][]const u8{ "want:build", "want:http", "want:build/paths", "want:host", "want:docker", "want:linux", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:appimage", "want:mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian", "want:vm/crosvm", "want:vm/qemu" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
@@ -845,7 +845,7 @@ fn launchRootLimit(alloc: std.mem.Allocator, root: sys.Cost, files: []const Fixt
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, system.store.rw().wo(), srcfs);
 
     const md = try myccanon.makeNS(io, system.store.rw().wo(), &.{});
-    const spawned = try want.launch(&system, srcfs, &.{}, false, &.{}, md);
+    const spawned = try want.launch(&system, srcfs, &.{}, false, &.{}, &.{}, md);
     const budget = spawned[1].budget;
     _ = spawned[1].await() catch {};
     return budget;
@@ -931,7 +931,7 @@ test "launch with a zero budget fails the build" {
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
 
     const md = try myccanon.makeNS(io, rw.wo(), &.{});
-    const spawned = try want.launch(&system, srcfs, &.{}, false, &.{}, md);
+    const spawned = try want.launch(&system, srcfs, &.{}, false, &.{}, &.{}, md);
     try std.testing.expectEqual(@as(u64, 0), spawned[1].budget.memory);
     try std.testing.expectEqual(@as(u64, 0), spawned[1].budget.cpu);
     const res = try spawned[1].await();
@@ -1977,6 +1977,7 @@ const build_errors = [_]anyerror{
     error.SubbuildFailed,
     error.DuplicateOutput,
     error.MissingSecrets,
+    error.MissingHttp,
 };
 
 /// buildError maps a build job's err payload back to an error value: a
@@ -2000,7 +2001,7 @@ fn buildError(system: *sys.System, val: myc.AnyValue) anyerror {
 /// given build query and returns the build's Output, or its error. It is a
 /// workspace build: no metadata.
 fn runBuildOutput(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool) anyerror!want.Output {
-    return runBuildOutputFull(system, srcfs, query, publish, &.{}, null);
+    return runBuildOutputFull(system, srcfs, query, publish, &.{}, &.{}, null);
 }
 
 /// findJobByOp returns the first job in `root`'s subtree (root excluded)
@@ -2049,23 +2050,29 @@ fn directJobByOp(io: std.Io, alloc: std.mem.Allocator, root: *sys.Job, op: []con
 /// runBuildOutputMeta is runBuildOutput with an optional metadata namespace:
 /// null is the empty namespace, a value is what `build-git` would pass.
 fn runBuildOutputMeta(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, metadata: ?myccanon.NS) anyerror!want.Output {
-    return runBuildOutputFull(system, srcfs, query, publish, &.{}, metadata);
+    return runBuildOutputFull(system, srcfs, query, publish, &.{}, &.{}, metadata);
 }
 
 /// runBuildOutputSecrets is runBuildOutput with named secrets for a publish
 /// build.
 fn runBuildOutputSecrets(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret) anyerror!want.Output {
-    return runBuildOutputFull(system, srcfs, query, publish, secrets, null);
+    return runBuildOutputFull(system, srcfs, query, publish, secrets, &.{}, null);
+}
+
+/// runBuildOutputHttp is runBuildOutput with named HTTP clients for a publish
+/// build.
+fn runBuildOutputHttp(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, http: []const exec.want_exec.NamedHttp) anyerror!want.Output {
+    return runBuildOutputFull(system, srcfs, query, publish, &.{}, http, null);
 }
 
 /// runBuildOutputFull runs `srcfs` as a root want.build job in `system` with
-/// the given build query, secrets, and metadata namespace (null means the
-/// empty namespace) and returns the build's Output, or its error.
-fn runBuildOutputFull(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret, metadata: ?myccanon.NS) anyerror!want.Output {
+/// the given build query, secrets, HTTP clients, and metadata namespace (null
+/// means the empty namespace) and returns the build's Output, or its error.
+fn runBuildOutputFull(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret, http: []const exec.want_exec.NamedHttp, metadata: ?myccanon.NS) anyerror!want.Output {
     const io = system.io;
     const rw = system.store.rw();
     const md = metadata orelse try myccanon.makeNS(io, rw.wo(), &.{});
-    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), srcfs, query, publish, secrets, md);
+    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), srcfs, query, publish, secrets, http, md);
     const res = spawned[1].await() catch |err| return err;
     const val = switch (res) {
         .ok => |v| v.value,
@@ -3007,7 +3014,7 @@ test "publish checks and attaches secret grants" {
     const named = [_]exec.want_exec.NamedSecret{.{ .name = "cloudflare", .port = port }};
 
     const md = try myccanon.makeNS(io, rw.wo(), &.{});
-    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, true, &named, md);
+    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, true, &named, &.{}, md);
     const res = try spawned[1].await();
     const val = switch (res) {
         .ok => |v| v.value,
@@ -3020,6 +3027,64 @@ test "publish checks and attaches secret grants" {
     const task = try exec.task_marshaller.unwrapAnyValue(exec.want_exec.SinkTask, io, aalloc, rw.ro(), sink_job.info().task.input);
     try std.testing.expectEqual(@as(usize, 1), task.secrets.len);
     try std.testing.expectEqual(port.token, task.secrets[0].token);
+}
+
+test "publish checks and attaches http grants" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{ .budget = try sys.hostCost() });
+    defer system.deinit();
+
+    var fixtures = stores.Mem.init(alloc);
+    defer fixtures.deinit();
+    const fw = fixtures.rw();
+
+    // The WANT grants the "api" HTTP client to the whole module; the unit
+    // file has a sink. `.deps` and `.http` are export-form, so the grant rides
+    // alongside the config rather than inside a struct literal.
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n.http = [{{.all = {}}, [\"api\"]}]\n");
+    const sink_file = try file(io, fw.wo(), "sink.txt.want", 0o100644, sinkUnitSnippet);
+    const srcfs = try segment(io, alloc, fw.wo(), &.{
+        want_file[0], want_file[1],
+        sink_file[0], sink_file[1],
+    });
+    defer srcfs.deinit(alloc);
+
+    const rw = system.store.rw();
+    try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fw.ro(), rw.wo(), srcfs);
+
+    // Publishing without the granted session fails before any target runs.
+    try std.testing.expectError(error.MissingHttp, runBuildOutputHttp(&system, srcfs, &.{}, true, &.{}));
+
+    // Supplying it lets the publish run; the sink's task must carry exactly
+    // the granted client spec (allowed prefixes and headers).
+    const api_prefixes = [_][]const u8{"https://api.example.com/"};
+    const api_headers = [_]sys.http.Header{.{ .key = "Accept", .value = "application/json" }};
+    const named = [_]exec.want_exec.NamedHttp{.{ .name = "api", .spec = .{ .allowed_prefixes = &api_prefixes, .headers = &api_headers } }};
+    const md = try myccanon.makeNS(io, rw.wo(), &.{});
+    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, true, &.{}, &named, md);
+    const res = try spawned[1].await();
+    const val = switch (res) {
+        .ok => |v| v.value,
+        .err => |v| return buildError(&system, v),
+    };
+    const out = try system.unwrapAnyValue(want.Output, io, aalloc, val);
+    try std.testing.expect(out.all_ok);
+
+    const sink_job = try findJobByOp(io, aalloc, spawned[1], "want.sink");
+    const task = try exec.task_marshaller.unwrapAnyValue(exec.want_exec.SinkTask, io, aalloc, rw.ro(), sink_job.info().task.input);
+    try std.testing.expectEqual(@as(usize, 1), task.http_specs.len);
+    try std.testing.expectEqual(@as(usize, 1), task.http_specs[0].allowed_prefixes.len);
+    try std.testing.expectEqualStrings("https://api.example.com/", task.http_specs[0].allowed_prefixes[0]);
+    try std.testing.expectEqual(@as(usize, 1), task.http_specs[0].headers.len);
+    try std.testing.expectEqualStrings("Accept", task.http_specs[0].headers[0].key);
+    try std.testing.expectEqualStrings("application/json", task.http_specs[0].headers[0].value);
 }
 
 // sinkMismatchSnippet is a unit wantfile whose sink runs download.checked
@@ -3073,7 +3138,7 @@ test "a failing sink reports its child's failure, not the panic mechanism" {
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fw.ro(), rw.wo(), srcfs);
 
     const md = try myccanon.makeNS(io, rw.wo(), &.{});
-    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, true, &.{}, md);
+    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, true, &.{}, &.{}, md);
     const res = try spawned[1].await();
     try std.testing.expect(res == .err);
 

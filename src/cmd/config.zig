@@ -168,7 +168,11 @@ pub const Config = struct {
     }
 
     fn dirFilter(p: []const u8) bool {
-        return !std.mem.startsWith(u8, p, "secret/");
+        // Secret values and HTTP session specs are read individually (never
+        // compiled into the config package), so neither subdirectory is part
+        // of the package.
+        return !std.mem.startsWith(u8, p, "secret/") and
+            !std.mem.startsWith(u8, p, "http/");
     }
 
     /// budget resolves the root-job ceiling: the module's `.budget` export when
@@ -214,6 +218,45 @@ pub const Config = struct {
         const sdir = try self.secretsDir(io);
         defer sdir.close(io);
         return sdir.readFileAlloc(io, name, a, .unlimited);
+    }
+
+    pub fn httpDir(self: Config, io: std.Io) !std.Io.Dir {
+        const http_subpath = "http";
+        return self.dir.openDir(io, http_subpath, .{ .iterate = true });
+    }
+
+    /// listHttpSessions appends the names of each HTTP session spec to out;
+    /// every name is allocated with `a`. A config with no http directory has
+    /// no sessions. Like listSecrets, a `.sp` suffix is stripped, so a spec
+    /// may be kept as either `name` or `name.sp`.
+    pub fn listHttpSessions(self: Config, io: std.Io, a: std.mem.Allocator, out: *std.ArrayList([]const u8)) !void {
+        const dir = self.httpDir(io) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer dir.close(io);
+        var it = dir.iterate();
+        const init_len = out.items.len;
+        while (try it.next(io)) |ent| {
+            const name = if (std.mem.endsWith(u8, ent.name, ".sp"))
+                try a.dupe(u8, ent.name[0 .. ent.name.len - 3])
+            else
+                try a.dupe(u8, ent.name);
+            errdefer a.free(name);
+            try out.append(a, name);
+        }
+        const final_len = out.items.len;
+        std.sort.block([]const u8, out.items[init_len..final_len], {}, lessThanName);
+    }
+
+    /// getHttpSession reads the HTTP session spec source at `name` in the
+    /// config's http directory. The spec is a spore script ending in a
+    /// `want:http.ClientSpec` value; the http loader compiles and evaluates
+    /// it (see cmd/http.zig).
+    pub fn getHttpSession(self: Config, io: std.Io, a: std.mem.Allocator, name: []const u8) ![]const u8 {
+        const hdir = try self.httpDir(io);
+        defer hdir.close(io);
+        return hdir.readFileAlloc(io, name, a, .unlimited);
     }
 
     /// getSecrets compiles the file at `name` in the secret directory as a
@@ -413,6 +456,78 @@ test "getSecrets compiles a secret file into its exported map" {
     const gh_text = try zigcelium.unwrapAnyValue([]u8, io, alloc, mem.ro(), gh);
     defer alloc.free(gh_text);
     try std.testing.expectEqualStrings("gh", gh_text);
+}
+
+test "listHttpSessions lists the names in the http directory" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "http");
+    try tmp.dir.writeFile(io, .{ .sub_path = "http/github", .data = "https://api.github.com\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "http/cloudflare.sp", .data = "https://api.cloudflare.com\n" });
+
+    const config = Config.init(tmp.dir);
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |name| alloc.free(name);
+        names.deinit(alloc);
+    }
+    try config.listHttpSessions(io, alloc, &names);
+
+    // The appended names come back sorted, and a `.sp` suffix is stripped.
+    try std.testing.expectEqual(@as(usize, 2), names.items.len);
+    try std.testing.expectEqualStrings("cloudflare", names.items[0]);
+    try std.testing.expectEqualStrings("github", names.items[1]);
+}
+
+test "listHttpSessions is empty without an http directory" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const config = Config.init(tmp.dir);
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    try config.listHttpSessions(io, alloc, &names);
+    try std.testing.expectEqual(@as(usize, 0), names.items.len);
+}
+
+test "getHttpSession returns the named spec's bytes" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "http");
+    try tmp.dir.writeFile(io, .{ .sub_path = "http/github", .data = "https://api.github.com\n" });
+
+    const config = Config.init(tmp.dir);
+    const bytes = try config.getHttpSession(io, alloc, "github");
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("https://api.github.com\n", bytes);
+}
+
+test "loadPackage ignores the secret and http directories" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Neither subdirectory is spore source; if the package compiled them the
+    // malformed contents would fail the config load.
+    try tmp.dir.createDirPath(io, "secret");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret/token", .data = "not spore\n" });
+    try tmp.dir.createDirPath(io, "http");
+    try tmp.dir.writeFile(io, .{ .sub_path = "http/github", .data = "https://api.github.com\n" });
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+    const config = Config.init(tmp.dir);
+    _ = try config.loadPackage(io, alloc, mem.rw());
 }
 
 test "getSecrets fails for a missing secret" {

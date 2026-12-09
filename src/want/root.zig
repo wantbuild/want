@@ -21,7 +21,11 @@ pub const GitInfo = models.GitInfo;
 pub const gitMetadata = models.gitMetadata;
 pub const ModuleConfig = models.ModuleConfig;
 pub const Secret = models.Secret;
+pub const Http = models.Http;
 pub const secretNamesFor = models.secretNamesFor;
+/// httpNamesFor resolves a planning file's `.http` grants; `Http` shares
+/// `Secret`'s shape, so it is the same helper.
+pub const httpNamesFor = models.secretNamesFor;
 pub const Target = models.Target;
 pub const Work = models.Work;
 pub const Sink = models.Sink;
