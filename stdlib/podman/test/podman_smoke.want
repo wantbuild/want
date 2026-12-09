@@ -54,7 +54,7 @@ smokeBudget = (build.Cost {
 		.algo = "sha256"
 		.hash = (debianDigest)
 	})
-	res   = (linux.runWith jc smokeBudget {
+	res   = (linux.amd64_cspawn jc smokeBudget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", (script)]
 		.env     = ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"]

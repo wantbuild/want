@@ -100,7 +100,7 @@ pub const NetSpec = struct {
 /// writes through the context's stdout stream); `private` and `loopback` need
 /// none.
 fn marshalNetBackend(bsys: *sys.System, io: std.Io, wo: stores.WO, spec: NetSpec, stdio: Stdio) !myc.AnyValue {
-    const Backend = exec.linux.CSpawnTask.NetBackend;
+    const Backend = exec.vm.NetBackend;
     const backend: Backend = switch (spec.backend) {
         .internet => .{ .internet = try bsys.add_port(.{ .internet = {} }) },
         .private => .private,

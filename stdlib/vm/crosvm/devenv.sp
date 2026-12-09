@@ -85,7 +85,7 @@ rm -rf /env/lib/apk /env/etc/apk /env/var/cache/apk /env/var/log/apk.log
 fetchDevenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap RootPin pin)
 	jc  = dc.jobs
-	res = (linux.run jc {
+	res = (linux.amd64_cspawn jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", installScript]
 		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]

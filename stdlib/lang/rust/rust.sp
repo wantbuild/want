@@ -165,7 +165,7 @@ fetchEnv = ((#List String) [
 fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap Pin pin)
 	jc  = dc.jobs
-	res = (linux.runWith jc (b.budget jc) {
+	res = (linux.amd64_cspawn jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", fetchScript]
 		.env     = (#concat p.env fetchEnv)
@@ -275,7 +275,7 @@ spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CS
 	rustcTool = (rustcDist ctx)
 	cargoTool = (cargoDist ctx)
 
-	(linux.runWith ctx.jc ctx.budget {
+	(linux.amd64_cspawn ctx.jc ctx.budget {
 		.init    = (linux.initPath init_path)
 		.args    = args
 		.env     = (#concat ctx.env cmdEnv)

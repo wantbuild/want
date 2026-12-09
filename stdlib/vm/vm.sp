@@ -18,21 +18,62 @@ host  = (#import "host")
 	.source    = BlockSrc
 })
 
-/// FSOutput is a fresh, empty output share: the intended capacity in bytes.
-.FSOutput = (#Struct {.size = B64})
-
-/// FSDev is one virtio-fs share: the guest sees them tagged fs0, fs1, ... in
-/// order. A share is a read-only snapshot of an FS, the run's output
-/// directory (`size` is the intended capacity in bytes, advisory today), a
-/// fresh host-disk-backed scratch directory (`size` advisory), or a named
-/// persistent cache directory shared across runs.
-.FSDev = (#TaggedUnion {
+/// FSSource is the backing for one filesystem mount, matching the host's
+/// FSSource: a read-only snapshot, an output whose upper is captured, a fresh
+/// scratch drive, a persistent cache, or a host directory (port). Every
+/// non-snapshot source is an overlay of `lower` and a local upper.
+.FSSource = (#TaggedUnion {
 	.snapshot = build.FS
-	.output   = FSOutput
-	.drive    = B64
-	.cache    = String
-	.root     = build.FS
+	.output   = OverlaySrc
+	.drive    = OverlaySrc
+	.cache    = CacheSrc
+	.port     = PortSrc
 })
+
+/// OverlaySrc is the lower (optional) plus the advisory size for output and
+/// drive mounts.
+.OverlaySrc = (#Struct {
+	.lower = (#Sum Unit build.FS)
+	.size  = B64
+})
+
+/// CacheSrc is a persistent cache: an optional lower plus a name shared across
+/// runs.
+.CacheSrc = (#Struct {
+	.lower = (#Sum Unit build.FS)
+	.name  = String
+})
+
+/// PortSrc is a host directory behind a capability port, served with
+/// permission mapping. The executor resolves the token to a host_ro or
+/// host_rw path.
+.PortSrc = (#Port Unit Unit)
+
+/// FSMount pins a guest-absolute path to a filesystem source.
+.FSMount = (#Struct {
+	.dst = String
+	.src = FSSource
+})
+
+/// FSBackend is the machine's filesystem: one virtio-fs device serving a mount
+/// table. The entry at "/" is the root.
+.FSBackend = (#Struct {
+	.mounts = (#List FSMount)
+})
+
+/// ShmRegion is a shared-memory region device.
+.ShmRegion = (#Struct {.size = B64})
+
+/// DeviceBackend is one kind of device attached to a machine.
+.DeviceBackend = (#TaggedUnion {
+	.fs    = FSBackend
+	.net   = NetworkConfig
+	.block = BlockDev
+	.shm   = ShmRegion
+})
+
+/// DeviceMount is one device in a machine's device list.
+.DeviceMount = (#Struct {.backend = DeviceBackend})
 
 /// NetworkConfig brings up one guest interface backed by a vhost-user-net
 /// device, mirroring linux's NetworkConfig: `name` is the guest interface
@@ -42,24 +83,99 @@ host  = (#import "host")
 	.backend = host.NetBackend
 })
 
+/// StdioIn is where the guest process's stdin comes from.
+.StdioIn = (#TaggedUnion {
+	.closed = Unit
+	.empty  = Unit
+	.port   = (#Port Unit Unit)
+})
+
+/// StdioOut is where a guest process stream goes.
+.StdioOut = (#TaggedUnion {
+	.none = Unit
+	.log  = Unit
+	.port = (#Port Unit Unit)
+})
+
+/// Stdio wires the guest process's standard streams.
+.Stdio = (#Struct {
+	.stdin  = StdioIn
+	.stdout = StdioOut
+	.stderr = StdioOut
+})
+
+/// stdioLog is the default stdio: closed stdin, both outputs to the job log.
+.stdioLog = \() Stdio {
+	{.stdin = {.closed = {}} .stdout = {.log = {}} .stderr = {.log = {}}}
+}
+
 /// AMD64Task is the input to every vm.<arch> operator: the kernel to boot, its
-/// command line, an optional initrd, the block devices, the virtio-fs
-/// shares, and the network interfaces. The guest architecture is the op name;
-/// the task shape is the same for amd64, arm64, and riscv64. The field order
-/// mirrors the host's AMD64Task exactly.
+/// command line, an optional initrd, and the device list. The guest
+/// architecture is the op name; the task shape is the same for amd64, arm64,
+/// and riscv64. The field order mirrors the host's MachineTask exactly.
 .AMD64Task = (#Struct {
 	.kernel  = build.FS
 	.kargs   = (#List String)
 	.initrd  = (#Sum Unit build.FS)
-	.block   = (#List BlockDev)
-	.fs      = (#List FSDev)
-	.network = (#List NetworkConfig)
+	.devices = (#List DeviceMount)
+	.stdio   = Stdio
 })
 
 /// some wraps an FS as an optional's Some case: optionals marshal as a
 /// two-variant sum, None (void) first and Some second.
 .some = \(root: build.FS) (#Sum Unit build.FS) {
 	((#Sum Unit build.FS) 1: root)
+}
+
+/// none is the empty optional FS.
+.none = \() (#Sum Unit build.FS) {
+	((#Sum Unit build.FS) 0: {})
+}
+
+/// mount pins a source to a guest path.
+.mount = \(dst: String, src: FSSource) FSMount {
+	{.dst = dst .src = src}
+}
+
+/// snapshot is a read-only stored tree.
+.snapshot = \(root: build.FS) FSSource {
+	{.snapshot = root}
+}
+
+/// output is a mount whose local upper is captured as the run's output; `lower`
+/// is its read-only base (use `none` for an empty base).
+.output = \(lower: (#Sum Unit build.FS), size: B64) FSSource {
+	{.output = {.lower = lower .size = size}}
+}
+
+/// drive is a fresh, host-disk-backed scratch upper removed when the run ends.
+.drive = \(lower: (#Sum Unit build.FS), size: B64) FSSource {
+	{.drive = {.lower = lower .size = size}}
+}
+
+/// cache is a persistent upper under the executor's state dir, shared by name.
+.cache = \(lower: (#Sum Unit build.FS), name: String) FSSource {
+	{.cache = {.lower = lower .name = name}}
+}
+
+/// port serves the host directory behind `p` (read-only or writable).
+.port = \(p: (#Port Unit Unit)) FSSource {
+	{.port = p}
+}
+
+/// fsDevice builds the filesystem device from a mount table.
+.fsDevice = \(mounts: (#List FSMount)) DeviceMount {
+	(#cast DeviceMount {.backend = (#cast DeviceBackend {.fs = (#cast FSBackend {.mounts = mounts})})})
+}
+
+/// netDevice wraps one network interface as a device.
+.netDevice = \(n: NetworkConfig) DeviceMount {
+	{.backend = {.net = n}}
+}
+
+/// blockDevice wraps one block device as a device.
+.blockDevice = \(b: BlockDev) DeviceMount {
+	{.backend = {.block = b}}
 }
 
 /// Output is what a run produced, matching the host's Output: nothing, a disk
@@ -79,41 +195,6 @@ host  = (#import "host")
 	.exit_code = B8
 	.output    = Output
 })
-
-/// snapshotShare is a read-only share of a stored tree.
-.snapshotShare = \(root: build.FS) FSDev {
-	{.snapshot = root}
-}
-
-/// outputShare is the fresh, empty directory a run writes its output into.
-/// At most one output is allowed per task.
-.outputShare = \(size: B64) FSDev {
-	{.output = {.size = size}}
-}
-
-/// driveShare is a fresh, empty, host-disk-backed scratch directory shared
-/// over virtio-fs and removed when the run ends. Use it for scratch too large
-/// for guest RAM; `size` is advisory.
-.driveShare = \(size: B64) FSDev {
-	{.drive = size}
-}
-
-/// cacheShare is a named cache directory under the executor's state dir,
-/// shared over virtio-fs and reused across runs. A task with a cache share is
-/// not hermetic, so the build system never caches its result; the name must be
-/// a simple name (letters, digits, `_`, `.`, `-`).
-.cacheShare = \(name: String) FSDev {
-	{.cache = name}
-}
-
-/// rootShare is a writable copy of `tree` shared with the guest and tagged
-/// `root` (not fsN). A guest mounts it at / and chroots, so its own root is a
-/// real mount under the rootfs rather than the initramfs rootfs itself; only
-/// then can a container in it pivot_root, which is what a nested user
-/// namespace needs. Writes are discarded when the run ends.
-.rootShare = \(tree: build.FS) FSDev {
-	{.root = tree}
-}
 
 /// Pinned Alpine 3.23.2 netboot inputs, audited against the bytes fetched.
 /// The versioned netboot-3.23.2/ directory is immutable; the unversioned
@@ -154,6 +235,19 @@ initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc2872
 	tree    = (build.merge jc [base, overlay])
 
 	(build.cpio jc tree)
+}
+
+/// initramfsTree unpacks the pinned Alpine netboot initramfs to a tree: the
+/// minimal busybox userland a task with no root mount falls back on.
+.initramfsTree = \(jc: build.JobCtx) build.FS {
+	initram = (build.downloadFile jc {
+		.urls        = [initramfsURL]
+		.hash        = initramfsHash
+		.algo        = build.HashAlgo.SHA256
+		.compression = build.CompressionFormat.GZIP
+	})
+
+	(build.uncpio jc initram)
 }
 
 /// amd64 boots the VM described by task through the vm.amd64 executor and

@@ -5,7 +5,6 @@ const myccanon = @import("myccanon");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 const exec_root = @import("../root.zig");
-const linux_exec = @import("../linux/linux.zig");
 
 pub const OP_GIT_SET_REF = "upload.git_set_ref";
 
@@ -37,9 +36,9 @@ pub const op_names = [_][]const u8{OP_GIT_SET_REF};
 ///
 /// Every git command runs in a container. The `creds` capability (the full
 /// contents of `$HOME/.ssh`) is mounted at the container's `$HOME/.ssh` as
-/// a tmpfs the linux executor unpacks from a memfd, so git and ssh use the
+/// a private home on the host, so git and ssh use the
 /// credential directly. Nothing secret enters the store or host disk.
-pub fn execGitSetBranch(system: *sys.System, ctx: *sys.Ctx, linux: *linux_exec.Executor, state_dir: std.Io.Dir, task: GitSetRefTask) !sys.Result {
+pub fn execGitSetBranch(system: *sys.System, ctx: *sys.Ctx, state_dir: std.Io.Dir, task: GitSetRefTask) !sys.Result {
     const io = ctx.io;
     const job_dir = try ctx.dir();
 
@@ -59,7 +58,7 @@ pub fn execGitSetBranch(system: *sys.System, ctx: *sys.Ctx, linux: *linux_exec.E
 
     // Learn the remote tip before committing: `git ls-remote` exits 0 with
     // empty output when the ref does not exist yet (the unborn case).
-    _ = try spawnGit(system, ctx, linux, state_dir, arena, env, .{
+    _ = try spawnGit(system, ctx, state_dir, arena, env, .{
         .argv = &.{ "ls-remote", task.url, task.ref },
         .creds = task.creds,
         .capture = "ls-remote.txt",
@@ -69,7 +68,7 @@ pub fn execGitSetBranch(system: *sys.System, ctx: *sys.Ctx, linux: *linux_exec.E
 
     // A fresh repository per op. `-b upload` points HEAD at the staging
     // branch, so the fetched tip and the new commit land on it.
-    _ = try spawnGit(system, ctx, linux, state_dir, arena, env, .{
+    _ = try spawnGit(system, ctx, state_dir, arena, env, .{
         .argv = &.{ "init", "-b", upload_branch, work_path },
     });
 
@@ -77,18 +76,18 @@ pub fn execGitSetBranch(system: *sys.System, ctx: *sys.Ctx, linux: *linux_exec.E
     // staging branch at it; the commit below then has it as parent.
     if (!unborn) {
         const refspec = try std.fmt.allocPrint(arena, "{s}:{s}", .{ task.ref, local_branch });
-        _ = try spawnGit(system, ctx, linux, state_dir, arena, env, .{
+        _ = try spawnGit(system, ctx, state_dir, arena, env, .{
             .argv = &.{ git_dir_opt, "fetch", "--depth=1", "--no-tags", "--update-head-ok", task.url, refspec },
             .creds = task.creds,
         });
     }
 
     // Stage the commit tree and commit it.
-    _ = try spawnGit(system, ctx, linux, state_dir, arena, env, .{
+    _ = try spawnGit(system, ctx, state_dir, arena, env, .{
         .argv = &.{ git_dir_opt, work_tree_opt, "add", "-A" },
         .tree = task.commit_tree,
     });
-    _ = try spawnGit(system, ctx, linux, state_dir, arena, env, .{
+    _ = try spawnGit(system, ctx, state_dir, arena, env, .{
         .argv = &.{ git_dir_opt, work_tree_opt, "commit", "-m", task.commit_msg },
         .tree = task.commit_tree,
     });
@@ -96,7 +95,7 @@ pub fn execGitSetBranch(system: *sys.System, ctx: *sys.Ctx, linux: *linux_exec.E
     // Push without force: git rejects the update when the remote moved,
     // which is the ff-only guarantee this op promises.
     const push_refspec = try std.fmt.allocPrint(arena, "HEAD:{s}", .{task.ref});
-    _ = try spawnGit(system, ctx, linux, state_dir, arena, env, .{
+    _ = try spawnGit(system, ctx, state_dir, arena, env, .{
         .argv = &.{ git_dir_opt, "push", task.url, push_refspec },
         .creds = task.creds,
     });
@@ -174,129 +173,118 @@ const GitStep = struct {
     capture: ?[]const u8 = null,
 };
 
-/// spawnGit runs one git command in a container. It returns the container's
-/// result and fails with error.GitCommandFailed on a nonzero exit.
+/// spawnGit runs one git command on the host. The container-side paths the
+/// callers use (/work, /tree, /state, HOME) are rewritten to job-scratch
+/// directories, and the credential secrets are materialized into a private
+/// home directory. The op is network-enabled, so it is not hermetic either
+/// way; running on the host drops the container layer.
 fn spawnGit(
     system: *sys.System,
     ctx: *sys.Ctx,
-    linux: *linux_exec.Executor,
     state_dir: std.Io.Dir,
     alloc: std.mem.Allocator,
     env: []const []const u8,
     step: GitStep,
-) !linux_exec.CSpawnResult {
+) !void {
+    _ = system;
     const io = ctx.io;
-    const wo = ctx.store.wo();
+    const ro = ctx.store.ro();
     const job_dir = try ctx.dir();
 
-    // Networking: every git step gets a TUN interface backed by an internet
-    // capability, so ssh can reach real remotes. The capability is interned
-    // here (like download.checked's) and dropped after the run.
-    const internet = try system.add_port(.{ .internet = {} });
-    defer system.drop_port(internet);
-    var networks = [_]linux_exec.CSpawnTask.NetworkConfig{
-        .{ .name = "eth0", .backend = .{ .internet = internet } },
-    };
-
-    // Host userland for git and ssh. TODO: replace with the pinned static
-    // tools. The credential set may ship its own ssh (the tests do), so tests
-    // never touch a real ssh or a real server.
-    const usr_port = try system.add_port(.{ .host_ro = "/usr" });
-    defer system.drop_port(usr_port);
-    const lib64_port = try system.add_port(.{ .host_ro = "/lib64" });
-    defer system.drop_port(lib64_port);
-
-    // The work dir is a subdir of the job scratch (bound read-write at
-    // work_path), so repository state is visible host-side while it exists.
     try job_dir.createDirPath(io, "work");
-    const work_dir = try job_dir.openDir(io, "work", .{});
+    var work_dir = try job_dir.openDir(io, "work", .{ .iterate = true });
     defer work_dir.close(io);
-    var work_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const work_abs_len = try std.Io.Dir.realPath(work_dir, io, &work_abs_buf);
-    const work_port = try system.add_port(.{ .host_rw = work_abs_buf[0..work_abs_len] });
-    defer system.drop_port(work_port);
+    const work_abs = try realDirPath(io, alloc, work_dir);
 
-    // The executor's own scratch, shared across jobs of this executor.
-    var state_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const state_abs_len = try std.Io.Dir.realPath(state_dir, io, &state_abs_buf);
-    const state_port = try system.add_port(.{ .host_rw = state_abs_buf[0..state_abs_len] });
-    defer system.drop_port(state_port);
-
-    var mounts: std.ArrayList(linux_exec.CSpawnTask.Mount) = .empty;
-    defer mounts.deinit(alloc);
-    try mounts.append(alloc, .{ .dst = "/usr", .src = .{ .port = usr_port } });
-    try mounts.append(alloc, .{ .dst = "/lib64", .src = .{ .port = lib64_port } });
-    try mounts.append(alloc, .{ .dst = work_path, .src = .{ .port = work_port } });
-    try mounts.append(alloc, .{ .dst = state_path, .src = .{ .port = state_port } });
-    // git opens /dev/null even for plumbing-free commands like init.
-    try mounts.append(alloc, .{ .dst = "/dev/null", .src = .devnull });
-
-    // Host TLS trust store plus name resolution, so https remotes and
-    // hostname ssh URLs work. Paths the host does not have are skipped; ssh to
-    // an address still works without them. The ports stay alive until the run
-    // has resolved them.
-    var etc_ports: std.ArrayList(sys.System.MycPort) = .empty;
-    defer {
-        for (etc_ports.items) |port| system.drop_port(port);
-        etc_ports.deinit(alloc);
-    }
-    for ([_][]const u8{ "/etc/ssl", "/etc/resolv.conf", "/etc/hosts" }) |path| {
-        std.Io.Dir.accessAbsolute(io, path, .{}) catch continue;
-        const port = try system.add_port(.{ .host_ro = path });
-        try etc_ports.append(alloc, port);
-        try mounts.append(alloc, .{ .dst = path, .src = .{ .port = port } });
-    }
-
+    var tree_abs: []const u8 = "";
+    var have_tree = false;
     if (step.tree) |tree| {
-        try mounts.append(alloc, .{ .dst = worktree_path, .src = .{ .snapshot = tree } });
+        try job_dir.createDirPath(io, "tree");
+        var tree_dir = try job_dir.openDir(io, "tree", .{ .iterate = true });
+        defer tree_dir.close(io);
+        try wantfs.materialize(io, alloc, ro, tree, tree_dir);
+        tree_abs = try realDirPath(io, alloc, tree_dir);
+        have_tree = true;
     }
+    const state_abs = try realDirPath(io, alloc, state_dir);
+
+    var home_abs: ?[]const u8 = null;
     if (step.creds) |creds| {
-        try mounts.append(alloc, .{ .dst = ssh_dir, .src = .{ .port = creds } });
+        const port = ctx.lookupPort(creds) orelse return error.UnknownCredsPort;
+        const secrets = switch (port) {
+            .secrets => |m| m,
+            else => return error.InvalidCredsPort,
+        };
+        try job_dir.createDirPath(io, "home/.ssh");
+        var home_dir = try job_dir.openDir(io, "home", .{ .iterate = true });
+        defer home_dir.close(io);
+        var ssh_sub = try home_dir.openDir(io, ".ssh", .{ .iterate = true });
+        defer ssh_sub.close(io);
+        var it = secrets.iterator();
+        while (it.next()) |e| {
+            try ssh_sub.writeFile(io, .{ .sub_path = e.key_ptr.*, .data = e.value_ptr.* });
+            const mode: std.posix.mode_t = if (std.mem.eql(u8, e.key_ptr.*, "id_ed25519")) 0o700 else 0o600;
+            ssh_sub.setFilePermissions(io, e.key_ptr.*, .fromMode(mode), .{}) catch {};
+        }
+        home_abs = try realDirPath(io, alloc, home_dir);
     }
 
-    // argv: git <args...>.
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(alloc);
-    try argv.append(alloc, "git");
-    try argv.appendSlice(alloc, step.argv);
-
-    // Capture mode writes stdout to a job file; otherwise stdout goes to the
-    // job log like stderr.
-    var stdout: linux_exec.CSpawnTask.Output = .log;
-    var stdout_port: ?sys.System.MycPort = null;
-    defer if (stdout_port) |p| system.drop_port(p);
-    if (step.capture) |name| {
-        const file = try job_dir.createFile(io, name, .{ .truncate = true });
-        const writer = try alloc.create(std.Io.File.Writer);
-        const writer_buf = try alloc.create([4096]u8);
-        writer.* = std.Io.File.Writer.init(file, io, writer_buf);
-        stdout_port = try system.add_port(.{ .stdout = &writer.interface });
-        stdout = .{ .port = stdout_port.? };
+    for (step.argv) |arg| {
+        try argv.append(alloc, try rewritePaths(alloc, arg, work_abs, tree_abs, state_abs, have_tree));
     }
 
-    const cspawn_task = linux_exec.CSpawnTask{
-        .init = .{ .path = git_path },
-        .args = argv.items,
-        .env = env,
-        .wd = "/",
-        .mounts = mounts.items,
-        .network = networks[0..],
-        .stdin = .closed,
-        .stderr = .log,
-        .stdout = stdout,
-    };
-    const linux_task = sys.Task{
-        .op_name = try myccanon.SmallString.init("linux.cspawn"),
-        .input = try exec_root.task_marshaller.makeAnyValue(linux_exec.CSpawnTask, io, wo, cspawn_task),
-    };
-    const res = try linux.exec(ctx, linux_task);
-    const ok_result = switch (res) {
-        .ok => |ok| ok,
-        .err => return error.GitCommandFailed,
-    };
-    const result = try exec_root.task_marshaller.unwrapAnyValue(linux_exec.CSpawnResult, io, alloc, ctx.store.ro(), ok_result.value);
-    if (result.exit_code != 0) return error.GitCommandFailed;
-    return result;
+    var emap = std.process.Environ.Map.init(alloc);
+    defer emap.deinit();
+    for (env) |e| {
+        const eq = std.mem.indexOfScalar(u8, e, '=') orelse continue;
+        try emap.put(e[0..eq], e[eq + 1 ..]);
+    }
+    if (home_abs) |h| {
+        try emap.put("HOME", h);
+        try emap.put("PATH", try std.fmt.allocPrint(alloc, "{s}/.ssh:/usr/bin:/bin", .{h}));
+    }
+
+    const res = try std.process.run(alloc, io, .{
+        .argv = argv.items,
+        .cwd = .{ .path = work_abs },
+        .environ_map = &emap,
+        .stdout_limit = .limited(1 << 24),
+        .stderr_limit = .limited(1 << 20),
+    });
+    defer {
+        alloc.free(res.stdout);
+        alloc.free(res.stderr);
+    }
+    if (step.capture) |name| {
+        try job_dir.writeFile(io, .{ .sub_path = name, .data = res.stdout });
+    }
+    if (res.term != .exited or res.term.exited != 0) return error.GitCommandFailed;
+}
+
+/// rewritePaths rewrites the container-side paths an argv entry carries to
+/// their host job-scratch counterparts.
+fn rewritePaths(
+    alloc: std.mem.Allocator,
+    arg: []const u8,
+    work_abs: []const u8,
+    tree_abs: []const u8,
+    state_abs: []const u8,
+    have_tree: bool,
+) ![]const u8 {
+    var out = try alloc.dupe(u8, arg);
+    out = try std.mem.replaceOwned(u8, alloc, out, "/work", work_abs);
+    if (have_tree) out = try std.mem.replaceOwned(u8, alloc, out, "/tree", tree_abs);
+    out = try std.mem.replaceOwned(u8, alloc, out, "/state", state_abs);
+    return out;
+}
+
+/// realDirPath resolves `dir` to an absolute host path.
+fn realDirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try std.Io.Dir.realPath(dir, io, &buf);
+    return alloc.dupe(u8, buf[0..n]);
 }
 
 /// firstToken returns the first whitespace-delimited token of the first

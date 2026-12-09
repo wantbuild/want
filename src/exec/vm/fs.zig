@@ -68,7 +68,7 @@ const Kind = enum(u8) {
 };
 
 /// Stat is the generic metadata the overlay reports.
-const Stat = extern struct {
+pub const Stat = extern struct {
     kind: u8 = @backingInt(Kind.regular),
     reserved: [3]u8 = @splat(0),
     mode: u32 = 0o100644,
@@ -102,6 +102,9 @@ pub const Overlay = struct {
     /// upper is the writable host directory shadowing `lower`, or null for a
     /// read-only root. It is created by the caller and captured by it.
     upper: ?std.Io.Dir = null,
+    /// read_only refuses every mutation. A host directory served as the upper
+    /// (a `port`) can be exposed read-only this way.
+    read_only: bool = false,
     /// cwd is the guest's working directory, an absolute normalized path.
     cwd: std.ArrayListUnmanaged(u8) = .empty,
     /// fds maps the synthetic descriptors `open` hands out to their state.
@@ -311,22 +314,25 @@ pub const Overlay = struct {
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
         if (abs.len == 0) return -Errno.NOENT;
-        if (self.hasWhiteout(abs)) return -Errno.NOENT;
         const rel = relOf(abs);
         if (rel.len == 0) return -Errno.ISDIR;
 
         const read_mode = flags & O.ACCMODE != O.WRONLY;
         const write_mode = flags & O.ACCMODE != O.RDONLY;
+        if (self.read_only and write_mode) return -Errno.ROFS;
         const create = flags & O.CREAT != 0;
         const trunc = flags & O.TRUNC != 0;
 
-        // A directory opens as a read-only descriptor for getdents; a write
-        // open of a directory is EISDIR. This must precede openUpper, which
-        // treats a directory as an error, and the lower file lookup, which
-        // would read a directory's first child's info as a file's.
-        if (self.isDir(rel)) {
-            if (write_mode) return -Errno.ISDIR;
-            return self.fdFor(io, abs, .{ .dir = true, .writable = false });
+        // Handle upper directories explicitly so openUpper never treats a
+        // directory as an error. Lower files are opened before the more
+        // expensive implicit-directory probe below.
+        if (self.upper) |upper| {
+            if (upper.statFile(io, rel, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .directory) {
+                    if (write_mode) return -Errno.ISDIR;
+                    return self.fdFor(io, abs, .{ .dir = true, .writable = false });
+                }
+            } else |_| {}
         }
 
         if (self.upper != null) {
@@ -336,6 +342,20 @@ pub const Overlay = struct {
                 return self.fdFor(io, abs, .{ .host = h, .offset = off, .writable = write_mode });
             }
         }
+        // A read opens the exact lower file first. Only a failed file open
+        // needs the child-span probe for an implicit lower directory.
+        if (!write_mode) {
+            const seg = self.lower orelse return -Errno.NOENT;
+            const lower_file = wantfs.File.open(io, self.alloc, self.ro, seg, rel) catch {
+                if (self.isDir(rel)) return self.fdFor(io, abs, .{ .dir = true, .writable = false });
+                return -Errno.NOENT;
+            };
+            return self.fdFor(io, abs, .{ .lower_file = lower_file, .writable = false });
+        }
+        // A whiteout hides the lower entry but not an upper file (handled
+        // above), so check it only before falling through to the lower.
+        if (self.hasWhiteout(abs)) return -Errno.NOENT;
+        if (self.isDir(rel)) return -Errno.ISDIR;
         // The upper has no file: fall through to the lower layer.
         if (write_mode) {
             // A write has to copy the lower file up, so it needs the bytes.
@@ -351,13 +371,7 @@ pub const Overlay = struct {
             const off: u64 = if (flags & O.APPEND != 0) hostSize(io, host) else 0;
             return self.fdFor(io, abs, .{ .host = host, .offset = off, .writable = true });
         }
-        // A read opens the lower file lazily; no bytes are read yet.
-        const seg = self.lower orelse return -Errno.NOENT;
-        const lower_file = wantfs.File.open(io, self.alloc, self.ro, seg, rel) catch {
-            if (self.lowerIsDir(rel)) return -Errno.ISDIR;
-            return -Errno.NOENT;
-        };
-        return self.fdFor(io, abs, .{ .lower_file = lower_file, .writable = false });
+        return -Errno.INVAL;
     }
 
     fn closeFn(ud: ?*anyopaque, io: std.Io, fd: i64) i64 {
@@ -444,9 +458,8 @@ pub const Overlay = struct {
             out.* = .{ .kind = @backingInt(Kind.directory), .mode = 0o040755 };
             return 0;
         }
-        if (self.hasWhiteout(abs)) return -Errno.NOENT;
         if (self.upper) |upper| {
-            if (upper.statFile(io, rel, .{})) |st| {
+            if (upper.statFile(io, rel, .{ .follow_symlinks = false })) |st| {
                 out.* = statFromHost(st);
                 return 0;
             } else |err| switch (err) {
@@ -454,19 +467,34 @@ pub const Overlay = struct {
                 else => return -Errno.IO,
             }
         }
-        // A lower directory has no info entry of its own, and File.open would
-        // read one of its children's, so test for children first.
-        if (self.lowerIsDir(rel)) {
-            out.* = .{ .kind = @backingInt(Kind.directory), .mode = 0o040755 };
-            return 0;
-        }
+        // A whiteout hides a lower entry but must never shadow an upper file:
+        // a stale marker left beside a re-created file is ignored.
+        if (self.hasWhiteout(abs)) return -Errno.NOENT;
+        // Files are the common case. Open their exact info entry first rather
+        // than paying for a child-span probe and then a second index descent.
+        // Only an implicit lower directory (one with no info entry of its own)
+        // needs the child probe.
         if (self.lower) |seg| {
             if (wantfs.File.open(io, self.alloc, self.ro, seg, rel)) |file_const| {
                 var file = file_const;
                 defer file.close(self.alloc);
-                out.* = .{ .kind = @backingInt(Kind.regular), .mode = file.mode(), .size = file.size() };
+                const mode = file.mode();
+                const kind: Kind = switch (mode & 0o170000) {
+                    0o120000 => .symlink,
+                    0o040000 => .directory,
+                    0o010000 => .fifo,
+                    0o020000 => .char_device,
+                    0o060000 => .block_device,
+                    0o140000 => .socket,
+                    else => .regular,
+                };
+                out.* = .{ .kind = @backingInt(kind), .mode = mode, .size = file.size() };
                 return 0;
             } else |_| {}
+        }
+        if (self.lowerIsDir(rel)) {
+            out.* = .{ .kind = @backingInt(Kind.directory), .mode = 0o040755 };
+            return 0;
         }
         return -Errno.NOENT;
     }
@@ -503,13 +531,13 @@ pub const Overlay = struct {
     fn collectNames(self: *Overlay, io: std.Io, abs: []const u8, names: *std.ArrayListUnmanaged([]const u8)) !void {
         const rel = relOf(abs);
         if (self.upper) |upper| {
-            if (upper.openDir(io, rel, .{ .iterate = true })) |dir| {
+            if (upper.openDir(io, if (rel.len == 0) "." else rel, .{ .iterate = true })) |dir| {
                 defer dir.close(io);
                 var it = dir.iterate();
                 while (it.next(io) catch null) |entry| {
                     if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
                     if (std.mem.startsWith(u8, entry.name, whiteout_prefix)) continue;
-                    try self.pushName(names, entry.name);
+                    _ = try self.pushName(names, entry.name);
                 }
             } else |_| {}
         }
@@ -518,11 +546,15 @@ pub const Overlay = struct {
         }
     }
 
-    fn pushName(self: *Overlay, names: *std.ArrayListUnmanaged([]const u8), name: []const u8) !void {
+    /// pushName deduplicates a child name and returns its owned copy when it
+    /// was newly inserted, or null when an earlier layer already supplied it.
+    fn pushName(self: *Overlay, names: *std.ArrayListUnmanaged([]const u8), name: []const u8) !?[]const u8 {
         for (names.items) |existing| {
-            if (std.mem.eql(u8, existing, name)) return;
+            if (std.mem.eql(u8, existing, name)) return null;
         }
-        try names.append(self.alloc, try self.alloc.dupe(u8, name));
+        const owned = try self.alloc.dupe(u8, name);
+        try names.append(self.alloc, owned);
+        return owned;
     }
 
     fn pushLowerChildren(self: *Overlay, io: std.Io, names: *std.ArrayListUnmanaged([]const u8), rel: []const u8) !void {
@@ -539,13 +571,13 @@ pub const Overlay = struct {
             };
             if (rest.len == 0) continue;
             const child = if (std.mem.indexOfScalar(u8, rest, '/')) |i| rest[0..i] else rest;
-            try self.pushName(names, child);
+            _ = try self.pushName(names, child);
         }
     }
 
     fn mkdirFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8, mode: u32) i64 {
-        _ = mode;
         const self = ov(ud);
+        if (self.read_only) return -Errno.ROFS;
         const upper = self.upper orelse return -Errno.ROFS;
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
@@ -555,11 +587,95 @@ pub const Overlay = struct {
         // Create missing parents too: a guest that writes a nested cache path
         // under /tmp has no way to make /tmp itself first.
         upper.createDirPath(io, relOf(abs)) catch |err| return openErrno(err);
+        upper.setFilePermissions(io, relOf(abs), .fromMode(mode & 0o7777), .{}) catch |err| switch (err) {
+            // Some filesystems reject chmod on a directory we just made; the
+            // directory exists with default permissions, which is enough.
+            error.AccessDenied => {},
+            else => return openErrno(err),
+        };
+        return 0;
+    }
+
+    /// setModeFn applies a chmod to `path`, copying the file up from the lower
+    /// layer first when it lives only there. The guest sets modes through FUSE
+    /// SETATTR/CREATE/MKDIR, and the captured output must keep them, so the
+    /// upper's permission bits have to track the guest's.
+    fn setModeFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8, mode: u32) i64 {
+        const self = ov(ud);
+        if (self.read_only) return -Errno.ROFS;
+        const upper = self.upper orelse return -Errno.ROFS;
+        const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
+        defer self.alloc.free(abs);
+        const rel = relOf(abs);
+        if (rel.len == 0) return 0;
+        upper.setFilePermissions(io, rel, .fromMode(mode & 0o7777), .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                if (self.lowerIsDir(rel)) {
+                    upper.createDirPath(io, rel) catch |e| return openErrno(e);
+                } else if ((self.lowerRead(rel) catch null)) |bytes| {
+                    defer self.alloc.free(bytes);
+                    const h = self.copyUp(rel, bytes, true) catch |e| return openErrno(e);
+                    h.close(io);
+                } else return -Errno.NOENT;
+                upper.setFilePermissions(io, rel, .fromMode(mode & 0o7777), .{}) catch |e| return openErrno(e);
+            },
+            else => return openErrno(err),
+        };
+        return 0;
+    }
+
+    fn symlinkFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, target: []const u8, path: []const u8) i64 {
+        const self = ov(ud);
+        if (self.read_only) return -Errno.ROFS;
+        const upper = self.upper orelse return -Errno.ROFS;
+        const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
+        defer self.alloc.free(abs);
+        if (self.hasWhiteout(abs)) self.removeWhiteout(abs);
+        if (std.fs.path.dirname(relOf(abs))) |parent| {
+            upper.createDirPath(io, parent) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return openErrno(err),
+            };
+        }
+        upper.symLink(io, target, relOf(abs), .{}) catch |err| return openErrno(err);
+        return 0;
+    }
+
+    /// linkFn creates `new` as a hard link to the upper file `old`, copying
+    /// `old` up from the lower layer first when it lives only there.
+    fn linkFn(ud: ?*anyopaque, io: std.Io, old: []const u8, new: []const u8) i64 {
+        const self = ov(ud);
+        if (self.read_only) return -Errno.ROFS;
+        const upper = self.upper orelse return -Errno.ROFS;
+        const old_abs = self.resolve(old) catch return -Errno.NOMEM;
+        defer self.alloc.free(old_abs);
+        const new_abs = self.resolve(new) catch return -Errno.NOMEM;
+        defer self.alloc.free(new_abs);
+        const old_rel = relOf(old_abs);
+        const new_rel = relOf(new_abs);
+        if (std.fs.path.dirname(new_rel)) |parent| {
+            upper.createDirPath(io, parent) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return openErrno(err),
+            };
+        }
+        upper.hardLink(old_rel, upper, new_rel, io, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                if ((self.lowerRead(old_rel) catch null)) |bytes| {
+                    defer self.alloc.free(bytes);
+                    const h = self.copyUp(old_rel, bytes, true) catch |e| return openErrno(e);
+                    h.close(io);
+                    upper.hardLink(old_rel, upper, new_rel, io, .{}) catch |e| return openErrno(e);
+                } else return -Errno.NOENT;
+            },
+            else => return openErrno(err),
+        };
         return 0;
     }
 
     fn unlinkFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8) i64 {
         const self = ov(ud);
+        if (self.read_only) return -Errno.ROFS;
         const upper = self.upper orelse return -Errno.ROFS;
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
@@ -579,6 +695,7 @@ pub const Overlay = struct {
 
     fn rmdirFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8) i64 {
         const self = ov(ud);
+        if (self.read_only) return -Errno.ROFS;
         const upper = self.upper orelse return -Errno.ROFS;
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
@@ -587,6 +704,16 @@ pub const Overlay = struct {
                 if (self.lowerIsDir(relOf(abs))) return self.addWhiteout(abs);
                 return -Errno.NOENT;
             },
+            error.DirNotEmpty => {
+                // The guest is removing the whole directory (its recursive
+                // remove has already unlinked the visible children; only
+                // whiteout markers remain). Drop the overlay's upper subtree
+                // and hide any lower directory behind a whiteout, so rmdir
+                // never leaves a partially deleted overlay behind.
+                const rel = relOf(abs);
+                upper.deleteTree(io, rel) catch {};
+                if (self.lowerIsDir(rel)) _ = self.addWhiteout(abs);
+            },
             else => return openErrno(err),
         };
         return 0;
@@ -594,6 +721,7 @@ pub const Overlay = struct {
 
     fn renameFn(ud: ?*anyopaque, io: std.Io, old: []const u8, new: []const u8) i64 {
         const self = ov(ud);
+        if (self.read_only) return -Errno.ROFS;
         const upper = self.upper orelse return -Errno.ROFS;
         const old_abs = self.resolve(old) catch return -Errno.NOMEM;
         defer self.alloc.free(old_abs);
@@ -603,7 +731,7 @@ pub const Overlay = struct {
         const new_rel = relOf(new_abs);
 
         // A lower-only source is copied up so the rename can move it.
-        if (upper.statFile(io, old_rel, .{})) |_| {} else |_| {
+        if (upper.statFile(io, old_rel, .{ .follow_symlinks = false })) |_| {} else |_| {
             if ((self.lowerRead(old_rel) catch null)) |bytes| {
                 defer self.alloc.free(bytes);
                 const host = self.copyUp(old_rel, bytes, false) catch |err| return openErrno(err);
@@ -612,24 +740,42 @@ pub const Overlay = struct {
                 return -Errno.NOENT;
             }
         }
+        // Renaming into a directory that exists only in the lower layer
+        // otherwise fails with ENOENT in the upper. Materialize just the
+        // destination's ancestry; the directory's contents stay lazy.
+        if (std.fs.path.dirname(new_rel)) |parent| {
+            upper.createDirPath(io, parent) catch |err| return openErrno(err);
+        }
         upper.rename(old_rel, upper, new_rel, io) catch |err| return openErrno(err);
         return 0;
     }
 
     fn readlinkFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8, buf: []u8) i64 {
         const self = ov(ud);
-        const upper = self.upper orelse return -Errno.INVAL;
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
-        const target_len = upper.readLink(io, relOf(abs), buf) catch |err| switch (err) {
-            error.NotLink, error.FileNotFound => return -Errno.INVAL,
-            else => return -Errno.IO,
-        };
-        return @intCast(target_len);
+        // A symlink may live in either layer: the guest's own writes land in
+        // the upper, a snapshot's symlinks (e.g. Alpine's /bin -> usr/bin) in
+        // the lower. Try the upper, then read the lower file's bytes.
+        if (self.upper) |upper| {
+            if (upper.readLink(io, relOf(abs), buf)) |n| return @intCast(n) else |err| switch (err) {
+                error.NotLink, error.FileNotFound => {},
+                else => return -Errno.IO,
+            }
+        }
+        if (self.lower != null) {
+            const data = (self.lowerRead(relOf(abs)) catch null) orelse return -Errno.INVAL;
+            defer self.alloc.free(data);
+            const n = @min(data.len, buf.len);
+            @memcpy(buf[0..n], data[0..n]);
+            return @intCast(n);
+        }
+        return -Errno.INVAL;
     }
 
     fn truncateFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8, len: u64) i64 {
         const self = ov(ud);
+        if (self.read_only) return -Errno.ROFS;
         const upper = self.upper orelse return -Errno.ROFS;
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
@@ -743,6 +889,130 @@ pub const Overlay = struct {
         const h = f.host orelse return -Errno.BADF;
         h.writePositionalAll(io, bytes, offset) catch return -Errno.IO;
         return @intCast(bytes.len);
+    }
+
+    // -- public path operations ------------------------------------------------
+    //
+    // The machine-mode virtio-fs backend (`vhost_fs.zig`) drives the same
+    // overlay core through these wrappers, which resolve paths against the
+    // overlay root rather than a guest cwd.
+
+    pub fn statRel(self: *Overlay, rel: []const u8, out: *Stat) i32 {
+        return @intCast(statFn(self, self.io, at_fdcwd, rel, out));
+    }
+    pub fn openRel(self: *Overlay, rel: []const u8, flags: u32) i64 {
+        return openFn(self, self.io, at_fdcwd, rel, flags);
+    }
+    pub fn closeRel(self: *Overlay, fd: i64) i64 {
+        return closeFn(self, self.io, fd);
+    }
+    pub fn readRel(self: *Overlay, fd: i64, buf: []u8, offset: u64) i64 {
+        return preadFn(self, self.io, fd, buf, offset);
+    }
+    pub fn writeRel(self: *Overlay, fd: i64, bytes: []const u8, offset: u64) i64 {
+        return pwriteFn(self, self.io, fd, bytes, offset);
+    }
+    pub fn fstatRel(self: *Overlay, fd: i64, out: *Stat) i64 {
+        return fstatFn(self, self.io, fd, out);
+    }
+    /// listRel appends the (deduplicated, whiteout-folded) child names of `rel`
+    /// to `names`, each owned by the overlay allocator. The caller frees them.
+    pub fn listRel(self: *Overlay, rel: []const u8, names: *std.ArrayListUnmanaged([]const u8)) !void {
+        const abs = try self.resolve(rel);
+        defer self.alloc.free(abs);
+        try self.collectNames(self.io, abs, names);
+    }
+
+    /// listRelTyped is listRel plus the child kinds already visible to the
+    /// upper iterator and lower info records. The returned map borrows the
+    /// names in `names`; it must be destroyed before those names are freed.
+    pub fn listRelTyped(self: *Overlay, rel: []const u8, names: *std.ArrayListUnmanaged([]const u8), kinds: *std.StringHashMapUnmanaged(u8)) !void {
+        const abs = try self.resolve(rel);
+        defer self.alloc.free(abs);
+        const rel_abs = relOf(abs);
+        if (self.upper) |upper| {
+            if (upper.openDir(self.io, if (rel_abs.len == 0) "." else rel_abs, .{ .iterate = true })) |dir| {
+                defer dir.close(self.io);
+                var it = dir.iterate();
+                while (it.next(self.io) catch null) |entry| {
+                    if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+                    if (std.mem.startsWith(u8, entry.name, whiteout_prefix)) continue;
+                    if (try self.pushName(names, entry.name)) |owned| {
+                        const kind: u8 = switch (entry.kind) {
+                            .directory => @backingInt(Kind.directory),
+                            .sym_link => @backingInt(Kind.symlink),
+                            .character_device => @backingInt(Kind.char_device),
+                            .block_device => @backingInt(Kind.block_device),
+                            .named_pipe => @backingInt(Kind.fifo),
+                            .unix_domain_socket => @backingInt(Kind.socket),
+                            else => @backingInt(Kind.regular),
+                        };
+                        try kinds.put(self.alloc, owned, kind);
+                    }
+                }
+            } else |_| {}
+        }
+        if (self.lower == null) return;
+        const seg = self.lower.?;
+        var scratch: [520]u8 = undefined;
+        const span: wantfs.Iter.PathSpan = if (rel_abs.len == 0) .{} else (lowerChildSpan(rel_abs, &scratch) orelse return);
+        var it = try wantfs.Iter.init(self.io, self.alloc, self.ro, seg, span);
+        defer it.deinit();
+        while (try it.next(self.io)) |entry| {
+            const p = entry.key.path;
+            const rest = if (rel_abs.len == 0) p else blk: {
+                if (p.len <= rel_abs.len or p[rel_abs.len] != '/') continue;
+                break :blk p[rel_abs.len + 1 ..];
+            };
+            if (rest.len == 0) continue;
+            const child = if (std.mem.indexOfScalar(u8, rest, '/')) |i| rest[0..i] else rest;
+            const nested = rest.len != child.len;
+            const kind: u8 = if (nested)
+                @backingInt(Kind.directory)
+            else switch (entry.value) {
+                .info => |info| switch (info.mode & 0o170000) {
+                    0o120000 => @backingInt(Kind.symlink),
+                    0o040000 => @backingInt(Kind.directory),
+                    0o010000 => @backingInt(Kind.fifo),
+                    0o020000 => @backingInt(Kind.char_device),
+                    0o060000 => @backingInt(Kind.block_device),
+                    0o140000 => @backingInt(Kind.socket),
+                    else => @backingInt(Kind.regular),
+                },
+                .extent => @backingInt(Kind.regular),
+            };
+            if (try self.pushName(names, child)) |owned| try kinds.put(self.alloc, owned, kind);
+        }
+    }
+    pub fn mkdirRel(self: *Overlay, rel: []const u8) i32 {
+        return @intCast(mkdirFn(self, self.io, at_fdcwd, rel, 0o755));
+    }
+    pub fn setModeRel(self: *Overlay, rel: []const u8, mode: u32) i32 {
+        return @intCast(setModeFn(self, self.io, at_fdcwd, rel, mode));
+    }
+    pub fn unlinkRel(self: *Overlay, rel: []const u8) i32 {
+        return @intCast(unlinkFn(self, self.io, at_fdcwd, rel));
+    }
+    pub fn rmdirRel(self: *Overlay, rel: []const u8) i32 {
+        return @intCast(rmdirFn(self, self.io, at_fdcwd, rel));
+    }
+    pub fn renameRel(self: *Overlay, old: []const u8, new: []const u8) i32 {
+        return @intCast(renameFn(self, self.io, old, new));
+    }
+    pub fn readlinkRel(self: *Overlay, rel: []const u8, buf: []u8) i64 {
+        return readlinkFn(self, self.io, at_fdcwd, rel, buf);
+    }
+    pub fn truncateRel(self: *Overlay, rel: []const u8, len: u64) i32 {
+        return @intCast(truncateFn(self, self.io, at_fdcwd, rel, len));
+    }
+    pub fn accessRel(self: *Overlay, rel: []const u8) i32 {
+        return @intCast(accessFn(self, self.io, at_fdcwd, rel, 0));
+    }
+    pub fn symlinkRel(self: *Overlay, target: []const u8, rel: []const u8) i32 {
+        return @intCast(symlinkFn(self, self.io, at_fdcwd, target, rel));
+    }
+    pub fn linkRel(self: *Overlay, old_rel: []const u8, new_rel: []const u8) i32 {
+        return @intCast(linkFn(self, self.io, old_rel, new_rel));
     }
 };
 
@@ -1151,15 +1421,24 @@ fn statFromHost(st: std.Io.File.Stat) Stat {
         .unix_domain_socket => .socket,
         else => .regular,
     };
+    const kind_mode: u32 = switch (kind) {
+        .regular => 0o100000,
+        .directory => 0o040000,
+        .symlink => 0o120000,
+        .block_device => 0o060000,
+        .char_device => 0o020000,
+        .fifo => 0o010000,
+        .socket => 0o140000,
+        else => 0o100000,
+    };
     return .{
         .kind = @backingInt(kind),
-        .mode = switch (kind) {
-            .regular => 0o100644,
-            .directory => 0o040755,
-            .symlink => 0o120777,
-            else => 0o100644,
-        },
+        // uid/gid report the guest's root: the local upper is owned by the
+        // want process, never by host root, and the guest is the only writer.
+        .mode = kind_mode | (st.permissions.toMode() & 0o7777),
+        .nlink = @intCast(st.nlink),
         .size = st.size,
+        .ino = st.inode,
     };
 }
 
@@ -1168,6 +1447,7 @@ fn openErrno(err: anyerror) i64 {
         error.FileNotFound, error.NotDir => Errno.NOENT,
         error.AccessDenied, error.PermissionDenied => Errno.ACCES,
         error.IsDir => Errno.ISDIR,
+        error.DirNotEmpty => Errno.NOTEMPTY,
         error.PathAlreadyExists => Errno.EXIST,
         error.NoSpaceLeft => Errno.NOSPC,
         error.ReadOnlyFileSystem => Errno.ROFS,
@@ -1256,4 +1536,35 @@ test "vfs serves an upper-only root over FUSE" {
         const payload = try H.call(&client, &server, io, .readdir, dir_id, std.mem.asBytes(&ri));
         try std.testing.expect(std.mem.indexOf(u8, payload, "f") != null);
     }
+}
+
+test "overlay lists lower-layer directories" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+    var writer = try wantfs.Writer.init(a, mem.wo());
+    defer writer.deinit();
+    try writer.putFile(io, "dir/a", 0o100644, "a");
+    try writer.putFile(io, "top", 0o100644, "top");
+    var seg = try (try writer.flush(io)).clone(a);
+    defer seg.deinit(a);
+
+    var ovl = try Overlay.init(a, io, mem.ro(), seg, null);
+    defer ovl.deinit();
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (names.items) |name| a.free(name);
+        names.deinit(a);
+    }
+    try ovl.listRel("", &names);
+    try std.testing.expectEqual(@as(usize, 2), names.items.len);
+    try std.testing.expectEqualStrings("dir", names.items[0]);
+    try std.testing.expectEqualStrings("top", names.items[1]);
+
+    for (names.items) |name| a.free(name);
+    names.clearRetainingCapacity();
+    try ovl.listRel("dir", &names);
+    try std.testing.expectEqual(@as(usize, 1), names.items.len);
+    try std.testing.expectEqualStrings("a", names.items[0]);
 }

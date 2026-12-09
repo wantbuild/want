@@ -10,7 +10,7 @@
 //! terminating the guest's connections in userspace is what makes a routable
 //! interface possible without CAP_NET_ADMIN on the host or a veth pair.
 //!
-//! The linux executor's shim creates the TUN device inside the container's
+//! A guest's shim creates the TUN device inside the guest's
 //! network namespace and passes its fd back to `run` (see shim.zig's
 //! setupNetwork). The vm executor will drive the same stack from a
 //! vhost-user-net backend instead, where the transport is the virtio-net
@@ -43,7 +43,7 @@ pub const Config = struct {
 };
 
 /// Transport is where a Proxy's guest-side packets come from and go. It
-/// abstracts the two users of the stack: the linux executor's TUN device (raw
+/// abstracts the two users of the stack: a guest's TUN device (raw
 /// IPv4 on an fd) and a vm virtio-net backend (packets carried over the
 /// guest's virtqueues). `fd` is the descriptor the proxy loop watches for
 /// readable ingress: the tun fd for a TUN, the RX kick eventfd for a
@@ -69,7 +69,7 @@ pub const Transport = struct {
 };
 
 /// tunTransport wraps a TUN device fd as a Transport: raw IPv4 packets in and
-/// out. This is the linux executor's transport; the fd must be non-blocking.
+/// out. This is the guest transport; the fd must be non-blocking.
 pub fn tunTransport(fd: std.posix.fd_t) Transport {
     return .{ .ctx = null, .fd = fd, .recvFn = tunRecv, .sendFn = tunSend };
 }

@@ -12,7 +12,7 @@ str   = (#import "core:strings")
 	.wlayer = AnyValue
 })
 
-/// MountSrc is the tagged union of mount sources, matching CSpawnTask's
+/// MountSrc is the tagged union of mount sources the VM mapping reads:
 /// Mount.Src: a snapshot of an existing FS, a writable output capture, a fresh
 /// empty_dir/procfs/sysfs/cgroup2fs/devpts, a tmpfs, a host-disk-backed drive,
 /// a named shared cache, or an overlay of two other mount sources.
@@ -33,9 +33,7 @@ str   = (#import "core:strings")
 	.overlay   = Overlay
 })
 
-/// Mount pins a container path to a source. It is a Struct (as is every
-/// nested task type now) so its descriptor cid-matches linux.cspawn's
-/// annotated CSpawnTask at the host's unwrapAnyValue.
+/// Mount pins a container path to a source.
 .Mount = (#Struct {
 	.dst = String
 	.src = MountSrc
@@ -78,7 +76,7 @@ str   = (#import "core:strings")
 	{.log = sink}
 }
 
-/// Input is how a process's stdin is wired, matching CSpawnTask.Input: closed,
+/// Input is how a process's stdin is wired: closed,
 /// attached to a port, connected to a port, or an open empty (/dev/null) stream.
 .Input = (#TaggedUnion {
 	.closed = Unit
@@ -87,18 +85,17 @@ str   = (#import "core:strings")
 	.empty  = Unit
 })
 
-/// Output is how a process's stdout/stderr is captured, matching
-/// CSpawnTask.Output: closed, the job log, or a port.
+/// Output is how a process's stdout/stderr is captured: closed, the job log,
+/// or a port.
 .Output = (#TaggedUnion {
 	.closed = Unit
 	.log    = Unit
 	.port   = (#Port Unit Unit)
 })
 
-/// CSpec is everything needed to spawn one process inside a new container. It
-/// marshals directly onto the host's CSpawnTask: the init descriptor, its
-/// argv/env/working directory, its mounts, and its stdin/stdout/stderr
-/// plumbing. The field order mirrors linux.cspawn's input struct.
+/// CSpec is everything needed to run one process in a container: the init
+/// descriptor, its argv/env/working directory, its mounts, and its
+/// stdin/stdout/stderr plumbing. The VM mapping turns it into a vm.AMD64Task.
 .CSpec = (#Struct {
 	.init    = Init
 	.args    = (#List String)
@@ -116,7 +113,7 @@ str   = (#import "core:strings")
 /// anonymous memfd, the original behavior), or an absolute path of an
 /// executable already within the container root (exec'd after chroot, so
 /// /proc/self/exe names a real, openable file — required by self re-execing
-/// payloads like zig). The case order mirrors CSpawnTask.Init.
+/// payloads like zig).
 .Init = (#TaggedUnion {
 	.memfd = build.FS
 	.path  = String
@@ -142,7 +139,7 @@ str   = (#import "core:strings")
 	.root = build.FS
 })
 
-/// CSpawnResult is what a cspawn returns: the payload's exit code plus the
+/// CSpawnResult is what a run returns: the payload's exit code plus the
 /// wantfs tree captured from the task's output mount, if any.
 .CSpawnResult = (#Struct {
 	.exit_code = B8
@@ -292,29 +289,262 @@ str   = (#import "core:strings")
 	{.port = (host.ctxPort ctx "stderr")}
 }
 
-/// run spawns the container described by cspec through the linux executor,
-/// returning the CSpawnResult (exit code plus captured output). The spec is
-/// sent as its annotated Struct: the host unwraps the matching CSpawnTask
-/// Struct (its base Product is the same plain Product the spec would cast
-/// to). Network interfaces come from the spec; `want run --net` additionally
-/// attaches an observe-only interface at the executor.
-.run = \(jc: build.JobCtx, cspec: CSpec) CSpawnResult {
-	(runWith jc (build.budget jc) cspec)
+// -- machine-mode VM backend -----------------------------------------------
+
+sq1 = (str.appendByte "" (Byte 39))
+quotEscape = (str.appendByte (str.appendByte (str.appendByte (str.appendByte "" (Byte 39)) (Byte 92)) (Byte 39)) (Byte 39))
+
+shellEscapeFrom = \(s: String, i: B32, n: B32, acc: String) String {
+	rest = (#match (#eq (s i) (Byte 39)) {
+		1 => (#concat acc quotEscape),
+		0 => (str.appendByte acc (s i)),
+	})
+
+	(#match (#eq i n) {
+		1 => acc,
+		0 => (#apply self ((#Product String B32 B32 String) {s, (#add i 1), n, rest})),
+	})
 }
 
-/// runWith is run with an explicit resource ceiling for the container. The
-/// wantfile's VM session runs under the build's full budget, so a caller that
-/// knows the container needs less (a serial toolchain smoke, a rootfs unpack)
-/// passes a smaller Cost here instead of handing the container the whole
-/// machine.
-.runWith = \(jc: build.JobCtx, budget: build.Cost, cspec: CSpec) CSpawnResult {
+shellQuote = \(s: String) String {
+	inner = (shellEscapeFrom s 0 (str.len s) "")
+
+	(#concat sq1 (#concat inner sq1))
+}
+
+shellEnvLine = \(e: String) String {
+	(#flatten (#list ["export ", (shellQuote e), "\n"]))
+}
+
+runScript = \(cspec: CSpec) String {
+	init = (cspec 0)
+	arg0 = (#match (#which init) {
+		0 => "/tmp/.want-init",
+		1 => (init 1),
+	})
+	prep = (#match (#which init) {
+		0 => "",
+		1 => "",
+	})
+	args = (#flatten (#map cspec.args \(a: String) String {(#flatten (#list [" ", (shellQuote a)]))}))
+	env  = (#flatten (#map cspec.env \(e: String) String {(shellEnvLine e)}))
+
+	(#flatten (#list [
+		"#!/bin/sh\n",
+		"cd ", (shellQuote cspec.wd), "\n",
+		env,
+		prep,
+		"set --", args, "\n",
+		"shift 2>/dev/null || true\n",
+		"exec ", (shellQuote arg0), " \"$@\"\n",
+	]))
+}
+
+specTree = \(jc: build.JobCtx, cspec: CSpec) build.FS {
+	init = (cspec 0)
+
+	(#match (#which init) {
+		0 => (build.fsAssemble jc [(build.ent "run.sh" (build.file jc (runScript cspec) 0o100755)) (build.ent "init.bin" (#cast build.FS (init 0)))]),
+		1 => (build.fsAssemble jc [(build.ent "run.sh" (build.file jc (runScript cspec) 0o100755))]),
+	})
+}
+
+snapshotFS = \(src: MountSrc) (#Sum Unit build.FS) {
+	(#match (#which src) {
+		0 => (vm.some (src 0)),
+		_ => (vm.none),
+	})
+}
+
+overlayLower = \(o: Overlay) (#Sum Unit build.FS) {
+	r = (#unwrap MountSrc o.rlayer)
+
+	(snapshotFS r)
+}
+
+srcFS = \(src: MountSrc) (#Sum Unit build.FS) {
+	(#match (#which src) {
+		0 => (vm.some (src 0)),
+		13 => (overlayLower (src 13)),
+		_ => (vm.none),
+	})
+}
+
+isRootMount = \(m: Mount) #Bit {
+	(#eq m.dst "/")
+}
+
+filterFirst = \(xs: (#List Mount), dflt: Mount) Mount {
+	(#match (#eq (#listlen xs) 0) {
+		1 => dflt,
+		0 => (xs 0),
+	})
+}
+
+rootFS = \(jc: build.JobCtx, cspec: CSpec) build.FS {
+	roots = (#filter cspec.mounts isRootMount)
+	root  = (filterFirst roots (mount "/" (emptyDir)))
+	lower = (srcFS root.src)
+
+	(#match (#which lower) {
+		1 => (lower 1),
+		0 => (vm.initramfsTree jc),
+	})
+}
+
+vmPrelude = (String `#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sys /sys 2>/dev/null
+mount -t devtmpfs dev /dev 2>/dev/null
+for m in virtio virtio_ring virtio_pci virtio_console virtio_net virtiofs fuse overlay; do modprobe $m 2>/dev/null; done
+echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null
+ip link set eth0 up 2>/dev/null
+ip addr add 10.0.2.15/24 dev eth0 2>/dev/null
+ip route add default via 10.0.2.2 2>/dev/null
+stdin_dev=; stdout_dev=; stderr_dev=
+for a in 1 2 3 4 5 6 7 8 9 10; do
+  for p in /sys/class/virtio-ports/*; do [ -e "$p/name" ] || continue; n=$(cat "$p/name" 2>/dev/null) || continue; case "$n" in stdin) stdin_dev="/dev/${p##*/}";; stdout) stdout_dev="/dev/${p##*/}";; stderr) stderr_dev="/dev/${p##*/}";; esac; done
+  [ -n "$stdout_dev" ] && [ -n "$stderr_dev" ] && break; sleep 0.1
+done
+[ -n "$stdin_dev" ] && exec 0<"$stdin_dev"
+[ -n "$stdout_dev" ] && exec 1>"$stdout_dev"
+[ -n "$stderr_dev" ] && exec 2>"$stderr_dev"
+mkdir -p /newroot
+mount -t virtiofs root /newroot || echo "prelude: root mount FAILED"
+mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/dev/pts /newroot/tmp /newroot/run
+mount --move /proc /newroot/proc 2>/dev/null
+mount --move /sys /newroot/sys 2>/dev/null
+mount --bind /dev /newroot/dev 2>/dev/null
+mount -t devpts devpts /newroot/dev/pts 2>/dev/null
+mount -t tmpfs tmpfs /newroot/tmp 2>/dev/null
+mount -t tmpfs tmpfs /newroot/run 2>/dev/null
+if [ -f /newroot/init.bin ]; then cp /newroot/init.bin /newroot/tmp/.want-init 2>/dev/null; chmod 755 /newroot/tmp/.want-init 2>/dev/null; fi
+mkdir -p /newroot/etc 2>/dev/null
+rm -f /newroot/etc/resolv.conf 2>/dev/null
+printf 'nameserver 1.1.1.1\n' > /newroot/etc/resolv.conf 2>/dev/null
+cd /newroot
+chroot . /run.sh
+status=$?
+if [ "$status" = "0" ]; then
+	sync
+	poweroff -f
+fi
+exit "$status"
+`)
+
+isGuestMount = \(m: Mount) #Bit {
+	src = m.src
+
+	(#match (#which src) {
+		3 => 1, 4 => 1, 5 => 1, 6 => 1, 7 => 1, 8 => 1, 9 => 1, 10 => 1,
+		_ => 0,
+	})
+}
+
+fsMountOf = \(jc: build.JobCtx, m: Mount) (#List vm.FSMount) {
+	src = m.src
+
+	(#match (#which src) {
+		0  => [(vm.mount m.dst (vm.snapshot (src 0)))],
+		1  => [(vm.mount m.dst (vm.output (vm.none) (B64 8589934592)))],
+		2  => [(vm.mount m.dst (vm.port (src 2)))],
+		11 => [(vm.mount m.dst (vm.drive (vm.none) (src 11)))],
+		12 => [(vm.mount m.dst (vm.cache (vm.none) (src 12)))],
+		13 => [(vm.mount m.dst (vm.drive (srcFS (#unwrap MountSrc ((src 13) 0))) (B64 8589934592)))],
+		_  => [(vm.mount m.dst (vm.snapshot (build.emptyDir jc)))],
+	})
+}
+
+vmDiskMounts = \(jc: build.JobCtx, mounts: (#List Mount)) (#List vm.FSMount) {
+	disk = (#filter mounts \(m: Mount) #Bit {
+		(#match (isRootMount m) {
+			1 => 0,
+			0 => (#match (isGuestMount m) {1 => 0, 0 => 1}),
+		})
+	})
+
+	(#flatten (#map disk \(m: Mount) (#List vm.FSMount) {(fsMountOf jc m)}))
+}
+
+vmNet = \(n: NetworkConfig) vm.NetworkConfig {
+	(#cast vm.NetworkConfig n)
+}
+
+vmNetDevices = \(net: (#List NetworkConfig)) (#List vm.DeviceMount) {
+	(#map net \(n: NetworkConfig) vm.DeviceMount {(vm.netDevice (vmNet n))})
+}
+
+vmResultRoot = \(cspec: CSpec, vres: vm.VmResult) OutputRoot {
+	outs = (#filter cspec.mounts \(m: Mount) #Bit {
+		src = m.src
+
+		(#match (#which src) {1 => 1, _ => 0})
+	})
+
+	(#match (#eq (#listlen outs) 0) {
+		1 => {.none = {}},
+		0 => {.root = (vm.outputTree vres)},
+	})
+}
+
+vmStdioIn = \(i: Input) vm.StdioIn {
+	(#match (#which i) {
+		0 => {.closed = {}},
+		1 => {.port = (i 1)},
+		2 => {.port = (i 2)},
+		3 => {.empty = {}},
+	})
+}
+
+vmStdioOut = \(o: Output) vm.StdioOut {
+	(#match (#which o) {
+		0 => {.none = {}},
+		1 => {.log = {}},
+		2 => {.port = (o 2)},
+	})
+}
+
+vmStdio = \(cspec: CSpec) vm.Stdio {
+	(#cast vm.Stdio {.stdin = (vmStdioIn cspec.stdin) .stdout = (vmStdioOut cspec.stdout) .stderr = (vmStdioOut cspec.stderr)})
+}
+
+vmTask = \(jc: build.JobCtx, cspec: CSpec) vm.AMD64Task {
+	{.kernel = (vm.kernel jc) .kargs = [] .initrd = (vm.some (vm.initrd jc (build.fsAssemble jc [(build.ent "init" (build.file jc vmPrelude 0o100755))]))) .devices = (#concat [(vm.fsDevice (#concat [(vm.mount "/" (vm.drive (vm.some (build.merge jc [(rootFS jc cspec), (specTree jc cspec)])) (B64 0)))] (vmDiskMounts jc cspec.mounts)))] (vmNetDevices cspec.network)) .stdio = (vmStdio cspec)}
+}
+
+/// amd64_cspawn runs an amd64 container through the legacy linux.cspawn
+/// executor. The op and task ABI are unchanged; this explicit name separates
+/// it from the machine-mode VM backend.
+.amd64_cspawn = \(jc: build.JobCtx, budget: build.Cost, cspec: CSpec) CSpawnResult {
 	(#unwrap CSpawnResult (build.await
 		jc
 		(build.spawn jc budget
 		(build.SmallString "linux.cspawn")
 		(#anyValue cspec)
 		)
-		))
+	))
+}
+
+/// amd64_cspawn_tree returns only the legacy container's output tree. It is
+/// intended for download.checked, whose content audit is the acceptance test.
+.amd64_cspawn_tree = \(jc: build.JobCtx, budget: build.Cost, cspec: CSpec) build.FS {
+	res = (#unwrap CSpawnResult (build.await
+		jc
+		(build.spawn jc budget
+		(build.SmallString "linux.cspawn")
+		(#anyValue cspec)
+		)
+	))
+	((res 1) 1)
+}
+
+/// amd64 runs an amd64 container through the machine-mode VM executor.
+.amd64 = \(jc: build.JobCtx, budget: build.Cost, cspec: CSpec) CSpawnResult {
+	vres = (vm.amd64 jc budget (vmTask jc cspec))
+
+	{.exit_code = (vres 0) .output = (vmResultRoot cspec vres)}
 }
 
 /// fileAtPath pulls a single file out of a container FS/rootfs as a flat

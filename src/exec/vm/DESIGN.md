@@ -5,8 +5,8 @@ the general-purpose VMM. Each task boots one VM: `vm.amd64`, `vm.arm64`, and
 `vm.riscv64` boot the named guest architecture from a kernel, an optional
 initrd, any block devices the task names, and any virtio-fs shares it exposes.
 
-Unlike the linux executor, which virtualizes a host process tree, the VM
-executor runs the guest on hardware. A guest that matches the host runs on real
+The VM executor runs the guest on hardware. `stdlib/linux` builds a
+`MachineTask` and boots it, so Linux containers run as VM guests. A guest that matches the host runs on real
 virtualized hardware (KVM); every other guest runs under QEMU's TCG emulation.
 The guest kernel is the task's kernel, not the host's, and guest code cannot
 reach the host except through the emulated devices.
@@ -18,11 +18,11 @@ not the task, selects the guest architecture):
 
 | field    | meaning |
 | -------- | ------- |
-| `kernel` | the kernel image for the guest architecture (a `bzImage` on amd64, an `Image` on arm64 and riscv64), a flat single-file Segment |
-| `kargs`  | extra kernel command line arguments, in order |
-| `initrd` | the initial ramdisk, if any |
-| `block`  | block devices to attach, in order (the guest sees `vda`, `vdb`, ...) |
-| `fs`     | virtio-fs shares, in order (the guest mounts them as `fs0`, `fs1`, ...) |
+| `kernel`  | the kernel image for the guest architecture (a `bzImage` on amd64, an `Image` on arm64 and riscv64), a flat single-file Segment |
+| `kargs`   | extra kernel command line arguments, in order |
+| `initrd`  | the initial ramdisk, if any |
+| `devices` | the device list: one `fs` device (its mount table), plus any `net`, `block`, or `shm` devices |
+| `stdio`   | the guest process stream wiring: a stdin source and stdout/stderr sinks (job log or host port) |
 
 Every input is a `wantfs.Segment`, so a task is exactly the bytes the VM boots
 with and the op is hermetic: the same task always produces the same result, and
@@ -80,19 +80,18 @@ empty for the run, and is the one thing that survives it:
 - `BlockDev.Source.output{size}` attaches a fresh, sparse disk of `size` bytes
   (the guest sees an unformatted disk at its place in `block` order: `vda`,
   `vdb`, ...). Its contents are captured as a flat Segment.
-- `FSDev.output{size}` shares a fresh, empty directory, captured as a tree
-  Segment. `size` is the intended capacity in bytes, advisory today (the
-  directory itself is not size-limited, as for `linux.cspawn` drives).
+- `FSSource.output{size}` is a writable upper captured as a tree Segment.
+  `size` is the intended capacity in bytes, advisory today.
 
 An output device is writable and nonzero-sized, whatever the task says
 (`error.OutputNotWritable`, `error.InvalidOutputSize`). Capture happens only
 after a clean stop: a failed run produces no artifact, and the staged disk or
 share is removed with the job.
 
-`FSDev.snapshot{Segment}` is the input counterpart: a read-only copy of a
-stored tree, materialized into the job's scratch dir with its write bits
-cleared, so the guest cannot change its own inputs (writes would be discarded
-either way, since only an output share is captured). Shares are tagged by
+`FSSource.snapshot{Segment}` is the read-only lower counterpart. Every
+filesystem mount is a snapshot-backed overlay served by the executor's
+vhost-user-fs backend; mounts are routed by guest path within one device,
+not tagged by index. Shares are tagged by
 position — the first is `fs0`, the next `fs1` — so a guest mounts one with
 `mount -t virtiofs fs0 /mnt`.
 
@@ -141,9 +140,9 @@ Virtio-fs is not built into QEMU, so each share is served by the executor's
 own in-process vhost-user-fs backend (`vhost_fs.zig`) on a unix socket, which
 QEMU attaches as a `vhost-user-fs-pci` device with the share's tag. There is no
 external `virtiofsd` daemon to start, resolve, or wait for. The backend speaks
-the vhost-user protocol and serves FUSE requests out of the share directory;
-the first cut is read-only (enough for a snapshot or cache share, not yet for
-an output or drive share).
+the vhost-user protocol and serves FUSE requests over an overlay: a read-only
+lower snapshot shadowed by a writable local upper, with copy-up and whiteouts.
+Only the writable upper of an output mount is captured.
 
 Guest network interfaces are `-netdev vhost-user` devices, one `virtio-net-pci`
 per task entry, connected to the executor's in-process vhost-user-net backend
@@ -163,7 +162,7 @@ cached.
 ## Security
 
 QEMU runs the VMM and its device emulation on the host without a device jail:
-unlike crosvm, it has no built-in minijail pivot root. The isolation boundary
+it has no built-in minijail pivot root. The isolation boundary
 is the virtual machine itself and the fact that the executor stages exactly the
 task's inputs into the job scratch dir: the guest sees only the kernel, initrd,
 block images, and share directories, and has no path to the rest of the host
@@ -195,18 +194,17 @@ them.
 
 A task's identity does not include the QEMU build. Two hosts with
 different versions can serve each other's cached results. The standard library
-can still build a pinned crosvm (`stdlib/vm/crosvm`, materialized by
-`build/crosvm.want`), but the executor no longer runs it, and the task key
-still names only the op and its inputs; folding the VMM revision into the Task
-is future work.
+the task key names only the op and its inputs, so two hosts with different
+QEMU builds can serve each other's cached results; folding the VMM revision
+into the Task is future work.`stdlib/vm/crosvm` remains as a package.
 
 ## Future work
 
 - Seeded outputs: start an output device from a Segment (copy it in, let the
   guest modify it) instead of empty, and allow more than one output per task.
 - Content-addressed staging: cache staged kernel/initrd/images and
-  materialized snapshots under the executor state dir (the linux executor's
-  snapshot cache is the model), so repeated runs do not rewrite multi-GB trees.
+  materialized snapshots under the executor state dir, so repeated runs do
+  not rewrite multi-GB trees.
 - Sparse-aware capture: skip holes when importing an output disk, instead of
   reading the whole image.
 - More task fields: disk `root`/`bootindex`, memory size separate from the job

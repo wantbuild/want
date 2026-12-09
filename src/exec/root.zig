@@ -281,7 +281,7 @@ pub const Executor = struct {
         self.mvm = Mvm.Executor.init(try subStateDir(io, state_dir, "mvm"), self.alloc);
         errdefer self.mvm.state_dir.close(io);
         const io_dir = try subStateDir(io, state_dir, "io");
-        self.io_exec = Io.Executor.init(io_dir, git, &self.linux) catch |err| {
+        self.io_exec = Io.Executor.init(io_dir, git) catch |err| {
             io_dir.close(io);
             return err;
         };
@@ -377,8 +377,8 @@ fn taskUsesCache(jc: *sys.Ctx, op: []const u8, task: sys.Task) bool {
 }
 
 test {
-    _ = @import("wasm/wasm.zig");
     _ = @import("linux/linux.zig");
+    _ = @import("wasm/wasm.zig");
     _ = @import("mvm/mvm.zig");
     _ = @import("io/io.zig");
     _ = @import("spore/spore.zig");

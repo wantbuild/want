@@ -1,6 +1,6 @@
 // Pull a container image and run a command inside it. docker.pull fetches the
 // image by manifest digest through the download executor, docker.rootfs
-// unpacks it into a root filesystem, and linux.run executes its shell with
+// unpacks it into a root filesystem, and linux.amd64_cspawn executes its shell with
 // that rootfs as /. The container has no network; its output is captured back
 // into the build.
 //
@@ -42,7 +42,7 @@ script = "set -e; cat /etc/alpine-release > /out/release.txt; echo 'hello from a
 	// The unpacked rootfs is /: a read-only lower layer, with a small tmpfs
 	// taking its writes; /out captures the files the script produces. The
 	// container only cats a version file, so it runs under scriptBudget.
-	res = (linux.runWith jc scriptBudget {
+	res = (linux.amd64_cspawn jc scriptBudget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["sh", "-c", script]
 		.env     = ["PATH=/bin:/usr/bin"]

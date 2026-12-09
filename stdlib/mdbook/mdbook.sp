@@ -72,7 +72,7 @@ checkExit = \(code: B8) Unit {
 .buildWith = \(jc: b.JobCtx, budget: b.Cost, src: b.FS, book_toml: String, summary: String) b.FS {
 	rootfs = (alpine.rootfs jc)
 	toolfs = (tool jc)
-	res    = (linux.runWith jc budget {
+	res    = (linux.amd64_cspawn jc budget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["sh", "-c", script]
 		.env     = ["PATH=/bin:/usr/bin", "HOME=/tmp", (#concat "BOOK_TOML=" book_toml), (#concat "BOOK_SUMMARY=" summary)]

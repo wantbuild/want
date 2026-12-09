@@ -131,7 +131,7 @@ Pin = (#Struct {
 fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap Pin pin)
 	jc  = dc.jobs
-	res = (linux.runWith jc (b.budget jc) {
+	res = (linux.amd64_cspawn_tree jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", pkgFetchScript]
 		.env     = [
@@ -168,11 +168,9 @@ fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.stderr  = (linux.outputLog)
 		.stdout  = (linux.outputLog)
 	})
-	// A failed fetch must fault here, not return a partial tree whose hash
-	// only fails later: the exit code is the fetch's primary result.
-	_ = (checkExit (res 0))
-
-	((res 1) 1)
+	// The output-only API evaluates the uncached network container once;
+	// download.checked rejects a failed or partial tree by its content hash.
+	res
 }
 
 /// pkg fetches the Zig dependencies declared by the build.zig.zon in the
@@ -243,7 +241,7 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 	tool = (dist ctx)
 	gitt = (git.tool ctx.jc)
 
-	(linux.runWith ctx.jc ctx.budget {
+	(linux.amd64_cspawn ctx.jc ctx.budget {
 		.init    = (linux.initPath "/zig/zig")
 		.args    = args
 		.env     = (#concat ctx.env ((#List String) [
@@ -349,7 +347,7 @@ zigFailed = \(av: AnyValue) Unit {
 	jc   = (b.jobctx ctx)
 	zctx = (new jc (b.budget jc) x86_64_linux LATEST)
 	tool = (dist zctx)
-	res  = (linux.runWith jc zctx.budget {
+	res  = (linux.amd64_cspawn jc zctx.budget {
 		.init    = (linux.initPath "/zig")
 		.args    = (#concat ((#List String) ["/zig"]) args)
 		.env     = ["PATH=/usr/bin", "HOME=/root"]
@@ -391,7 +389,7 @@ StdIO = (#Port Unit Unit)
 	zctx = (new jc (b.budget jc) x86_64_linux LATEST)
 	deb  = (debian.rootfsWith jc zctx.budget)
 	tool = (dist zctx)
-	res  = (linux.runWith jc zctx.budget {
+	res  = (linux.amd64_cspawn jc zctx.budget {
 		.init    = (linux.initPath "/zig/zig")
 		.args    = ["/zig/zig", "build", "--watch"]
 		.env     = [

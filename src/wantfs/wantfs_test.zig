@@ -118,6 +118,37 @@ test "writer round-trips an end_at span wider than u32" {
     try std.testing.expectEqual(n * stores.MAX_BLOB_SIZE, last_end);
 }
 
+test "bounded iterators seek across index levels" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var mem = stores.Mem.init(std.testing.allocator);
+    defer mem.deinit();
+    const io = std.testing.io;
+
+    var w = try wantfs.Writer.init(a, mem.wo());
+    defer w.deinit();
+    const count: usize = 20000;
+    for (0..count) |i| {
+        const path = try std.fmt.allocPrint(a, "dir/f{d:0>5}", .{i});
+        try w.putFile(io, path, 0o100644, "x");
+    }
+    var seg = try (try w.flush(io)).clone(std.testing.allocator);
+    defer seg.deinit(std.testing.allocator);
+    try std.testing.expect(seg.depth > 0);
+
+    const probes = [_]usize{ 19999, 19998, 15000, 10000, 5000, 1000, 1, 0, 19999, 0 };
+    for (probes) |i| {
+        const path = try std.fmt.allocPrint(a, "dir/f{d:0>5}", .{i});
+        var file = try wantfs.File.open(io, a, mem.ro(), seg, path);
+        defer file.close(a);
+        try std.testing.expectEqual(@as(u64, 1), file.size());
+        var buf: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 1), try file.read(io, a, mem.ro(), 0, &buf));
+        try std.testing.expectEqual(@as(u8, 'x'), buf[0]);
+    }
+}
+
 test "merge keeps later segments" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -260,4 +291,31 @@ test "IndexReader chains each span's first off the previous span's last" {
     try std.testing.expectEqualStrings("b/", ch1.first.path);
     try std.testing.expectEqual(@as(u256, 0x20), ch1.ref);
     try std.testing.expect((try r.next()) == null);
+}
+
+test "File.read spans extents" {
+    const a = std.testing.allocator;
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+
+    var w = try wantfs.Writer.init(a, mem.wo());
+    defer w.deinit();
+    var data: [300000]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @intCast(i % 251);
+    try w.putFile(std.testing.io, "big", 0o644, &data);
+    var seg = try (try w.flush(std.testing.io)).clone(a);
+    defer seg.deinit(a);
+
+    var f = try wantfs.File.open(std.testing.io, a, mem.ro(), seg, "big");
+    defer f.close(a);
+
+    var buf: [300000]u8 = undefined;
+    var off: u64 = 0;
+    while (off < data.len) {
+        const n = try f.read(std.testing.io, a, mem.ro(), off, buf[off..]);
+        if (n == 0) break;
+        off += n;
+    }
+    try std.testing.expectEqual(@as(u64, data.len), off);
+    try std.testing.expectEqualSlices(u8, &data, buf[0..data.len]);
 }

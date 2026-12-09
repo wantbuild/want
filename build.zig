@@ -216,7 +216,7 @@ pub fn build(b: *std.Build) void {
     // `nnc` is the container spawn layer (src/nnc/root.zig): the config shared
     // by the host spawner and the in-container shim, the libc-free shim, and
     // the host-side spawn() helper. It embeds the shim binary and is consumed
-    // by the `exec` linux executor.
+    // by the `exec` usermode driver.
     const nnc_mod = b.addModule("nnc", .{
         .root_source_file = b.path("src/nnc/root.zig"),
         .target = target,
@@ -325,29 +325,14 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
-    // `sandbox` is a user-mode sandbox: the QEMU driver that boots a dnu guest
-    // (`src/sandbox/user.zig`) and the filesystem service it hosts
-    // (`src/sandbox/fs.zig`). It is standalone (std only) and does not use the
-    // want runtime, so it can be exercised without it.
-    const sandbox_mod = b.addModule("sandbox", .{
-        .root_source_file = b.path("src/sandbox/root.zig"),
-        .target = target,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "dnu/svc", .module = b.dependency("dnu", .{}).module("dnu/svc") },
-            .{ .name = "dnu/boot", .module = b.dependency("dnu", .{}).module("dnu/boot") },
-            .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "stores", .module = stores_mod },
-        },
-    });
-
     // `exec` is the executor module (src/exec/root.zig): the job executors
     // System drives (linux, wasm, mvm, io, spore, want) plus the shared task
     // marshaller and single-flight/cache helpers. It imports `sys`
     // for System/Ctx and `want` for the want executor's Build state; `want`
     // imports it back for the task marshaller, so the two modules form a
-    // cycle, which Zig's lazy analysis handles.
+    // cycle, which Zig's lazy analysis handles. It also contains the vm
+    // executor's usermode driver (`src/exec/vm/user.zig`) and filesystem
+    // service (`src/exec/vm/fs.zig`), which are the former `sandbox` module.
     const exec_mod = b.addModule("exec", .{
         .root_source_file = b.path("src/exec/root.zig"),
         .target = target,
@@ -368,7 +353,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "nnc", .module = nnc_mod },
             .{ .name = "oci", .module = oci_mod },
             .{ .name = "usnet", .module = usnet_mod },
-            .{ .name = "sandbox", .module = sandbox_mod },
+            .{ .name = "dnu/svc", .module = b.dependency("dnu", .{}).module("dnu/svc") },
+            .{ .name = "dnu/boot", .module = b.dependency("dnu", .{}).module("dnu/boot") },
         },
         .error_tracing = is_native,
     });
@@ -428,7 +414,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
     exec_mod.addImport("qemu", qemu_mod);
-    sandbox_mod.addImport("qemu", qemu_mod);
 
     // `mime` maps file paths to the content types the third-party upload
     // clients send. It is shared by the github and cloudflare modules.
@@ -710,7 +695,7 @@ pub fn build(b: *std.Build) void {
     cloudflare_tests.step.dependOn(&embedded_bins.step);
     // `nnc` tests cover the standalone container spawn layer
     // (src/nnc/spawn_test.zig): the shim/spawn boundary, mounts, and fd
-    // handling. Executor-level cspawn tests live in src/exec/linux/linux_test.zig.
+    // handling.
     const nnc_tests = b.addTest(.{
         .root_module = nnc_mod,
     });
@@ -719,11 +704,6 @@ pub fn build(b: *std.Build) void {
     // executor: it is a standalone module by design.
     const usnet_tests = b.addTest(.{
         .root_module = usnet_mod,
-    });
-    // `sandbox` tests fork and trace a real guest process; they need no
-    // embedded binaries or runtime.
-    const sandbox_tests = b.addTest(.{
-        .root_module = sandbox_mod,
     });
     // `zio` tests exercise the async runtime dependency itself (task
     // scheduling, the blocking path for plain threads, child processes, and
@@ -793,7 +773,7 @@ pub fn build(b: *std.Build) void {
         .{ .step = "exec-wasm", .desc = "Build and test the wasm executor", .filters = &.{"wasm."} },
         .{ .step = "exec-spore", .desc = "Build and test the spore executor", .filters = &.{"spore."} },
         .{ .step = "exec-want", .desc = "Build and test the want executor", .filters = &.{"want."} },
-        .{ .step = "exec-vm", .desc = "Build and test the vm executor", .filters = &.{ "vm.root_test.", "vm.vhost_fs." } },
+        .{ .step = "exec-vm", .desc = "Build and test the vm executor", .filters = &.{ "vm.root_test.", "vm.vhost_fs.", "vm.fs." } },
         .{ .step = "exec-cache", .desc = "Build and test the task cache and single-flight", .filters = &.{ "cache.", "cache_dir.", "singleflight." } },
     };
     execTestFilterGuard(b, &exec_test_groups);
@@ -941,9 +921,6 @@ pub fn build(b: *std.Build) void {
     const usnet_step = b.step("usnet", "Build and test the userspace networking module");
     usnet_step.dependOn(&b.addRunArtifact(usnet_tests).step);
 
-    const sandbox_step = b.step("sandbox", "Build and test the user-mode sandbox module");
-    sandbox_step.dependOn(&b.addRunArtifact(sandbox_tests).step);
-
     // `exec` is the aggregate step. Each executor subsystem also gets its own
     // `exec-<name>` step (see exec_test_groups above), so e.g.
     // `zig build exec-mvm` rebuilds and runs only the mvm executor's tests.
@@ -986,7 +963,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(mach_step);
     test_step.dependOn(nnc_step);
     test_step.dependOn(usnet_step);
-    test_step.dependOn(sandbox_step);
     test_step.dependOn(exec_step);
     test_step.dependOn(want_step);
     test_step.dependOn(zio_step);
@@ -1017,7 +993,6 @@ pub fn build(b: *std.Build) void {
     test_fast_step.dependOn(wantfs_step);
     test_fast_step.dependOn(tui_step);
     test_fast_step.dependOn(mach_step);
-    test_fast_step.dependOn(sandbox_step);
     test_fast_step.dependOn(oci_step);
     test_fast_step.dependOn(zio_step);
 
@@ -1035,7 +1010,7 @@ pub fn build(b: *std.Build) void {
     // they embed, the boot path, the benches, and the tests. stdlib/dnu/build.zig
     // owns them and hangs the dnu tests off the aggregate and check steps, so
     // nothing needs to be handed back.
-    const dnu_payloads = dnu_build.add(b, target, zio_module, sandbox_mod, test_step, test_fast_step, check_step);
+    const dnu_payloads = dnu_build.add(b, target, zio_module, exec_mod, test_step, test_fast_step, check_step);
 
     // The vm-executor tests boot the payloads installed under zig-out/bin/, so
     // they must depend on the install steps; otherwise changing linuxemu leaves
@@ -1079,7 +1054,6 @@ pub fn build(b: *std.Build) void {
         sys_tests.root_module,
         mach_tests.root_module,
         nnc_tests.root_module,
-        sandbox_tests.root_module,
         exec_tests.root_module,
         want_test_mod,
         exe_tests.root_module,

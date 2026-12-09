@@ -19,7 +19,7 @@ The operation names one of a small number of built-in operators, for example:
 - `want.place`
 - `want.assemblefs`
 - `download.tree`
-- `linux.cspawn`
+- `vm.amd64`
 - `wasm.run`
 - `mvm.apply`
 

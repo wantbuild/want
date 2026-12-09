@@ -32,6 +32,21 @@ fn dirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
     return alloc.dupe(u8, buf[0..n]);
 }
 
+/// devices builds a machine device list: at most one fs device (the mount
+/// table), then the block devices, then the network interfaces.
+fn devices(
+    alloc: std.mem.Allocator,
+    mounts: []const vm.FSMount,
+    blocks: []const vm.BlockDev,
+    nets: []const vm.NetworkConfig,
+) ![]const vm.DeviceMount {
+    var list: std.ArrayListUnmanaged(vm.DeviceMount) = .empty;
+    if (mounts.len > 0) try list.append(alloc, .{ .backend = .{ .fs = .{ .mounts = mounts } } });
+    for (blocks) |b| try list.append(alloc, .{ .backend = .{ .block = b } });
+    for (nets) |n| try list.append(alloc, .{ .backend = .{ .net = n } });
+    return list.toOwnedSlice(alloc);
+}
+
 /// makeTask marshals `vtask` as the sys.Task for vm.amd64.
 fn makeTask(io: std.Io, wo: stores.WO, vtask: vm.MachineTask) !Task {
     return makeTaskOp(io, wo, vm.OP_AMD64, vtask);
@@ -261,8 +276,7 @@ test "vm.amd64 rejects a tree segment as the kernel" {
         .kernel = kernel,
         .kargs = &.{},
         .initrd = null,
-        .block = &.{},
-        .fs = &.{},
+        .devices = &.{},
     };
     const task = try makeTask(io, wo, vtask);
 
@@ -287,23 +301,26 @@ test "vm.amd64 rejects task output violations" {
     try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "vmlinuz");
 
+    var dev_arena = std.heap.ArenaAllocator.init(alloc);
+    defer dev_arena.deinit();
+    const da = dev_arena.allocator();
     // The violations are caught before anything is staged or spawned, so
     // these need no QEMU either.
     const out_dev = [_]vm.BlockDev{.{ .read_only = false, .source = .{ .output = 4096 } }};
-    const out_share = [_]vm.FSDev{.{ .output = .{ .size = 4096 } }};
+    const out_share = [_]vm.FSMount{.{ .dst = "/out", .src = .{ .output = .{ .size = 4096 } } }};
     const ro_dev = [_]vm.BlockDev{.{ .read_only = true, .source = .{ .output = 4096 } }};
     const zero_dev = [_]vm.BlockDev{.{ .read_only = false, .source = .{ .output = 0 } }};
-    const zero_share = [_]vm.FSDev{.{ .output = .{ .size = 0 } }};
+    const zero_share = [_]vm.FSMount{.{ .dst = "/out", .src = .{ .output = .{ .size = 0 } } }};
 
     const Case = struct { task: vm.MachineTask, want: []const u8 };
     const cases = [_]Case{
         // One output per task: a block output and a share output together.
-        .{ .task = .{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = out_dev[0..], .fs = out_share[0..] }, .want = "TooManyOutputs" },
+        .{ .task = .{ .kernel = kernel, .kargs = &.{}, .initrd = null, .devices = try devices(da, out_share[0..], out_dev[0..], &.{}) }, .want = "TooManyOutputs" },
         // An output device is writable whatever the task says.
-        .{ .task = .{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = ro_dev[0..], .fs = &.{} }, .want = "OutputNotWritable" },
+        .{ .task = .{ .kernel = kernel, .kargs = &.{}, .initrd = null, .devices = try devices(da, &.{}, ro_dev[0..], &.{}) }, .want = "OutputNotWritable" },
         // A zero-sized output is a task bug.
-        .{ .task = .{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = zero_dev[0..], .fs = &.{} }, .want = "InvalidOutputSize" },
-        .{ .task = .{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = zero_share[0..] }, .want = "InvalidOutputSize" },
+        .{ .task = .{ .kernel = kernel, .kargs = &.{}, .initrd = null, .devices = try devices(da, &.{}, zero_dev[0..], &.{}) }, .want = "InvalidOutputSize" },
+        .{ .task = .{ .kernel = kernel, .kargs = &.{}, .initrd = null, .devices = try devices(da, zero_share[0..], &.{}, &.{}) }, .want = "InvalidOutputSize" },
     };
 
     for (cases) |case| {
@@ -340,8 +357,7 @@ test "vm.amd64 reports a missing qemu as an application error" {
         .kernel = kernel,
         .kargs = &.{},
         .initrd = null,
-        .block = &.{},
-        .fs = &.{},
+        .devices = &.{},
     };
     const task = try makeTask(io, wo, vtask);
     const spawned = try system.spawnWithBudget(rw.ro(), task, .{});
@@ -403,7 +419,7 @@ test "vm.arm64 and vm.riscv64 accept the shared task" {
 
     try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "vmlinuz");
-    const vtask = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{} };
+    const vtask = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .devices = &.{} };
 
     // A nonexistent explicit binary fails as QemuNotFound, proving the op
     // decoded and dispatched. Neither op needs KVM, so the failure is the
@@ -449,8 +465,7 @@ test "vm.amd64 runs the resolved qemu and surfaces its diagnostics" {
         .kernel = kernel,
         .kargs = &.{},
         .initrd = null,
-        .block = &.{},
-        .fs = &.{},
+        .devices = &.{},
     };
     const task = try makeTask(io, wo, vtask);
 
@@ -512,16 +527,15 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     const blocks = [_]vm.BlockDev{
         .{ .read_only = false, .source = .{ .raw = disk } },
     };
-    const shares = [_]vm.FSDev{
-        .{ .snapshot = tree },
-        .{ .output = .{ .size = 1 << 20 } },
+    const shares = [_]vm.FSMount{
+        .{ .dst = "/in", .src = .{ .snapshot = tree } },
+        .{ .dst = "/out", .src = .{ .output = .{ .size = 1 << 20 } } },
     };
     const vtask = vm.MachineTask{
         .kernel = kernel,
         .kargs = &.{},
         .initrd = initrd,
-        .block = blocks[0..],
-        .fs = shares[0..],
+        .devices = try devices(alloc, shares[0..], blocks[0..], &.{}),
     };
     const task = try makeTask(io, wo, vtask);
 
@@ -628,8 +642,7 @@ test "vm.amd64 routes guest stdout and stderr to separate log streams" {
         .kernel = kernel,
         .kargs = &.{},
         .initrd = initrd,
-        .block = &.{},
-        .fs = &.{},
+        .devices = &.{},
     };
     const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{
         .memory = 512 << 20,
@@ -681,8 +694,7 @@ test "vm.amd64 reports a clean poweroff as success" {
         .kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env)),
         .kargs = &.{},
         .initrd = try wantfs.importPath(io, alloc, wo, std.mem.span(initrd_env)),
-        .block = &.{},
-        .fs = &.{},
+        .devices = &.{},
     };
     const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{
         .memory = 512 << 20,
@@ -730,8 +742,7 @@ test "vm.amd64 reports a panicking guest as a failure without waiting for the ce
         .kernel = kernel,
         .kargs = &.{},
         .initrd = initrd,
-        .block = &.{},
-        .fs = &.{},
+        .devices = &.{},
     };
     const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{
         .memory = 256 << 20,
@@ -794,8 +805,7 @@ test "vm.amd64 captures its output on a clean stop" {
             .kernel = kernel,
             .kargs = &.{},
             .initrd = initrd,
-            .block = blocks[0..],
-            .fs = &.{},
+            .devices = try devices(alloc, &.{}, blocks[0..], &.{}),
         };
         const vres = try runCapturing(&system, io, alloc, rw.ro(), wo, vtask) orelse return error.SkipZigTest;
         const disk = switch (vres.output) {
@@ -813,16 +823,15 @@ test "vm.amd64 captures its output on a clean stop" {
         try tmp.dir.createDirPath(io, "share-tree");
         try tmp.dir.writeFile(io, .{ .sub_path = "share-tree/seed.txt", .data = "seed-bytes" });
         const tree = try importTmpFile(io, alloc, wo, tmp.dir, "share-tree");
-        const shares = [_]vm.FSDev{
-            .{ .snapshot = tree },
-            .{ .output = .{ .size = 1 << 20 } },
+        const shares = [_]vm.FSMount{
+            .{ .dst = "/in", .src = .{ .snapshot = tree } },
+            .{ .dst = "/out", .src = .{ .output = .{ .size = 1 << 20 } } },
         };
         const vtask = vm.MachineTask{
             .kernel = kernel,
             .kargs = &.{},
             .initrd = initrd,
-            .block = &.{},
-            .fs = shares[0..],
+            .devices = try devices(alloc, shares[0..], &.{}, &.{}),
         };
         const vres = try runCapturing(&system, io, alloc, rw.ro(), wo, vtask) orelse return error.SkipZigTest;
         const share = switch (vres.output) {
@@ -857,9 +866,12 @@ test "vm.amd64 cache shares make a task non-hermetic" {
     // A cache volume persists across runs, so a task that mounts one depends
     // on external state and must never be cached. A drive is fresh per run, so
     // it leaves the task hermetic.
-    const plain = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{} };
-    const with_drive = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{.{ .drive = 1 << 20 }} };
-    const with_cache = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = &.{.{ .cache = "want-test-cache" }} };
+    var dev_arena = std.heap.ArenaAllocator.init(alloc);
+    defer dev_arena.deinit();
+    const da = dev_arena.allocator();
+    const plain = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .devices = &.{} };
+    const with_drive = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .devices = try devices(da, &.{.{ .dst = "/scratch", .src = .{ .drive = .{ .size = 1 << 20 } } }}, &.{}, &.{}) };
+    const with_cache = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .devices = try devices(da, &.{.{ .dst = "/cache", .src = .{ .cache = .{ .name = "want-test-cache" } } }}, &.{}, &.{}) };
 
     try std.testing.expect(!vm.taskUsesCache(io, alloc, rw.ro(), try makeTask(io, wo, plain)));
     try std.testing.expect(!vm.taskUsesCache(io, alloc, rw.ro(), try makeTask(io, wo, with_drive)));
@@ -889,21 +901,24 @@ test "vm.amd64 drive and cache shares are not outputs" {
     // output-less run. The vhost-user-fs listeners start before QEMU resolves,
     // so a share is staged whether or not QEMU is present.
     exec_root.Executor.concrete(system.execs).vm.qemu_path = "/nonexistent/qemu-system-x86_64";
+    var dev_arena = std.heap.ArenaAllocator.init(alloc);
+    defer dev_arena.deinit();
+    const da = dev_arena.allocator();
 
-    const with_output = [_]vm.FSDev{
-        .{ .drive = 1 << 20 },
-        .{ .cache = "want-test-cache" },
-        .{ .output = .{ .size = 1 << 20 } },
+    const with_output = [_]vm.FSMount{
+        .{ .dst = "/scratch", .src = .{ .drive = .{ .size = 1 << 20 } } },
+        .{ .dst = "/cache", .src = .{ .cache = .{ .name = "want-test-cache" } } },
+        .{ .dst = "/out", .src = .{ .output = .{ .size = 1 << 20 } } },
     };
-    const no_output = [_]vm.FSDev{
-        .{ .drive = 1 << 20 },
-        .{ .cache = "want-test-cache" },
+    const no_output = [_]vm.FSMount{
+        .{ .dst = "/scratch", .src = .{ .drive = .{ .size = 1 << 20 } } },
+        .{ .dst = "/cache", .src = .{ .cache = .{ .name = "want-test-cache" } } },
     };
 
-    const Case = struct { fs: []const vm.FSDev };
+    const Case = struct { fs: []const vm.FSMount };
     const cases = [_]Case{ .{ .fs = with_output[0..] }, .{ .fs = no_output[0..] } };
     for (cases) |case| {
-        const vtask = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .block = &.{}, .fs = case.fs };
+        const vtask = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = null, .devices = try devices(da, case.fs, &.{}, &.{}) };
         const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{});
         try expectFailureCode(io, rw.ro(), spawned[1], "QemuNotFound");
     }
@@ -941,16 +956,15 @@ test "vm.amd64 shares a persistent cache and removes drive scratch" {
     try tmp.dir.createDirPath(io, cache_rel);
     try tmp.dir.writeFile(io, .{ .sub_path = cache_rel ++ "/stamp", .data = "kept" });
 
-    const shares = [_]vm.FSDev{
-        .{ .cache = cache_name },
-        .{ .drive = 1 << 20 },
+    const shares = [_]vm.FSMount{
+        .{ .dst = "/cache", .src = .{ .cache = .{ .name = cache_name } } },
+        .{ .dst = "/scratch", .src = .{ .drive = .{ .size = 1 << 20 } } },
     };
     const vtask = vm.MachineTask{
         .kernel = kernel,
         .kargs = &.{},
         .initrd = initrd,
-        .block = &.{},
-        .fs = shares[0..],
+        .devices = try devices(alloc, shares[0..], &.{}, &.{}),
     };
     const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{
         .memory = 256 << 20,
@@ -1007,9 +1021,7 @@ test "vm.amd64 attaches a vhost-user-net interface and boots" {
         .kernel = kernel,
         .kargs = &.{},
         .initrd = initrd,
-        .block = &.{},
-        .fs = &.{},
-        .network = net[0..],
+        .devices = try devices(alloc, &.{}, &.{}, net[0..]),
     };
     const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{
         .memory = 512 << 20,
@@ -1077,7 +1089,7 @@ test "vm.arm64 boots a real guest under emulation" {
 
     const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));
     const initrd = try wantfs.importPath(io, alloc, wo, std.mem.span(initrd_env));
-    const vtask = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = initrd, .block = &.{}, .fs = &.{} };
+    const vtask = vm.MachineTask{ .kernel = kernel, .kargs = &.{}, .initrd = initrd, .devices = &.{} };
     const spawned = try system.spawnWithBudget(rw.ro(), try makeTaskOp(io, wo, vm.OP_ARM64, vtask), .{
         .memory = 512 << 20,
         .cpu = sys.cpu_per_core,

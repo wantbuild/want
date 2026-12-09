@@ -223,7 +223,7 @@ packageFailed = \(av: AnyValue) Unit {
 /// machine.
 .packageWith = \(jc: build.JobCtx, budget: build.Cost, m: Meta) build.FS {
 	file = (filename m)
-	res  = (linux.runWith jc budget {
+	res  = (linux.amd64_cspawn jc budget {
 		.init    = (linux.initPath "/usr/bin/bash")
 		.args    = ["bash", "-c", script]
 		.env     = (envFor m file)

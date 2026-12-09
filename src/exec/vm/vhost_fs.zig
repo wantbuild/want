@@ -27,6 +27,9 @@
 const std = @import("std");
 const linux = std.os.linux;
 const vhost_user = @import("vhost_user.zig");
+const wantfs = @import("wantfs");
+const stores = @import("stores");
+const fs = @import("fs.zig");
 
 // ---- virtio-fs / vhost-user constants -------------------------------------
 
@@ -228,6 +231,17 @@ const ReadIn = extern struct {
     padding: u32 = 0,
 };
 
+const LseekIn = extern struct {
+    fh: u64 = 0,
+    offset: u64 = 0,
+    whence: u32 = 0,
+    padding: u32 = 0,
+};
+
+const LseekOut = extern struct {
+    offset: u64 = 0,
+};
+
 const ReleaseIn = extern struct {
     fh: u64 = 0,
     flags: u32 = 0,
@@ -300,6 +314,10 @@ const MkdirIn = extern struct {
 
 const RenameIn = extern struct {
     newdir: u64 = 0,
+};
+
+const LinkIn = extern struct {
+    oldnodeid: u64 = 0,
 };
 
 const Rename2In = extern struct {
@@ -392,10 +410,17 @@ fn validName(name: []const u8) bool {
 const Fs = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
-    root: std.Io.Dir,
+    /// entries is the filesystem mount table, longest prefix first, with the
+    /// root (prefix "") last so it catches every path no other mount owns.
+    entries: []Entry,
+    /// nodes owns the filesystem's stable inode table. Nodes live until the
+    /// share is destroyed; FORGET and unlink never recycle their ids.
     nodes: std.AutoHashMapUnmanaged(u64, *Node) = .empty,
+    /// by_path indexes the names currently attached to nodes.
     by_path: std.StringHashMapUnmanaged(u64) = .empty,
-    files: std.AutoHashMapUnmanaged(u64, std.Io.File) = .empty,
+    /// files maps a FUSE file handle to the mount that owns it and the overlay
+    /// descriptor it names.
+    files: std.AutoHashMapUnmanaged(u64, FileHandle) = .empty,
     dirs: std.AutoHashMapUnmanaged(u64, DirHandle) = .empty,
     next_node: u64 = 2,
     next_fh: u64 = 1,
@@ -406,27 +431,67 @@ const Fs = struct {
         nlookup: u64,
     };
 
-    const DirHandle = struct {
-        entries: []Entry,
+    /// Entry is one mount: its guest path (no leading or trailing slash, "" for
+    /// the root) and the overlay backing it.
+    const Entry = struct {
+        prefix: []u8,
+        ovl: fs.Overlay,
+        root: ?std.Io.Dir,
     };
 
-    const Entry = struct {
+    const FileHandle = struct { entry: usize, fd: i64 };
+
+    const DirHandle = struct {
+        entries: []DirEntry,
+    };
+
+    const DirEntry = struct {
         name: []u8,
         ino: u64,
         type: u32,
     };
 
-    fn init(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Fs {
-        var fs = Fs{
-            .alloc = alloc,
-            .io = io,
-            .root = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }),
-        };
-        const root = try alloc.create(Node);
-        root.* = .{ .path = try alloc.dupe(u8, ""), .nlookup = 1 };
-        try fs.nodes.put(alloc, root_nodeid, root);
-        try fs.by_path.put(alloc, root.path, root_nodeid);
-        return fs;
+    const Route = struct { entry: usize, rel: []const u8 };
+
+    fn normPrefix(alloc: std.mem.Allocator, dst: []const u8) ![]u8 {
+        var s = dst;
+        while (s.len > 0 and s[0] == '/') s = s[1..];
+        while (s.len > 0 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
+        return alloc.dupe(u8, s);
+    }
+
+    fn init(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, mounts: []const Mount) !Fs {
+        const entries = try alloc.alloc(Entry, mounts.len);
+        var built: usize = 0;
+        errdefer {
+            for (entries[0..built]) |*e| {
+                e.ovl.deinit();
+                if (e.root) |r| r.close(io);
+                alloc.free(e.prefix);
+            }
+            alloc.free(entries);
+        }
+        for (mounts, 0..) |m, i| {
+            const root: ?std.Io.Dir = if (m.upper_path) |p| try std.Io.Dir.cwd().openDir(io, p, .{ .iterate = true }) else null;
+            const ovl = try fs.Overlay.init(alloc, io, ro, m.lower, root);
+            var ov = ovl;
+            ov.read_only = m.read_only;
+            entries[i] = .{ .prefix = try normPrefix(alloc, m.dst), .ovl = ov, .root = root };
+            built += 1;
+        }
+        // Longest prefix first, so `route` picks the most specific mount; the
+        // root (prefix "") is last and catches everything else.
+        std.mem.sort(Entry, entries, {}, struct {
+            fn lt(_: void, a: Entry, b: Entry) bool {
+                return a.prefix.len > b.prefix.len;
+            }
+        }.lt);
+        var self = Fs{ .alloc = alloc, .io = io, .entries = entries };
+        const root_node = try alloc.create(Node);
+        root_node.* = .{ .path = try alloc.dupe(u8, ""), .nlookup = 1 };
+        try self.nodes.put(alloc, root_nodeid, root_node);
+        try self.by_path.put(alloc, root_node.path, root_nodeid);
+        return self;
     }
 
     fn deinit(self: *Fs) void {
@@ -437,8 +502,6 @@ const Fs = struct {
         }
         self.nodes.deinit(self.alloc);
         self.by_path.deinit(self.alloc);
-        var fit = self.files.valueIterator();
-        while (fit.next()) |f| f.close(self.io);
         self.files.deinit(self.alloc);
         var dit = self.dirs.valueIterator();
         while (dit.next()) |d| {
@@ -446,22 +509,34 @@ const Fs = struct {
             self.alloc.free(d.entries);
         }
         self.dirs.deinit(self.alloc);
-        self.root.close(self.io);
-    }
-
-    /// relOf is the path `statFile`/`openFile` should use for a node path; the
-    /// empty root path becomes ".".
-    fn relOf(path: []const u8) []const u8 {
-        return if (path.len == 0) "." else path;
+        for (self.entries) |*e| {
+            e.ovl.deinit();
+            if (e.root) |r| r.close(self.io);
+            self.alloc.free(e.prefix);
+        }
+        self.alloc.free(self.entries);
     }
 
     fn node(self: *Fs, id: u64) ?*Node {
         return self.nodes.get(id);
     }
 
-    /// register turns an allocated relative path into a node id, deduping by
-    /// path. It takes ownership of `path` on success (freeing it on a dedup
-    /// hit) and counts the lookup. On error the caller still owns `path`.
+    /// route returns the mount governing `path` (a guest-relative path, "" for
+    /// the root) and the path relative to that mount's overlay root.
+    fn route(self: *Fs, path: []const u8) ?Route {
+        for (self.entries, 0..) |e, i| {
+            if (e.prefix.len == 0) return .{ .entry = i, .rel = path };
+            if (path.len == e.prefix.len and std.mem.eql(u8, path, e.prefix)) return .{ .entry = i, .rel = "" };
+            if (path.len > e.prefix.len and std.mem.startsWith(u8, path, e.prefix) and path[e.prefix.len] == '/')
+                return .{ .entry = i, .rel = path[e.prefix.len + 1 ..] };
+        }
+        return null;
+    }
+
+    /// register turns an allocated relative path into a stable node id,
+    /// deduping by path. It takes ownership of `path` on success (freeing it
+    /// on a dedup hit) and counts the lookup. On error the caller still owns
+    /// `path`. Node ids are never recycled during the share's lifetime.
     fn register(self: *Fs, path: []u8) !u64 {
         if (self.by_path.get(path)) |id| {
             self.alloc.free(path);
@@ -469,6 +544,7 @@ const Fs = struct {
             return id;
         }
         const id = self.next_node;
+        self.next_node += 1;
         const n = try self.alloc.create(Node);
         n.* = .{ .path = path, .nlookup = 1 };
         self.nodes.put(self.alloc, id, n) catch |e| {
@@ -480,44 +556,56 @@ const Fs = struct {
             self.alloc.destroy(n);
             return e;
         };
-        self.next_node = id + 1;
         return id;
     }
 
-    /// forget drops one lookup, freeing the node at zero.
+    /// forget drops lookup references but retains the node and its stable id.
+    /// A later LOOKUP or READDIR therefore observes the same inode.
     fn forget(self: *Fs, id: u64, n: u64) void {
         const node_ptr = self.nodes.get(id) orelse return;
-        if (n < node_ptr.nlookup) {
-            node_ptr.nlookup -= n;
-            return;
-        }
-        self.invalidate(id);
+        node_ptr.nlookup -|= n;
     }
 
-    /// invalidate removes one cached node outright.
-    fn invalidate(self: *Fs, id: u64) void {
-        const node_ptr = self.nodes.get(id) orelse return;
-        _ = self.by_path.remove(node_ptr.path);
-        _ = self.nodes.remove(id);
-        self.alloc.free(node_ptr.path);
-        self.alloc.destroy(node_ptr);
-    }
-
-    /// invalidateSubtree removes every cached node at `prefix` or below it.
-    /// It is used after unlink/rmdir/rename, where cached paths go stale.
-    fn invalidateSubtree(self: *Fs, prefix: []const u8) void {
-        var doomed: std.ArrayListUnmanaged(u64) = .empty;
-        defer doomed.deinit(self.alloc);
+    /// detachSubtree removes names at `prefix` or below it without destroying
+    /// their nodes. Recreating a name gets a new inode; open handles and
+    /// outstanding FUSE references to an unlinked node keep their identity.
+    fn detachSubtree(self: *Fs, prefix: []const u8) void {
         var it = self.nodes.iterator();
         while (it.next()) |e| {
             const p = e.value_ptr.*.path;
-            if (p.len == prefix.len and std.mem.eql(u8, p, prefix)) {
-                doomed.append(self.alloc, e.key_ptr.*) catch {};
-            } else if (p.len > prefix.len and std.mem.startsWith(u8, p, prefix) and p[prefix.len] == '/') {
-                doomed.append(self.alloc, e.key_ptr.*) catch {};
-            }
+            if ((p.len == prefix.len and std.mem.eql(u8, p, prefix)) or
+                (p.len > prefix.len and std.mem.startsWith(u8, p, prefix) and p[prefix.len] == '/'))
+                _ = self.by_path.remove(p);
         }
-        for (doomed.items) |id| self.invalidate(id);
+    }
+
+    /// moveSubtree attaches an entire renamed directory tree at its new path
+    /// while preserving every node id. The destination's old names are first
+    /// detached, matching rename's replacement semantics.
+    fn moveSubtree(self: *Fs, old: []const u8, new: []const u8) !void {
+        self.detachSubtree(new);
+        var it = self.nodes.iterator();
+        while (it.next()) |e| {
+            const node_ptr = e.value_ptr.*;
+            const p = node_ptr.path;
+            const suffix = if (p.len == old.len and std.mem.eql(u8, p, old))
+                p[p.len..]
+            else if (p.len > old.len and std.mem.startsWith(u8, p, old) and p[old.len] == '/')
+                p[old.len..]
+            else
+                continue;
+            const moved = if (suffix.len == 0)
+                try self.alloc.dupe(u8, new)
+            else
+                try std.fmt.allocPrint(self.alloc, "{s}{s}", .{ new, suffix });
+            _ = self.by_path.remove(p);
+            node_ptr.path = moved;
+            self.by_path.put(self.alloc, moved, e.key_ptr.*) catch |err| {
+                self.alloc.free(p);
+                return err;
+            };
+            self.alloc.free(p);
+        }
     }
 
     fn childPath(self: *Fs, parent: *const Node, name: []const u8) ![]u8 {
@@ -525,52 +613,175 @@ const Fs = struct {
         return std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ parent.path, name });
     }
 
-    fn addFile(self: *Fs, f: std.Io.File) u64 {
+    fn childPathRel(self: *Fs, parent_path: []const u8, name: []const u8) ![]u8 {
+        if (parent_path.len == 0) return self.alloc.dupe(u8, name);
+        return std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ parent_path, name });
+    }
+
+    fn addFile(self: *Fs, entry: usize, fd: i64) u64 {
         const fh = self.next_fh;
         self.next_fh += 1;
-        self.files.put(self.alloc, fh, f) catch {};
+        self.files.put(self.alloc, fh, .{ .entry = entry, .fd = fd }) catch {};
         return fh;
     }
 
-    fn attrFromStat(st: std.Io.File.Stat, ino: u64) Attr {
-        const kind_mode: u32 = switch (st.kind) {
-            .directory => 0o040000,
-            .sym_link => 0o120000,
-            .character_device => 0o020000,
-            .block_device => 0o060000,
-            .named_pipe => 0o010000,
-            .unix_domain_socket => 0o140000,
-            else => 0o100000,
-        };
-        const size: u64 = if (st.kind == .directory) 0 else st.size;
-        const at = st.atime orelse std.Io.Timestamp.zero;
-        return .{
-            .ino = ino,
-            .size = size,
-            .blocks = (size + 511) / 512,
-            .atime = @intCast(@max(at.toSeconds(), 0)),
-            .mtime = @intCast(@max(st.mtime.toSeconds(), 0)),
-            .ctime = @intCast(@max(st.ctime.toSeconds(), 0)),
-            .atimensec = nsecOf(at),
-            .mtimensec = nsecOf(st.mtime),
-            .ctimensec = nsecOf(st.ctime),
-            .mode = kind_mode | (st.permissions.toMode() & 0o7777),
-            .nlink = @intCast(st.nlink),
-            .blksize = @intCast(st.block_size),
-        };
+    fn readFh(self: *Fs, fh: u64, buf: []u8, offset: u64) i64 {
+        const h = self.files.get(fh) orelse return err_badf;
+        return self.entries[h.entry].ovl.readRel(h.fd, buf, offset);
     }
 
-    fn nsecOf(t: std.Io.Timestamp) u32 {
-        const ns = @mod(t.nanoseconds, std.time.ns_per_s);
-        return @intCast(@max(ns, 0));
+    fn writeFh(self: *Fs, fh: u64, bytes: []const u8, offset: u64) i64 {
+        const h = self.files.get(fh) orelse return err_badf;
+        return self.entries[h.entry].ovl.writeRel(h.fd, bytes, offset);
     }
 
-    /// statNode is `getattr` for one node: lstat the path and translate it.
+    fn closeFh(self: *Fs, fh: u64) void {
+        if (self.files.fetchRemove(fh)) |kv| _ = self.entries[kv.value.entry].ovl.closeRel(kv.value.fd);
+    }
+
+    fn fstatFh(self: *Fs, fh: u64, out: *fs.Stat) i64 {
+        const h = self.files.get(fh) orelse return err_badf;
+        return self.entries[h.entry].ovl.fstatRel(h.fd, out);
+    }
+
+    fn statPath(self: *Fs, path: []const u8, out: *fs.Stat) i32 {
+        // The share root itself is synthesized: no mount owns the empty path
+        // (a mount table holds only the named submounts), but the kernel must
+        // be able to stat and traverse the root to reach them.
+        if (self.route(path)) |r| {
+            const rc = self.entries[r.entry].ovl.statRel(r.rel, out);
+            if (rc == 0) return 0;
+            if (rc != err_noent) return rc;
+        }
+        // A mount point's ancestors may be absent from the root layer (e.g. a
+        // Debian base with no /etc/ssl). Synthesize them as directories so the
+        // kernel can walk down to the mount; listPath already contributes the
+        // child name.
+        if (self.isMountAncestor(path)) {
+            out.* = .{ .kind = 1, .mode = 0o040755 };
+            return 0;
+        }
+        return err_noent;
+    }
+
+    /// isMountAncestor reports whether some mount's prefix is a strict
+    /// descendant of `path` (so `path` is a directory on the way to it).
+    fn isMountAncestor(self: *Fs, path: []const u8) bool {
+        if (path.len == 0) return true;
+        for (self.entries) |e| {
+            if (e.prefix.len > path.len and std.mem.startsWith(u8, e.prefix, path) and e.prefix[path.len] == '/')
+                return true;
+        }
+        return false;
+    }
+
+    /// statNode is `getattr` for one node: stat the path through the overlay
+    /// and translate it.
     fn statNode(self: *Fs, id: u64, out: *Attr) i32 {
         const n = self.node(id) orelse return err_noent;
-        const st = self.root.statFile(self.io, relOf(n.path), .{ .follow_symlinks = false }) catch |e| return errnoOf(e);
-        out.* = attrFromStat(st, id);
+        var st: fs.Stat = .{};
+        const r = self.statPath(n.path, &st);
+        if (r != 0) return r;
+        out.* = attrFromOverlay(st, id);
         return 0;
+    }
+
+    fn pushName(self: *Fs, names: *std.ArrayListUnmanaged([]const u8), name: []const u8) !void {
+        for (names.items) |existing| {
+            if (std.mem.eql(u8, existing, name)) return;
+        }
+        try names.append(self.alloc, try self.alloc.dupe(u8, name));
+    }
+
+    /// listPath appends the names of `path`'s children: the owning mount's own
+    /// entries plus the immediate names of any submount rooted under it.
+    fn listPath(self: *Fs, path: []const u8, names: *std.ArrayListUnmanaged([]const u8), kinds: *std.StringHashMapUnmanaged(u8)) !void {
+        if (self.route(path)) |r| try self.entries[r.entry].ovl.listRelTyped(r.rel, names, kinds);
+        for (self.entries) |e| {
+            if (e.prefix.len == 0) continue;
+            if (path.len == 0) {
+                const end = std.mem.indexOfScalar(u8, e.prefix, '/') orelse e.prefix.len;
+                try self.pushName(names, e.prefix[0..end]);
+                for (names.items) |name| if (std.mem.eql(u8, name, e.prefix[0..end])) {
+                    try kinds.put(self.alloc, name, 1);
+                    break;
+                };
+            } else if (e.prefix.len > path.len and std.mem.startsWith(u8, e.prefix, path) and e.prefix[path.len] == '/') {
+                const rest = e.prefix[path.len + 1 ..];
+                const end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+                try self.pushName(names, rest[0..end]);
+                for (names.items) |name| if (std.mem.eql(u8, name, rest[0..end])) {
+                    try kinds.put(self.alloc, name, 1);
+                    break;
+                };
+            }
+        }
+    }
+
+    fn mkdirPath(self: *Fs, path: []const u8) i32 {
+        const r = self.route(path) orelse return err_noent;
+        return self.entries[r.entry].ovl.mkdirRel(r.rel);
+    }
+    fn setModePath(self: *Fs, path: []const u8, mode: u32) i32 {
+        const r = self.route(path) orelse return err_noent;
+        return self.entries[r.entry].ovl.setModeRel(r.rel, mode);
+    }
+    fn unlinkPath(self: *Fs, path: []const u8) i32 {
+        const r = self.route(path) orelse return err_noent;
+        return self.entries[r.entry].ovl.unlinkRel(r.rel);
+    }
+    fn rmdirPath(self: *Fs, path: []const u8) i32 {
+        const r = self.route(path) orelse return err_noent;
+        return self.entries[r.entry].ovl.rmdirRel(r.rel);
+    }
+    fn renamePath(self: *Fs, old: []const u8, new: []const u8) i32 {
+        const ro = self.route(old) orelse return err_noent;
+        const rn = self.route(new) orelse return err_noent;
+        if (ro.entry != rn.entry) return err_nosys; // cross-mount rename: unsupported
+        return self.entries[ro.entry].ovl.renameRel(ro.rel, rn.rel);
+    }
+    fn linkPath(self: *Fs, old: []const u8, new: []const u8) i32 {
+        const ro = self.route(old) orelse return err_noent;
+        const rn = self.route(new) orelse return err_noent;
+        if (ro.entry != rn.entry) return err_nosys; // cross-mount link: unsupported
+        return self.entries[ro.entry].ovl.linkRel(ro.rel, rn.rel);
+    }
+    fn readlinkPath(self: *Fs, path: []const u8, buf: []u8) i64 {
+        const r = self.route(path) orelse return err_noent;
+        return self.entries[r.entry].ovl.readlinkRel(r.rel, buf);
+    }
+    fn truncatePath(self: *Fs, path: []const u8, len: u64) i32 {
+        const r = self.route(path) orelse return err_noent;
+        return self.entries[r.entry].ovl.truncateRel(r.rel, len);
+    }
+    fn accessPath(self: *Fs, path: []const u8) i32 {
+        const r = self.route(path) orelse return err_noent;
+        return self.entries[r.entry].ovl.accessRel(r.rel);
+    }
+    fn symlinkPath(self: *Fs, target: []const u8, path: []const u8) i32 {
+        const r = self.route(path) orelse return err_noent;
+        return self.entries[r.entry].ovl.symlinkRel(target, r.rel);
+    }
+
+    fn attrFromOverlay(st: fs.Stat, ino: u64) Attr {
+        const kind_mode: u32 = switch (st.kind) {
+            1 => 0o040000, // directory
+            2 => 0o120000, // symlink
+            3 => 0o020000, // character device
+            4 => 0o060000, // block device
+            5 => 0o010000, // fifo
+            6 => 0o140000, // socket
+            else => 0o100000, // regular
+        };
+        return .{
+            .ino = ino,
+            .size = if (st.kind == 1) 0 else st.size,
+            .blocks = (st.size + 511) / 512,
+            .nlink = st.nlink,
+            .mode = kind_mode | (st.mode & 0o7777),
+            .uid = st.uid,
+            .gid = st.gid,
+        };
     }
 };
 
@@ -586,11 +797,27 @@ fn errnoOf(e: anyerror) i32 {
 
 // ---- the backend ----------------------------------------------------------
 
-/// Config parameterizes one share.
+/// Mount is one entry in a machine's filesystem mount table: the guest path it
+/// is mounted at and the overlay backing it.
+pub const Mount = struct {
+    /// dst is the guest-absolute mount point ("\/" for the root).
+    dst: []const u8,
+    /// lower is the read-only snapshot shadowed by the upper, or null.
+    lower: ?wantfs.Segment = null,
+    /// upper_path is the writable host directory, or null for read-only.
+    upper_path: ?[]const u8 = null,
+    /// read_only refuses every mutation (a read-only host directory).
+    read_only: bool = false,
+};
+
+/// Config parameterizes one filesystem device: the mount table it serves and
+/// the store its snapshot lowers are read from.
 pub const Config = struct {
-    /// root_path is the absolute host directory to serve.
-    root_path: []const u8,
-    /// tag is the virtio-fs tag the guest mounts (fs0, root, ...).
+    /// mounts is the mount table; one entry should be the root at "/".
+    mounts: []const Mount,
+    /// ro reads the lower snapshots from the store.
+    ro: stores.RO,
+    /// tag is the virtio-fs tag the guest mounts (root, fs0, ...).
     tag: []const u8,
 };
 
@@ -608,7 +835,8 @@ const Backend = struct {
     out_buf: []u8,
     /// outs and n_outs are the current chain's writable descriptors, filled by
     /// `gather` and consumed by `finish`.
-    outs: [16][]u8 = undefined,
+    /// One header plus up to 256 data pages, with one spare descriptor.
+    outs: [258][]u8 = undefined,
     n_outs: usize = 0,
     out_cap: usize = 0,
 
@@ -621,7 +849,7 @@ const Backend = struct {
             .io = io,
             .mem = .{ .alloc = alloc },
             .config = config,
-            .fs = try Fs.init(alloc, io, cfg.root_path),
+            .fs = try Fs.init(alloc, io, cfg.ro, cfg.mounts),
             .in_buf = try alloc.alloc(u8, max_in),
             .out_buf = try alloc.alloc(u8, max_reply + out_header_bytes),
         };
@@ -738,16 +966,18 @@ const Backend = struct {
                     std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))
                     return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
-                const st = self.fs.root.statFile(self.fs.io, path, .{ .follow_symlinks = false }) catch |e| {
+                var st: fs.Stat = .{};
+                const r = self.fs.statPath(path, &st);
+                if (r != 0) {
                     self.fs.alloc.free(path);
-                    return .{ .err = errnoOf(e) };
-                };
+                    return .{ .err = r };
+                }
                 const id = self.fs.register(path) catch |e| {
                     self.fs.alloc.free(path);
                     return .{ .err = errnoOf(e) };
                 };
                 var e: EntryOut = .{ .nodeid = id };
-                e.attr = Fs.attrFromStat(st, id);
+                e.attr = Fs.attrFromOverlay(st, id);
                 put(EntryOut, self.out_buf, out_header_bytes, e);
                 return .{ .len = @sizeOf(EntryOut) };
             },
@@ -762,71 +992,50 @@ const Backend = struct {
                 const n = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
                 const cap = @min(self.out_cap, self.out_buf.len) -| out_header_bytes;
                 const buf = self.out_buf[out_header_bytes..][0..cap];
-                const got = self.fs.root.readLink(self.fs.io, Fs.relOf(n.path), buf) catch |e| return .{ .err = errnoOf(e) };
-                return .{ .len = got };
+                const got = self.fs.readlinkPath(n.path, buf);
+                if (got < 0) return .{ .err = @intCast(got) };
+                return .{ .len = @intCast(got) };
             },
             .open => {
                 if (args.len < @sizeOf(OpenIn)) return .{ .err = err_inval };
                 const oi = get(OpenIn, args, 0);
                 const n = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
-                const st = self.fs.root.statFile(self.fs.io, Fs.relOf(n.path), .{ .follow_symlinks = false }) catch |e| return .{ .err = errnoOf(e) };
-                if (st.kind == .directory) return .{ .err = err_isdir };
-                if (st.kind != .file) return .{ .err = err_inval };
-                const mode: std.Io.Dir.OpenFileOptions.Mode = switch (oi.flags & o_accmode) {
-                    o_wronly => .write_only,
-                    o_rdwr => .read_write,
-                    else => .read_only,
-                };
-                const f = self.fs.root.openFile(self.fs.io, Fs.relOf(n.path), .{ .mode = mode, .allow_directory = false }) catch |e| return .{ .err = errnoOf(e) };
-                if (oi.flags & o_trunc != 0 and mode != .read_only) f.setLength(self.fs.io, 0) catch {};
-                const fh = self.fs.addFile(f);
+                // openRel performs the authoritative type check while opening
+                // the file. A separate statPath here rereads the same wantfs
+                // metadata for every compiler input.
+                const open_r = self.fs.route(n.path) orelse return .{ .err = err_noent };
+                const fd = self.fs.entries[open_r.entry].ovl.openRel(open_r.rel, oi.flags);
+                if (fd < 0) return .{ .err = @intCast(fd) };
+                const fh = self.fs.addFile(open_r.entry, fd);
                 put(OpenOut, self.out_buf, out_header_bytes, .{ .fh = fh });
                 return .{ .len = @sizeOf(OpenOut) };
             },
             .read => {
                 if (args.len < @sizeOf(ReadIn)) return .{ .err = err_inval };
                 const ri = get(ReadIn, args, 0);
-                const f = self.fs.files.get(ri.fh) orelse return .{ .err = err_badf };
                 const cap = @min(@min(self.out_cap, self.out_buf.len) -| out_header_bytes, ri.size);
                 const buf = self.out_buf[out_header_bytes..][0..cap];
-                const got = f.readPositionalAll(self.fs.io, buf, ri.offset) catch |e| return .{ .err = errnoOf(e) };
-                return .{ .len = got };
+                const got = self.fs.readFh(ri.fh, buf, ri.offset);
+                if (got < 0) return .{ .err = @intCast(got) };
+                return .{ .len = @intCast(got) };
             },
             .release => {
                 if (args.len < @sizeOf(ReleaseIn)) return .{ .err = err_inval };
                 const ri = get(ReleaseIn, args, 0);
-                if (self.fs.files.fetchRemove(ri.fh)) |kv| kv.value.close(self.fs.io);
+                self.fs.closeFh(ri.fh);
                 return .{};
             },
             .flush, .fsync, .fsyncdir => return .{},
             .opendir => {
                 const n = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
-                const st = self.fs.root.statFile(self.fs.io, Fs.relOf(n.path), .{ .follow_symlinks = false }) catch |e| return .{ .err = errnoOf(e) };
-                if (st.kind != .directory) return .{ .err = err_notdir };
+                var st: fs.Stat = .{};
+                const sr = self.fs.statPath(n.path, &st);
+                if (sr != 0) return .{ .err = sr };
+                if (st.kind != 1) return .{ .err = err_notdir };
 
-                var dir = self.fs.root.openDir(self.fs.io, Fs.relOf(n.path), .{ .iterate = true }) catch |e| return .{ .err = errnoOf(e) };
-                defer dir.close(self.fs.io);
-                var list: std.ArrayListUnmanaged(Fs.Entry) = .empty;
-                var it = dir.iterate();
-                while (it.next(self.fs.io) catch null) |entry| {
-                    const name = self.fs.alloc.dupe(u8, entry.name) catch continue;
-                    list.append(self.fs.alloc, .{
-                        .name = name,
-                        .ino = entry.inode,
-                        .type = typeOf(entry.kind),
-                    }) catch {
-                        self.fs.alloc.free(name);
-                        continue;
-                    };
-                }
-                const entries = list.toOwnedSlice(self.fs.alloc) catch {
-                    for (list.items) |e| self.fs.alloc.free(e.name);
-                    list.deinit(self.fs.alloc);
-                    return .{ .err = err_io };
-                };
                 const fh = self.fs.next_fh;
                 self.fs.next_fh += 1;
-                self.fs.dirs.put(self.fs.alloc, fh, .{ .entries = entries }) catch return .{ .err = err_io };
+                self.fs.dirs.put(self.fs.alloc, fh, .{ .entries = &.{} }) catch return .{ .err = err_io };
                 put(OpenOut, self.out_buf, out_header_bytes, .{ .fh = fh });
                 return .{ .len = @sizeOf(OpenOut) };
             },
@@ -835,16 +1044,42 @@ const Backend = struct {
                 const ri = get(ReadIn, args, 0);
                 const dh = self.fs.dirs.getPtr(ri.fh) orelse return .{ .err = err_badf };
                 const n = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
-                const st = self.fs.root.statFile(self.fs.io, Fs.relOf(n.path), .{ .follow_symlinks = false }) catch |e| return .{ .err = errnoOf(e) };
+                if (ri.offset == 0) {
+                    // A directory may change after OPENDIR. Rebuild at every
+                    // initial read/rewind so package walkers never hash the
+                    // empty listing captured before extraction.
+                    const fresh = self.buildDirEntries(n) catch return .{ .err = err_io };
+                    for (dh.entries) |e| {
+                        self.fs.forget(e.ino, 1);
+                        self.fs.alloc.free(e.name);
+                    }
+                    self.fs.alloc.free(dh.entries);
+                    dh.entries = fresh;
+                }
                 const cap = @min(self.out_cap, self.out_buf.len) -| out_header_bytes;
                 const out = self.out_buf[out_header_bytes..][0..cap];
-                return .{ .len = self.emitDirents(dh, st.inode, ri.offset, out) };
+                return .{ .len = self.emitDirents(dh, in.nodeid, ri.offset, out) };
+            },
+            .lseek => {
+                if (args.len < @sizeOf(LseekIn)) return .{ .err = err_inval };
+                const li = get(LseekIn, args, 0);
+                // Zig's directory walker rewinds with SEEK_SET before hashing.
+                // The kernel carries the resulting cookie in later READDIR
+                // requests, so accepting and returning it is sufficient.
+                if (li.whence != 0) return .{ .err = err_inval };
+                if (self.fs.dirs.get(li.fh) == null and self.fs.files.get(li.fh) == null)
+                    return .{ .err = err_badf };
+                put(LseekOut, self.out_buf, out_header_bytes, .{ .offset = li.offset });
+                return .{ .len = @sizeOf(LseekOut) };
             },
             .releasedir => {
                 if (args.len < @sizeOf(ReleaseIn)) return .{ .err = err_inval };
                 const ri = get(ReleaseIn, args, 0);
                 if (self.fs.dirs.fetchRemove(ri.fh)) |kv| {
-                    for (kv.value.entries) |e| self.fs.alloc.free(e.name);
+                    for (kv.value.entries) |e| {
+                        self.fs.forget(e.ino, 1);
+                        self.fs.alloc.free(e.name);
+                    }
                     self.fs.alloc.free(kv.value.entries);
                 }
                 return .{};
@@ -855,7 +1090,7 @@ const Backend = struct {
             },
             .access => {
                 const n = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
-                self.fs.root.access(self.fs.io, Fs.relOf(n.path), .{}) catch |e| return .{ .err = errnoOf(e) };
+                if (self.fs.accessPath(n.path) != 0) return .{ .err = err_noent };
                 return .{};
             },
             .setattr => {
@@ -863,13 +1098,12 @@ const Backend = struct {
                 const si = get(SetattrIn, args, 0);
                 const n = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
                 if (si.valid & fatr_size != 0) {
-                    if (self.fs.files.get(si.fh)) |f| {
-                        f.setLength(self.fs.io, si.size) catch |e| return .{ .err = errnoOf(e) };
-                    } else {
-                        const f = self.fs.root.openFile(self.fs.io, Fs.relOf(n.path), .{ .mode = .write_only, .allow_directory = false }) catch |e| return .{ .err = errnoOf(e) };
-                        defer f.close(self.fs.io);
-                        f.setLength(self.fs.io, si.size) catch |e| return .{ .err = errnoOf(e) };
-                    }
+                    const rr = self.fs.truncatePath(n.path, si.size);
+                    if (rr != 0) return .{ .err = rr };
+                }
+                if (si.valid & fatr_mode != 0) {
+                    const mr = self.fs.setModePath(n.path, si.mode);
+                    if (mr != 0) return .{ .err = mr };
                 }
                 var a: Attr = .{};
                 const r = self.fs.statNode(in.nodeid, &a);
@@ -880,11 +1114,11 @@ const Backend = struct {
             .write => {
                 if (args.len < @sizeOf(WriteIn)) return .{ .err = err_inval };
                 const wi = get(WriteIn, args, 0);
-                const f = self.fs.files.get(wi.fh) orelse return .{ .err = err_badf };
                 const data = args[@sizeOf(WriteIn)..];
                 const n = @min(data.len, wi.size);
-                f.writePositionalAll(self.fs.io, data[0..n], wi.offset) catch |e| return .{ .err = errnoOf(e) };
-                put(WriteOut, self.out_buf, out_header_bytes, .{ .size = @intCast(n) });
+                const wrote = self.fs.writeFh(wi.fh, data[0..n], wi.offset);
+                if (wrote < 0) return .{ .err = @intCast(wrote) };
+                put(WriteOut, self.out_buf, out_header_bytes, .{ .size = @intCast(wrote) });
                 return .{ .len = @sizeOf(WriteOut) };
             },
             .create => {
@@ -894,28 +1128,31 @@ const Backend = struct {
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
-                const mode: std.Io.Dir.OpenFileOptions.Mode = switch (ci.flags & o_accmode) {
-                    o_wronly => .write_only,
-                    o_rdwr => .read_write,
-                    else => .read_only,
-                };
-                const f = self.fs.root.createFile(self.fs.io, path, .{ .read = mode != .write_only, .truncate = true, .exclusive = ci.flags & o_excl != 0 }) catch |e| {
+                const cr = self.fs.route(path) orelse {
                     self.fs.alloc.free(path);
-                    return .{ .err = errnoOf(e) };
+                    return .{ .err = err_noent };
                 };
-                const st = f.stat(self.fs.io) catch {
+                const fd = self.fs.entries[cr.entry].ovl.openRel(cr.rel, ci.flags | o_creat | o_trunc);
+                if (fd < 0) {
                     self.fs.alloc.free(path);
-                    f.close(self.fs.io);
-                    return .{ .err = err_io };
-                };
+                    return .{ .err = @intCast(fd) };
+                }
+                _ = self.fs.setModePath(path, ci.mode);
+                var st: fs.Stat = .{};
+                const sr = self.fs.entries[cr.entry].ovl.fstatRel(fd, &st);
+                if (sr != 0) {
+                    self.fs.alloc.free(path);
+                    _ = self.fs.entries[cr.entry].ovl.closeRel(fd);
+                    return .{ .err = @intCast(sr) };
+                }
                 const id = self.fs.register(path) catch |e| {
                     self.fs.alloc.free(path);
-                    f.close(self.fs.io);
+                    _ = self.fs.entries[cr.entry].ovl.closeRel(fd);
                     return .{ .err = errnoOf(e) };
                 };
                 const co = CreateOut{
-                    .entry = .{ .nodeid = id, .attr = Fs.attrFromStat(st, id) },
-                    .open = .{ .fh = self.fs.addFile(f) },
+                    .entry = .{ .nodeid = id, .attr = Fs.attrFromOverlay(st, id) },
+                    .open = .{ .fh = self.fs.addFile(cr.entry, fd) },
                 };
                 put(CreateOut, self.out_buf, out_header_bytes, co);
                 return .{ .len = @sizeOf(CreateOut) };
@@ -929,41 +1166,54 @@ const Backend = struct {
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
-                const f = self.fs.root.createFile(self.fs.io, path, .{ .read = true, .truncate = false, .exclusive = true }) catch |e| {
+                const cr = self.fs.route(path) orelse {
                     self.fs.alloc.free(path);
-                    return .{ .err = errnoOf(e) };
+                    return .{ .err = err_noent };
                 };
-                f.close(self.fs.io);
-                const st = self.fs.root.statFile(self.fs.io, path, .{ .follow_symlinks = false }) catch |e| {
+                const fd = self.fs.entries[cr.entry].ovl.openRel(cr.rel, o_creat | o_excl);
+                if (fd < 0) {
                     self.fs.alloc.free(path);
-                    return .{ .err = errnoOf(e) };
-                };
+                    return .{ .err = @intCast(fd) };
+                }
+                _ = self.fs.entries[cr.entry].ovl.closeRel(fd);
+                _ = self.fs.setModePath(path, mi.mode);
+                var st: fs.Stat = .{};
+                const sr = self.fs.statPath(path, &st);
+                if (sr != 0) {
+                    self.fs.alloc.free(path);
+                    return .{ .err = sr };
+                }
                 const id = self.fs.register(path) catch |e| {
                     self.fs.alloc.free(path);
                     return .{ .err = errnoOf(e) };
                 };
-                put(EntryOut, self.out_buf, out_header_bytes, .{ .nodeid = id, .attr = Fs.attrFromStat(st, id) });
+                put(EntryOut, self.out_buf, out_header_bytes, .{ .nodeid = id, .attr = Fs.attrFromOverlay(st, id) });
                 return .{ .len = @sizeOf(EntryOut) };
             },
             .mkdir => {
                 if (args.len < @sizeOf(MkdirIn)) return .{ .err = err_inval };
                 const name = cstr(args, @sizeOf(MkdirIn)) orelse return .{ .err = err_inval };
+                const mk = get(MkdirIn, args, 0);
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
-                self.fs.root.createDir(self.fs.io, path, .default_dir) catch |e| {
+                const mr = self.fs.mkdirPath(path);
+                if (mr != 0) {
                     self.fs.alloc.free(path);
-                    return .{ .err = errnoOf(e) };
-                };
-                const st = self.fs.root.statFile(self.fs.io, path, .{ .follow_symlinks = false }) catch |e| {
+                    return .{ .err = mr };
+                }
+                _ = self.fs.setModePath(path, mk.mode);
+                var st: fs.Stat = .{};
+                const sr = self.fs.statPath(path, &st);
+                if (sr != 0) {
                     self.fs.alloc.free(path);
-                    return .{ .err = errnoOf(e) };
-                };
+                    return .{ .err = sr };
+                }
                 const id = self.fs.register(path) catch |e| {
                     self.fs.alloc.free(path);
                     return .{ .err = errnoOf(e) };
                 };
-                put(EntryOut, self.out_buf, out_header_bytes, .{ .nodeid = id, .attr = Fs.attrFromStat(st, id) });
+                put(EntryOut, self.out_buf, out_header_bytes, .{ .nodeid = id, .attr = Fs.attrFromOverlay(st, id) });
                 return .{ .len = @sizeOf(EntryOut) };
             },
             .unlink => {
@@ -972,8 +1222,9 @@ const Backend = struct {
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
                 defer self.fs.alloc.free(path);
-                self.fs.root.deleteFile(self.fs.io, path) catch |e| return .{ .err = errnoOf(e) };
-                self.fs.invalidateSubtree(path);
+                const rr = self.fs.unlinkPath(path);
+                if (rr != 0) return .{ .err = rr };
+                self.fs.detachSubtree(path);
                 return .{};
             },
             .rmdir => {
@@ -982,8 +1233,9 @@ const Backend = struct {
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
                 defer self.fs.alloc.free(path);
-                self.fs.root.deleteDir(self.fs.io, path) catch |e| return .{ .err = errnoOf(e) };
-                self.fs.invalidateSubtree(path);
+                const rr = self.fs.rmdirPath(path);
+                if (rr != 0) return .{ .err = rr };
+                self.fs.detachSubtree(path);
                 return .{};
             },
             .rename, .rename2 => {
@@ -1004,9 +1256,36 @@ const Backend = struct {
                 defer self.fs.alloc.free(oldpath);
                 const newpath = self.fs.childPath(np, newname) catch return .{ .err = err_io };
                 defer self.fs.alloc.free(newpath);
-                self.fs.root.rename(oldpath, self.fs.root, newpath, self.fs.io) catch |e| return .{ .err = errnoOf(e) };
-                self.fs.invalidateSubtree(oldpath);
+                const rr = self.fs.renamePath(oldpath, newpath);
+                if (rr != 0) return .{ .err = rr };
+                self.fs.moveSubtree(oldpath, newpath) catch return .{ .err = err_io };
                 return .{};
+            },
+            .link => {
+                if (args.len < @sizeOf(LinkIn)) return .{ .err = err_inval };
+                const li = get(LinkIn, args, 0);
+                const name = cstr(args, @sizeOf(LinkIn)) orelse return .{ .err = err_inval };
+                const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
+                const old = self.fs.node(li.oldnodeid) orelse return .{ .err = err_noent };
+                if (!validName(name)) return .{ .err = err_inval };
+                const newpath = self.fs.childPath(parent, name) catch return .{ .err = err_io };
+                const rr = self.fs.linkPath(old.path, newpath);
+                if (rr != 0) {
+                    self.fs.alloc.free(newpath);
+                    return .{ .err = rr };
+                }
+                var st: fs.Stat = .{};
+                const sr = self.fs.statPath(newpath, &st);
+                if (sr != 0) {
+                    self.fs.alloc.free(newpath);
+                    return .{ .err = sr };
+                }
+                const id = self.fs.register(newpath) catch |e| {
+                    self.fs.alloc.free(newpath);
+                    return .{ .err = errnoOf(e) };
+                };
+                put(EntryOut, self.out_buf, out_header_bytes, .{ .nodeid = id, .attr = Fs.attrFromOverlay(st, id) });
+                return .{ .len = @sizeOf(EntryOut) };
             },
             .symlink => {
                 const name = cstr(args, 0) orelse return .{ .err = err_inval };
@@ -1014,23 +1293,65 @@ const Backend = struct {
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
-                self.fs.root.symLink(self.fs.io, target, path, .{}) catch |e| {
+                const rr = self.fs.symlinkPath(target, path);
+                if (rr != 0) {
                     self.fs.alloc.free(path);
-                    return .{ .err = errnoOf(e) };
-                };
-                const st = self.fs.root.statFile(self.fs.io, path, .{ .follow_symlinks = false }) catch |e| {
+                    return .{ .err = rr };
+                }
+                var st: fs.Stat = .{};
+                const sr = self.fs.statPath(path, &st);
+                if (sr != 0) {
                     self.fs.alloc.free(path);
-                    return .{ .err = errnoOf(e) };
-                };
+                    return .{ .err = sr };
+                }
                 const id = self.fs.register(path) catch |e| {
                     self.fs.alloc.free(path);
                     return .{ .err = errnoOf(e) };
                 };
-                put(EntryOut, self.out_buf, out_header_bytes, .{ .nodeid = id, .attr = Fs.attrFromStat(st, id) });
+                put(EntryOut, self.out_buf, out_header_bytes, .{ .nodeid = id, .attr = Fs.attrFromOverlay(st, id) });
                 return .{ .len = @sizeOf(EntryOut) };
             },
             else => return .{ .err = err_nosys },
         }
+    }
+
+    /// buildDirEntries captures the current children of `n` with stable node
+    /// ids and types. It is called at each initial READDIR or rewind.
+    fn buildDirEntries(self: *Backend, n: *Fs.Node) ![]Fs.DirEntry {
+        var names: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer {
+            for (names.items) |nm| self.fs.alloc.free(nm);
+            names.deinit(self.fs.alloc);
+        }
+        var kinds: std.StringHashMapUnmanaged(u8) = .empty;
+        defer kinds.deinit(self.fs.alloc);
+        try self.fs.listPath(n.path, &names, &kinds);
+        var list: std.ArrayListUnmanaged(Fs.DirEntry) = .empty;
+        errdefer {
+            for (list.items) |e| {
+                self.fs.forget(e.ino, 1);
+                self.fs.alloc.free(e.name);
+            }
+            list.deinit(self.fs.alloc);
+        }
+        for (names.items) |nm| {
+            const name = try self.fs.alloc.dupe(u8, nm);
+            const child = self.fs.childPathRel(n.path, name) catch |err| {
+                self.fs.alloc.free(name);
+                return err;
+            };
+            const id = self.fs.register(child) catch |err| {
+                self.fs.alloc.free(child);
+                self.fs.alloc.free(name);
+                return err;
+            };
+            list.append(self.fs.alloc, .{ .name = name, .ino = id, .type = kindType(kinds.get(name) orelse 255) }) catch |err| {
+                self.fs.forget(id, 1);
+                self.fs.alloc.free(name);
+                return err;
+            };
+        }
+        return list.toOwnedSlice(self.fs.alloc);
     }
 
     /// emitDirents writes directory entries starting at cookie `offset`. Index
@@ -1088,16 +1409,16 @@ const Backend = struct {
     }
 };
 
-fn typeOf(kind: std.Io.File.Kind) u32 {
+fn kindType(kind: u8) u32 {
     return switch (kind) {
-        .named_pipe => 1,
-        .character_device => 2,
-        .directory => 4,
-        .block_device => 6,
-        .file => 8,
-        .sym_link => 10,
-        .unix_domain_socket => 12,
-        else => 0,
+        255 => 0, // DT_UNKNOWN
+        1 => 4, // directory
+        2 => 10, // symlink
+        3 => 2, // character device
+        4 => 6, // block device
+        5 => 1, // fifo
+        6 => 12, // socket
+        else => 8, // regular
     };
 }
 
@@ -1328,7 +1649,105 @@ test "fuse dirent layout" {
     _ = &Backend.gather;
     _ = &Backend.finish;
     _ = &Backend.emitDirents;
-    _ = &Fs.invalidateSubtree;
+    _ = &Fs.detachSubtree;
+    _ = &Fs.moveSubtree;
+}
+
+test "nested submount appears under its parent directory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "images");
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+    var writer = try wantfs.Writer.init(a, mem.wo());
+    defer writer.deinit();
+    try writer.putFile(io, "layer.tar", 0o100644, "x");
+    var seg = try (try writer.flush(io)).clone(a);
+    defer seg.deinit(a);
+
+    var backend = try Backend.init(a, io, .{
+        .mounts = &.{
+            .{ .dst = "/", .upper_path = path_buf[0..n] },
+            .{ .dst = "/images/base", .lower = seg, .read_only = true },
+        },
+        .ro = mem.ro(),
+        .tag = "root",
+    });
+    defer backend.deinit();
+    backend.out_cap = backend.out_buf.len;
+
+    // LOOKUP "images" at the root, then READDIR it: the nested mount's first
+    // component ("base") must be listed.
+    var in_args: [8]u8 = @splat(0);
+    @memcpy(in_args[0..7], "images\x00");
+    var r = backend.dispatch(.lookup, .{ .nodeid = root_nodeid, .unique = 1 }, in_args[0..7]);
+    try std.testing.expectEqual(err_ok, r.err);
+    const images_id = get(EntryOut, backend.out_buf, out_header_bytes).nodeid;
+
+    r = backend.dispatch(.opendir, .{ .nodeid = images_id, .unique = 2 }, std.mem.asBytes(&OpenIn{}));
+    try std.testing.expectEqual(err_ok, r.err);
+    const dh = get(OpenOut, backend.out_buf, out_header_bytes);
+    const ri = ReadIn{ .fh = dh.fh, .offset = 0, .size = 1024 };
+    r = backend.dispatch(.readdir, .{ .nodeid = images_id, .unique = 3 }, std.mem.asBytes(&ri));
+    try std.testing.expectEqual(err_ok, r.err);
+    try std.testing.expect(std.mem.indexOf(u8, backend.out_buf[out_header_bytes..][0..r.len], "base") != null);
+}
+
+test "submounts are reachable through a synthesized root" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // A mount table with only a nested mount (no "/" entry): the share root
+    // has no backing overlay, so the backend must still stat it as a directory
+    // before the guest can traverse into "/in".
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+    var writer = try wantfs.Writer.init(a, mem.wo());
+    defer writer.deinit();
+    try writer.putFile(io, "url.txt", 0o100644, "http://example/");
+    var seg = try (try writer.flush(io)).clone(a);
+    defer seg.deinit(a);
+
+    var backend = try Backend.init(a, io, .{
+        .mounts = &.{.{ .dst = "/in", .lower = seg, .read_only = true }},
+        .ro = mem.ro(),
+        .tag = "root",
+    });
+    defer backend.deinit();
+    backend.out_cap = backend.out_buf.len;
+
+    // GETATTR root: a synthesized directory, not ENOENT.
+    var r = backend.dispatch(.getattr, .{ .nodeid = root_nodeid, .unique = 1 }, &.{});
+    try std.testing.expectEqual(err_ok, r.err);
+    const root_attr = get(AttrOut, backend.out_buf, out_header_bytes).attr;
+    try std.testing.expectEqual(@as(u32, 0o040000), root_attr.mode & 0o170000);
+
+    // LOOKUP "in" at the root, then "url.txt" inside it.
+    var in_args: [8]u8 = @splat(0);
+    @memcpy(in_args[0..3], "in\x00");
+    r = backend.dispatch(.lookup, .{ .nodeid = root_nodeid, .unique = 2 }, in_args[0..3]);
+    try std.testing.expectEqual(err_ok, r.err);
+    const in_id = get(EntryOut, backend.out_buf, out_header_bytes).nodeid;
+
+    var url_args: [16]u8 = @splat(0);
+    @memcpy(url_args[0..8], "url.txt\x00");
+    r = backend.dispatch(.lookup, .{ .nodeid = in_id, .unique = 3 }, url_args[0..8]);
+    try std.testing.expectEqual(err_ok, r.err);
+    const url_id = get(EntryOut, backend.out_buf, out_header_bytes).nodeid;
+
+    r = backend.dispatch(.open, .{ .nodeid = url_id, .unique = 4 }, std.mem.asBytes(&OpenIn{}));
+    try std.testing.expectEqual(err_ok, r.err);
+    const opened = get(OpenOut, backend.out_buf, out_header_bytes);
+    const ri = ReadIn{ .fh = opened.fh, .offset = 0, .size = 32 };
+    r = backend.dispatch(.read, .{ .nodeid = url_id, .unique = 5 }, std.mem.asBytes(&ri));
+    try std.testing.expectEqual(err_ok, r.err);
+    try std.testing.expectEqualStrings("http://example/", backend.out_buf[out_header_bytes..][0..r.len]);
 }
 
 test "serves lookup, read, create, write, and readdir over a directory" {
@@ -1341,7 +1760,9 @@ test "serves lookup, read, create, write, and readdir over a directory" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &path_buf);
 
-    var backend = try Backend.init(a, io, .{ .root_path = path_buf[0..n], .tag = "fs0" });
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+    var backend = try Backend.init(a, io, .{ .mounts = &.{.{ .dst = "/", .upper_path = path_buf[0..n] }}, .ro = mem.ro(), .tag = "fs0" });
     defer backend.deinit();
     backend.out_cap = backend.out_buf.len;
 
@@ -1365,6 +1786,12 @@ test "serves lookup, read, create, write, and readdir over a directory" {
     try std.testing.expectEqual(err_ok, r.err);
     try std.testing.expectEqualStrings("hi there", backend.out_buf[out_header_bytes..][0..r.len]);
     _ = backend.dispatch(.release, .{ .nodeid = file_id }, std.mem.asBytes(&ReleaseIn{ .fh = opened.fh }));
+
+    // Open the directory before CREATE: the first READDIR must see entries
+    // created after OPENDIR, not a stale snapshot.
+    r = backend.dispatch(.opendir, .{ .nodeid = root_nodeid, .unique = 40 }, std.mem.asBytes(&OpenIn{}));
+    try std.testing.expectEqual(err_ok, r.err);
+    const early_dir = get(OpenOut, backend.out_buf, out_header_bytes);
 
     // CREATE a new file and WRITE to it.
     var create_args: [64]u8 = @splat(0);
@@ -1390,6 +1817,11 @@ test "serves lookup, read, create, write, and readdir over a directory" {
     try std.testing.expectEqual(err_ok, r.err);
     try std.testing.expectEqual(@as(u64, 3), get(EntryOut, backend.out_buf, out_header_bytes).attr.size);
 
+    r = backend.dispatch(.readdir, .{ .nodeid = root_nodeid, .unique = 41 }, std.mem.asBytes(&ReadIn{ .fh = early_dir.fh, .offset = 0, .size = 1024 }));
+    try std.testing.expectEqual(err_ok, r.err);
+    try std.testing.expect(std.mem.indexOf(u8, backend.out_buf[out_header_bytes..][0..r.len], "new.txt") != null);
+    _ = backend.dispatch(.releasedir, .{ .nodeid = root_nodeid }, std.mem.asBytes(&ReleaseIn{ .fh = early_dir.fh }));
+
     // OPENDIR + READDIR sees both files.
     const dir_open: OpenIn = .{};
     r = backend.dispatch(.opendir, .{ .nodeid = root_nodeid, .unique = 7 }, std.mem.asBytes(&dir_open));
@@ -1401,5 +1833,41 @@ test "serves lookup, read, create, write, and readdir over a directory" {
     const listing = backend.out_buf[out_header_bytes..][0..r.len];
     try std.testing.expect(std.mem.indexOf(u8, listing, "hello.txt") != null);
     try std.testing.expect(std.mem.indexOf(u8, listing, "new.txt") != null);
+    var dent_off: usize = 0;
+    var real_entries: usize = 0;
+    while (dent_off < listing.len) {
+        const dent = get(Dirent, listing, dent_off);
+        try std.testing.expect(dent.ino != 0);
+        if (dent.off > 2) real_entries += 1;
+        dent_off += std.mem.alignForward(usize, dirent_name_offset + dent.namelen, 8);
+    }
+    try std.testing.expectEqual(@as(usize, 2), real_entries);
+
+    // Directory walkers rewind before iterating again.
+    r = backend.dispatch(.lseek, .{ .nodeid = root_nodeid, .unique = 9 }, std.mem.asBytes(&LseekIn{ .fh = dir.fh, .offset = 0 }));
+    try std.testing.expectEqual(err_ok, r.err);
+    try std.testing.expectEqual(@as(u64, 0), get(LseekOut, backend.out_buf, out_header_bytes).offset);
+    r = backend.dispatch(.readdir, .{ .nodeid = root_nodeid, .unique = 10 }, std.mem.asBytes(&dri));
+    try std.testing.expectEqual(err_ok, r.err);
+    try std.testing.expect(std.mem.indexOf(u8, backend.out_buf[out_header_bytes..][0..r.len], "hello.txt") != null);
     _ = backend.dispatch(.releasedir, .{ .nodeid = root_nodeid }, std.mem.asBytes(&ReleaseIn{ .fh = dir.fh }));
+
+    // Dropping every lookup reference must not recycle the inode. A rename
+    // updates the node's name while retaining that same identity.
+    backend.fs.forget(file_id, 1);
+    var again_args: [64]u8 = @splat(0);
+    @memcpy(again_args[0..10], "hello.txt\x00");
+    r = backend.dispatch(.lookup, .{ .nodeid = root_nodeid, .unique = 9 }, again_args[0..10]);
+    try std.testing.expectEqual(err_ok, r.err);
+    try std.testing.expectEqual(file_id, get(EntryOut, backend.out_buf, out_header_bytes).nodeid);
+
+    var rename_args: [64]u8 = @splat(0);
+    put(RenameIn, &rename_args, 0, .{ .newdir = root_nodeid });
+    const rename_names = "hello.txt\x00renamed.txt\x00";
+    @memcpy(rename_args[@sizeOf(RenameIn)..][0..rename_names.len], rename_names);
+    r = backend.dispatch(.rename, .{ .nodeid = root_nodeid, .unique = 10 }, rename_args[0 .. @sizeOf(RenameIn) + rename_names.len]);
+    try std.testing.expectEqual(err_ok, r.err);
+    r = backend.dispatch(.getattr, .{ .nodeid = file_id, .unique = 11 }, &.{});
+    try std.testing.expectEqual(err_ok, r.err);
+    try std.testing.expectEqual(file_id, get(AttrOut, backend.out_buf, out_header_bytes).attr.ino);
 }

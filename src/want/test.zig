@@ -157,7 +157,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // spore stdlib must declare the same shapes or the host's unwrapAnyValue
     // (which compares content-addressed descriptors) would reject them.
 
-    // wantfs.Segment, reached as a task input (linux.cspawn Init.memfd) and as a
+    // wantfs.Segment, reached as a task input (a VM initrd/mount) and as a
     // result (download.*, want.pick, wasm.run).
     const fs_at = try resolveStdlibType(io, alloc, &session, "want:build", "FS");
     const host_fs = try zigcelium.deriveAnyType(
@@ -167,8 +167,8 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(fs_at, host_fs);
 
-    // linux.cspawn's CSpawnTask, including its nested Init/Mount/MountSrc/
-    // Input/Output Structs and TaggedUnions.
+    // linux.cspawn's legacy CSpawnTask and result remain available to the
+    // explicit stdlib linux.amd64_cspawn compatibility API.
     const cspec_at = try resolveStdlibType(io, alloc, &session, "want:linux", "CSpec");
     const host_cspec = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(exec.linux.CSpawnTask),
@@ -177,7 +177,6 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(cspec_at, host_cspec);
 
-    // linux.cspawn's CSpawnResult, the result spore reads back from a run.
     const csresult_at = try resolveStdlibType(io, alloc, &session, "want:linux", "CSpawnResult");
     const host_csresult = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(exec.linux.CSpawnResult),
@@ -185,6 +184,25 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
         stores.Null.wo(),
     );
     try expectSameAnyType(csresult_at, host_csresult);
+
+    // vm's AMD64Task, including its nested device/mount table Structs and
+    // TaggedUnions.
+    const vmtask_at = try resolveStdlibType(io, alloc, &session, "want:vm", "AMD64Task");
+    const host_vmtask = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(exec.vm.MachineTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(vmtask_at, host_vmtask);
+
+    // vm's VmResult, the result spore reads back from a run.
+    const vmresult_at = try resolveStdlibType(io, alloc, &session, "want:vm", "VmResult");
+    const host_vmresult = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(exec.vm.VmResult),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(vmresult_at, host_vmresult);
 
     // download.ArchiveFormat, an Enum Distinct over a 1-bit base.
     const arch_at = try resolveStdlibType(io, alloc, &session, "want:build", "ArchiveFormat");

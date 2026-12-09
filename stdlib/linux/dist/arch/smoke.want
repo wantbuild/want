@@ -81,7 +81,7 @@ smokeBudget = (build.Cost {
 	// Build the package, then validate it with pacman in a second Arch
 	// container.  A failure in either container faults the target.
 	pkg = (arch.packageWith jc smokeBudget m)
-	res = (linux.runWith jc smokeBudget {
+	res = (linux.amd64_cspawn jc smokeBudget {
 		.init    = (linux.initPath "/usr/bin/bash")
 		.args    = ["bash", "-c", smokeScript]
 		.env     = [

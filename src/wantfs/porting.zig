@@ -790,8 +790,11 @@ pub const Importer = struct {
         // parallel tasks do not each pin a full 4 MiB for small files.
         const chunk_len: usize = @intCast(@min(total_size, stores.MAX_BLOB_SIZE));
         if (chunk_len == 0) return try extents.toOwnedSlice(alloc);
-        const buf = try alloc.alloc(u8, chunk_len);
-        defer alloc.free(buf);
+        // The importer's scratch arena never reclaims, so a per-file read
+        // buffer would accumulate over a whole image. Use a reclaiming
+        // allocator (thread-safe) for it.
+        const buf = try std.heap.page_allocator.alloc(u8, chunk_len);
+        defer std.heap.page_allocator.free(buf);
 
         var offset: u64 = 0;
         while (true) {

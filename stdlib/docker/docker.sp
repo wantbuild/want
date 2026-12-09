@@ -42,7 +42,7 @@ umoci = \(jc: build.JobCtx) build.FS {
 /// machine.
 .rootfsWith = \(jc: build.JobCtx, budget: build.Cost, img: build.FS) build.FS {
 	umi = (umoci jc)
-	res = (linux.runWith jc budget {
+	res = (linux.amd64_cspawn jc budget {
 		.init    = (linux.initMemfd umi)
 		.args    = ["umoci", "raw", "unpack", "--rootless", "--image", "/image:latest", "/out"]
 		.env     = ["PATH=/usr/bin"]

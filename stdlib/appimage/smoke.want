@@ -55,7 +55,7 @@ smokeBudget = (build.Cost {
 	})
 	deb   = (debian.rootfsWith jc smokeBudget)
 	tools = (build.fsAssemble jc ((#List build.AssembleEnt) [(build.ent "smoke.AppImage" img)]))
-	res   = (linux.runWith jc smokeBudget {
+	res   = (linux.amd64_cspawn jc smokeBudget {
 		.init = (linux.initPath "/bin/sh")
 		.args = ["/bin/sh", "-c", runScript]
 		.env  = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]

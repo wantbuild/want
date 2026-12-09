@@ -122,7 +122,7 @@ extractScript = \(ctx: Ctx) String {
 dist = \(ctx: Ctx) b.FS {
 	rootfs = (alpine.rootfs ctx.jc)
 	in     = (b.fsAssemble ctx.jc [(b.ent "rust.tar.gz" (tarball ctx))])
-	res    = (linux.runWith ctx.jc downloadBudget {
+	res    = (linux.amd64_cspawn ctx.jc downloadBudget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", (extractScript ctx)]
 		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]

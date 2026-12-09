@@ -145,7 +145,7 @@ pub const PlanTask = struct {
 
 /// PickTask selects a path within a wantfs filesystem and re-roots it: the
 /// entries at or below `path` are shifted to the root of a new filesystem.
-/// Picking a file yields a flat single-file Segment (the shape linux.cspawn's
+/// Picking a file yields a flat single-file Segment (the shape a VM task's
 /// executable and wantfs.readFile expect); picking a directory yields that
 /// directory's subtree at the new root.
 pub const PickTask = struct {

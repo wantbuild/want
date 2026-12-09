@@ -371,10 +371,14 @@ pub const File = struct {
             const ext_start = base;
             const ext_end = base + ext.len;
             base = ext_end;
-            if (ext_end <= offset) continue;
-            const skip: usize = if (offset > ext_start) @intCast(offset - ext_start) else 0;
-            const take: usize = @intCast(@min(@as(u64, buf.len - out), ext_end - offset));
-            if (take == 0) break;
+            // `pos` advances with the bytes already copied; a later extent
+            // starts where this one ended.
+            const pos = offset + out;
+            if (ext_end <= pos) continue;
+            const skip: usize = if (pos > ext_start) @intCast(pos - ext_start) else 0;
+            const avail = ext_end - @max(pos, ext_start);
+            const take: usize = @intCast(@min(@as(u64, buf.len - out), avail));
+            if (take == 0) continue;
             if (self.cache_index == null or self.cache_index.? != i) {
                 if (self.cache.len < ext.len) {
                     if (self.cache.len != 0) a.free(self.cache);

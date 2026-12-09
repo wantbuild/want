@@ -21,7 +21,6 @@ const stores = @import("stores");
 const wantfs = @import("wantfs");
 
 const exec_root = @import("../root.zig");
-const linux_exec = @import("../linux/linux.zig");
 
 pub const download = @import("download.zig");
 pub const upload = @import("upload.zig");
@@ -41,9 +40,6 @@ pub const Executor = struct {
     /// runtime LMDB environment, in named tables separate from the executor
     /// caches; git objects are immutable, so entries never go stale.
     git_import_cache: wantfs.GitImporter.Cache,
-    /// linux is the shared linux executor, borrowed from the root executor:
-    /// upload ops run git inside a container (linux.cspawn), not on the host.
-    linux: *linux_exec.Executor,
     /// pages_base is the Cloudflare API base URL the Pages op talks to.
     /// Production leaves the default; tests point it at a loopback mock.
     pages_base: []const u8 = cloudflare.default_api_base,
@@ -52,11 +48,10 @@ pub const Executor = struct {
     /// mock (the release response's upload_url then points at the mock too).
     github_api_base: []const u8 = github.default_api_base,
 
-    pub fn init(state_dir: std.Io.Dir, git: wantfs.GitImporter.Cache, linux: *linux_exec.Executor) !Executor {
+    pub fn init(state_dir: std.Io.Dir, git: wantfs.GitImporter.Cache) !Executor {
         return .{
             .state_dir = state_dir,
             .git_import_cache = git,
-            .linux = linux,
         };
     }
 
@@ -105,7 +100,7 @@ pub const Executor = struct {
             .oci_image => |t| try download.execOciImage(jc, t),
             .checked => |t| try download.execChecked(system, jc, t),
             .git_commit_tree => |t| try download.execGitCommitTree(&self.git_import_cache, jc, t),
-            .git_set_ref => |t| try upload.execGitSetBranch(system, jc, self.linux, self.state_dir, t),
+            .git_set_ref => |t| try upload.execGitSetBranch(system, jc, self.state_dir, t),
             .push_github_release => |t| try github.execReleaseUpload(jc, self.github_api_base, t),
             .push_oci_image => |t| try push_oci_image.execPushOCIImage(jc, t),
             .pages_deploy => |t| try cloudflare.execPagesDeploy(jc, self.pages_base, t),

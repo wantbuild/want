@@ -380,6 +380,7 @@ fn compileMiss(self: *Self, key: myc.ProgKey, ctx: myc.ProgCtx, prog: myc.AnyPro
     // value the AnyValue names (not the cell).
     var data: []const u8 = &.{};
     var data_code: Pool.Code = .NO_POOL;
+    var data_elem_bits: u24 = 0;
     if (info.input.data) |av| {
         var mt = try myc.ManagedType.init(self.io, self.allocator, reads, av._type);
         defer mt.deinit();
@@ -393,6 +394,16 @@ fn compileMiss(self: *Self, key: myc.ProgKey, ctx: myc.ProgCtx, prog: myc.AnyPro
             data = buf;
         }
         data_code = bc.codeFor(mt.x, bits);
+        if (data_code == .LIST) {
+            const l = switch (mt.x) {
+                .list => |x| x,
+                else => return error.NotImplemented,
+            };
+            var et = try myc.ManagedType.init(self.io, self.allocator, reads, l.elem);
+            defer et.deinit();
+            const eb = try et.x.sizeOf(self.io, self.allocator, reads);
+            data_elem_bits = std.math.cast(u24, eb) orelse return error.NotImplemented;
+        }
     }
     errdefer if (data.len > 0) self.allocator.free(data);
 
@@ -439,6 +450,7 @@ fn compileMiss(self: *Self, key: myc.ProgKey, ctx: myc.ProgCtx, prog: myc.AnyPro
     func.* = .{
         .data = data,
         .data_code = data_code,
+        .data_elem_bits = data_elem_bits,
         .has_input = has_input,
         .input_code = input_code,
         .types = types,

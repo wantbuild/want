@@ -88,7 +88,7 @@ snapshotBudget = (b.Cost {
 .fetchQemu = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap Pin pin)
 	jc  = dc.jobs
-	res = (linux.runWith jc snapshotBudget {
+	res = (linux.amd64_cspawn jc snapshotBudget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", installScript]
 		.env     = ["PATH=/sbin:/usr/sbin:/bin:/usr/bin", "HOME=/tmp", "TMPDIR=/tmp"]

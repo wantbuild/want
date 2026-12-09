@@ -20,7 +20,7 @@ pub fn add(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     zio: *std.Build.Module,
-    sandbox_mod: *std.Build.Module,
+    exec_mod: *std.Build.Module,
     test_step: *std.Build.Step,
     test_fast_step: *std.Build.Step,
     check_step: *std.Build.Step,
@@ -258,9 +258,10 @@ pub fn add(
         .root_source_file = boot_amd64_wf.add("boot_image_amd64.zig", "pub const elf = @embedFile(\"boot-amd64.elf\");\n"),
         .target = target,
     });
-    // The usermode sandbox driver boots these images, so it embeds them too.
-    sandbox_mod.addImport("boot_image", boot_image);
-    sandbox_mod.addImport("boot_image_amd64", boot_image_amd64);
+    // The usermode driver (src/exec/vm/user.zig) boots these images, so the
+    // exec module embeds them too.
+    exec_mod.addImport("boot_image", boot_image);
+    exec_mod.addImport("boot_image_amd64", boot_image_amd64);
     const dnu_boot_amd64_step = b.step("dnu-boot-amd64", "Build the bare-metal amd64 boot image");
     dnu_boot_amd64_step.dependOn(&boot_amd64_exe.step);
 

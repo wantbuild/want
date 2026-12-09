@@ -25,31 +25,48 @@ Here are a few examples:
 This executor performs all input and output tasks.
 If something is incoming or outgoing to/from the build system, then it goes through this executor.
 
-## Linux Executor
-This executor spawns Linux containers to execute tasks.
-Think of this as "Linux as a Service".
-
 ## VM Executor
-This executor runs hardware virtual machines with crosvm (https://crosvm.dev).
-`vm.amd64` boots an amd64 guest from a kernel, an optional initrd, any block
-devices the task provides, and any virtio-fs shares it exposes (read-only
-snapshots of stored trees, fresh host-disk scratch, or a named cache
-persisted across runs), all as WantFS segments.
-A task may declare at most one output — a fresh disk or an empty share — which
-is captured back into WantFS when the guest stops.
-A task may also declare network interfaces. Each becomes a virtio-net device
-whose queues crosvm exports to a vhost-user-net backend the executor runs; the
-backend moves the frames to the userspace IPv4 stack (`usnet`), so a guest
-reaches the host network with no TAP and no host networking privileges. The
-`internet` and `log` capability ports resolve exactly as for `linux.cspawn`,
-and a task with a network interface is never cached.
-Every run also attaches a vhost-user-console device with two ports named
-`stdout` and `stderr`. A guest's init can open them (the `vmzig` init does) so
-the process's two streams land in the job's `stdout` and `stderr` logs rather
-than being merged into the serial console; the kernel's serial console and
-crosvm's own diagnostics go to `console` and `vmm`.
-Think of this as "Linux as a Service", with the guest kernel coming from the
-task instead of the host.
+This executor runs hardware virtual machines with QEMU. `vm.amd64`, `vm.arm64`,
+and `vm.riscv64` boot the named guest architecture from a kernel, an optional
+initrd, and a device list. Think of this as "Linux as a Service", with the
+guest kernel coming from the task instead of the host.
+
+A `MachineTask` names its hardware as `devices`, a list of `DeviceMount`s.
+`DeviceBackend` is the tagged union of device kinds:
+
+- `fs` is the machine's filesystem: one virtio-fs device serving a mount
+  table (`FSBackend.mounts`). Each entry pins a guest path to an `FSSource`:
+  a read-only `snapshot`, an `output` (a fresh local upper captured when the
+  guest stops), a `drive` (fresh host-disk scratch), a `cache` (a persistent
+  upper under the executor state dir), or a `port` (a host directory behind a
+  capability port). Every source is a snapshot-backed overlay implemented in
+  the executor's own vhost-user-fs backend; only a writable upper is captured,
+  and a read-only host directory is served read-only. A task may declare at
+  most one output, counting filesystem sources and block devices together.
+- `net` is one virtio-net interface, connected to a vhost-user-net backend the
+  executor runs. The backend moves the frames to the userspace IPv4 stack
+  (`usnet`), so a guest reaches the host network with no TAP and no host
+  networking privileges. The `internet` and `log` capability ports resolve the
+  same way as elsewhere, and a task with a network interface is never cached.
+- `block` attaches a raw or qcow2 disk, or a fresh sparse output disk.
+- `shm` reserves a shared-memory region (not yet attached by the QEMU backend).
+
+Every run attaches a virtio-serial device. The kernel serial console goes to
+the job's `console` log and QEMU's own diagnostics to `vmm`. A task's `stdio`
+field wires the guest process's standard streams: an output can go to the job
+log (`log`, the guest writes to a virtio-serial port named `stdout`/`stderr`),
+to nowhere, or to a host capability port. The executor forwards a port over an
+inherited socket pair that QEMU attaches as the named port, and the guest init
+wires those ports to fd 0/1/2. `stdlib/linux` uses this to run containers.
+
+The QEMU binary is resolved from `WANT_QEMU`, then the architecture's
+`qemu-system-*` on PATH. A guest matching the host runs under KVM; others run
+under TCG emulation.
+
+## Linux Executor
+The Linux executor is removed; Linux workloads run on the VM executor.
+`stdlib/linux` builds a `MachineTask` with a single filesystem device and
+boots it, so `linux.run` is a facade over `vm.amd64`.
 
 ## Wasm Executor
 This executor runs WebAssembly programs.

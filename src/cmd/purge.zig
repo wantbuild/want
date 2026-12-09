@@ -76,7 +76,7 @@ test "isIoOp keeps network-IO ops and rejects compute ops" {
     try std.testing.expect(isIoOp("download.oci_image"));
     try std.testing.expect(isIoOp("upload.git_set_ref"));
     try std.testing.expect(!isIoOp("mvm.apply"));
-    try std.testing.expect(!isIoOp("linux.cspawn"));
+    try std.testing.expect(!isIoOp("vm.amd64"));
 }
 
 test "purgeLocalImportCache removes the local import cache" {

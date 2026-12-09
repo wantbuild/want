@@ -554,7 +554,11 @@ pub const IX = packed struct(u72) {
         }
         // pushValue gives the stack a reference; keep that one as the cache's
         // reference and take a second for the value about to be popped.
-        try pushValue(vm, func.data_code, func.data);
+        if (func.data_code == .LIST) {
+            try pushListCell(vm, func.data_elem_bits, func.data);
+        } else {
+            try pushValue(vm, func.data_code, func.data);
+        }
         const slot = try vm.peek();
         try vm.data_cache.put(vm.alloc, key, .{ .code = func.data_code, .slot = slot });
         vm.values.incrCode(func.data_code, slot, 1);
@@ -1284,8 +1288,10 @@ pub const IX = packed struct(u72) {
     }
 
     /// pushBits pushes `bits` bits at bit `beg` of src, in the pool `code`
-    /// names (inline when at most a word wide).
-    fn pushBits(vm: *VM, code: Pool.Code, src: []const u8, beg: u64, bits: u64) !void {
+    /// names (inline when at most a word wide). When `code` is LIST the
+    /// extracted value is a canonical {ref, len} cell and `elem_bits` is the
+    /// list's element width.
+    fn pushBits(vm: *VM, code: Pool.Code, elem_bits: u24, src: []const u8, beg: u64, bits: u64) !void {
         const nbytes = nbytesOf(bits);
         if (bits <= 32) {
             var out: [4]u8 = .{ 0, 0, 0, 0 };
@@ -1295,7 +1301,12 @@ pub const IX = packed struct(u72) {
         }
         const buf = try vm.alloc.alloc(u8, nbytes);
         pickBits(src, beg, bits, buf);
-        try pushValueOwned(vm, code, buf);
+        if (code == .LIST) {
+            defer vm.alloc.free(buf);
+            try pushListCell(vm, elem_bits, buf);
+        } else {
+            try pushValueOwned(vm, code, buf);
+        }
     }
 
     /// doFieldSum pops a sum and pushes the payload of case `tag`, erroring
@@ -1322,7 +1333,7 @@ pub const IX = packed struct(u72) {
             if (b != 0) tag |= @as(u64, 1) << @intCast(i);
         }
         if (tag != data.tag) return error.InactiveSumField;
-        try pushBits(vm, meta.sum_field_codes[@intCast(data.tag)], src, 0, field_bits);
+        try pushBits(vm, meta.sum_field_codes[@intCast(data.tag)], @intCast(meta.sum_field_list_bits[@intCast(data.tag)]), src, 0, field_bits);
     }
 
     /// doPostRun pops an Array[T, n], posts its packed bits keyed by Run[T]
@@ -1844,10 +1855,13 @@ pub const TypeMeta = struct {
     sum_max_bits: u32 = 0,
     sum_field_bits: []const u32 = &.{},
     sum_field_codes: []const Pool.Code = &.{},
+    /// Sum: for each case whose code is LIST, the list's element width.
+    sum_field_list_bits: []const u32 = &.{},
 
     pub fn deinit(self: TypeMeta, alloc: std.mem.Allocator) void {
         if (self.sum_field_bits.len > 0) alloc.free(self.sum_field_bits);
         if (self.sum_field_codes.len > 0) alloc.free(self.sum_field_codes);
+        if (self.sum_field_list_bits.len > 0) alloc.free(self.sum_field_list_bits);
     }
 
     /// compute resolves `at` and records everything the handlers need. Run
@@ -1895,6 +1909,8 @@ pub const TypeMeta = struct {
                 errdefer alloc.free(fbits);
                 const fcodes = try alloc.alloc(Pool.Code, fields.len);
                 errdefer alloc.free(fcodes);
+                const flbits = try alloc.alloc(u32, fields.len);
+                errdefer alloc.free(flbits);
                 var max_bits: u32 = 0;
                 for (fields, 0..) |f, i| {
                     var ft = myc.ManagedType.init(io, alloc, reads, f) catch return error.NotImplemented;
@@ -1902,11 +1918,19 @@ pub const TypeMeta = struct {
                     const fb = ft.x.sizeOf(io, alloc, reads) catch return error.NotImplemented;
                     fbits[i] = std.math.cast(u32, fb) orelse return error.NotImplemented;
                     fcodes[i] = codeFor(ft.x, fb);
+                    flbits[i] = 0;
+                    if (fcodes[i] == .LIST) {
+                        var it = myc.ManagedType.init(io, alloc, reads, ft.x.list.elem) catch return error.NotImplemented;
+                        defer it.deinit();
+                        const ib = it.x.sizeOf(io, alloc, reads) catch return error.NotImplemented;
+                        flbits[i] = std.math.cast(u32, ib) orelse return error.NotImplemented;
+                    }
                     max_bits = @max(max_bits, fbits[i]);
                 }
                 meta.sum_max_bits = max_bits;
                 meta.sum_field_bits = fbits;
                 meta.sum_field_codes = fcodes;
+                meta.sum_field_list_bits = flbits;
             },
             else => {},
         }
@@ -1986,6 +2010,9 @@ pub const Func = struct {
     /// (NO_POOL when they fit in a word). Empty for a data-less program.
     data: []const u8 = &.{},
     data_code: Pool.Code = .NO_POOL,
+    /// data_elem_bits is the element width when data_code is LIST: the data
+    /// bytes are then a canonical {ref, len} cell and pushed as a list.
+    data_elem_bits: u24 = 0,
     /// has_input is true for a proc program: run moves the frame's input from
     /// the data stack into vm.inputs at entry, and drops its reference at
     /// exit. Lazies have no input.

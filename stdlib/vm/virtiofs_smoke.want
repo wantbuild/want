@@ -35,10 +35,9 @@ mount -t devtmpfs dev /dev 2>/dev/null
 for m in virtio virtio_ring virtio_pci virtiofs fuse; do
 	modprobe $m 2>/dev/null
 done
-mkdir -p /in /mnt
-mount -t virtiofs fs0 /in
-mount -t virtiofs fs1 /mnt
-cat /in/hello.txt > /mnt/result.txt
+mkdir -p /mnt
+mount -t virtiofs root /mnt
+cat /mnt/in/hello.txt > /mnt/out/result.txt
 sync
 poweroff -f
 `)
@@ -59,9 +58,13 @@ poweroff -f
 		.kernel  = kernel
 		.kargs   = []
 		.initrd  = (vm.some initrd)
-		.block   = []
-		.fs      = [(vm.snapshotShare snapshot), (vm.outputShare (B64 67108864))]
-		.network = []
+		.devices = [
+			(vm.fsDevice [
+				(vm.mount "/in" (vm.snapshot snapshot)),
+				(vm.mount "/out" (vm.output (vm.none) (B64 67108864))),
+			]),
+		]
+		.stdio = (vm.stdioLog)
 	})
 
 	(vm.outputTree res)

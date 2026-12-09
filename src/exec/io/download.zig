@@ -678,7 +678,7 @@ pub fn execChecked(system: *sys.System, jc: *sys.Ctx, task: CheckedTask) !sys.Re
     }
     // The audit above proved `got` is exactly the tree under the pinned
     // `task.hash`, so the result is hermetic and safe to cache even though the
-    // callback's container was network-enabled (see Linux.taskUsesCache).
+    // callback was network-enabled.
     // Dropping the callback's do_not_cache mark is what lets the task cache
     // serve a repeated checked fetch instead of re-running its container: the
     // protobuf smoke's spore program evaluates the same plugin installs many

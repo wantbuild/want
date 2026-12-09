@@ -130,6 +130,13 @@ pub const RunSpec = struct {
     /// straight to the logs. Either may be null to omit that port.
     stdout_path: ?[]const u8 = null,
     stderr_path: ?[]const u8 = null,
+    /// stdout_fd/stderr_fd, if set, are inherited socket fds QEMU writes the
+    /// guest process streams to instead of a log file (a host stdio port).
+    stdout_fd: ?i32 = null,
+    stderr_fd: ?i32 = null,
+    /// stdin_fd, if set, is an inherited socket fd QEMU reads guest stdin from
+    /// (a virtio-serial port named stdin).
+    stdin_fd: ?i32 = null,
     /// console_path is the job log file the guest kernel's serial console
     /// writes to, if any.
     console_path: ?[]const u8 = null,
@@ -237,20 +244,36 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
     // Guest stdout and stderr: one virtio-serial device with a named port
     // each, so the guest's /dev/vportXpY devices carry the names the vmzig
     // init looks for. The chardevs write to the job logs.
-    if (spec.stdout_path != null or spec.stderr_path != null) {
+    if (spec.stdout_path != null or spec.stderr_path != null or spec.stdout_fd != null or spec.stderr_fd != null or spec.stdin_fd != null) {
         try argv.append(alloc, "-device");
         try argv.append(alloc, "virtio-serial-pci");
-        if (spec.stdout_path) |path| {
+        if (spec.stdout_fd) |fd| {
+            try argv.append(alloc, "-chardev");
+            try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id=cout,fd={d}", .{fd}));
+            try argv.append(alloc, "-device");
+            try argv.append(alloc, "virtserialport,chardev=cout,name=stdout");
+        } else if (spec.stdout_path) |path| {
             try argv.append(alloc, "-chardev");
             try argv.append(alloc, try std.fmt.allocPrint(alloc, "file,id=cout,path={s}", .{path}));
             try argv.append(alloc, "-device");
             try argv.append(alloc, "virtserialport,chardev=cout,name=stdout");
         }
-        if (spec.stderr_path) |path| {
+        if (spec.stderr_fd) |fd| {
+            try argv.append(alloc, "-chardev");
+            try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id=cerr,fd={d}", .{fd}));
+            try argv.append(alloc, "-device");
+            try argv.append(alloc, "virtserialport,chardev=cerr,name=stderr");
+        } else if (spec.stderr_path) |path| {
             try argv.append(alloc, "-chardev");
             try argv.append(alloc, try std.fmt.allocPrint(alloc, "file,id=cerr,path={s}", .{path}));
             try argv.append(alloc, "-device");
             try argv.append(alloc, "virtserialport,chardev=cerr,name=stderr");
+        }
+        if (spec.stdin_fd) |fd| {
+            try argv.append(alloc, "-chardev");
+            try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id=cin,fd={d}", .{fd}));
+            try argv.append(alloc, "-device");
+            try argv.append(alloc, "virtserialport,chardev=cin,name=stdin");
         }
     }
 

@@ -15,7 +15,7 @@ host   = (#import "want:host")
 \(ctx: host.Ctx) AnyValue {
 	jc     = (build.jobctx ctx)
 	rootfs = (debian.rootfs jc)
-	res    = (linux.run jc {
+	res    = (linux.amd64_cspawn jc (build.budget jc) {
 		.init    = (linux.initMemfd (build.fileAt jc rootfs "/usr/bin/bash"))
 		.args    = [
 			"/usr/bin/bash",

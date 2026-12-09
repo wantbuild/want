@@ -51,6 +51,8 @@ pub const Child = struct {
     imm_count: u32,
     cumm_count: u64,
     first: Key,
+    /// last is the child's full final key, used for the initial span seek.
+    last: Key,
 };
 
 /// EntryReader decodes the entries of one Node0. The node's first key is
@@ -153,6 +155,7 @@ pub const IndexReader = struct {
             .imm_count = wi.imm_count,
             .cumm_count = wi.cumm_count,
             .first = self.path.key(),
+            .last = self.last.key(),
         };
     }
 };
@@ -170,10 +173,37 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, ro: stores.RO, seg: Segmen
     };
     errdefer self.release();
     try self.makeReader(seg.depth, io, seg.index.ref, seg.first);
-    if (seg.depth > 0) {
-        _ = try self.advance(io, seg.depth);
-    }
+    if (seg.depth > 0) try self.seekInitial(io, seg.depth);
     return self;
+}
+
+/// seekInitial descends directly to the first leaf that can overlap the
+/// requested span. Later advancement uses the ordinary sequential path.
+fn seekInitial(self: *This, io: std.Io, top: u8) !void {
+    while (try self.readers[top].index.next()) |child| {
+        if (self.span.spanIsAfter(child.last.path)) continue;
+        if (self.span.spanIsBefore(child.first.path)) break;
+        var level = top;
+        var current = child;
+        const found = while (true) {
+            try self.makeReader(level - 1, io, current.ref, current.first);
+            level -= 1;
+            if (level == 0) return;
+            const next_child: ?Child = blk: {
+                while (try self.readers[level].index.next()) |candidate| {
+                    if (self.span.spanIsAfter(candidate.last.path)) continue;
+                    if (self.span.spanIsBefore(candidate.first.path)) break :blk null;
+                    break :blk candidate;
+                }
+                break :blk null;
+            };
+            if (next_child == null) break false;
+            current = next_child.?;
+        };
+        if (found) return;
+    }
+    self.done = true;
+    self.release();
 }
 
 /// deinit releases every live reader.
