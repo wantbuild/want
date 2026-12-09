@@ -334,9 +334,9 @@ zigFailed = \(av: AnyValue) Unit {
 /// (for example a failing test) into a failed task instead of a silently
 /// accepted output tree.
 .checkExit = \(code: B8) Unit {
-	(#match (#eq code (B8 0)) {
-		0 => (#apply zigFailed (#anyValue (String "zig: build exited with a non-zero status"))),
-		1 => {},
+	(#match code {
+		0 => {},
+		_ => (#apply zigFailed (#anyValue (String "zig: build exited with a non-zero status"))),
 	})
 }
 

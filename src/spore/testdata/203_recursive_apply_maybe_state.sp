@@ -3,8 +3,8 @@
 // the state tuple packs the value without an explicit #anyValue.
 .M = (Maybe B32)
 .step = \(n: B32, acc: M) M {
-    (#match (#eq n 0) {
-        1 => acc,
-        0 => (#apply self ((#Product B32 M) {n, acc})),
+    (#match n {
+        0 => acc,
+        _ => (#apply self ((#Product B32 M) {n, acc})),
     })
 }

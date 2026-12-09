@@ -3812,10 +3812,10 @@ fn matchWhich(io: std.Io, wo: stores.WO, gen: *Gen, value: Code) !myc.Builder.No
 ///
 /// Patterns are: `_` (match anything); `'name` (bind the value); a bare
 /// symbol (pin: match when the value equals that symbol's current value); a
-/// number (literal equality); `[...]` (array/list elements); a positional
-/// `{a, b}` product; and a named `{.field = p}` Struct/TaggedUnion pattern.
-/// Subpatterns recurse so fields and elements can be destructured, pinned, or
-/// bound.
+/// number or string (literal equality); `[...]` (array/list elements); a
+/// positional `{a, b}` product; and a named `{.field = p}`
+/// Struct/TaggedUnion pattern. Subpatterns recurse so fields and elements can
+/// be destructured, pinned, or bound.
 fn bindPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, value: Code, pattern: ast_mod.Node, bindings: *std.ArrayList(PatternBinding), gate: *?myc.Builder.Node) anyerror!void {
     const tree = gen.ab.tree();
     switch (tree.asUnion(pattern)) {
@@ -3844,6 +3844,11 @@ fn bindPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diag
                 numWidth(v);
             const c = try gen.imm(io, wo, cwidth, v);
             gate.* = try matchAnd(gen, gate.*, try gen.pb.eq(value.node, c));
+        },
+        // A string literal matches when the value equals its bytes.
+        .String => {
+            const pinned = try compileStringLiteral(io, wo, gen, scope, diags, pattern, value.ty);
+            gate.* = try matchAnd(gen, gate.*, try gen.pb.eq(value.node, pinned.node));
         },
         .Tuple => |items| try bindProductPattern(io, wo, gen, scope, diags, node, value, items, bindings, gate),
         .Array => |items| try bindElementPattern(io, wo, gen, scope, diags, node, value, items, bindings, gate),

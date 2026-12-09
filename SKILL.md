@@ -664,7 +664,7 @@ All intrinsics start with `#`. Common ones:
 | `(#compileAST ast)` | Compile a compile-time AST at the call site. |
 | `(#TypeOf expr)` / `(#TypeOfEval ast)` | Static type of `expr` / the type a compile-time AST would compile to, as `AnyType`. |
 | `(#test "desc" proc)` | Register a test; the runner runs every `test/…`. |
-| `(#match input {v => expr, ...})` | Compare `input` against each case's value with `#eq`; first match wins. All arms share a type; a `_` key is the default arm (last). A colon-pair case list (`{v: expr}`) is a compile error. |
+| `(#match input {pattern => expr, ...})` | Match `input` against each pattern in order; the first arm whose pattern matches is selected. All arms share a type; `_` is the catch-all and must be last. A pattern is: `_`; `'name` to bind the value; a bare symbol to pin (the arm runs when the value equals that symbol's current value); a number or string for literal equality; `[p, ...]` for an exact-length array/list; `{p, ...}` for positional product/struct fields; or `{.field = p}` for a struct field or a tagged-union case (its payload matched by the subpattern). Subpatterns recurse, so a payload can itself be destructured, pinned, or bound. A colon-pair case list (`{v: expr}`) is a compile error. |
 | `(#which value)` | Case index (B32) of a sum / tagged union. |
 | `(#apply proc arg)` | Apply a proc. |
 | `(#eval lazy)` | Force a lazy. |

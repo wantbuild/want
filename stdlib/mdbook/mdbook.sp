@@ -60,9 +60,9 @@ mdbookFailed = \(av: AnyValue) Unit {
 
 /// checkExit faults unless `code` is zero.
 checkExit = \(code: B8) Unit {
-	(#match (#eq code (B8 0)) {
-		0 => (#apply mdbookFailed (#anyValue (String "mdbook: exited with a non-zero status"))),
-		1 => {},
+	(#match code {
+		0 => {},
+		_ => (#apply mdbookFailed (#anyValue (String "mdbook: exited with a non-zero status"))),
 	})
 }
 

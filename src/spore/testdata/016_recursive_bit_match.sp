@@ -1,11 +1,11 @@
 // The arms mix Bit literals with a self-apply; every arm must analyze as the
 // leaf Bit or the match's UNITE rejects mismatched arms.
 .lte = \(a: B32, b: B32, i: B32) Bit {
-    (#match (#eq i a) {
-        1 => 1,
-        0 => (#match (#eq i b) {
-            1 => 0,
-            0 => (#apply self ((#Product B32 B32 B32) {a, b, (#add i 1)})),
+    (#match i {
+        a => 1,
+        _ => (#match i {
+            b => 0,
+            _ => (#apply self ((#Product B32 B32 B32) {a, b, (#add i 1)})),
         }),
     })
 }

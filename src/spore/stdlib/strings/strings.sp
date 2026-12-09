@@ -8,11 +8,11 @@
 /// lte reports whether a <= b, by counting i up from 0 until it reaches
 /// one of them.
 lteFrom = \(a: B32, b: B32, i: B32) Bit {
-	(#match (#eq i a) {
-		1 => 1,
-		0 => (#match (#eq i b) {
-			1 => 0,
-			0 => (#apply self ((#Product B32 B32 B32) {a, b, (#add i 1)})),
+	(#match i {
+		a => 1,
+		_ => (#match i {
+			b => 0,
+			_ => (#apply self ((#Product B32 B32 B32) {a, b, (#add i 1)})),
 		}),
 	})
 }
@@ -23,9 +23,9 @@ lte = \(a: B32, b: B32) Bit {
 
 /// slice returns s[beg..end).
 sliceFrom = \(s: String, i: B32, end: B32, acc: String) String {
-	(#match (#eq i end) {
-		1 => acc,
-		0 => (#apply self ((#Product String B32 B32 String) {s, (#add i 1), end, (#concat acc (#list [(s i)]))})),
+	(#match i {
+		end => acc,
+		_   => (#apply self ((#Product String B32 B32 String) {s, (#add i 1), end, (#concat acc (#list [(s i)]))})),
 	})
 }
 
@@ -35,21 +35,29 @@ slice = \(s: String, beg: B32, end: B32) String {
 
 /// matchAt reports whether p occurs in s at index k, over n bytes.
 matchAt = \(s: String, p: String, k: B32, i: B32, n: B32) Bit {
-	(#match (#eq i n) {
-		1 => 1,
-		0 => (#match (#eq (s (#add k i)) (p i)) {
-			1 => (#apply self ((#Product String String B32 B32 B32) {s, p, k, (#add i 1), n})),
-			0 => 0,
-		}),
-	})
+	(#match i
+		{
+		n => 1,
+		_ => {
+			pc = (p i)
+
+			(#match (s (#add k i)) {
+				pc => (#apply self ((#Product String String B32 B32 B32) {s, p, k, (#add i 1), n})),
+				_  => 0,
+			})
+		},
+	}
+		)
 }
 
 /// findStart returns the k for which k + n == len(s). It is only called
 /// when n <= len(s).
 findStart = \(s: String, n: B32, k: B32) B32 {
-	(#match (#eq (#add k n) (len s)) {
-		1 => k,
-		0 => (#apply self ((#Product String B32 B32) {s, n, (#add k 1)})),
+	ls = (len s)
+
+	(#match (#add k n) {
+		ls => k,
+		_  => (#apply self ((#Product String B32 B32) {s, n, (#add k 1)})),
 	})
 }
 
@@ -115,16 +123,16 @@ countFrom = \(s: String, p: String, k: B32, n: B32, c: B32) B32 {
 .count = \(s: String, p: String) B32 {
 	n = (len p)
 
-	(#match (#eq n 0) {
-		1 => (#add (len s) 1),
-		0 => (countFrom s p 0 n 0),
+	(#match n {
+		0 => (#add (len s) 1),
+		_ => (countFrom s p 0 n 0),
 	})
 }
 
 splitBytes = \(s: String, i: B32, acc: (#List String)) (#List String) {
-	(#match (#eq i (len s)) {
-		1 => acc,
-		0 => (#apply self ((#Product String B32 (#List String)) {s, (#add i 1), (#concat acc (#list [(#list [(s i)])]))})),
+	(#match (len s) {
+		i => acc,
+		_ => (#apply self ((#Product String B32 (#List String)) {s, (#add i 1), (#concat acc (#list [(#list [(s i)])]))})),
 	})
 }
 
@@ -141,22 +149,22 @@ splitFrom = \(s: String, sep: String, k: B32, start: B32, n: B32, acc: (#List St
 /// split slices s around each instance of sep; an empty sep splits into
 /// single bytes.
 .split = \(s: String, sep: String) (#List String) {
-	(#match (#eq (len sep) 0) {
-		1 => (splitBytes s 0 []),
-		0 => (splitFrom s sep 0 0 (len sep) []),
+	(#match (len sep) {
+		0 => (splitBytes s 0 []),
+		_ => (splitFrom s sep 0 0 (len sep) []),
 	})
 }
 
 joinFrom = \(parts: (#List String), sep: String, i: B32, n: B32, acc: String) String {
 	piece = (parts i)
-	next  = (#match (#eq i 0) {
-		0 => (#concat (#concat acc sep) piece),
-		1 => (#concat acc piece),
+	next  = (#match i {
+		0 => (#concat acc piece),
+		_ => (#concat (#concat acc sep) piece),
 	})
 
-	(#match (#eq i n) {
-		1 => acc,
-		0 => (#apply self ((#Product (#List String) String B32 B32 String) {parts, sep, (#add i 1), n, next})),
+	(#match i {
+		n => acc,
+		_ => (#apply self ((#Product (#List String) String B32 B32 String) {parts, sep, (#add i 1), n, next})),
 	})
 }
 
@@ -166,9 +174,9 @@ joinFrom = \(parts: (#List String), sep: String, i: B32, n: B32, acc: String) St
 }
 
 repeatFrom = \(s: String, count: B32, i: B32, acc: String) String {
-	(#match (#eq i count) {
-		1 => acc,
-		0 => (#apply self ((#Product String B32 B32 String) {s, count, (#add i 1), (#concat acc s)})),
+	(#match i {
+		count => acc,
+		_     => (#apply self ((#Product String B32 B32 String) {s, count, (#add i 1), (#concat acc s)})),
 	})
 }
 
@@ -203,9 +211,9 @@ isSpace = \(b: B8) Bit {
 }
 
 trimLead = \(s: String, i: B32, n: B32) B32 {
-	(#match (#eq i n) {
-		1 => i,
-		0 => (#match (isSpace (s i)) {
+	(#match i {
+		n => i,
+		_ => (#match (isSpace (s i)) {
 			1 => (#apply self ((#Product String B32 B32) {s, (#add i 1), n})),
 			0 => i,
 		}),
@@ -213,9 +221,9 @@ trimLead = \(s: String, i: B32, n: B32) B32 {
 }
 
 trimTrail = \(s: String, i: B32, n: B32, last: B32) B32 {
-	(#match (#eq i n) {
-		1 => last,
-		0 => (#apply self ((#Product String B32 B32 B32) {s, (#add i 1), n, (#match (isSpace (s i)) {1 => last, 0 => (#add i 1)})})),
+	(#match i {
+		n => last,
+		_ => (#apply self ((#Product String B32 B32 B32) {s, (#add i 1), n, (#match (isSpace (s i)) {1 => last, 0 => (#add i 1)})})),
 	})
 }
 
@@ -225,9 +233,9 @@ trimTrail = \(s: String, i: B32, n: B32, last: B32) B32 {
 }
 
 appendBytesFrom = \(s: String, bytes: (#Array Byte 8), i: B32, n: B32) String {
-	(#match (#eq i n) {
-		1 => s,
-		0 => (#apply self ((#Product String (#Array Byte 8) B32 B32) {(#concat s (#list [(bytes i)])), bytes, (#add i 1), n})),
+	(#match i {
+		n => s,
+		_ => (#apply self ((#Product String (#Array Byte 8) B32 B32) {(#concat s (#list [(bytes i)])), bytes, (#add i 1), n})),
 	})
 }
 
@@ -237,9 +245,9 @@ appendBytesFrom = \(s: String, bytes: (#Array Byte 8), i: B32, n: B32) String {
 }
 
 appendB32From = \(s: String, bytes: (#Array Byte 4), i: B32, n: B32) String {
-	(#match (#eq i n) {
-		1 => s,
-		0 => (#apply self ((#Product String (#Array Byte 4) B32 B32) {(#concat s (#list [(bytes i)])), bytes, (#add i 1), n})),
+	(#match i {
+		n => s,
+		_ => (#apply self ((#Product String (#Array Byte 4) B32 B32) {(#concat s (#list [(bytes i)])), bytes, (#add i 1), n})),
 	})
 }
 

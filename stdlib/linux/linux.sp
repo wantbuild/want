@@ -295,14 +295,14 @@ sq1 = (str.appendByte "" (Byte 39))
 quotEscape = (str.appendByte (str.appendByte (str.appendByte (str.appendByte "" (Byte 39)) (Byte 92)) (Byte 39)) (Byte 39))
 
 shellEscapeFrom = \(s: String, i: B32, n: B32, acc: String) String {
-	rest = (#match (#eq (s i) (Byte 39)) {
-		1 => (#concat acc quotEscape),
-		0 => (str.appendByte acc (s i)),
+	rest = (#match (s i) {
+		39 => (#concat acc quotEscape),
+		_  => (str.appendByte acc (s i)),
 	})
 
-	(#match (#eq i n) {
-		1 => acc,
-		0 => (#apply self ((#Product String B32 B32 String) {s, (#add i 1), n, rest})),
+	(#match i {
+		n => acc,
+		_ => (#apply self ((#Product String B32 B32 String) {s, (#add i 1), n, rest})),
 	})
 }
 
@@ -375,9 +375,9 @@ isRootMount = \(m: Mount) #Bit {
 }
 
 filterFirst = \(xs: (#List Mount), dflt: Mount) Mount {
-	(#match (#eq (#listlen xs) 0) {
-		1 => dflt,
-		0 => (xs 0),
+	(#match (#listlen xs) {
+		0 => dflt,
+		_ => (xs 0),
 	})
 }
 
@@ -483,9 +483,9 @@ vmResultRoot = \(cspec: CSpec, vres: vm.VmResult) OutputRoot {
 		(#match (#which src) {1 => 1, _ => 0})
 	})
 
-	(#match (#eq (#listlen outs) 0) {
-		1 => {.none = {}},
-		0 => {.root = (vm.outputTree vres)},
+	(#match (#listlen outs) {
+		0 => {.none = {}},
+		_ => {.root = (vm.outputTree vres)},
 	})
 }
 
@@ -581,9 +581,9 @@ queueAddrAmd64   = (B64 51380224)
 queueAddrRiscv64 = (B64 2166358016)
 
 nulJoinFrom = \(parts: (#List String), i: B32, acc: String) String {
-	(#match (#eq i (#listlen parts)) {
-		1 => acc,
-		0 => (#apply self ((#Product (#List String) B32 String) {parts, (#add i 1), (str.appendByte (#concat acc (parts i)) (Byte 0))})),
+	(#match (#listlen parts) {
+		i => acc,
+		_ => (#apply self ((#Product (#List String) B32 String) {parts, (#add i 1), (str.appendByte (#concat acc (parts i)) (Byte 0))})),
 	})
 }
 

@@ -20,8 +20,8 @@ fileGit = \(ctx: build.Ctx) build.FS {
 }
 
 .do = \(ctx: build.Ctx) build.FS {
-	(#match (#eq (ns.len ctx.metadata) (B32 0)) {
-		0 => (fileGit ctx),
-		1 => (build.emptyDir ctx.jobs),
+	(#match (ns.len ctx.metadata) {
+		0 => (build.emptyDir ctx.jobs),
+		_ => (fileGit ctx),
 	})
 }

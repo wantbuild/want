@@ -1677,9 +1677,9 @@ const buildMetadataSnippet =
     \\.input = [{.unit = "./input.txt"}]
     \\.do = \(ctx: build.Ctx) build.FS {
     \\  jc = ctx.jobs
-    \\  (#match (#eq (ns.len ctx.metadata) (B32 0)) {
-    \\      0 => (build.pick jc ctx.input "input.txt"),
-    \\      1 => (build.emptyDir jc),
+    \\  (#match (ns.len ctx.metadata) {
+    \\      0 => (build.emptyDir jc),
+    \\      _ => (build.pick jc ctx.input "input.txt"),
     \\  })
     \\}
     \\

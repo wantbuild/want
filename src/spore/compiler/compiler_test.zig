@@ -1061,12 +1061,12 @@ const ns_source =
     \\/// a miss recurses on i+1.
     \\.getIdx = \(ns: NS, i: B32, name: String) (Maybe AnyValue) {
     \\    len = (#listlen ns)
-    \\    (#match (#eq i len) {
-    \\        0 => (#match (#eq name ((#listslot ns i) 0)) {
-    \\                0 => (#apply self ((#Product NS B32 String) {ns, (#add i 1), name})),
-    \\                1 => {.just = ((#listslot ns i) 1)},
-    \\            }),
-    \\        1 => {.nothing = {}},
+    \\    (#match i {
+    \\        len => {.nothing = {}},
+    \\        _ => (#match (#listslot ns i) {
+    \\            {name, 'v} => {.just = v},
+    \\            _          => (#apply self ((#Product NS B32 String) {ns, (#add i 1), name})),
+    \\        }),
     \\    })
     \\}
     \\

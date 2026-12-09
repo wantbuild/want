@@ -37,9 +37,9 @@ b = (#import "build")
 /// osName maps a Platform's os to the release asset's spelling (windows is
 /// "win" there).
 osName = \(os: String) String {
-	(#match (#eq os "windows") {
-		0 => os,
-		1 => "win",
+	(#match os {
+		"windows" => "win",
+		_         => os,
 	})
 }
 
@@ -47,18 +47,18 @@ osName = \(os: String) String {
 /// release assets use the historical GOARCH names (x86_64, aarch_64, ...),
 /// not the Go spellings.
 archName = \(arch: String) String {
-	(#match (#eq arch "amd64") {
-		0 => (#match (#eq arch "arm64") {
-			0 => (#match (#eq arch "386") {
-				0 => (#match (#eq arch "ppc64le") {
-					0 => arch,
-					1 => "ppcle_64",
+	(#match arch {
+		"amd64" => "x86_64",
+		_       => (#match arch {
+			"arm64" => "aarch_64",
+			_       => (#match arch {
+				"386" => "x86_32",
+				_     => (#match arch {
+					"ppc64le" => "ppcle_64",
+					_         => arch,
 				}),
-				1 => "x86_32",
 			}),
-			1 => "aarch_64",
 		}),
-		1 => "x86_64",
 	})
 }
 

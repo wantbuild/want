@@ -266,9 +266,9 @@ crosvmFailed = \(av: AnyValue) Unit {
 /// checkExit faults unless `code` is zero, so a failed build cannot yield a
 /// partial output tree that later steps read as success.
 checkExit = \(code: B8) Unit {
-	(#match (#eq code (B8 0)) {
-		0 => (#apply crosvmFailed (#anyValue (String "crosvm: build exited with a non-zero status"))),
-		1 => {},
+	(#match code {
+		0 => {},
+		_ => (#apply crosvmFailed (#anyValue (String "crosvm: build exited with a non-zero status"))),
 	})
 }
 

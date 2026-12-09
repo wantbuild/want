@@ -18,9 +18,9 @@ vmBudget = (build.Cost {
 })
 
 checkExit = \(code: B8) Unit {
-	(#match (#eq code (B8 0)) {
-		0 => (#panic (#anyValue (String "linux_usermode_hello: the guest exited non-zero"))),
-		1 => {},
+	(#match code {
+		0 => {},
+		_ => (#panic (#anyValue (String "linux_usermode_hello: the guest exited non-zero"))),
 	})
 }
 

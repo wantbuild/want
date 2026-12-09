@@ -350,8 +350,8 @@ pythonFailed = \(av: AnyValue) Unit {
 /// exit (for example a failing test) into a failed task instead of a silently
 /// accepted partial output tree.
 .checkExit = \(code: B8) Unit {
-	(#match (#eq code (B8 0)) {
-		0 => (#apply pythonFailed (#anyValue (String "python: command exited with a non-zero status"))),
-		1 => {},
+	(#match code {
+		0 => {},
+		_ => (#apply pythonFailed (#anyValue (String "python: command exited with a non-zero status"))),
 	})
 }

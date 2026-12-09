@@ -374,8 +374,8 @@ rustFailed = \(av: AnyValue) Unit {
 /// example a failing test) into a failed task instead of a silently accepted
 /// output tree.
 .checkExit = \(code: B8) Unit {
-	(#match (#eq code (B8 0)) {
-		0 => (#apply rustFailed (#anyValue (String "rust: command exited with a non-zero status"))),
-		1 => {},
+	(#match code {
+		0 => {},
+		_ => (#apply rustFailed (#anyValue (String "rust: command exited with a non-zero status"))),
 	})
 }

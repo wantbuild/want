@@ -75,6 +75,14 @@
 	})
 }
 
+// A string literal matches by its bytes; `_` is the catch-all.
+.strName = \(s: String) B32 {
+	(#match s {
+		"windows" => 1,
+		_         => 0,
+	})
+}
+
 \Unit {
 	(#check (maybeVal {.just = 5}) 5)
 	(#check (maybeVal {.just = 0}) 100)
@@ -94,4 +102,6 @@
 	(#check (guardList [0] 3) 99)
 	(#check (guardArray ((#Array B32 3) [0, 1, 2])) 1)
 	(#check (guardArray ((#Array B32 3) [1, 2, 3])) 0)
+	(#check (strName "windows") 1)
+	(#check (strName "linux") 0)
 }

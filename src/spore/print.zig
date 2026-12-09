@@ -1220,8 +1220,8 @@ test "lookup tables format with fat arrows" {
         // An empty literal case value must not strand the enclosing S-expr:
         // the LUT span is recovered past the `=>`.
         .{
-            "f = \\() Unit {\n\t(#match (#eq code (B8 0)) {\n\t\t0 => 1,\n\t\t1 => {},\n\t})\n}\n",
-            "f = \\() Unit {\n\t(#match (#eq code (B8 0)) {\n\t\t0 => 1,\n\t\t1 => {},\n\t})\n}\n",
+            "f = \\() Unit {\n\t(#match code {\n\t\t0 => 1,\n\t\t_ => {},\n\t})\n}\n",
+            "f = \\() Unit {\n\t(#match code {\n\t\t0 => 1,\n\t\t_ => {},\n\t})\n}\n",
         },
     };
     for (cases) |case| {
