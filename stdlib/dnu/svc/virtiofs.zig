@@ -2,9 +2,7 @@
 //! virtio split ring, with a `Client` driver end, a `Server` device end, and
 //! the `Service` a filesystem backend implements.
 //!
-//! It is deliberately not `svc/fs`. `fs` is a POSIX-shaped protocol with its
-//! own idea of a filesystem (paths, descriptors, a `Stat`). Virtio-fs is the
-//! FUSE protocol: requests name inodes by `nodeid`, carry file handles, and
+//! Virtio-fs is the FUSE protocol: requests name inodes by `nodeid`, carry file handles, and
 //! answer with `fuse_attr`/`fuse_entry_out`. So this module defines that
 //! protocol itself, matching `include/uapi/linux/fuse.h` byte for byte, and a
 //! `Service` whose methods take the FUSE operation's decoded arguments.

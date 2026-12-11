@@ -346,7 +346,7 @@ fn notAProcFailure(jc: *sys.Ctx, alloc: std.mem.Allocator, value: myc.AnyValue) 
     var aw: std.Io.Writer.Allocating = .init(alloc);
     defer aw.deinit();
     const w = &aw.writer;
-    try w.writeAll("want run doesn't know what to do with ");
+    try w.writeAll("want host-run doesn't know what to do with ");
     try myc.print.AnyValue(w, io, alloc, jc.store.ro(), value);
     const message = try aw.toOwnedSlice();
     defer alloc.free(message);
@@ -805,7 +805,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
     defer stdout_file.close(io);
     var stdout_buf: [4096]u8 = undefined;
     var stdout_writer = std.Io.File.Writer.init(stdout_file, io, &stdout_buf);
-    const port = try system.add_port(.{ .stdout = &stdout_writer.interface });
+    const port = try system.add_port(.{ .bytes_out = &stdout_writer.interface });
     const entry = myccanon.NSEntry{
         .key = try myc.String.init(io, rw.wo(), "stdout"),
         .value = try zigcelium.makeAnyValue(myc.Port(void, void), io, rw.wo(), port),
@@ -897,7 +897,7 @@ test "spore.run reports a literal package main as not a proc" {
         std.testing.allocator.free(fail.trace);
     }
     try std.testing.expectEqualStrings("NotAProc", fail.code);
-    try std.testing.expect(std.mem.indexOf(u8, fail.message, "want run doesn't know what to do with") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fail.message, "want host-run doesn't know what to do with") != null);
 }
 
 test "spore.run fails when the package has no main" {
@@ -965,7 +965,7 @@ test "spore.run reports a non-proc script result" {
         std.testing.allocator.free(fail.trace);
     }
     try std.testing.expectEqualStrings("NotAProc", fail.code);
-    try std.testing.expect(std.mem.indexOf(u8, fail.message, "want run doesn't know what to do with") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fail.message, "want host-run doesn't know what to do with") != null);
 }
 
 test "spore.eval Task syncs a directory tree across stores" {

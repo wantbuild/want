@@ -1,5 +1,6 @@
 const std = @import("std");
 const System = @import("sys.zig").System;
+const Capability = @import("sys.zig").Capability;
 const Executor = @import("exec.zig").Executor;
 const Backend = @import("exec.zig").Backend;
 const Ctx = @import("ctx.zig");
@@ -925,24 +926,30 @@ test "add_port interns a secret capability value" {
     try std.testing.expectEqualStrings("hunter2", secret);
 }
 
-test "drop_port frees the bytes the port owns" {
+test "drop_port releases the resources the port owns" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     var system = try initSystem(tmp.dir);
     defer system.deinit();
 
+    const io = system.io;
     const secret_token = try system.add_port(.{ .secret = "hunter2" });
-    const path_token = try system.add_port(.{ .host_rw = "/tmp/drop-port-test" });
+    var host_dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
+    defer host_dir.close(io);
+    const fs_token = try system.add_port(.{ .fs = Capability.FS.init(host_dir, false) });
     try std.testing.expect(system.get_port(secret_token) != null);
-    try std.testing.expect(system.get_port(path_token) != null);
+    try std.testing.expect(system.get_port(fs_token) != null);
+    // The fs port holds its own dup of the caller's handle.
+    const fs_port = system.get_port(fs_token) orelse return error.UnknownPort;
+    try std.testing.expect(fs_port.fs.handle != @as(u32, @intCast(host_dir.handle)));
 
-    // Dropping removes each port and frees its duped bytes. The testing
-    // allocator fails the test if either allocation leaks.
+    // Dropping removes each port and releases its resources. The testing
+    // allocator fails the test if the bytes allocation leaks.
     system.drop_port(secret_token);
-    system.drop_port(path_token);
+    system.drop_port(fs_token);
     try std.testing.expect(system.get_port(secret_token) == null);
-    try std.testing.expect(system.get_port(path_token) == null);
+    try std.testing.expect(system.get_port(fs_token) == null);
 }
 
 test "add_port interns a secrets map" {

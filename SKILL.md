@@ -30,7 +30,7 @@ Lisp-like language that compiles to Mycelium values.
 | `want cat <path>` | Build what could produce the file at `path`, then write it to stdout (redirect to materialize it). |
 | `want generate <path...> [--json]` | Build the local workspace over the query (exactly as `build`), then write every derived file the query covers into the working tree. Refuses to overwrite a file that is part of the source tree: add generated paths (e.g. `*.pb.go`) to `.wantignore` to allow clobbering. At least one pattern is required. |
 | `want serve-http <addr>` | Build, then serve the output filesystem over HTTP on `<addr>` (an IP literal with a port, e.g. `127.0.0.1:8080`; `:8080` binds all interfaces). Directories render an HTML index of links, files get a content type from their extension. Ctrl-C stops the server. |
-| `want run [--net [<name>:]<backend>] <path>` | Compile and run a Spore program's `main` with a **system context**. |
+| `want host-run [--net [<name>:]<backend>] <path>` | Compile and run a Spore program's `main` with a **system context**. |
 | `want sp build <path>` | Compile a Spore package and print its AST (debugging). |
 | `want sp run <path>` | Run a Spore package's `main` with an empty context. |
 | `want sp test <path>` | Build and run tests. `<path>` may be `./...` to run every module in the tree. |
@@ -399,7 +399,7 @@ through the download executor.
 })
 ```
 
-Recover the job port from a `sys.Ctx` (for `want run` programs) with
+Recover the job port from a `sys.Ctx` (for `want host-run` programs) with
 `(build.jobctx ctx)`.
 
 ---
@@ -487,7 +487,7 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 | `db/postgres` | `postgres.image` — the pinned `rblaine95/postgres:16` OCI image (a GHCR mirror of Docker Hub's official image); `postgres.rootfs`, `postgres.fileAt`. |
 | `linux/dist/debian` | `debian.rootfs` — the pinned Debian base image. |
 | `linux/dist/arch` | `arch.rootfs` — the pinned official Arch image (bash, pacman, bsdtar); `arch.package jc meta` — assemble a `.pkg.tar.zst` from a `build.FS` payload, with `arch.meta` + `arch.with*` for metadata, `arch.filename`, `arch.pkginfo`, and `arch.checkExit`. |
-| `sys` | System context for `want run`: `sys.Ctx`, `sys.ctxPort`, `sys.net`, `sys.NetBackend`. |
+| `sys` | System context for `want host-run`: `sys.Ctx`, `sys.ctxPort`, `sys.net`, `sys.NetBackend`. |
 
 Key `linux` helpers:
 
@@ -502,7 +502,7 @@ Key `linux` helpers:
 | `linux.outputLog` | Capture a stream into the job log. |
 | `linux.net name backend`, `linux.loopback`, `linux.private`, `linux.internet cap`, `linux.netLogged sink` | Network interfaces. |
 
-> Reaching the network is a capability. Builds get no network; `want run
+> Reaching the network is a capability. Builds get no network; `want host-run
 > --net <ifname>:<backend>` binds a backend at `net/<ifname>` in the system
 > context, and a program passes it to `linux.net` via `(sys.net ctx "net/eth0")`.
 
@@ -720,7 +720,7 @@ Run them with `want sp test <path>` or `want sp test ./...`.
   `want ls`/`want cat`, or `want cat <path> > <file>`.
 - **Hermetic builds.** No network, stdout, cwd, or devices in `build.Ctx`.
   Network is only reachable through `build.download*` (which uses the only
-  network-capable executor) or by granting `linux.internet` in a `want run`
+  network-capable executor) or by granting `linux.internet` in a `want host-run`
   program.
 - **Every path is relative** to the module root (inputs) or the planning
   file's parent (outputs). `./` in an input means "relative to the planning

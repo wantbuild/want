@@ -1,6 +1,6 @@
 ns = (#import "core:ns")
 
-/// Ctx is the host's context: the namespace `want run` hands to a tool
+/// Ctx is the host's context: the namespace `want host-run` hands to a tool
 /// entrypoint. Unlike the hermetic build context (build.Ctx), a system context
 /// carries the host resources a run may need — the job port, stdin/stdout/
 /// stderr, the working directory, and network capability ports.
@@ -14,7 +14,7 @@ ns = (#import "core:ns")
 
 /// ctxPort recovers the raw port token a context entry binds. A context entry
 /// is an AnyValue wrapping a Port token; unwrapAnyValue derefs the AnyValue
-/// back to the (Port Unit Unit) it carries. `want run` binds stdin/stdout/
+/// back to the (Port Unit Unit) it carries. `want host-run` binds stdin/stdout/
 /// stderr/cwd/devnull by name; these are run-only resources, so they live in
 /// the system context, not the hermetic build context.
 .ctxPort = \(ctx: Ctx, name: String) StdIO {
@@ -31,7 +31,7 @@ ns = (#import "core:ns")
 	.log      = (#Port Unit Unit)
 })
 
-/// net recovers a network backend from the context. `want run --net
+/// net recovers a network backend from the context. `want host-run --net
 /// <ifname>:<backend>` binds one at key `net/<ifname>`; scripts that expect
 /// networking read it and pass it to linux.net. Networking is a run-only
 /// capability, so it lives in the system context.

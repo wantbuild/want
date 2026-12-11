@@ -521,11 +521,10 @@ fn serveIO(vm: *mvm.VM, jc: *sys.Ctx, do_not_cache: *bool) !void {
             var sys_ctx = SysIOCtx{ .jc = jc, .do_not_cache = do_not_cache };
             try vm.serveIOTyped(MarshaledJobReq, MarshaledJobResp, .{ .userdata = &sys_ctx, .ask = askSys });
         },
-        .stdout => |w| try serveWrite(vm, jc, w),
-        .stderr => |w| try serveWrite(vm, jc, w),
+        .bytes_out => |w| try serveWrite(vm, jc, w),
         .http_client => |client| try http.serve(vm, jc, client),
-        // stdin stays inert until a payload type is wired for it.
-        .stdin => try serveInert(vm),
+        // bytes_in stays inert until a payload type is wired for it.
+        .bytes_in => try serveInert(vm),
         else => return error.UnsupportedPort,
     }
 }
@@ -968,7 +967,7 @@ test "serveIO writes stdout strings and is inert on Unit ports" {
     // owns both, so they stay alive (and unmoved) for the whole test.
     var out_buf: [4096]u8 = undefined;
     var out_writer = std.Io.File.Writer.init(out_file, io, &out_buf);
-    const stdout_port = try system.add_port(.{ .stdout = &out_writer.interface });
+    const stdout_port = try system.add_port(.{ .bytes_out = &out_writer.interface });
 
     // A parent job supplies the Ctx serveIO resolves capabilities through.
     const parent_task = sys.Task{

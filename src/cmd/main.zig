@@ -349,9 +349,9 @@ const Cmds = [_]Cmd{
         .run = cmdServeHttp,
     },
     .{
-        .name = "run",
-        .usage = "run <path>",
-        .examples = &.{"run --net eth0:stdout build/net-demo.sp"},
+        .name = "host-run",
+        .usage = "host-run <path>",
+        .examples = &.{"host-run --net eth0:stdout build/net-demo.sp"},
         .flags = &.{
             .{ .name = "--net", .value = "[<name>:]<internet|private|stdout|loopback>", .help = "Attach a network backend to the program's container (loopback may omit the name)" },
         },
@@ -661,7 +661,7 @@ const RunOptions = struct {
     net: ?run_cmd.NetSpec = null,
 };
 
-/// parseRunArgs parses `run`'s arguments: `[--net <name>:<backend>] <path>`,
+/// parseRunArgs parses `host-run`'s arguments: `[--net <name>:<backend>] <path>`,
 /// where backend is one of internet, private, or stdout. The flag may appear
 /// before or after the program path; `--net=<name>:<backend>` is also accepted.
 fn parseRunArgs(args: []const [:0]const u8) !RunOptions {
@@ -740,13 +740,13 @@ fn printCreateUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
     try fw.interface.flush();
 }
 
-/// printRunUsage reports a `run` argument error with usage and an example.
+/// printRunUsage reports a `host-run` argument error with usage and an example.
 fn printRunUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
     var buf: [4096]u8 = undefined;
     var fw = std.Io.File.Writer.init(.stderr(), io, &buf);
     const w = &fw.interface;
     const reason = switch (err) {
-        error.MissingArgument => "want run needs a program path",
+        error.MissingArgument => "want host-run needs a program path",
         error.MissingNetValue => "--net needs a value: <name>:<backend>",
         error.NetMissingName => "--net needs an interface name before the backend",
         error.InterfaceNameTooLong => "--net interface name is too long (max 15 bytes)",
@@ -757,8 +757,8 @@ fn printRunUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
         else => "invalid arguments",
     };
     try w.print("error: {s}\n\n", .{reason});
-    try w.print("usage: {s} run [--net [<name>:]<internet|private|stdout|loopback>] <path>\n", .{program_name});
-    try w.print("example: {s} run --net eth0:stdout build/net-demo.sp\n", .{program_name});
+    try w.print("usage: {s} host-run [--net [<name>:]<internet|private|stdout|loopback>] <path>\n", .{program_name});
+    try w.print("example: {s} host-run --net eth0:stdout build/net-demo.sp\n", .{program_name});
     try fw.interface.flush();
 }
 
@@ -869,11 +869,11 @@ test "assembleCtx interns the well-known run-context ports" {
 
     const exp = [_]struct { key: []const u8, tag: std.meta.Tag(sys.Capability) }{
         .{ .key = "sys", .tag = .sys },
-        .{ .key = "stdin", .tag = .stdin },
-        .{ .key = "stdout", .tag = .stdout },
-        .{ .key = "stderr", .tag = .stderr },
-        .{ .key = "cwd", .tag = .host_rw },
-        .{ .key = "devnull", .tag = .host_rw },
+        .{ .key = "stdin", .tag = .bytes_in },
+        .{ .key = "stdout", .tag = .bytes_out },
+        .{ .key = "stderr", .tag = .bytes_out },
+        .{ .key = "cwd", .tag = .fs },
+        .{ .key = "devnull", .tag = .fs },
     };
 
     var tokens = std.AutoHashMap(u256, void).init(alloc);
@@ -908,9 +908,12 @@ test "assembleCtx interns the well-known run-context ports" {
         try std.testing.expect(tokens.get(port.token) == null);
         try tokens.put(port.token, {});
 
-        // The cwd port binds the absolute path of the test's working directory.
-        if (exp[i].tag == .host_rw) {
-            try std.testing.expect(std.fs.path.isAbsolute(got.host_rw));
+        // The cwd port holds the test's working directory open and writable;
+        // devnull is an open file.
+        if (exp[i].tag == .fs) {
+            try std.testing.expect(got.fs.flags.allow_write);
+            if (std.mem.eql(u8, exp[i].key, "cwd")) try std.testing.expect(got.fs.flags.is_dir);
+            if (std.mem.eql(u8, exp[i].key, "devnull")) try std.testing.expect(!got.fs.flags.is_dir);
         }
     }
 }

@@ -31,29 +31,29 @@ pub const Stdio = struct {
 /// assembleCtx builds the context namespace `run` hands to a spore program's
 /// `main`: the well-known keys (`sys`, `stdin`, `stdout`, `stderr`, `cwd`)
 /// mapped to their interned ports. `stdio` supplies the host streams the
-/// stdio ports resolve to; the caller keeps them alive for the run. `cwd` is a
-/// host_rw port for the current working directory, so scripts can bind-mount
-/// it into containers. When `net` is set, a `net/<ifname>` entry is added
-/// whose `net` port carries that backend, so scripts can hand networking to a
-/// specific container task. The spore side marshals the same shape (`ns.NS` is
+/// stdio ports resolve to; the caller keeps them alive for the run. `cwd` is an
+/// fs port for the current working directory, so scripts can bind-mount it into
+/// containers. When `net` is set, a `net/<ifname>` entry is added whose `net`
+/// port carries that backend, so scripts can hand networking to a specific
+/// container task. The spore side marshals the same shape (`ns.NS` is
 /// `List (Product String AnyValue)`).
 pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, net: ?NetSpec, stdio: Stdio) !myccanon.NS {
-    // The cwd port binds the current working directory by its absolute host
-    // path, so containers can bind-mount it (the shim resolves host_ro/host_rw
-    // mounts against the host filesystem before entering the container).
+    // The cwd port holds the current working directory open, so containers can
+    // bind-mount it. add_port dups the handle, so closing the local dir here
+    // leaves the port's copy valid.
     var cwd_dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
     defer cwd_dir.close(io);
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd_len = try std.Io.Dir.realPath(cwd_dir, io, &cwd_buf);
+    var devnull = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{});
+    defer devnull.close(io);
     const known = [_]struct { key: []const u8, port: sys.Capability }{
         .{ .key = "sys", .port = .sys },
-        .{ .key = "stdin", .port = .{ .stdin = stdio.stdin } },
-        .{ .key = "stdout", .port = .{ .stdout = stdio.stdout } },
-        .{ .key = "stderr", .port = .{ .stderr = stdio.stderr } },
-        .{ .key = "cwd", .port = .{ .host_rw = cwd_buf[0..cwd_len] } },
+        .{ .key = "stdin", .port = .{ .bytes_in = stdio.stdin } },
+        .{ .key = "stdout", .port = .{ .bytes_out = stdio.stdout } },
+        .{ .key = "stderr", .port = .{ .bytes_out = stdio.stderr } },
+        .{ .key = "cwd", .port = .{ .fs = sys.Capability.FS.init(cwd_dir, true) } },
         // /dev/null so containers whose payloads spawn children with
         // ignore-stdio (e.g. zig's linker driver) can bind it at /dev/null.
-        .{ .key = "devnull", .port = .{ .host_rw = "/dev/null" } },
+        .{ .key = "devnull", .port = .{ .fs = sys.Capability.FS.init(devnull, true) } },
     };
     var entries: [known.len + 1]myccanon.NSEntry = undefined;
     var n: usize = known.len;
@@ -85,7 +85,7 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, net: ?NetSpec, 
     return try myccanon.makeNS(io, wo, entries[0..n]);
 }
 
-/// NetBackend is the `want run --net <name>:<backend>` choice.
+/// NetBackend is the `want host-run --net <name>:<backend>` choice.
 pub const NetBackend = enum { internet, private, stdout, loopback };
 
 /// NetSpec is a parsed `--net <name>:<backend>` argument.
@@ -96,7 +96,7 @@ pub const NetSpec = struct {
 
 /// marshalNetBackend turns a CLI net choice into the annotated backend value
 /// bound at `net/<name>` in the context. `internet` and `stdout` each intern a
-/// capability port (`.internet` and `.stdout` respectively; the log backend
+/// capability port (`.internet` and `.bytes_out` respectively; the log backend
 /// writes through the context's stdout stream); `private` and `loopback` need
 /// none.
 fn marshalNetBackend(bsys: *sys.System, io: std.Io, wo: stores.WO, spec: NetSpec, stdio: Stdio) !myc.AnyValue {
@@ -105,7 +105,7 @@ fn marshalNetBackend(bsys: *sys.System, io: std.Io, wo: stores.WO, spec: NetSpec
         .internet => .{ .internet = try bsys.add_port(.{ .internet = {} }) },
         .private => .private,
         .loopback => .loopback,
-        .stdout => .{ .log = try bsys.add_port(.{ .stdout = stdio.stdout }) },
+        .stdout => .{ .log = try bsys.add_port(.{ .bytes_out = stdio.stdout }) },
     };
     return try exec.task_marshaller.makeAnyValue(Backend, io, wo, backend);
 }

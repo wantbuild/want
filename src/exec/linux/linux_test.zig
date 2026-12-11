@@ -424,8 +424,8 @@ test "linux.cspawn binds port-backed stdin/stdout" {
     defer stdout_file.close(std.testing.io);
     var stdout_buf: [4096]u8 = undefined;
     var stdout_writer = std.Io.File.Writer.init(stdout_file, std.testing.io, &stdout_buf);
-    const stdin_port = try system.add_port(.{ .stdin = &stdin_reader.interface });
-    const stdout_port = try system.add_port(.{ .stdout = &stdout_writer.interface });
+    const stdin_port = try system.add_port(.{ .bytes_in = &stdin_reader.interface });
+    const stdout_port = try system.add_port(.{ .bytes_out = &stdout_writer.interface });
 
     var mounts = [_]linux.CSpawnTask.Mount{
         .{ .dst = "/dev", .src = .empty_dir },
@@ -1102,7 +1102,7 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
     defer log_file.close(io);
     var log_writer_buf: [4096]u8 = undefined;
     var log_writer = std.Io.File.Writer.init(log_file, io, &log_writer_buf);
-    const cap = try system.add_port(.{ .stdout = &log_writer.interface });
+    const cap = try system.add_port(.{ .bytes_out = &log_writer.interface });
 
     var networks = [_]linux.CSpawnTask.NetworkConfig{
         .{ .name = "tun0", .backend = .{ .log = cap } },

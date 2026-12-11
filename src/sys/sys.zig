@@ -341,11 +341,13 @@ pub const System = struct {
 
         var pit = self.ports.iterator();
         while (pit.next()) |entry| {
-            // host ports, secrets, and secrets maps carry system-owned copies
-            // (see add_port); anything still registered is freed with the
-            // system. Ports already dropped were freed by drop_port.
+            // fs handles, secrets, and secrets maps carry system-owned
+            // resources (see add_port); anything still registered is released
+            // with the system. Ports already dropped were released by
+            // drop_port.
             switch (entry.value_ptr.*) {
-                .host_ro, .host_rw, .secret => |bytes| self.alloc.free(bytes),
+                .fs => |f| self.closeFs(f),
+                .secret => |bytes| self.alloc.free(bytes),
                 .secrets => |m| self.deinitSecrets(m),
                 else => {},
             }
@@ -648,32 +650,63 @@ pub const System = struct {
 
     /// add_port adds a port to the system.
     /// Ports give access to additional resources on the host. Variants that
-    /// carry host-side data (host paths, secrets, and secrets maps) are copied
-    /// into system memory, so the caller's buffers are borrowed only for the
-    /// call; the copies live outside the store and are freed by drop_port or
-    /// by deinit. `sys` is the canonical token 0 and is not stored.
+    /// carry host-side resources (open handles, secrets, and secrets maps) are
+    /// copied into system-owned resources, so the caller's buffers and handles
+    /// are borrowed only for the call; the copies live outside the store and
+    /// are released by drop_port or by deinit. `sys` is the canonical token 0
+    /// and is not stored.
     pub fn add_port(self: *System, port: Capability) !MycPort {
         if (port == .sys) {
             return .{ .token = 0 };
         }
-        var ret: MycPort = .{ .token = 0 };
-        try self.io.randomSecure(std.mem.asBytes(&ret));
+        // Copy the owned payloads before taking a token, so a random or map
+        // failure releases exactly what has been acquired. The fs variant dups
+        // the caller's handle so the caller keeps ownership of its own.
         const port2: Capability = switch (port) {
-            .host_ro => |p| .{ .host_ro = try self.alloc.dupe(u8, p) },
-            .host_rw => |p| .{ .host_rw = try self.alloc.dupe(u8, p) },
+            .fs => |f| .{ .fs = .{ .handle = try dupHandle(f.handle), .flags = f.flags } },
             .secret => |s| .{ .secret = try self.alloc.dupe(u8, s) },
             .secrets => |m| .{ .secrets = try self.internSecrets(m) },
             else => port,
         };
-        // The map put is the last failure point: free the copied host data if
-        // it fails, so a failed add_port never leaks.
+        // The token and map put are the remaining failure points: release the
+        // copied data if either fails, so a failed add_port never leaks.
         errdefer switch (port2) {
-            .host_ro, .host_rw, .secret => |bytes| self.alloc.free(bytes),
+            .fs => |f| self.closeFs(f),
+            .secret => |bytes| self.alloc.free(bytes),
             .secrets => |m| self.deinitSecrets(m),
             else => {},
         };
+        var ret: MycPort = .{ .token = 0 };
+        try self.io.randomSecure(std.mem.asBytes(&ret));
         try self.ports.put(ret, port2);
         return ret;
+    }
+
+    /// dupHandle dups an open file or directory handle the way add_port dups
+    /// an fs capability's handle: the System owns the returned handle and the
+    /// caller keeps its own.
+    fn dupHandle(handle: u32) !u32 {
+        const rc = std.os.linux.dup(@intCast(handle));
+        // std.posix.errno is the C wrapper here (the build links libc), which
+        // only recognizes -1; a raw Linux syscall encodes errors differently.
+        const fd: u32 = switch (std.os.linux.errno(rc)) {
+            .SUCCESS => @intCast(rc),
+            .BADF => return error.BadFileDescriptor,
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .NFILE => return error.SystemFdQuotaExceeded,
+            .NOMEM, .AGAIN => return error.SystemResources,
+            else => return error.Unexpected,
+        };
+        // Keep the system's handle out of child processes; a consumer that
+        // needs to pass it to a child resolves its path first.
+        _ = std.os.linux.fcntl(@intCast(fd), std.os.linux.F.SETFD, std.os.linux.FD_CLOEXEC);
+        return fd;
+    }
+
+    /// closeFs releases an fs capability's system-owned handle.
+    fn closeFs(self: *System, f: Capability.FS) void {
+        const file = std.Io.File{ .handle = @intCast(f.handle), .flags = .{ .nonblocking = false } };
+        file.close(self.io);
     }
 
     /// internSecrets copies `secrets` into system memory: the map itself plus
@@ -718,7 +751,8 @@ pub const System = struct {
     pub fn drop_port(self: *System, x: MycPort) void {
         if (self.get_port(x)) |port| {
             switch (port) {
-                .host_ro, .host_rw, .secret => |bytes| self.alloc.free(bytes),
+                .fs => |f| self.closeFs(f),
+                .secret => |bytes| self.alloc.free(bytes),
                 .secrets => |m| self.deinitSecrets(m),
                 else => {},
             }
@@ -757,14 +791,15 @@ fn collectOldJob(ctx: *PruneCtx, id: FQJobID, rec: JobRecord) !void {
 /// std's File vtable functions recover their concrete type.
 pub const Capability = union(enum) {
     sys,
-    /// stdin is the stream a job reads input from.
-    stdin: *std.Io.Reader,
-    /// stdout is the stream a job writes output to.
-    stdout: *std.Io.Writer,
-    /// stderr is the stream a job writes diagnostics to.
-    stderr: *std.Io.Writer,
-    host_ro: []const u8,
-    host_rw: []const u8,
+    /// bytes_in is the stream a job reads input from.
+    bytes_in: *std.Io.Reader,
+    /// bytes_out is the stream a job writes output to. stdout and stderr both
+    /// resolve to it; the consumer knows which descriptor it feeds from the
+    /// task, so the capability itself need not distinguish them.
+    bytes_out: *std.Io.Writer,
+    /// fs is access to a host file or directory. The handle is an open host
+    /// handle owned by the caller; add_port dups it into the system.
+    fs: FS,
     /// internet grants the capability to reach the internet: a container tun
     /// whose backend names this port may proxy flows to host sockets. It is
     /// void; holding the token is the whole capability.
@@ -784,6 +819,29 @@ pub const Capability = union(enum) {
     /// the port exists and drops the port when it is done. Nothing executes on
     /// the client except through the mvm http port (see exec/mvm/http.zig).
     http_client: *http.HTTPClient,
+
+    /// FS represents access to a host file or directory.
+    pub const FS = struct {
+        /// handle is an open file or directory handle.
+        handle: u32,
+        flags: packed struct {
+            /// is_dir is true when the handle refers to a directory.
+            is_dir: bool,
+            /// allow_write allows writes to flow from the guest to host.
+            allow_write: bool,
+        },
+
+        pub fn init(x: anytype, allow_write: bool) FS {
+            const is_dir = @TypeOf(x) == std.Io.Dir;
+            return .{
+                .handle = @intCast(x.handle),
+                .flags = .{
+                    .is_dir = is_dir,
+                    .allow_write = allow_write,
+                },
+            };
+        }
+    };
 };
 
 // RootJobs (no parent), have a distinct ID, which is the timestamp

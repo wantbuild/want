@@ -252,12 +252,17 @@ pub const Executor = struct {
                 .port => |p| blk: {
                     const port = jc.lookupPort(p) orelse return error.UnknownPort;
                     break :blk switch (port) {
-                        .host_ro => |path| .{ .dst = m.dst, .src = .{ .host_ro = path } },
-                        .host_rw => |path| .{ .dst = m.dst, .src = .{ .host_rw = path } },
+                        .fs => |f| fs_blk: {
+                            const path = try fsHostPath(io, alloc, f);
+                            const backend: MountConfig.Backend = if (f.flags.allow_write)
+                                .{ .host_rw = path }
+                            else
+                                .{ .host_ro = path };
+                            break :fs_blk .{ .dst = m.dst, .src = backend };
+                        },
                         .sys => return error.SysPortNotImplemented,
-                        .stdin => return error.StdinPortNotForMounts,
-                        .stdout => return error.StdoutPortNotForMounts,
-                        .stderr => return error.StderrPortNotForMounts,
+                        .bytes_in => return error.BytesInPortNotForMounts,
+                        .bytes_out => return error.BytesOutPortNotForMounts,
                         .internet => return error.InternetPortNotForMounts,
                         .http_client => return error.HttpPortNotForMounts,
                         .secret => return error.SecretPortNotForMounts,
@@ -342,8 +347,7 @@ pub const Executor = struct {
                 .log => |token| {
                     const port = jc.lookupPort(token) orelse return error.UnknownPort;
                     const file: std.Io.File = switch (port) {
-                        .stdout => |w| fileOfWriter(w),
-                        .stderr => |w| fileOfWriter(w),
+                        .bytes_out => |w| fileOfWriter(w),
                         else => return error.InvalidLogPort,
                     };
                     try setupTun(alloc, &networks, &tuns, n.name, false, @intCast(file.handle));
@@ -362,14 +366,14 @@ pub const Executor = struct {
             .attach => |p| blk: {
                 const port = jc.lookupPort(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
-                    .stdin => |r| .{ .file = fileOfReader(r) },
+                    .bytes_in => |r| .{ .file = fileOfReader(r) },
                     else => return error.InvalidStdinPort,
                 };
             },
             .port => |p| blk: {
                 const port = jc.lookupPort(p) orelse return error.UnknownPort;
                 switch (port) {
-                    .stdin => |r| break :blk .{ .file = fileOfReader(r) },
+                    .bytes_in => |r| break :blk .{ .file = fileOfReader(r) },
                     else => return error.InvalidStdinPort,
                 }
             },
@@ -382,7 +386,7 @@ pub const Executor = struct {
             .port => |p| blk: {
                 const port = jc.lookupPort(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
-                    .stdout => |w| .{ .file = fileOfWriter(w) },
+                    .bytes_out => |w| .{ .file = fileOfWriter(w) },
                     else => .{ .file = jc.openLog(sys.logName("stdout")).file_writer.file },
                 };
             },
@@ -395,7 +399,7 @@ pub const Executor = struct {
             .port => |p| blk: {
                 const port = jc.lookupPort(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
-                    .stderr => |w| .{ .file = fileOfWriter(w) },
+                    .bytes_out => |w| .{ .file = fileOfWriter(w) },
                     else => .{ .file = jc.openLog(sys.logName("stderr")).file_writer.file },
                 };
             },
@@ -760,11 +764,11 @@ fn resolveLowerLayer(
         },
         .port => |p| {
             const port = jc.lookupPort(p) orelse return error.UnknownPort;
-            const path = switch (port) {
-                .host_ro => |path| path,
-                .host_rw => |path| path,
+            const f = switch (port) {
+                .fs => |f| f,
                 else => return error.UnsupportedOverlayLower,
             };
+            const path = try fsHostPath(io, alloc, f);
             const dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
             try keep.append(alloc, dir);
             return dir;
@@ -774,7 +778,7 @@ fn resolveLowerLayer(
 }
 
 // resolveUpperLayer turns a mount source used as an overlay's writable upper
-// into the shim's upper spec: a drive (or a host_rw port) becomes a host
+// into the shim's upper spec: a drive (or a writable fs port) becomes a host
 // directory kept open for the run; a tmpfs becomes a bounded tmpfs the shim
 // mounts at the destination. A snapshot is rejected: snapshots are read-only.
 fn resolveUpperLayer(
@@ -795,10 +799,12 @@ fn resolveUpperLayer(
         .tmpfs => |max_size| return .{ .tmpfs = max_size },
         .port => |p| {
             const port = jc.lookupPort(p) orelse return error.UnknownPort;
-            const path = switch (port) {
-                .host_rw => |path| path,
+            const f = switch (port) {
+                .fs => |f| f,
                 else => return error.UnsupportedOverlayUpper,
             };
+            if (!f.flags.allow_write) return error.UnsupportedOverlayUpper;
+            const path = try fsHostPath(io, alloc, f);
             const dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
             try keep.append(alloc, dir);
             return .{ .dir = @intCast(dir.handle) };
@@ -1149,7 +1155,7 @@ pub const CSpawnTask = struct {
     };
     /// NetBackend is what a container tun interface is connected to. Loopback
     /// and private need no capability; internet and log each require a
-    /// capability port (`.internet` and `.stdout` respectively).
+    /// capability port (`.internet` and `.bytes_out` respectively).
     pub const NetBackend = union(enum) {
         loopback,
         private,
@@ -1220,6 +1226,17 @@ fn fileOfReader(r: *std.Io.Reader) std.Io.File {
     return fr.file;
 }
 
+/// fsHostPath resolves an fs capability's handle to the absolute host path it
+/// names. The system owns the handle for the port's lifetime, so /proc/self/fd
+/// resolves while the container is built. `alloc` owns the returned slice.
+fn fsHostPath(io: std.Io, alloc: std.mem.Allocator, f: sys.Capability.FS) ![]const u8 {
+    var proc_buf: [32]u8 = undefined;
+    const proc_path = try std.fmt.bufPrint(&proc_buf, "/proc/self/fd/{d}", .{f.handle});
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try std.Io.Dir.readLinkAbsolute(io, proc_path, &buf);
+    return alloc.dupe(u8, buf[0..n]);
+}
+
 // cspawn spawns a container
 pub fn cspawn(io: std.Io, bsys: *sys.System, s: stores.RW, x: CSpawnTask) !struct { sys.FQJobID, *sys.Job } {
     const wo = s.wo();
@@ -1231,10 +1248,17 @@ pub fn cspawn(io: std.Io, bsys: *sys.System, s: stores.RW, x: CSpawnTask) !struc
 }
 
 pub fn createHostPathMountSrc(s: *sys.System, p: []const u8, perm: enum { host_rw, host_ro }) !CSpawnTask.Mount.Src {
-    const mport = try s.add_port(switch (perm) {
-        .host_ro => .{ .host_ro = p },
-        .host_rw => .{ .host_rw = p },
-    });
+    const io = s.io;
+    const st = try std.Io.Dir.cwd().statFile(io, p, .{});
+    if (st.kind == .directory) {
+        const dir = try std.Io.Dir.openDirAbsolute(io, p, .{});
+        defer dir.close(io);
+        const mport = try s.add_port(.{ .fs = sys.Capability.FS.init(dir, perm == .host_rw) });
+        return .{ .port = mport };
+    }
+    const file = try std.Io.Dir.openFileAbsolute(io, p, .{ .mode = if (perm == .host_rw) .read_write else .read_only });
+    defer file.close(io);
+    const mport = try s.add_port(.{ .fs = sys.Capability.FS.init(file, perm == .host_rw) });
     return .{ .port = mport };
 }
 

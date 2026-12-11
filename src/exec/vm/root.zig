@@ -389,7 +389,7 @@ pub const Executor = struct {
             .port => |token| {
                 const port = jc.lookupPort(token) orelse return error.UnknownPort;
                 const reader = switch (port) {
-                    .stdin => |r| r,
+                    .bytes_in => |r| r,
                     else => return error.InvalidStdinPort,
                 };
                 const pair = try makeSocketpair();
@@ -404,7 +404,7 @@ pub const Executor = struct {
             .port => |token| {
                 const port = jc.lookupPort(token) orelse return error.UnknownPort;
                 const writer = switch (port) {
-                    .stdout => |w| w,
+                    .bytes_out => |w| w,
                     else => return error.InvalidStdoutPort,
                 };
                 const pair = try makeSocketpair();
@@ -420,7 +420,7 @@ pub const Executor = struct {
             .port => |token| {
                 const port = jc.lookupPort(token) orelse return error.UnknownPort;
                 const writer = switch (port) {
-                    .stderr => |w| w,
+                    .bytes_out => |w| w,
                     else => return error.InvalidStderrPort,
                 };
                 const pair = try makeSocketpair();
@@ -513,7 +513,7 @@ pub const Executor = struct {
                 .log => |token| blk: {
                     const port = jc.lookupPort(token) orelse return error.UnknownPort;
                     switch (port) {
-                        .stdout, .stderr => {},
+                        .bytes_out => {},
                         else => return error.InvalidLogPort,
                     }
                     break :blk false;
@@ -648,6 +648,17 @@ pub const Executor = struct {
     }
 };
 
+/// fsHostPath resolves an fs capability's handle to the absolute host path it
+/// names. The system owns the handle for the port's lifetime, so /proc/self/fd
+/// resolves while the mount is built. `alloc` owns the returned slice.
+fn fsHostPath(io: std.Io, alloc: std.mem.Allocator, f: sys.Capability.FS) ![]const u8 {
+    var proc_buf: [32]u8 = undefined;
+    const proc_path = try std.fmt.bufPrint(&proc_buf, "/proc/self/fd/{d}", .{f.handle});
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try std.Io.Dir.readLinkAbsolute(io, proc_path, &buf);
+    return alloc.dupe(u8, buf[0..n]);
+}
+
 /// appendFsMounts turns a filesystem mount table into vhost_fs mounts: it
 /// stages each writable upper under the job dir (or opens its persistent
 /// cache), records the run's output upper in `output_name`, and appends the
@@ -697,12 +708,12 @@ fn appendFsMounts(
             },
             .port => |token| blk: {
                 const port = jc.lookupPort(token) orelse return error.UnknownPort;
-                const path: []const u8, const read_only: bool = switch (port) {
-                    .host_ro => |path| .{ path, true },
-                    .host_rw => |path| .{ path, false },
+                const f = switch (port) {
+                    .fs => |f| f,
                     else => return error.InvalidMountPort,
                 };
-                break :blk .{ .lower = null, .upper = path, .read_only = read_only };
+                const path = try fsHostPath(io, alloc, f);
+                break :blk .{ .lower = null, .upper = path, .read_only = !f.flags.allow_write };
             },
         };
         try out.append(alloc, .{ .dst = m.dst, .lower = sel.lower, .upper_path = sel.upper, .read_only = sel.read_only });

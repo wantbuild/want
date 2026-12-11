@@ -8,7 +8,7 @@ pub const Port = union(enum) {
 
     pub fn init(token: u256, r: sys.Capability) !Port {
         switch (r) {
-            .stdin => .{ .in_stream = .{ .token = token } },
+            .bytes_in => .{ .in_stream = .{ .token = token } },
             else => return error.CannotMakePort,
         }
     }

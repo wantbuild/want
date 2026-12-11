@@ -6,7 +6,7 @@ host   = (#import "want:host")
 /// main is the network demo: like bash.sp it pulls the pinned Debian
 /// image, unpacks its rootfs, and runs bash in a fresh container with stdio
 /// wired to the host. This time the command opens TCP and UDP connections to a
-/// real address. Run it with `want run --net eth0:stdout build/net-demo.sp`:
+/// real address. Run it with `want host-run --net eth0:stdout build/net-demo.sp`:
 /// the stdout backend is picked up from the context as `net/eth0`, attached as
 /// an interface named eth0 that logs each packet and forwards nothing, so the
 /// log shows repeated SYN retransmits toward the first (TCP) destination
