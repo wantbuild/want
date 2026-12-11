@@ -113,7 +113,7 @@ test "want stdlib packages compile cleanly" {
     // same way, exercising the release upload wrapper. The list covers every
     // package the build's planning files reach, so a package that only a
     // planning file imports cannot rot unseen.
-    for ([_][]const u8{ "want:build", "want:http", "want:build/paths", "want:host", "want:docker", "want:linux", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:appimage", "want:mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian", "want:vm/crosvm", "want:vm/qemu" }) |pkg| {
+    for ([_][]const u8{ "want:build", "want:http", "want:build/paths", "want:host", "want:docker", "want:linux", "want:dnu", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:appimage", "want:mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian", "want:vm/crosvm", "want:vm/qemu" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
@@ -280,44 +280,6 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
         stores.Null.wo(),
     );
     try expectSameAnyType(filetask_at, host_filetask);
-
-    // cloudflare's DeployTask: the task spore builds for the
-    // upload.cloudflare_pages_deploy op and the host unwraps.
-    const deploytask_at = try resolveStdlibType(io, alloc, &session, "want:com/cloudflare", "DeployTask");
-    const host_deploytask = try zigcelium.deriveAnyType(
-        exec.task_marshaller.typeOfMarshal(io_exec.cloudflare.PagesDeployTask),
-        io,
-        stores.Null.wo(),
-    );
-    try expectSameAnyType(deploytask_at, host_deploytask);
-
-    // cloudflare's Deployment: the op's result, read back by spore.
-    const deployment_at = try resolveStdlibType(io, alloc, &session, "want:com/cloudflare", "Deployment");
-    const host_deployment = try zigcelium.deriveAnyType(
-        exec.task_marshaller.typeOfMarshal(io_exec.cloudflare.PagesDeployment),
-        io,
-        stores.Null.wo(),
-    );
-    try expectSameAnyType(deployment_at, host_deployment);
-
-    // github's UploadTask: the task spore builds for the
-    // io.push_github_release op and the host unwraps.
-    const uploadtask_at = try resolveStdlibType(io, alloc, &session, "want:com/github", "UploadTask");
-    const host_uploadtask = try zigcelium.deriveAnyType(
-        exec.task_marshaller.typeOfMarshal(io_exec.github.ReleaseUploadTask),
-        io,
-        stores.Null.wo(),
-    );
-    try expectSameAnyType(uploadtask_at, host_uploadtask);
-
-    // github's ReleaseUpload: the op's result, read back by spore.
-    const releaseupload_at = try resolveStdlibType(io, alloc, &session, "want:com/github", "ReleaseUpload");
-    const host_releaseupload = try zigcelium.deriveAnyType(
-        exec.task_marshaller.typeOfMarshal(io_exec.github.ReleaseUpload),
-        io,
-        stores.Null.wo(),
-    );
-    try expectSameAnyType(releaseupload_at, host_releaseupload);
 
     // oci's OCIImageTask: the task spore builds for download.oci_image (in
     // build/oci.sp) and the host unwraps.
@@ -710,20 +672,20 @@ fn checkPlanBadModuleConfig() anyerror!void {
     try std.testing.expect(std.mem.indexOf(u8, msg, "WANT:1:") != null);
 }
 
-fn checkPlanSecretGrants() anyerror!void {
+fn checkPlanAllowGrants() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    // Export form: `.secrets` is an extra export alongside `.deps`. Its
-    // PathSet patterns and name lists assemble into Plan.secret_grants, and
+    // Export form: `.allow` is an extra export alongside `.deps`. Its
+    // PathSet patterns and name lists assemble into Plan.allow_grants, and
     // the WANT can import want:build/paths because the bootstrap session
     // registers the compiled-in stdlib under "want:".
     var f = try PlanFixture.init(alloc, &.{
         .{ .path = "WANT", .data =
         \\paths = (#import "want:build/paths")
         \\.deps = []
-        \\.secrets = [
+        \\.allow = [
         \\  {{.all = {}}, ["cloudflare"]},
         \\  {(paths.prefix "site/"), ["S3_KEY", "cloudflare"]},
         \\  {(paths.unit "build/doc.want"), ["DOCS_TOKEN"]},
@@ -734,33 +696,33 @@ fn checkPlanSecretGrants() anyerror!void {
     defer f.deinit();
 
     const plan = try f.plan(alloc);
-    try std.testing.expectEqual(@as(usize, 3), plan.secret_grants.len);
-    try std.testing.expectEqual(@as(usize, 1), plan.secret_grants[0].names.len);
-    try std.testing.expectEqualStrings("cloudflare", plan.secret_grants[0].names[0]);
-    try std.testing.expectEqual(@as(usize, 2), plan.secret_grants[1].names.len);
-    try std.testing.expectEqualStrings("DOCS_TOKEN", plan.secret_grants[2].names[0]);
+    try std.testing.expectEqual(@as(usize, 3), plan.allow_grants.len);
+    try std.testing.expectEqual(@as(usize, 1), plan.allow_grants[0].names.len);
+    try std.testing.expectEqualStrings("cloudflare", plan.allow_grants[0].names[0]);
+    try std.testing.expectEqual(@as(usize, 2), plan.allow_grants[1].names.len);
+    try std.testing.expectEqualStrings("DOCS_TOKEN", plan.allow_grants[2].names[0]);
 
     // A grant applies to a file its pattern matches, in grant order with
     // first-occurrence deduplication: site/x.want matches both the all grant
     // and the prefix grant, and "cloudflare" appears only once.
-    const site_names = try want.secretNamesFor(plan.secret_grants, alloc, "site/x.want");
+    const site_names = try want.allowNamesFor(plan.allow_grants, alloc, "site/x.want");
     try std.testing.expectEqual(@as(usize, 2), site_names.len);
     try std.testing.expectEqualStrings("cloudflare", site_names[0]);
     try std.testing.expectEqualStrings("S3_KEY", site_names[1]);
 
     // The unit grant matches only its exact file.
-    const doc_names = try want.secretNamesFor(plan.secret_grants, alloc, "build/doc.want");
+    const doc_names = try want.allowNamesFor(plan.allow_grants, alloc, "build/doc.want");
     try std.testing.expectEqual(@as(usize, 2), doc_names.len);
     try std.testing.expectEqualStrings("cloudflare", doc_names[0]);
     try std.testing.expectEqualStrings("DOCS_TOKEN", doc_names[1]);
 }
 
-fn checkPlanNoSecrets() anyerror!void {
+fn checkPlanNoAllow() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    // `.secrets` is not a ModuleConfig field, so a struct-literal WANT that
+    // `.allow` is not a ModuleConfig field, so a struct-literal WANT that
     // predates it still compiles and grants nothing.
     var f = try PlanFixture.init(alloc, &.{
         .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}\n" },
@@ -768,7 +730,7 @@ fn checkPlanNoSecrets() anyerror!void {
     defer f.deinit();
 
     const plan = try f.plan(alloc);
-    try std.testing.expectEqual(@as(usize, 0), plan.secret_grants.len);
+    try std.testing.expectEqual(@as(usize, 0), plan.allow_grants.len);
 }
 
 test "plan parses the WANT's budget" {
@@ -1770,8 +1732,8 @@ fn runPlanCase(io: std.Io, alloc: std.mem.Allocator, case: PlanCase) anyerror!vo
 test "plan" {
     const cases = [_]PlanCase{
         .{ .name = "bad module config diagnostics", .run = checkPlanBadModuleConfig },
-        .{ .name = "secret grants", .run = checkPlanSecretGrants },
-        .{ .name = "no secrets", .run = checkPlanNoSecrets },
+        .{ .name = "allow grants", .run = checkPlanAllowGrants },
+        .{ .name = "no allow", .run = checkPlanNoAllow },
         .{ .name = "validates a module", .run = checkPlanValidatesModule },
         .{ .name = "optional sink", .run = checkPlanOptionalSink },
         .{ .name = "non-proc sink", .run = checkPlanBadSink },
@@ -1976,8 +1938,7 @@ const build_errors = [_]anyerror{
     error.BuildFailed,
     error.SubbuildFailed,
     error.DuplicateOutput,
-    error.MissingSecrets,
-    error.MissingHttp,
+    error.MissingAllow,
 };
 
 /// buildError maps a build job's err payload back to an error value: a
@@ -2987,11 +2948,11 @@ test "publish checks and attaches secret grants" {
     defer fixtures.deinit();
     const fw = fixtures.rw();
 
-    // The WANT grants the "cloudflare" secret to the whole module; the unit
-    // file has a sink and imports the want stdlib through the want dep.
-    // `.deps` and `.secrets` are export-form, so the grant rides alongside
-    // the config rather than inside a struct literal.
-    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n.secrets = [{{.all = {}}, [\"cloudflare\"]}]\n");
+    // The WANT allows the "cloudflare" parameter module-wide; the unit file
+    // has a sink and imports the want stdlib through the want dep. `.deps`
+    // and `.allow` are export-form, so the grant rides alongside the config
+    // rather than inside a struct literal.
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n.allow = [{{.all = {}}, [\"cloudflare\"]}]\n");
     const sink_file = try file(io, fw.wo(), "sink.txt.want", 0o100644, sinkUnitSnippet);
     const srcfs = try segment(io, alloc, fw.wo(), &.{
         want_file[0], want_file[1],
@@ -3003,7 +2964,7 @@ test "publish checks and attaches secret grants" {
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fw.ro(), rw.wo(), srcfs);
 
     // Publishing without the granted secret fails before any target runs.
-    try std.testing.expectError(error.MissingSecrets, runBuildOutputSecrets(&system, srcfs, &.{}, true, &.{}));
+    try std.testing.expectError(error.MissingAllow, runBuildOutputSecrets(&system, srcfs, &.{}, true, &.{}));
 
     // Supplying it lets the publish run; the sink's task must carry exactly
     // the granted port.
@@ -3045,10 +3006,10 @@ test "publish checks and attaches http grants" {
     defer fixtures.deinit();
     const fw = fixtures.rw();
 
-    // The WANT grants the "api" HTTP client to the whole module; the unit
-    // file has a sink. `.deps` and `.http` are export-form, so the grant rides
-    // alongside the config rather than inside a struct literal.
-    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n.http = [{{.all = {}}, [\"api\"]}]\n");
+    // The WANT allows the "api" parameter module-wide; the unit file has a
+    // sink. `.deps` and `.allow` are export-form, so the grant rides alongside
+    // the config rather than inside a struct literal.
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n.allow = [{{.all = {}}, [\"api\"]}]\n");
     const sink_file = try file(io, fw.wo(), "sink.txt.want", 0o100644, sinkUnitSnippet);
     const srcfs = try segment(io, alloc, fw.wo(), &.{
         want_file[0], want_file[1],
@@ -3060,7 +3021,7 @@ test "publish checks and attaches http grants" {
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fw.ro(), rw.wo(), srcfs);
 
     // Publishing without the granted session fails before any target runs.
-    try std.testing.expectError(error.MissingHttp, runBuildOutputHttp(&system, srcfs, &.{}, true, &.{}));
+    try std.testing.expectError(error.MissingAllow, runBuildOutputHttp(&system, srcfs, &.{}, true, &.{}));
 
     // Supplying it lets the publish run; the sink's task must carry exactly
     // the granted client spec (allowed prefixes and headers).

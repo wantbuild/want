@@ -101,12 +101,10 @@ do_not_cache: bool = false,
 /// modcfg is the module config parsed from the root WANT file; null until
 /// run parses it.
 modcfg: ?models.ModuleConfig = null,
-/// secret_grants is the root WANT's optional `.secrets` export: which files
-/// may access which named secrets. Empty when the WANT exports no `.secrets`.
-secret_grants: []const models.Secret = &.{},
-/// http_grants is the root WANT's optional `.http` export: which files may
-/// access which named HTTP clients. Empty when the WANT exports no `.http`.
-http_grants: []const models.Http = &.{},
+/// allow_grants is the root WANT's optional `.allow` export: which files may
+/// access which named parameters (secrets and/or HTTP clients). Empty when the
+/// WANT exports no `.allow`.
+allow_grants: []const models.Allow = &.{},
 /// budget is the root WANT's optional `.budget` ceiling: the total resource
 /// ceiling for this module's build (see models.Plan.budget). Null when the
 /// WANT exports no `.budget`.
@@ -243,10 +241,8 @@ pub fn deinit(self: *Self) void {
     alloc.destroy(self.wf);
     alloc.destroy(self.compilation);
     if (self.modcfg) |*cfg| cfg.deinit(alloc);
-    for (self.secret_grants) |s| s.deinit(alloc);
-    alloc.free(self.secret_grants);
-    for (self.http_grants) |s| s.deinit(alloc);
-    alloc.free(self.http_grants);
+    for (self.allow_grants) |s| s.deinit(alloc);
+    alloc.free(self.allow_grants);
     for (self.diagnostics.items) |diag| alloc.free(diag);
     self.diagnostics.deinit();
 }
@@ -301,11 +297,10 @@ fn isPlanningFile(path: []const u8) bool {
 }
 
 /// Config is parseConfig's result: the parsed module config, the root WANT's
-/// optional `.secrets` and `.http` grants, and its optional `.budget` ceiling.
+/// optional `.allow` grants, and its optional `.budget` ceiling.
 const Config = struct {
     modcfg: models.ModuleConfig,
-    secrets: []const models.Secret,
-    http: []const models.Http,
+    allow: []const models.Allow,
     budget: ?sys.Cost = null,
 };
 
@@ -341,28 +336,23 @@ fn parseConfig(self: *Self) anyerror!Config {
     };
 }
 
-/// evalConfig compiles and assembles the root WANT into its config, secret
-/// and HTTP grants, and budget ceiling. The `.secrets`, `.http`, and `.budget`
-/// exports are seeded with expected types and read back from the package
-/// namespace as plain exports (like the config directory's `.budget`, see
-/// cmd/config.zig), never as ModuleConfig fields: the WANT may be a struct
-/// literal, whose body must name every declared field, so separate exports
-/// leave existing WANTs valid. `result_alloc` (the plan arena) owns the
-/// assembled config, grants, and budget; the package lives in the session's
-/// store.
+/// evalConfig compiles and assembles the root WANT into its config, its
+/// `.allow` grants, and its budget ceiling. The `.allow` and `.budget` exports
+/// are seeded with expected types and read back from the package namespace as
+/// plain exports (like the config directory's `.budget`, see cmd/config.zig),
+/// never as ModuleConfig fields: the WANT may be a struct literal, whose body
+/// must name every declared field, so separate exports leave existing WANTs
+/// valid. `result_alloc` (the plan arena) owns the assembled config, grants,
+/// and budget; the package lives in the session's store.
 fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, src: []const u8, diags: *spore.Diagnostics) !Config {
     const session = self.cfg_session;
     const ro = session.ro();
     const M = comptime zigcelium.marshallerOf(models.ModuleConfig);
-    const SecretsWire = M.typeOfMarshal([]const models.Secret);
+    const AllowWire = M.typeOfMarshal([]const models.Allow);
     const extra = [_]spore.Expected.Entry{
         .{
-            .name = "secrets",
-            .ty = try zigcelium.deriveAnyType(SecretsWire, io, session.wo()),
-        },
-        .{
-            .name = "http",
-            .ty = try zigcelium.deriveAnyType(M.typeOfMarshal([]const models.Http), io, session.wo()),
+            .name = "allow",
+            .ty = try zigcelium.deriveAnyType(AllowWire, io, session.wo()),
         },
         .{
             .name = "budget",
@@ -376,19 +366,10 @@ fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc:
     else
         try spore.packageAsStruct(models.ModuleConfig, diags, io, scratch, result_alloc, ro, pkg);
 
-    var secrets: []const models.Secret = &.{};
-    if (try myccanon.nsGet(io, scratch, ro, pkg.ns, "secrets")) |av| {
-        secrets = M.unwrapAnyValue([]const models.Secret, io, result_alloc, ro, av) catch |err| {
-            const msg = try std.fmt.allocPrint(scratch, "invalid .secrets: {s}", .{@errorName(err)});
-            defer scratch.free(msg);
-            try diags.append(msg, 0, 0);
-            return error.CompileFailed;
-        };
-    }
-    var http: []const models.Http = &.{};
-    if (try myccanon.nsGet(io, scratch, ro, pkg.ns, "http")) |av| {
-        http = M.unwrapAnyValue([]const models.Http, io, result_alloc, ro, av) catch |err| {
-            const msg = try std.fmt.allocPrint(scratch, "invalid .http: {s}", .{@errorName(err)});
+    var allow: []const models.Allow = &.{};
+    if (try myccanon.nsGet(io, scratch, ro, pkg.ns, "allow")) |av| {
+        allow = M.unwrapAnyValue([]const models.Allow, io, result_alloc, ro, av) catch |err| {
+            const msg = try std.fmt.allocPrint(scratch, "invalid .allow: {s}", .{@errorName(err)});
             defer scratch.free(msg);
             try diags.append(msg, 0, 0);
             return error.CompileFailed;
@@ -403,7 +384,7 @@ fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc:
             return error.CompileFailed;
         };
     }
-    return .{ .modcfg = modcfg, .secrets = secrets, .http = http, .budget = budget };
+    return .{ .modcfg = modcfg, .allow = allow, .budget = budget };
 }
 
 /// parseScript is the plan-time evaluation of one planning input: the file's
@@ -523,8 +504,7 @@ pub fn run(self: *Self) !models.Plan {
         },
     };
     self.modcfg = cfg.modcfg;
-    self.secret_grants = cfg.secrets;
-    self.http_grants = cfg.http;
+    self.allow_grants = cfg.allow;
     self.budget = cfg.budget;
 
     // Phase 2: run the deps and create the planning session over their
@@ -652,8 +632,7 @@ pub fn run(self: *Self) !models.Plan {
     const modcfg = self.modcfg orelse return error.NotAModule;
     const plan = models.Plan{
         .modcfg = modcfg,
-        .secret_grants = self.secret_grants,
-        .http_grants = self.http_grants,
+        .allow_grants = self.allow_grants,
         .budget = self.budget,
         .targets = owned,
         .sinks = owned_sinks,
@@ -1478,13 +1457,14 @@ pub fn wantStdLibRoot(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO) !
         else => return error.NotJSONObject,
     };
 
+    // The embedded tree carries the package sources (.sp) and the Zig and
+    // linker sources a package builds its guest programs from. Render both:
+    // `LATEST` is a filesystem, so a proc that takes it can hand the guest
+    // sources to `zig.build` as well as import the packages.
     var keys = std.ArrayList([]const u8).empty;
     defer keys.deinit(allocator);
     var it = obj.iterator();
-    while (it.next()) |kv| {
-        if (!std.mem.endsWith(u8, kv.key_ptr.*, models.SPORE_EXT)) continue;
-        try keys.append(allocator, kv.key_ptr.*);
-    }
+    while (it.next()) |kv| try keys.append(allocator, kv.key_ptr.*);
     std.mem.sort([]const u8, keys.items, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;

@@ -144,6 +144,14 @@ the vhost-user protocol and serves FUSE requests over an overlay: a read-only
 lower snapshot shadowed by a writable local upper, with copy-up and whiteouts.
 Only the writable upper of an output mount is captured.
 
+The usermode executor (`vm.<arch>_u`) also serves an HTTP device. It is a
+mounted region of shared guest RAM split into a control block and request and
+response buffers. The guest writes a serialized request, the host performs it
+through the granted `sys.http.HTTPClient` capability, and writes the response
+back. It is served in-process like the virtio-fs backend; the protocol lives in
+`stdlib/dnu/svc/http.zig` and the host adapter in `src/exec/vm/http.zig`. The
+guest reaches it through `dnu/user.sandbox` and `dnu/svc/http.Client`.
+
 Guest network interfaces are `-netdev vhost-user` devices, one `virtio-net-pci`
 per task entry, connected to the executor's in-process vhost-user-net backend
 (see `vhost_net.zig`), which moves the frames to the userspace stack (usnet).

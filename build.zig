@@ -415,49 +415,6 @@ pub fn build(b: *std.Build) void {
     });
     exec_mod.addImport("qemu", qemu_mod);
 
-    // `mime` maps file paths to the content types the third-party upload
-    // clients send. It is shared by the github and cloudflare modules.
-    const mime_mod = b.addModule("mime", .{
-        .root_source_file = b.path("src/3p/mime.zig"),
-        .target = target,
-    });
-    // `github` wraps GitHub's Releases REST API and the io.push_github_release
-    // operator; `cloudflare` wraps Cloudflare's Pages Direct Upload API and the
-    // upload.cloudflare_pages_deploy operator. Both live under src/3p because
-    // they exist to talk to a specific third-party service. They need `exec`
-    // for task marshalling, and the io executor imports them back, forming a
-    // module cycle Zig's lazy analysis handles.
-    const github_mod = b.addModule("github", .{
-        .root_source_file = b.path("src/3p/github/github.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "exec", .module = exec_mod },
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "myccanon", .module = myccanon_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "mime", .module = mime_mod },
-        },
-    });
-    const cloudflare_mod = b.addModule("cloudflare", .{
-        .root_source_file = b.path("src/3p/cloudflare/cloudflare.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "exec", .module = exec_mod },
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "myccanon", .module = myccanon_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "mime", .module = mime_mod },
-        },
-    });
-    exec_mod.addImport("github", github_mod);
-    exec_mod.addImport("cloudflare", cloudflare_mod);
-
     // `tui` is the CLI's terminal job-tree renderer. It depends on `sys`,
     // `want` (for the build metadata the renderer displays), and `exec` (for
     // the executor task states it recognizes), so the static CLI can link it.
@@ -682,17 +639,6 @@ pub fn build(b: *std.Build) void {
     const dirhash_tests = b.addTest(.{
         .root_module = dirhash_mod,
     });
-    // `github` and `cloudflare` tests exercise their third-party clients and
-    // the corresponding io executor ops. They build the full System (and thus
-    // the embedded shim/payload binaries), so they depend on `embedded_bins`.
-    const github_tests = b.addTest(.{
-        .root_module = github_mod,
-    });
-    github_tests.step.dependOn(&embedded_bins.step);
-    const cloudflare_tests = b.addTest(.{
-        .root_module = cloudflare_mod,
-    });
-    cloudflare_tests.step.dependOn(&embedded_bins.step);
     // `nnc` tests cover the standalone container spawn layer
     // (src/nnc/spawn_test.zig): the shim/spawn boundary, mounts, and fd
     // handling.
@@ -773,7 +719,7 @@ pub fn build(b: *std.Build) void {
         .{ .step = "exec-wasm", .desc = "Build and test the wasm executor", .filters = &.{"wasm."} },
         .{ .step = "exec-spore", .desc = "Build and test the spore executor", .filters = &.{"spore."} },
         .{ .step = "exec-want", .desc = "Build and test the want executor", .filters = &.{"want."} },
-        .{ .step = "exec-vm", .desc = "Build and test the vm executor", .filters = &.{ "vm.root_test.", "vm.vhost_fs.", "vm.fs." } },
+        .{ .step = "exec-vm", .desc = "Build and test the vm executor", .filters = &.{ "vm.root_test.", "vm.vhost_fs.", "vm.fs.", "vm.http." } },
         .{ .step = "exec-cache", .desc = "Build and test the task cache and single-flight", .filters = &.{ "cache.", "cache_dir.", "singleflight." } },
     };
     execTestFilterGuard(b, &exec_test_groups);
@@ -873,12 +819,6 @@ pub fn build(b: *std.Build) void {
     const dirhash_step = b.step("dirhash", "Build and test the dirhash module");
     dirhash_step.dependOn(&b.addRunArtifact(dirhash_tests).step);
 
-    const github_step = b.step("github", "Build and test the GitHub Releases client");
-    github_step.dependOn(&b.addRunArtifact(github_tests).step);
-
-    const cloudflare_step = b.step("cloudflare", "Build and test the Cloudflare Pages client");
-    cloudflare_step.dependOn(&b.addRunArtifact(cloudflare_tests).step);
-
     const zio_step = b.step("zio", "Build and test the zio runtime dependency");
     zio_step.dependOn(&b.addRunArtifact(zio_tests).step);
 
@@ -950,8 +890,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(stores_step);
     test_step.dependOn(git_step);
     test_step.dependOn(dirhash_step);
-    test_step.dependOn(github_step);
-    test_step.dependOn(cloudflare_step);
     test_step.dependOn(mycelium_step);
     test_step.dependOn(mvm_step);
     test_step.dependOn(spore_step);
@@ -1020,6 +958,9 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, group.step, "exec-vm")) {
             run.step.dependOn(dnu_payloads.linuxemu_amd64);
             run.step.dependOn(dnu_payloads.linuxemu_riscv64);
+            run.step.dependOn(dnu_payloads.httpguest_amd64);
+            run.step.dependOn(dnu_payloads.github_guest_amd64);
+            run.step.dependOn(dnu_payloads.cloudflare_guest_amd64);
         }
     }
 
@@ -1042,8 +983,6 @@ pub fn build(b: *std.Build) void {
     const check_test_modules = [_]*std.Build.Module{
         stores_tests.root_module,
         dirhash_tests.root_module,
-        github_tests.root_module,
-        cloudflare_tests.root_module,
         mycelium_tests.root_module,
         mvm_tests.root_module,
         spore_tests.root_module,
@@ -1080,6 +1019,10 @@ pub fn build(b: *std.Build) void {
     binaries_step.dependOn(dnu_payloads.linuxemu_amd64);
     binaries_step.dependOn(dnu_payloads.guest_riscv64);
     binaries_step.dependOn(dnu_payloads.guest_amd64);
+    binaries_step.dependOn(dnu_payloads.httpguest_riscv64);
+    binaries_step.dependOn(dnu_payloads.httpguest_amd64);
+    binaries_step.dependOn(dnu_payloads.github_guest_amd64);
+    binaries_step.dependOn(dnu_payloads.cloudflare_guest_amd64);
 }
 
 /// guestLessThan orders the discovered guest programs by stem, so the embedded
@@ -1272,6 +1215,19 @@ fn embedDirJSON(b: *std.Build, dirpath: []const u8) ![]const u8 {
     return out.toOwnedSlice();
 }
 
+/// isEmbeddedFile selects what the embedded stdlib carries: spore packages,
+/// plus the Zig and linker sources a stdlib package builds its guest programs
+/// from. The extra files are invisible to spore imports (which read `.sp`
+/// only); `#embedFile` and the rendered `LATEST` filesystem are how a package
+/// reaches them.
+fn isEmbeddedFile(path: []const u8) bool {
+    const exts = [_][]const u8{ ".sp", ".zig", ".ld", ".S", ".zon" };
+    for (exts) |ext| {
+        if (std.mem.endsWith(u8, path, ext)) return true;
+    }
+    return false;
+}
+
 fn embedDir(b: *std.Build, dirpath: []const u8) ![]const FileEntry {
     const io = b.graph.io;
     const alloc = b.allocator;
@@ -1292,10 +1248,10 @@ fn embedDir(b: *std.Build, dirpath: []const u8) ![]const FileEntry {
             continue;
         }
         if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.path, ".sp")) continue;
+        if (!isEmbeddedFile(entry.path)) continue;
         // The embedded JSON depends on these files' contents; register them so
         // the configure phase re-runs (and the embedded stdlib regenerates)
-        // when a .sp file changes, without a manual cache wipe.
+        // when a source file changes, without a manual cache wipe.
         b.dependOnFileContents(b.path(b.pathJoin(&.{ dirpath, entry.path })));
         const data = try dir.readFileAlloc(io, entry.path, b.allocator, .unlimited);
         const path = try b.allocator.dupe(u8, entry.path);

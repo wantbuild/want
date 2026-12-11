@@ -27,7 +27,7 @@ scriptBudget = (build.Cost {
 // The Cloudflare Pages project serving the site and the branch to deploy to.
 // An empty branch deploys to the project's production branch; a non-empty
 // branch would create a preview instead. The account id and API token come
-// from the "cloudflare" secrets map the WANT grants to this file.
+// from the "cloudflare" HTTP client the WANT grants to this file (its spec holds the token).
 pages_project = "wantbuild"
 pages_branch  = ""
 
@@ -63,7 +63,7 @@ pages_branch  = ""
 // The sink publishes the built site through the Pages Direct Upload API, so
 // every `want build --publish` deploys the current site.
 .sink = \(ctx: build.SinkCtx) Unit {
-	cf = (cloudflare.new ctx.jobs (#listslot ctx.secrets 0))
+	cf = (cloudflare.new ctx.jobs (#listslot ctx.http 0))
 
 	(cloudflare.deployPreview cf (cloudflare.DeployOpts {
 		.project        = pages_project

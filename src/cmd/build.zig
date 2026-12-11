@@ -1156,7 +1156,7 @@ fn isBuildFailure(err: anyerror) bool {
     return err == error.NotAModule or err == error.InvalidModuleConfig or
         err == error.PlanFailed or err == error.InvalidPlan or
         err == error.BuildFailed or err == error.DuplicateOutput or
-        err == error.MissingSecrets or err == error.MissingHttp;
+        err == error.MissingAllow;
 }
 
 /// runBuild spawns the workspace build for `source` as a root want.build job

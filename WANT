@@ -11,11 +11,15 @@ paths = (#import "want:build/paths")
 }
 
 // The docs and www sinks publish to Cloudflare Pages, so build/doc.want and
-// build/www.want may access the "cloudflare" secret. Supply it on a publish
-// run with `--secrets cloudflare:<path>`, a spore map carrying
-// .CLOUDFLARE_ACCOUNT_ID and .CLOUDFLARE_API_TOKEN. Scoped to those two files
-// so no other target's publish requires it.
-.secrets = [
+// build/www.want may access the "cloudflare" parameter. Supply it on a publish
+// run with `--http cloudflare:<spec>`: a want:http ClientSpec allowing
+// https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/, with
+// parameters = [("CLOUDFLARE_ACCOUNT_ID", "<account id>")] and an
+// authorization header whose value is the API token. The spec file itself
+// holds the token, so no
+// --secrets map is needed. Scoped to those two files so no other target's
+// publish requires it.
+.allow = [
 	{(paths.unit "build/doc.want"), ["cloudflare"]},
 	{(paths.unit "build/www.want"), ["cloudflare"]},
 ]

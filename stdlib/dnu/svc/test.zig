@@ -249,21 +249,82 @@ fn q_recv(io: std.Io, queue_mem: []const u8, resp: *socket.Response) !void {
 }
 const time = @import("time.zig");
 
-test "http formats a request and parses a response" {
-    const req = http.Request{
-        .method = @backingInt(http.Method.post),
-        .path = "/submit",
-        .body = "hello",
-    };
-    var buf: [512]u8 = undefined;
-    try std.testing.expectEqualStrings(
-        "POST /submit HTTP/1.0\r\nContent-Length: 5\r\n\r\nhello",
-        try http.format(&buf, req),
-    );
+/// Echo is the test HTTP service: it reflects the request as the response, so
+/// a test can see exactly what the server decoded. The returned slices point
+/// into the request buffer, which stays valid until the server serializes the
+/// reply.
+const Echo = struct {
+    const vtable = http.Service.VTable{ .do = doFn };
+    fn doFn(ctx: ?*anyopaque, io: std.Io, req: http.HostRequest, resp: *http.HostResponse) http.WireError {
+        _ = ctx;
+        _ = io;
+        resp.* = .{ .status = 201, .headers = req.headers, .body = req.body };
+        return .OK;
+    }
+};
 
-    const resp = try http.parse("HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nworld");
-    try std.testing.expectEqual(@as(u16, 200), resp.status);
-    try std.testing.expectEqualStrings("world", resp.body);
+test "http header codec round-trips" {
+    const hs = [_]http.Header{
+        .{ .key = "Accept", .value = "application/json" },
+        .{ .key = "X-Test", .value = "1" },
+    };
+    var buf: [128]u8 = undefined;
+    const n = http.encodeHeaders(&buf, &hs);
+    try testing.expectEqual(http.serializedHeadersLen(&hs), n);
+    var out: [http.max_headers]http.Header = undefined;
+    const got = try http.decodeHeaders(buf[0..n], &out);
+    try testing.expectEqual(@as(usize, 2), got);
+    try testing.expectEqualStrings("Accept", out[0].key);
+    try testing.expectEqualStrings("application/json", out[0].value);
+    try testing.expectEqualStrings("X-Test", out[1].key);
+    try testing.expectEqualStrings("1", out[1].value);
+}
+
+test "http device round-trips a request and response" {
+    const a = testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const region = try a.alignedAlloc(u8, .fromByteUnits(4096), http.Layout.total);
+    defer a.free(region);
+    @memset(region, 0);
+
+    var server = try http.Server.initInRam(http.Service.init(null, &Echo.vtable), region);
+    var future = io.async(http.Server.serve, .{ &server, io });
+    defer future.cancel(io) catch {};
+
+    var client = try http.Client.init(region);
+    const req_headers = [_]http.Header{
+        .{ .key = "Accept", .value = "application/json" },
+        .{ .key = "X-Test", .value = "1" },
+    };
+    const resp = try client.do(io, .{
+        .method = .POST,
+        .url = "https://api.example.com",
+        .path = "/v1/things",
+        .headers = &req_headers,
+        .body = "{\"a\":1}",
+    });
+    try testing.expectEqual(@as(u16, 201), resp.status);
+    try testing.expectEqualStrings("{\"a\":1}", resp.body);
+    try testing.expectEqual(@as(usize, 2), resp.headers.len);
+    try testing.expectEqualStrings("Accept", resp.headers[0].key);
+    try testing.expectEqualStrings("application/json", resp.headers[0].value);
+    try testing.expectEqualStrings("X-Test", resp.headers[1].key);
+}
+
+test "http device rejects a request larger than its buffer" {
+    const a = testing.allocator;
+    const region = try a.alignedAlloc(u8, .fromByteUnits(4096), http.Layout.total);
+    defer a.free(region);
+    @memset(region, 0);
+    var client = try http.Client.init(region);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const big = try a.alloc(u8, http.Layout.req_len + 1);
+    defer a.free(big);
+    @memset(big, 'x');
+    try testing.expectError(error.TooLarge, client.do(io, .{ .url = "https://x/", .body = big }));
 }
 
 test "Client and Server expose the pipe config" {

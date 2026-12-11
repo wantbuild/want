@@ -14,6 +14,10 @@ pub const Payloads = struct {
     linuxemu_riscv64: *std.Build.Step,
     guest_amd64: *std.Build.Step,
     guest_riscv64: *std.Build.Step,
+    httpguest_amd64: *std.Build.Step,
+    httpguest_riscv64: *std.Build.Step,
+    github_guest_amd64: *std.Build.Step,
+    cloudflare_guest_amd64: *std.Build.Step,
 };
 
 pub fn add(
@@ -125,6 +129,9 @@ pub fn add(
     var guest_steps: std.ArrayList(*std.Build.Step) = .empty;
     defer guest_steps.deinit(b.allocator);
     for (guest_stems.items) |stem| {
+        // httpguest is a sandbox-root guest, installed by the httpguest_* steps
+        // below; it is not a testinit scenario.
+        if (std.mem.eql(u8, stem, "httpguest")) continue;
         const guest = b.addExecutable(.{
             .name = b.fmt("faayn-riscv-{s}", .{stem}),
             .root_module = b.createModule(.{
@@ -351,10 +358,81 @@ pub fn add(
     const install_linuxemu_amd64 = b.addInstallFile(linuxemu_amd64_exe.getEmittedBin(), "bin/linuxemu-amd64");
     const install_guest_riscv = b.addInstallFile(linux_guest_exe.getEmittedBin(), "bin/linux-guest-riscv64");
     const install_guest_amd64 = b.addInstallFile(linux_guest_exe_amd64.getEmittedBin(), "bin/linux-guest-amd64");
+
+    // The dnu usermode smoke guest: a pure dnu program (only `dnu/user`),
+    // built freestanding and installed under `bin/` for the spore stdlib to
+    // run. It is deliberately not one of the `testdata` guests, which are
+    // compiled with linuxemu bundled in.
+    const httpguest_amd64_exe = b.addExecutable(.{
+        .name = "faayn-amd64-httpguest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/dnu/testdata/httpguest.zig"),
+            .target = amd64_user_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dnu/user", .module = user },
+                .{ .name = "dnu/svc", .module = svc },
+            },
+        }),
+    });
+    guest_steps.append(b.allocator, &httpguest_amd64_exe.step) catch @panic("OOM");
+    const httpguest_riscv64_exe = b.addExecutable(.{
+        .name = "faayn-riscv-httpguest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/dnu/testdata/httpguest.zig"),
+            .target = faayn_user_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dnu/user", .module = user },
+                .{ .name = "dnu/svc", .module = svc },
+            },
+        }),
+    });
+    guest_steps.append(b.allocator, &httpguest_riscv64_exe.step) catch @panic("OOM");
+    const install_httpguest_amd64 = b.addInstallFile(httpguest_amd64_exe.getEmittedBin(), "bin/httpguest-amd64");
+    const install_httpguest_riscv64 = b.addInstallFile(httpguest_riscv64_exe.getEmittedBin(), "bin/httpguest-riscv64");
+
+    // The GitHub release-upload guest: a pure dnu program (only `dnu/user`)
+    // installed for the com/github spore package to run. It reads a request
+    // and assets from the fs mount and uploads through the http device.
+    const github_guest_amd64_exe = b.addExecutable(.{
+        .name = "faayn-amd64-github-guest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/com/github/main.zig"),
+            .target = amd64_user_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dnu/user", .module = user },
+                .{ .name = "dnu/svc", .module = svc },
+            },
+        }),
+    });
+    guest_steps.append(b.allocator, &github_guest_amd64_exe.step) catch @panic("OOM");
+    const install_github_guest_amd64 = b.addInstallFile(github_guest_amd64_exe.getEmittedBin(), "bin/github-guest-amd64");
+
+    // The Cloudflare Pages deploy guest: the same shape as the GitHub one, but
+    // it walks the asset tree and talks to the Pages Direct Upload API.
+    const cloudflare_guest_amd64_exe = b.addExecutable(.{
+        .name = "faayn-amd64-cloudflare-guest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/com/cloudflare/main.zig"),
+            .target = amd64_user_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dnu/user", .module = user },
+                .{ .name = "dnu/svc", .module = svc },
+            },
+        }),
+    });
+    guest_steps.append(b.allocator, &cloudflare_guest_amd64_exe.step) catch @panic("OOM");
+    const install_cloudflare_guest_amd64 = b.addInstallFile(cloudflare_guest_amd64_exe.getEmittedBin(), "bin/cloudflare-guest-amd64");
     const amd64_guest_wf = b.addWriteFiles();
     var amd64_guest_source: std.ArrayList(u8) = .empty;
     defer amd64_guest_source.deinit(b.allocator);
     for (guest_stems.items) |stem| {
+        // httpguest is a sandbox-root guest, installed by the httpguest_* steps
+        // below; it is not a testinit scenario.
+        if (std.mem.eql(u8, stem, "httpguest")) continue;
         const guest = b.addExecutable(.{
             .name = b.fmt("faayn-amd64-{s}", .{stem}),
             .root_module = b.createModule(.{
@@ -410,6 +488,7 @@ pub fn add(
     defer arm64_guest_source.deinit(b.allocator);
     for (guest_stems.items) |stem| {
         if (std.mem.eql(u8, stem, "prog13")) continue;
+        if (std.mem.eql(u8, stem, "httpguest")) continue;
         const guest = b.addExecutable(.{
             .name = b.fmt("faayn-arm64-{s}", .{stem}),
             .root_module = b.createModule(.{
@@ -651,6 +730,10 @@ pub fn add(
         .linuxemu_riscv64 = &install_linuxemu_riscv.step,
         .guest_amd64 = &install_guest_amd64.step,
         .guest_riscv64 = &install_guest_riscv.step,
+        .httpguest_amd64 = &install_httpguest_amd64.step,
+        .httpguest_riscv64 = &install_httpguest_riscv64.step,
+        .github_guest_amd64 = &install_github_guest_amd64.step,
+        .cloudflare_guest_amd64 = &install_cloudflare_guest_amd64.step,
     };
 }
 

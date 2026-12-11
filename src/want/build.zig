@@ -846,14 +846,11 @@ pub const Build = struct {
     /// sinks is this module's planned sinks, from the plan job's result, in
     /// planning-file order; each Sink's target indexes `targets`. Set by plan.
     sinks: []const Sink = &.{},
-    /// secret_grants is this module's planned secret grants, from the plan
-    /// job's result: which planning files may access which named secrets. Set
-    /// by plan; consulted only by publish builds.
-    secret_grants: []const models.Secret = &.{},
-    /// http_grants is this module's planned HTTP client grants, from the plan
-    /// job's result: which planning files may access which named HTTP
-    /// clients. Set by plan; consulted only by publish builds.
-    http_grants: []const models.Http = &.{},
+    /// allow_grants is this module's planned `.allow` grants, from the plan
+    /// job's result: which planning files may access which named parameters
+    /// (secrets and/or HTTP clients). Set by plan; consulted only by publish
+    /// builds.
+    allow_grants: []const models.Allow = &.{},
     /// target_states holds one entry per planned target, in plan order: a
     /// target's progress during run's target phase. makeTarget waits on the
     /// entries of the targets it needs before it starts. Set by run.
@@ -932,8 +929,7 @@ pub const Build = struct {
         // queried files are configured to receive. Fail before any target
         // runs, so a missing secret never produces a partial publish.
         if (self.publish) {
-            try self.checkSecrets(planned);
-            try self.checkHttp(planned);
+            try self.checkAllow(planned);
         }
 
         // Start the submodule builds this build needs: the submodule the query
@@ -1131,17 +1127,16 @@ pub const Build = struct {
             if (!selected[i] or !self.direct[i]) continue;
             const work = sink_for[i] orelse continue;
             const raw = self.target_states[i].raw orelse continue;
-            const secrets = if (self.publish) try self.secretPorts(alloc, t.defined_at.path) else &.{};
-            defer alloc.free(secrets);
-            const http_specs = if (self.publish) try self.httpSpecsFor(alloc, t.defined_at.path) else &.{};
-            defer alloc.free(http_specs);
+            const allowed = if (self.publish) try self.allowPorts(alloc, t.defined_at.path) else Allowed{};
+            defer alloc.free(allowed.secrets);
+            defer alloc.free(allowed.http);
             const task = sys.Task{
                 .op_name = try myccanon.SmallString.init(exec.want_exec.OP_SINK),
                 .input = try self.system.makeAnyValue(exec.want_exec.SinkTask, io, .{
                     .sink = work,
                     .input = raw,
-                    .secrets = secrets,
-                    .http_specs = http_specs,
+                    .secrets = allowed.secrets,
+                    .http_specs = allowed.http,
                     .metadata = self.metadata,
                 }),
             };
@@ -1188,35 +1183,36 @@ pub const Build = struct {
         }
     }
 
-    /// MissingSecret is one declared secret a directly queried file needs but
-    /// the command line did not supply, for reporting.
-    const MissingSecret = struct { file: []const u8, name: []const u8 };
+    /// MissingAllow is one parameter a directly queried file needs but the
+    /// command line did not supply, for reporting.
+    const MissingAllow = struct { file: []const u8, name: []const u8 };
 
-    /// checkSecrets fails a publish build when a secret name granted to a
-    /// directly queried target's planning file was not supplied on the command
-    /// line. Every missing name is logged with the flag that supplies it;
-    /// error.MissingSecrets is returned so the CLI can exit without a system
-    /// error trace. A target built only to satisfy a need requires nothing:
-    /// it receives no secrets.
-    fn checkSecrets(self: *Build, planned: []const Target) !void {
+    /// checkAllow fails a publish build when a parameter name granted to a
+    /// directly queried target's planning file was supplied neither as a
+    /// secret nor as an HTTP client. Every missing name is logged with the
+    /// flags that supply it; error.MissingAllow is returned so the CLI can
+    /// exit without a system error trace. A target built only to satisfy a
+    /// need requires nothing: it receives whatever the supplied names resolve
+    /// to.
+    fn checkAllow(self: *Build, planned: []const Target) !void {
         const alloc = self.jc.allocator;
 
-        var missing = std.array_list.Managed(MissingSecret).init(alloc);
+        var missing = std.array_list.Managed(MissingAllow).init(alloc);
         defer missing.deinit();
         for (planned, 0..) |t, i| {
             if (!self.direct[i]) continue;
-            const names = try models.secretNamesFor(self.secret_grants, alloc, t.defined_at.path);
+            const names = try models.allowNamesFor(self.allow_grants, alloc, t.defined_at.path);
             defer alloc.free(names);
             for (names) |name| {
-                if (self.secretPort(name) != null) continue;
+                if (self.secretPort(name) != null or self.httpSpec(name) != null) continue;
                 try missing.append(.{ .file = t.defined_at.path, .name = name });
             }
         }
         if (missing.items.len == 0) return;
         for (missing.items) |m| {
-            logErr("build: {s}: missing secret \"{s}\"; pass --secret {s}:<path> or --secrets {s}:<path>", .{ m.file, m.name, m.name, m.name });
+            logErr("build: {s}: missing parameter \"{s}\"; pass --secret {s}:<path>, --secrets {s}:<path>, or --http {s}:<path>", .{ m.file, m.name, m.name, m.name, m.name });
         }
-        return error.MissingSecrets;
+        return error.MissingAllow;
     }
 
     /// secretPort resolves a supplied secret name to its port, or null when
@@ -1228,34 +1224,6 @@ pub const Build = struct {
         return null;
     }
 
-    /// MissingHttp is one declared HTTP client a directly queried file needs
-    /// but the command line did not supply, for reporting.
-    const MissingHttp = struct { file: []const u8, name: []const u8 };
-
-    /// checkHttp fails a publish build when an HTTP client name granted to a
-    /// directly queried target's planning file was not supplied on the command
-    /// line, mirroring checkSecrets.
-    fn checkHttp(self: *Build, planned: []const Target) !void {
-        const alloc = self.jc.allocator;
-
-        var missing = std.array_list.Managed(MissingHttp).init(alloc);
-        defer missing.deinit();
-        for (planned, 0..) |t, i| {
-            if (!self.direct[i]) continue;
-            const names = try models.secretNamesFor(self.http_grants, alloc, t.defined_at.path);
-            defer alloc.free(names);
-            for (names) |name| {
-                if (self.httpSpec(name) != null) continue;
-                try missing.append(.{ .file = t.defined_at.path, .name = name });
-            }
-        }
-        if (missing.items.len == 0) return;
-        for (missing.items) |m| {
-            logErr("build: {s}: missing http client \"{s}\"; pass --http {s}:<path>", .{ m.file, m.name, m.name });
-        }
-        return error.MissingHttp;
-    }
-
     /// httpSpec resolves a supplied HTTP client name to its spec, or null
     /// when the name was not supplied.
     fn httpSpec(self: *const Build, name: []const u8) ?sys.http.ClientSpec {
@@ -1265,38 +1233,33 @@ pub const Build = struct {
         return null;
     }
 
-    /// httpSpecsFor returns the client specs granted to the planning file at
-    /// `path`, in WANT declaration order. The result is owned by `alloc` (empty
-    /// when the file has no grants). Every granted name is expected to have
-    /// been supplied; a publish build checks that before targets run (see
-    /// checkHttp).
-    fn httpSpecsFor(self: *Build, alloc: std.mem.Allocator, path: []const u8) ![]const sys.http.ClientSpec {
-        const names = try models.secretNamesFor(self.http_grants, alloc, path);
-        defer alloc.free(names);
-        if (names.len == 0) return &.{};
-        const specs = try alloc.alloc(sys.http.ClientSpec, names.len);
-        errdefer alloc.free(specs);
-        for (names, 0..) |name, i| {
-            specs[i] = self.httpSpec(name) orelse return error.MissingHttp;
-        }
-        return specs;
-    }
+    /// Allowed is the set of values a planning file's `.allow` names resolve
+    /// to: secret ports and HTTP client specs, each in WANT declaration order.
+    const Allowed = struct {
+        secrets: []const myc.Port(void, void) = &.{},
+        http: []const sys.http.ClientSpec = &.{},
+    };
 
-    /// secretPorts returns the secret ports granted to the planning file at
-    /// `path`, in WANT declaration order. The result is owned by `alloc`
-    /// (empty when the file has no grants). Every granted name is expected to
-    /// have been supplied; a publish build checks that before targets run (see
-    /// checkSecrets), so a missing name here is an internal error.
-    fn secretPorts(self: *Build, alloc: std.mem.Allocator, path: []const u8) ![]const myc.Port(void, void) {
-        const names = try models.secretNamesFor(self.secret_grants, alloc, path);
+    /// allowPorts resolves the parameter names granted to the planning file at
+    /// `path` to the secret ports and HTTP client specs the command line
+    /// supplied, preserving the WANT declaration order within each list. A
+    /// name supplied as both appears in both. The result is owned by `alloc`.
+    fn allowPorts(self: *Build, alloc: std.mem.Allocator, path: []const u8) !Allowed {
+        const names = try models.allowNamesFor(self.allow_grants, alloc, path);
         defer alloc.free(names);
-        if (names.len == 0) return &.{};
-        const ports = try alloc.alloc(myc.Port(void, void), names.len);
-        errdefer alloc.free(ports);
-        for (names, 0..) |name, i| {
-            ports[i] = self.secretPort(name) orelse return error.MissingSecrets;
+        if (names.len == 0) return .{};
+        var secrets = std.array_list.Managed(myc.Port(void, void)).init(alloc);
+        errdefer secrets.deinit();
+        var http = std.array_list.Managed(sys.http.ClientSpec).init(alloc);
+        errdefer http.deinit();
+        for (names) |name| {
+            if (self.secretPort(name)) |port| try secrets.append(port);
+            if (self.httpSpec(name)) |spec| try http.append(spec);
         }
-        return ports;
+        return .{
+            .secrets = try secrets.toOwnedSlice(),
+            .http = try http.toOwnedSlice(),
+        };
     }
 
     /// scanModules prepares this module and delegates its submodules. The WANT
@@ -1566,8 +1529,7 @@ pub const Build = struct {
                 // targets, and sinks for run's target and sink phases.
                 const pl = try self.system.unwrapAnyValue(Plan, io, self.state, ok.value);
                 self.modcfg = pl.modcfg;
-                self.secret_grants = pl.secret_grants;
-                self.http_grants = pl.http_grants;
+                self.allow_grants = pl.allow_grants;
                 self.targets = pl.targets;
                 self.sinks = pl.sinks;
                 // Validate before any target runs: a plan that writes into a
@@ -1950,15 +1912,16 @@ pub const Build = struct {
         // publish build receives secret ports; a target built as a need stays
         // hermetic.
         const sys_port = try self.system.add_port(.sys);
-        const secrets = if (self.publish and self.direct[index])
-            try self.secretPorts(alloc, target.defined_at.path)
+        const allowed = if (self.publish and self.direct[index])
+            try self.allowPorts(alloc, target.defined_at.path)
         else
-            &.{};
-        defer alloc.free(secrets);
+            Allowed{};
+        defer alloc.free(allowed.secrets);
+        defer alloc.free(allowed.http);
         const ctx = models.BuildCtx{
             .jobs = .{ .token = sys_port.token },
             .input = input,
-            .secrets = secrets,
+            .secrets = allowed.secrets,
             .metadata = self.metadata,
         };
 

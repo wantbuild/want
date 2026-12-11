@@ -296,10 +296,13 @@ initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc2872
 	(out 2)
 }
 
-/// MountKind names the service a mounted queue speaks.
+/// MountKind names the service a mounted queue speaks. `.http` carries the
+/// host-granted HTTP capability the device performs through; the other kinds
+/// carry no payload.
 .MountKind = (#TaggedUnion {
-	.fs  = Unit
-	.net = Unit
+	.fs   = Unit
+	.net  = Unit
+	.http = (#Port Unit Unit)
 })
 
 /// Mount is one service queue the host maps into the guest at `addr` for `len`

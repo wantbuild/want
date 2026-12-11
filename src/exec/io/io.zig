@@ -1,18 +1,15 @@
 //! io is the network-IO executor package: the download.* ops (http fetches,
 //! archive expansion, OCI image pulls, checked callbacks, git commit trees),
-//! the upload.* op (pushing a commit to a remote ref), the io.push_oci_image
-//! op (pushing an OCI image layout to a registry), and the
-//! io.push_github_release and upload.cloudflare_pages_deploy ops (publishing
-//! an asset tree to a GitHub release or to Cloudflare Pages). The GitHub and
-//! Cloudflare clients themselves live under src/3p; this package wires them
-//! into the executor. The ops used to be separate executors under
-//! src/exec/download and src/exec/upload; they share one op table, one dispatch
-//! point, and one state directory here.
+//! the upload.* op (pushing a commit to a remote ref), and the
+//! io.push_oci_image op (pushing an OCI image layout to a registry). The
+//! GitHub and Cloudflare publish clients are no longer host-side: they run as
+//! dnu usermode guests over the HTTP device (stdlib/com/*). The ops used to be
+//! separate executors under src/exec/download and src/exec/upload; they share
+//! one op table, one dispatch point, and one state directory here.
 //!
 //! The download/upload op names are unchanged: a spore program still asks for
 //! download.file, download.tree, download.oci_image, download.checked,
-//! download.git_commit_tree, upload.git_set_ref, io.push_oci_image, and
-//! io.push_github_release.
+//! download.git_commit_tree, upload.git_set_ref, and io.push_oci_image.
 
 const std = @import("std");
 const sys = @import("sys");
@@ -24,12 +21,9 @@ const exec_root = @import("../root.zig");
 
 pub const download = @import("download.zig");
 pub const upload = @import("upload.zig");
-pub const github = @import("github");
-pub const cloudflare = @import("cloudflare");
 pub const push_oci_image = @import("push_oci_image.zig");
 
-/// Executor runs every download.*, upload.*, github, io.push_oci_image, and
-/// cloudflare op.
+/// Executor runs every download.*, upload.*, and io.push_oci_image op.
 pub const Executor = struct {
     /// state_dir is the executor's persistent scratch. upload ops mount it
     /// into their container at /state; download ops do not use it directly.
@@ -40,14 +34,6 @@ pub const Executor = struct {
     /// runtime LMDB environment, in named tables separate from the executor
     /// caches; git objects are immutable, so entries never go stale.
     git_import_cache: wantfs.GitImporter.Cache,
-    /// pages_base is the Cloudflare API base URL the Pages op talks to.
-    /// Production leaves the default; tests point it at a loopback mock.
-    pages_base: []const u8 = cloudflare.default_api_base,
-    /// github_api_base is the GitHub REST API base URL the release upload op
-    /// talks to. Production leaves the default; tests point it at a loopback
-    /// mock (the release response's upload_url then points at the mock too).
-    github_api_base: []const u8 = github.default_api_base,
-
     pub fn init(state_dir: std.Io.Dir, git: wantfs.GitImporter.Cache) !Executor {
         return .{
             .state_dir = state_dir,
@@ -61,7 +47,7 @@ pub const Executor = struct {
         self.git_import_cache.deinit();
     }
 
-    pub const op_names = download.op_names ++ upload.op_names ++ github.op_names ++ push_oci_image.op_names ++ cloudflare.op_names;
+    pub const op_names = download.op_names ++ upload.op_names ++ push_oci_image.op_names;
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
         _ = io;
@@ -84,9 +70,7 @@ pub const Executor = struct {
                 .{ "checked", download.OP_CHECKED, download.CheckedTask },
                 .{ "git_commit_tree", download.OP_GIT_COMMIT_TREE, download.GitCommitTreeTask },
                 .{ "git_set_ref", upload.OP_GIT_SET_REF, upload.GitSetRefTask },
-                .{ "push_github_release", github.OP_PUSH_GITHUB_RELEASE, github.ReleaseUploadTask },
                 .{ "push_oci_image", push_oci_image.OP_PUSH_OCI_IMAGE, push_oci_image.PushOCIImageTask },
-                .{ "pages_deploy", cloudflare.OP_PAGES_DEPLOY, cloudflare.PagesDeployTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -101,9 +85,7 @@ pub const Executor = struct {
             .checked => |t| try download.execChecked(system, jc, t),
             .git_commit_tree => |t| try download.execGitCommitTree(&self.git_import_cache, jc, t),
             .git_set_ref => |t| try upload.execGitSetBranch(system, jc, self.state_dir, t),
-            .push_github_release => |t| try github.execReleaseUpload(jc, self.github_api_base, t),
             .push_oci_image => |t| try push_oci_image.execPushOCIImage(jc, t),
-            .pages_deploy => |t| try cloudflare.execPagesDeploy(jc, self.pages_base, t),
         };
     }
 };
@@ -115,9 +97,7 @@ test "io executor advertises its ops" {
     try std.testing.expectEqualStrings("download.checked", Executor.op_names[3]);
     try std.testing.expectEqualStrings("download.git_commit_tree", Executor.op_names[4]);
     try std.testing.expectEqualStrings("upload.git_set_ref", Executor.op_names[5]);
-    try std.testing.expectEqualStrings("io.push_github_release", Executor.op_names[6]);
-    try std.testing.expectEqualStrings("io.push_oci_image", Executor.op_names[7]);
-    try std.testing.expectEqualStrings("upload.cloudflare_pages_deploy", Executor.op_names[8]);
+    try std.testing.expectEqualStrings("io.push_oci_image", Executor.op_names[6]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -127,7 +107,7 @@ test "io executor advertises its ops" {
     var ops = std.array_list.Managed(myccanon.SmallString).init(alloc);
     defer ops.deinit();
     try Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 9), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 7), ops.items.len);
 }
 
 test {

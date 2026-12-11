@@ -13,8 +13,7 @@
 //! `Process.zig` calls, so the syscall layer is unchanged.
 
 const std = @import("std");
-const svc = @import("dnu/svc");
-const virtiofs = svc.virtiofs;
+const virtiofs = @import("virtiofs.zig");
 
 /// path_max bounds a path the adapter will resolve.
 pub const path_max = 256;

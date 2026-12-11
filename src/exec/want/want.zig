@@ -63,7 +63,7 @@ pub fn buildEnvID(io: std.Io) stores.CID {
 }
 
 /// NamedSecret is one secret supplied on the command line: the name a WANT's
-/// `.secrets` grant refers to, and the port that resolves to its value. Ports
+/// `.allow` grant refers to, and the port that resolves to its value. Ports
 /// are process-local tokens; they travel only through publish build tasks,
 /// which are never cached, and never through the plan or the content store.
 pub const NamedSecret = struct {
@@ -72,7 +72,7 @@ pub const NamedSecret = struct {
 };
 
 /// NamedHttp is one HTTP client supplied on the command line: the name a
-/// WANT's `.http` grant refers to, and the ClientSpec its spec file evaluated
+/// WANT's `.allow` grant refers to, and the ClientSpec its spec file evaluated
 /// to. The spec's prefixes and headers are plain strings, so they travel in
 /// the build task (which is never cached for a publish run) and are copied
 /// into each sink that receives the grant.
@@ -420,8 +420,8 @@ pub const Executor = struct {
         var started: usize = 0;
         errdefer for (http_tokens[0..started]) |t| system.drop_port(t);
         for (task.http_specs, 0..) |spec, i| {
-            const headers = try clientHeaders(jc, alloc, spec, task.secrets);
-            clients[i] = .{ .client = &client, .prefixes = spec.allowed_prefixes, .headers = headers };
+            const prefixes = try resolvePrefixes(alloc, spec.allowed_prefixes, spec.parameters);
+            clients[i] = .{ .client = &client, .prefixes = prefixes, .headers = spec.headers, .parameters = spec.parameters };
             http_tokens[i] = try system.add_port(.{ .http_client = &clients[i] });
             started = i + 1;
             http_ports[i] = .{ .token = http_tokens[i].token };
@@ -446,36 +446,22 @@ pub const Executor = struct {
         };
     }
 
-    /// clientHeaders builds one client's header list: the spec's static
-    /// headers, then one header per credential resolved from the sink's
-    /// granted secrets. The secret values are read host-side and copied into
-    /// `alloc` (the sink's arena), so they never enter the VM. Returns the
-    /// spec's own list when it has no credentials.
-    fn clientHeaders(jc: *sys.Ctx, alloc: std.mem.Allocator, spec: sys.http.ClientSpec, secrets: []const myc.Port(void, void)) ![]const sys.http.Header {
-        if (spec.credentials.len == 0) return spec.headers;
-        var out = std.array_list.Managed(sys.http.Header).init(alloc);
+    /// resolvePrefixes applies the spec's parameters to each allowed prefix,
+    /// so a prefix may name a placeholder the request URL also names. The
+    /// resolved prefixes are allocated from `alloc` (the sink's arena) and
+    /// live as long as the client.
+    fn resolvePrefixes(
+        alloc: std.mem.Allocator,
+        prefixes: []const []const u8,
+        params: []const sys.http.Parameter,
+    ) ![]const []const u8 {
+        if (params.len == 0) return prefixes;
+        var out = std.array_list.Managed([]const u8).init(alloc);
         errdefer out.deinit();
-        for (spec.headers) |h| try out.append(h);
-        for (spec.credentials) |cred| {
-            const value = try resolveCredential(jc, alloc, secrets, cred);
-            try out.append(.{ .key = cred.header, .value = value });
+        for (prefixes) |prefix| {
+            try out.append(try sys.http.applyParameters(alloc, prefix, params));
         }
         return out.toOwnedSlice();
-    }
-
-    /// resolveCredential looks `cred.key` up in every secret map the sink was
-    /// granted and returns `cred.prefix ++ value`, allocated from `alloc`.
-    fn resolveCredential(jc: *sys.Ctx, alloc: std.mem.Allocator, secrets: []const myc.Port(void, void), cred: sys.http.Credential) ![]const u8 {
-        for (secrets) |port| {
-            const cap = jc.lookupPort(port) orelse continue;
-            switch (cap) {
-                .secrets => |map| if (map.get(cred.key)) |token| {
-                    return try std.fmt.allocPrint(alloc, "{s}{s}", .{ cred.prefix, token });
-                },
-                else => {},
-            }
-        }
-        return error.MissingHttpCredential;
     }
 
     /// execPick shifts the selected path to the root of a new filesystem. It

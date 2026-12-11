@@ -19,6 +19,7 @@
 const std = @import("std");
 const wantfs = @import("wantfs");
 const myc = @import("mycelium");
+const zmyc = @import("zigcelium");
 const json = @import("json.zig");
 const Ctx = @import("ctx.zig");
 
@@ -113,35 +114,37 @@ pub const RespString = struct {
 /// max_redirect_buffer bounds the head buffer a redirect is parsed into.
 const max_redirect_buffer = 8 * 1024;
 
-/// Credential is one secret-backed header a client sends with every request:
-/// `header: prefix ++ secrets[key]`. The spec names only the secrets-map key;
-/// the caller of add_port resolves the value host-side, so the secret never
-/// reaches the VM.
-pub const Credential = struct {
-    /// key is the secrets-map key (e.g. "GITHUB_TOKEN") whose value is sent.
-    key: []const u8,
-    /// header is the header name the value is sent under.
-    header: []const u8,
-    /// prefix is written before the value (e.g. "Bearer ").
-    prefix: []const u8,
-};
-
 /// ClientSpec is the host-side form of the `want:http` ClientSpec a `--http`
 /// client spec file evaluates to: the URL prefixes the client may reach, the
-/// headers sent with every request, and the secret-backed credentials the
-/// caller resolves into headers. It marshals to the same annotated Struct the
+/// headers sent with every request (which may carry a secret), and literal
+/// find-and-replace parameters. It marshals to the same annotated Struct the
 /// spore package declares, so the spec loader compiles a spec file directly
 /// into one of these.
 pub const ClientSpec = struct {
+    /// marshaller keeps `parameters` a plain Product (the spore type), while
+    /// the spec itself stays an annotated Struct.
+    pub const marshaller: zmyc.Marshaller = .{ .do_not_annotate = &.{Parameter} };
+
     /// allowed_prefixes are the URL prefixes a request's session URL must
-    /// start with; the request is refused otherwise.
+    /// start with; the request is refused otherwise. The client's parameters
+    /// are applied to a prefix too, so one spec can name a path component
+    /// (an account id) with a placeholder.
     allowed_prefixes: []const []const u8,
     /// headers are sent with every request, before the request's own headers.
+    /// A header value may be a secret (the spec file holds it).
     headers: []const Header = &.{},
-    /// credentials name secrets resolved into headers when the client is
-    /// built (see want.sink).
-    credentials: []const Credential = &.{},
+    /// parameters are named substitutions applied to a request URL (and to
+    /// each allowed prefix) before the prefix check: every `{name}` becomes
+    /// the pair's value. One client spec can cover several hosts by listing
+    /// their prefixes and the placeholders each one needs.
+    parameters: []const Parameter = &.{},
 };
+
+/// Parameter is one named URL substitution: the host replaces every `{name}`
+/// in a request URL (and in an allowed prefix) with the value. The pair is
+/// (name, value); the braces belong to the URL, not the name. It is the spore
+/// `(#Product String String)` shape.
+pub const Parameter = struct { []const u8, []const u8 };
 
 /// HTTPClient is a capability to make HTTP requests to a set of allowed URL
 /// prefixes. `client`, `prefixes`, and `headers` are borrowed: the caller owns
@@ -151,6 +154,9 @@ pub const HTTPClient = struct {
     client: *std.http.Client,
     prefixes: []const []const u8,
     headers: []const Header,
+    /// parameters are applied to a request URL before the prefix check. The
+    /// caller owns the list and keeps it alive with the client.
+    parameters: []const Parameter = &.{},
 
     /// allows reports whether `url` starts with one of the client's allowed
     /// prefixes. It is the whole access check: there is no other way to reach
@@ -206,22 +212,45 @@ pub const HTTPClient = struct {
     /// allowed prefixes, prepends it to the path, sends the body, and returns
     /// the response. `body` is borrowed only for the call.
     fn send(self: *HTTPClient, jc: *Ctx, base_url: []const u8, method: Method, path: []const u8, headers: []const Header, body: []const u8) !RespString {
-        if (!self.allows(base_url)) return error.UrlNotAllowed;
-
         const alloc = jc.allocator;
-        const url = try std.fmt.allocPrint(alloc, "{s}{s}", .{ base_url, path });
+        const joined = try std.fmt.allocPrint(alloc, "{s}{s}", .{ base_url, path });
+        defer alloc.free(joined);
+        // Resolve {KEY} vars, then check the full URL against the prefixes, so
+        // a prefix may name a path component (an account id) rather than only
+        // an origin.
+        const url = try applyParameters(alloc, joined, self.parameters);
         defer alloc.free(url);
+        if (!self.allows(url)) return error.UrlNotAllowed;
         const uri = try std.Uri.parse(url);
 
-        // The client's default headers come first, then the request's own.
-        const n_headers = self.headers.len + headers.len;
+        // The client's default headers come first, then the request's own. A
+        // request header with the same name replaces the client's, so a guest
+        // can send its own (a short-lived JWT, say) without the client's
+        // credential header being sent alongside it.
+        var extra_buf: []std.http.Header = &.{};
         var extra: []std.http.Header = &.{};
-        if (n_headers != 0) {
-            extra = try alloc.alloc(std.http.Header, n_headers);
-            for (self.headers, 0..) |h, i| extra[i] = .{ .name = h.key, .value = h.value };
-            for (headers, 0..) |h, i| extra[self.headers.len + i] = .{ .name = h.key, .value = h.value };
+        if (self.headers.len + headers.len != 0) {
+            extra_buf = try alloc.alloc(std.http.Header, self.headers.len + headers.len);
+            var n: usize = 0;
+            for (self.headers) |h| {
+                var overridden = false;
+                for (headers) |r| {
+                    if (std.ascii.eqlIgnoreCase(h.key, r.key)) {
+                        overridden = true;
+                        break;
+                    }
+                }
+                if (overridden) continue;
+                extra_buf[n] = .{ .name = h.key, .value = h.value };
+                n += 1;
+            }
+            for (headers) |h| {
+                extra_buf[n] = .{ .name = h.key, .value = h.value };
+                n += 1;
+            }
+            extra = extra_buf[0..n];
         }
-        defer if (extra.len != 0) alloc.free(extra);
+        defer if (extra_buf.len != 0) alloc.free(extra_buf);
 
         // Request an identity body: the response reader below does not
         // decompress, so a negotiated content-coding would be unreadable.
@@ -281,6 +310,25 @@ pub const HTTPClient = struct {
         return .{ .status = status, .headers = header_slice, .body = resp_body };
     }
 };
+
+/// applyParameters applies each (find, replace) pair to `s`. The pairs are
+/// literal, so a spec can rewrite any part of a URL; they are applied in
+/// order, each to the previous result.
+pub fn applyParameters(alloc: std.mem.Allocator, s: []const u8, params: []const Parameter) ![]u8 {
+    var current = try alloc.dupe(u8, s);
+    errdefer alloc.free(current);
+    for (params) |p| {
+        const name = p[0];
+        if (name.len == 0) continue;
+        // The braces live in the URL, not in the parameter name.
+        const needle = try std.fmt.allocPrint(alloc, "{{{s}}}", .{name});
+        defer alloc.free(needle);
+        const next = try std.mem.replaceOwned(u8, alloc, current, needle, p[1]);
+        alloc.free(current);
+        current = next;
+    }
+    return current;
+}
 
 /// decodeJson turns a response into a JsonResult: a non-2xx status yields the
 /// body as err; a 2xx body is parsed and decoded into `out_type` as ok.

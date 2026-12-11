@@ -47,6 +47,9 @@ pub const IO = @import("io.zig").IO;
 pub const initIO = @import("io.zig").initIO;
 
 pub const PageAllocator = @import("PageAllocator.zig");
+/// sandbox is the shared runtime for a dnu guest booted as PID 1: it reads the
+/// host's scenario config and wires the fs and http service queues.
+pub const sandbox = @import("sandbox.zig");
 /// page_size is the granularity the DynMem allocator works at.
 pub const page_size = PageAllocator.page_size;
 

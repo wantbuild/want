@@ -6,7 +6,9 @@
 //! the same pages QEMU does, so a `Mount`'s queue at a guest physical address
 //! is a live slice the host reads and writes. Each `.fs` mount gets an
 //! `Overlay` (a lazy `wantfs.Segment` lower plus a job-scratch upper) served by
-//! an `fs.Server` on its own task; `.net` is not implemented yet.
+//! an `fs.Server` on its own task; each `.http` mount gets an `http.Server`
+//! backed by a `sys.http.HTTPClient` capability (`http.zig`). `.net` is not
+//! implemented yet.
 //!
 //! The task's `config` is an opaque blob the host places in the boot's scenario
 //! region. It is the caller's (the Spore `stdlib/linux`) contract with the
@@ -19,6 +21,8 @@ const stores = @import("stores");
 const wantfs = @import("wantfs");
 const svc = @import("dnu/svc");
 const virtiofs = svc.virtiofs;
+const http = svc.http;
+const http_dev = @import("http.zig");
 const overlay_mod = @import("fs.zig");
 const boot = @import("dnu/boot");
 const qemu = @import("qemu");
@@ -31,6 +35,9 @@ const proc = @import("proc.zig");
 pub const MountKind = union(enum) {
     fs: void,
     net: void,
+    /// http is a request/response HTTP device served through the
+    /// `sys.http.HTTPClient` capability the port resolves to.
+    http: sys.System.MycPort,
 };
 
 /// Mount is one service queue the guest reaches at guest physical `addr` for
@@ -149,11 +156,13 @@ fn runUserInner(jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: U
     defer std.posix.munmap(ram);
     const ram_base = boot.archConfig(boot_arch).ram_base;
 
-    // One overlay (and its FUSE service) per `.fs` mount. A `.net` mount is
-    // not implemented.
+    // One overlay (and its FUSE service) per `.fs` mount, and one HTTP
+    // service per `.http` mount. A `.net` mount is not implemented.
     var overlays: std.ArrayListUnmanaged(overlay_mod.Overlay) = .empty;
     var vfs_list: std.ArrayListUnmanaged(overlay_mod.Vfs) = .empty;
     var upper_dirs: std.ArrayListUnmanaged(std.Io.Dir) = .empty;
+    const HttpMount = struct { region: []u8, client: *sys.http.HTTPClient };
+    var http_mounts: std.ArrayListUnmanaged(HttpMount) = .empty;
     var out_abs: ?[]const u8 = null;
     for (task.mounts, 0..) |m, i| {
         if (m.addr < ram_base or m.addr + m.len > ram_base + ram_bytes) return error.MountOutOfRange;
@@ -166,6 +175,16 @@ fn runUserInner(jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: U
                 try overlays.append(alloc, try overlay_mod.Overlay.init(alloc, io, ro, m.lower, dir));
             },
             .net => return error.NetNotImplemented,
+            .http => |port| {
+                const region = ram[@intCast(m.addr - ram_base)..][0..@intCast(m.len)];
+                if (region.len < http.Layout.total) return error.MountTooSmall;
+                const cap = jc.lookupPort(port) orelse return error.UnknownPort;
+                const client = switch (cap) {
+                    .http_client => |c| c,
+                    else => return error.InvalidHttpPort,
+                };
+                try http_mounts.append(alloc, .{ .region = region, .client = client });
+            },
         }
     }
 
@@ -191,9 +210,22 @@ fn runUserInner(jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: U
         fs_i += 1;
     }
 
+    // The HTTP services must exist before the servers that point at them, so
+    // build every service first, then the servers, then serve.
+    var http_services: std.ArrayListUnmanaged(http_dev.HttpService) = .empty;
+    defer for (http_services.items) |*hs| hs.deinit();
+    for (http_mounts.items) |hm| {
+        try http_services.append(alloc, http_dev.HttpService.init(jc, hm.client));
+    }
+    var http_servers: std.ArrayListUnmanaged(http.Server) = .empty;
+    for (http_services.items, http_mounts.items) |*hs, hm| {
+        try http_servers.append(alloc, try http.Server.initInRam(hs.service(), hm.region));
+    }
+
     var group: std.Io.Group = .init;
     defer group.cancel(io);
     for (servers.items) |*srv| group.async(io, serveFs, .{ io, srv });
+    for (http_servers.items) |*srv| group.async(io, http_dev.serveHttp, .{ io, srv });
 
     const term = try child.wait(io);
     const exit_code: u8 = switch (term) {

@@ -28,37 +28,29 @@ pub const Dep = struct {
     }
 };
 
-/// Secret is one WANT `.secrets` grant: a pattern selecting the planning files
-/// that may access a set of named secrets. The names are supplied on the
-/// command line (`--secret NAME:PATH` or `--secrets NAME:PATH`) when the build
-/// publishes; each matching file's build and sink contexts receive the granted
-/// ports in grant order (see secretNamesFor). On the wire it is the plain
+/// Allow is one WANT `.allow` grant: a pattern selecting the planning files
+/// that may access a set of named parameters. A parameter name is resolved
+/// against both the command-line secrets (`--secret`/`--secrets`) and HTTP
+/// clients (`--http`): when a secret and an HTTP client share a name, both are
+/// granted. Each matching file's build and sink contexts receive the granted
+/// values in grant order (see allowNamesFor). On the wire it is the plain
 /// product `(#Product paths.Set (#List String))`.
-pub const Secret = struct {
+pub const Allow = struct {
     /// paths selects the planning files the grant applies to, matched against
     /// each target's module-root-relative planning file path. `{.all = {}}`
     /// grants to the whole module.
     paths: pathset.PathSet,
-    /// names are the secret names the matched files may access.
+    /// names are the parameter names the matched files may access.
     names: []const []const u8,
 
     /// deinit frees memory allocated while parsing the grant.
-    pub fn deinit(self: Secret, alloc: std.mem.Allocator) void {
+    pub fn deinit(self: Allow, alloc: std.mem.Allocator) void {
         var paths = self.paths;
         paths.destroy(alloc);
         for (self.names) |name| alloc.free(name);
         alloc.free(self.names);
     }
 };
-
-/// Http is one WANT `.http` grant: a pattern selecting the planning files
-/// that may access a set of named HTTP clients. It has exactly the shape of
-/// Secret: the names are supplied on the command line (`--http NAME:PATH`,
-/// where a PATH starting with `@` names a client spec in the config's http
-/// directory) and resolve to host-granted `HTTPClient`s. On the wire it is
-/// the plain product `(#Product paths.Set (#List String))`, so `Secret` and
-/// `Http` are the same type and share `secretNamesFor`.
-pub const Http = Secret;
 
 /// ModuleConfig is the parsed form of a module's root WANT file. Path
 /// filtering is configured separately by the root `.wantignore` file.
@@ -70,11 +62,11 @@ pub const ModuleConfig = struct {
 
     /// marshaller keeps Dep a plain Product on the wire (rather than an
     /// annotated Distinct Struct), matching the spore tuple `{name, proc}`
-    /// users write in a WANT. Secret is excluded too: the WANT's optional
-    /// `.secrets` export is compiled and read through this marshaller even
+    /// users write in a WANT. Allow is excluded too: the WANT's optional
+    /// `.allow` export is compiled and read through this marshaller even
     /// though it is not a ModuleConfig field (see planner.parseConfig).
     pub const marshaller: zigcelium.Marshaller = .{
-        .do_not_annotate = &.{ Dep, Secret },
+        .do_not_annotate = &.{ Dep, Allow },
         .marshalRefOpaque = wantfs.ref_opaque,
     };
 
@@ -115,14 +107,14 @@ pub fn gitMetadata(io: std.Io, wo: stores.WO, info: GitInfo) !myccanon.NS {
     return myccanon.makeNS(io, wo, entries[0..]);
 }
 
-/// secretNamesFor returns the secret names granted to the planning file at
-/// `path` (module-root-relative) by `secrets`, in grant order with
+/// allowNamesFor returns the parameter names granted to the planning file at
+/// `path` (module-root-relative) by `grants`, in grant order with
 /// first-occurrence deduplication. The result is owned by `alloc`; its names
-/// are borrowed from `secrets`.
-pub fn secretNamesFor(secrets: []const Secret, alloc: std.mem.Allocator, path: []const u8) ![]const []const u8 {
+/// are borrowed from `grants`.
+pub fn allowNamesFor(grants: []const Allow, alloc: std.mem.Allocator, path: []const u8) ![]const []const u8 {
     var names = std.array_list.Managed([]const u8).init(alloc);
     errdefer names.deinit();
-    for (secrets) |s| {
+    for (grants) |s| {
         if (!s.paths.contains(path)) continue;
         for (s.names) |name| {
             var seen = false;
@@ -301,24 +293,19 @@ pub const Plan = struct {
     /// modcfg is the module config the plan was derived from: the parsed root
     /// WANT file.
     modcfg: ModuleConfig,
-    /// secret_grants is the root WANT's optional `.secrets` export: which
-    /// planning files may access which named secrets. Empty when the WANT
-    /// exports no `.secrets`. It lives outside ModuleConfig because the WANT
-    /// is sometimes a struct literal, whose body must name every declared
-    /// field; keeping it a separate export leaves existing WANTs valid.
-    secret_grants: []const Secret = &.{},
-    /// http_grants is the root WANT's optional `.http` export: which planning
-    /// files may access which named HTTP clients. Empty when the WANT exports
-    /// no `.http`. Like secret_grants it lives outside ModuleConfig because
-    /// the WANT is sometimes a struct literal, whose body must name every
-    /// declared field.
-    http_grants: []const Http = &.{},
+    /// allow_grants is the root WANT's optional `.allow` export: which
+    /// planning files may access which named parameters (secrets and/or HTTP
+    /// clients). Empty when the WANT exports no `.allow`. It lives outside
+    /// ModuleConfig because the WANT is sometimes a struct literal, whose body
+    /// must name every declared field; keeping it a separate export leaves
+    /// existing WANTs valid.
+    allow_grants: []const Allow = &.{},
     /// budget is the root WANT's optional `.budget` export: the total resource
     /// ceiling for this module's whole build, including everything its child
     /// jobs claim. It is a `build.Cost` (`sys.Cost`). It is null when the
     /// WANT exports no `.budget` (no module-level ceiling); when present every
     /// field is a literal ceiling, so a zero memory or cpu is a zero ceiling.
-    /// Like secret_grants it lives outside ModuleConfig: the WANT is sometimes
+    /// Like allow_grants it lives outside ModuleConfig: the WANT is sometimes
     /// a struct literal, whose body must name every declared field, so a
     /// separate export leaves existing WANTs valid (see planner.parseConfig).
     budget: ?sys.Cost = null,

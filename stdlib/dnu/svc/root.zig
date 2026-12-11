@@ -39,8 +39,15 @@ pub const compute = @import("compute.zig");
 pub const ComputeClient = compute.Client;
 pub const ComputeServer = compute.Server;
 
+/// posix is the path/descriptor filesystem over the virtio-fs FUSE protocol
+/// (`virtiofs.zig`). Guests use it to read and write the files on a `.fs`
+/// mount.
+pub const posix = @import("posix.zig");
+/// http is the request/response HTTP device: a `Server` the host runs and a
+/// `Client` a usermode guest drives over one shared region.
 pub const http = @import("http.zig");
-pub const HTTPSession = http.Session;
+pub const HTTPServer = http.Server;
+pub const HTTPClient = http.Client;
 
 pub const cache = @import("cache.zig");
 /// Cache keeps capabilities mounted in one space, least recently used first.

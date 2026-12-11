@@ -111,16 +111,15 @@ fn moduleBudget(system: *sys.System, rootfs: wantfs.Segment) !sys.Cost {
     var session = try spore.Session.init(alloc, srcs, .{ .store = rw, .prelude = prelude });
     defer session.deinit();
 
-    // A WANT assigns `.deps` and may assign `.secrets` and `.http`; those
-    // exports must be declared for the body to compile, but launch assembles
-    // only `.budget`, so they are extra expected entries rather than
-    // BudgetConfig fields. Their wire types are derived under ModuleConfig's
-    // marshaller, exactly as the planner derives them.
+    // A WANT assigns `.deps` and may assign `.allow`; those exports must be
+    // declared for the body to compile, but launch assembles only `.budget`,
+    // so they are extra expected entries rather than BudgetConfig fields.
+    // Their wire types are derived under ModuleConfig's marshaller, exactly as
+    // the planner derives them.
     const M = comptime zigcelium.marshallerOf(models.ModuleConfig);
     const extra = [_]spore.Expected.Entry{
         .{ .name = "deps", .ty = try zigcelium.deriveAnyType(M.typeOfMarshal([]const models.Dep), io, rw.wo()) },
-        .{ .name = "secrets", .ty = try zigcelium.deriveAnyType(M.typeOfMarshal([]const models.Secret), io, rw.wo()) },
-        .{ .name = "http", .ty = try zigcelium.deriveAnyType(M.typeOfMarshal([]const models.Http), io, rw.wo()) },
+        .{ .name = "allow", .ty = try zigcelium.deriveAnyType(M.typeOfMarshal([]const models.Allow), io, rw.wo()) },
     };
 
     const pkg = try session.buildScriptExtra(BudgetConfig, null, io, alloc, src, &extra);

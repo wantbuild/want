@@ -18,32 +18,23 @@
 /// build.FS. It is the body of a doFSString request.
 .FS = (#Ref Opaque)
 
-/// Credential is one secret-backed header the client sends with every
-/// request: `header: prefix ++ secrets[key]`. The spec names only the
-/// secrets-map key; the host resolves the value from the secrets granted to
-/// the file, so it never enters the VM.
-.Credential = (#Struct {
-	.key    = String
-	.header = String
-	.prefix = String
-})
-
 /// ClientSpec is the configuration a `--http` client spec file evaluates to:
-/// the URL prefixes the client may reach, the headers sent with every request,
-/// and the secret-backed credentials resolved into headers. A spec file
+/// the URL prefixes the client may reach, the headers sent with every request
+/// (which may carry a secret), and named substitutions applied to a request
+/// URL (`{name}` becomes the pair's value). A spec file
 /// imports this package and makes its unbound value a ClientSpec, so the loader
 /// compiles it and gets exactly the structure it needs to build the client:
 ///
 ///   http = (#import "want:http")
 ///   (http.ClientSpec {
 ///       .allowed_prefixes = ["https://api.github.com/"]
-///       .headers = [{.key = "Accept" .value = "application/json"}]
-///       .credentials = [{.key = "GITHUB_TOKEN" .header = "authorization" .prefix = "Bearer "}]
+///       .headers = [{.key = "Accept" .value = "application/json"} {.key = "authorization" .value = "Bearer <token>"}]
+///       .parameters = []
 ///   })
 .ClientSpec = (#Struct {
 	.allowed_prefixes = (#List String)
 	.headers          = (#List Header)
-	.credentials      = (#List Credential)
+	.parameters       = (#List (#Product String String))
 })
 
 /// Method is the HTTP request method. It mirrors the host's sys/http enum

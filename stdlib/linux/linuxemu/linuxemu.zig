@@ -31,8 +31,9 @@ const svc = @import("dnu/svc");
 const cap = svc.cap;
 
 /// posix is the path/descriptor filesystem the guest's file syscalls go to,
-/// built on the virtio-fs FUSE protocol.
-pub const posix = @import("posix.zig");
+/// built on the virtio-fs FUSE protocol. It lives in `dnu/svc` and is
+/// re-exported here so a linuxemu user keeps naming it through this module.
+pub const posix = svc.posix;
 
 /// Process is the one emulated process, and Thread is one task in it.
 pub const Process = @import("Process.zig");

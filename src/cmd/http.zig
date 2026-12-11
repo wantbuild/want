@@ -1,7 +1,7 @@
 //! http loads the named HTTP clients supplied on a publish command line.
 //!
 //! `--http NAME:PATH` compiles the client spec at `PATH` and pairs it with
-//! `NAME`, matching the names a WANT's `.http` grants declare. The spec is a
+//! `NAME`, matching the names a WANT's `.allow` grants declare. The spec is a
 //! spore script that imports `want:http` and ends with a `ClientSpec` value,
 //! so the loader compiles it and gets exactly the structure it needs to build
 //! the client:
@@ -9,7 +9,7 @@
 //!   http = (#import "want:http")
 //!   (http.ClientSpec {
 //!       .allowed_prefixes = ["https://api.github.com/"]
-//!       .headers = [{.key = "Accept" .value = "application/json"}]
+//!       .headers = [{.key = "Accept" .value = "application/json"} {.key = "authorization" .value = "Bearer <token>"}]
 //!   })
 //!
 //! A PATH starting with `@` is not a host path: the rest is looked up in the
@@ -168,12 +168,11 @@ fn deinitSpec(alloc: std.mem.Allocator, spec: sys.http.ClientSpec) void {
         alloc.free(h.value);
     }
     alloc.free(spec.headers);
-    for (spec.credentials) |cred| {
-        alloc.free(cred.key);
-        alloc.free(cred.header);
-        alloc.free(cred.prefix);
+    for (spec.parameters) |p| {
+        alloc.free(p[0]);
+        alloc.free(p[1]);
     }
-    alloc.free(spec.credentials);
+    alloc.free(spec.parameters);
 }
 
 /// reportDiags renders a failed spec compile's diagnostics as
@@ -226,8 +225,8 @@ test "compileSpec compiles a want:http ClientSpec script" {
         \\http = (#import "want:http")
         \\(http.ClientSpec {
         \\  .allowed_prefixes = ["https://api.github.com/"]
-        \\  .headers = [{.key = "Accept" .value = "application/json"}]
-        \\  .credentials = [{.key = "GITHUB_TOKEN" .header = "authorization" .prefix = "Bearer "}]
+        \\  .headers = [{.key = "Accept" .value = "application/json"} {.key = "authorization" .value = "Bearer test-token"}]
+        \\  .parameters = []
         \\})
         \\
     ;
@@ -235,11 +234,9 @@ test "compileSpec compiles a want:http ClientSpec script" {
     defer deinitSpec(alloc, spec);
     try std.testing.expectEqual(@as(usize, 1), spec.allowed_prefixes.len);
     try std.testing.expectEqualStrings("https://api.github.com/", spec.allowed_prefixes[0]);
-    try std.testing.expectEqual(@as(usize, 1), spec.headers.len);
+    try std.testing.expectEqual(@as(usize, 2), spec.headers.len);
     try std.testing.expectEqualStrings("Accept", spec.headers[0].key);
     try std.testing.expectEqualStrings("application/json", spec.headers[0].value);
-    try std.testing.expectEqual(@as(usize, 1), spec.credentials.len);
-    try std.testing.expectEqualStrings("GITHUB_TOKEN", spec.credentials[0].key);
-    try std.testing.expectEqualStrings("authorization", spec.credentials[0].header);
-    try std.testing.expectEqualStrings("Bearer ", spec.credentials[0].prefix);
+    try std.testing.expectEqualStrings("authorization", spec.headers[1].key);
+    try std.testing.expectEqualStrings("Bearer test-token", spec.headers[1].value);
 }

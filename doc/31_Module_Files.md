@@ -54,46 +54,51 @@ ceiling, so it bounds each child job, not the build job itself.  `want init`
 does not write a `.budget` (a WANT with none builds unconstrained at the
 module level).
 
-## `.secrets`
-`.secrets` grants named secrets to the module's planning files.  It is a list
+## `.allow`
+`.allow` grants named parameters to the module's planning files.  It is a list
 of `{paths, names}` tuples, where `paths` is a `paths.Set` matched against a
-planning file's module-root-relative path, and `names` is the list of secret
+planning file's module-root-relative path, and `names` is the list of parameter
 names that file may access:
 
 ```spore
 paths = (#import "want:build/paths")
 
-.secrets = [
+.allow = [
     {{.all = {}}, ["cloudflare"]},                       // the whole module
     {(paths.prefix "site/"), ["S3_KEY"]},                // files under site/
     {(paths.unit "build/doc.want"), ["DOCS_TOKEN"]},     // one file
 ]
 ```
 
-Only `want build --publish` uses secrets.  Each matching target's build and
-sink contexts receive the granted names as a `(#List (#Port Unit Unit))` in
-grant order (first occurrence wins), so a sink reads the first granted secret
-with `(#listslot ctx.secrets 0)`.  The names must be supplied on the command
-line:
+A name resolves against both the secrets supplied on the command line and the
+HTTP clients: when a secret and an HTTP client share a name, both are granted.
+Only `want build --publish` uses the grants.  Each matching target's build and
+sink contexts receive the secret names as a `(#List (#Port Unit Unit))` in
+grant order (first occurrence wins) and the HTTP clients as
+`(#List http.Client)`, so a sink reads the first granted secret with
+`(#listslot ctx.secrets 0)` and the first client with `(#listslot ctx.http 0)`.
+The names must be supplied on the command line:
 
 - `--secret NAME:PATH` — a single secret: the file's bytes.
 - `--secrets NAME:PATH` — a spore package whose exports are the map entries:
 
   ```spore
   .CLOUDFLARE_API_TOKEN = "..."
-  .CLOUDFLARE_ACCOUNT_ID = "..."
   ```
 
-`--secrets cloudflare:~/.config/want/cloudflare.sp` supplies the map under the
-name `cloudflare`, matching the grant above.  A GitHub release upload takes a
-file exporting `.GITHUB_TOKEN` in the same way:
-`--secrets github:~/.config/want/github.sp`.  A name supplied twice is an
-error; names supplied but unused are ignored.  A publish build fails before
-running any target if a file it will publish is granted a name that was not
-supplied.  Secret values are loaded into memory (never the content store), and
-only port tokens travel through tasks.  Keep secret files outside the module
-tree (or dot-ignored, as `.*` in the default `.wantignore`) so the workspace
-import does not capture them as ordinary sources.
+- `--http NAME:PATH` — an HTTP client spec (`PATH` starting with `@` names a
+  spec in the config's http directory).
+
+`--http cloudflare:~/.config/want/cloudflare.sp` supplies the HTTP client under
+the name `cloudflare`, matching the grant above; if a secret with the same name
+is also supplied, both are granted.  A name supplied twice is an error; names
+supplied but unused are ignored.  A publish build fails before running any
+target if a file it will publish is granted a name that was supplied neither as
+a secret nor as an HTTP client.  Secret values are loaded into memory (never
+the content store), and only port tokens travel through tasks.  Keep secret
+files outside the module tree (or dot-ignored, as `.*` in the default
+`.wantignore`) so the workspace import does not capture them as ordinary
+sources.
 
 ## `.wantignore`
 Which paths are imported into the module is configured separately, by a root

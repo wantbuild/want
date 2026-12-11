@@ -113,7 +113,7 @@ output as `ctx.input`, and reaches the outside world through the job port and
 the capabilities in `build.SinkCtx`.
 
 Secrets reach a sink through `ctx.secrets`, a list of ports in the order the
-WANT's `.secrets` grants name them.  Supply them on the command line:
+WANT's `.allow` grants name them.  Supply them on the command line:
 
 ```shell
 # one raw secret

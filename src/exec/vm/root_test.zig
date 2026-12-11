@@ -1162,7 +1162,7 @@ fn sandboxConfig(alloc: std.mem.Allocator, guest_path: []const u8, argv: []const
         net_queue_len: u32,
     };
     const queue_off: u32 = 0x100000;
-    const queue_len: u32 = 65536;
+    const queue_len: u32 = 2107024;
     const header_len: u32 = @sizeOf(Config);
     const path_len: u32 = @intCast(guest_path.len);
     var argv_buf: std.ArrayList(u8) = .empty;
@@ -1228,7 +1228,7 @@ fn runUsermodeGuest(system: *System, io: std.Io, alloc: std.mem.Allocator, ro: s
         .config = cfg,
         .mounts = &.{.{
             .addr = 0x0300_0000 + 0x100000,
-            .len = 65536,
+            .len = 2107024,
             .kind = .{ .fs = {} },
             .lower = rootfs,
         }},
@@ -1307,4 +1307,322 @@ test "vm.amd64_u runs a Go guest and captures its output" {
     const out = try wantfs.readFileAlloc(io, alloc, ro, seg, "out/result.txt");
     defer alloc.free(out);
     try std.testing.expectEqualStrings("sum=999000\n", out);
+}
+
+/// sandboxConfig builds the `dnu/user/sandbox` scenario blob: the magic and
+/// version, then the fs and http region offsets and lengths, all little-endian.
+/// It mirrors `stdlib/dnu/user/sandbox.zig`'s `Config`.
+fn dnuSandboxConfig(alloc: std.mem.Allocator, fs_off: u32, fs_len: u32, http_off: u32, http_len: u32) ![]u8 {
+    const Config = extern struct {
+        magic: u32,
+        version: u32,
+        fs_off: u32,
+        fs_len: u32,
+        http_off: u32,
+        http_len: u32,
+    };
+    const cfg = Config{
+        .magic = 0x4e554448, // "HDUN"
+        .version = 1,
+        .fs_off = fs_off,
+        .fs_len = fs_len,
+        .http_off = http_off,
+        .http_len = http_len,
+    };
+    return alloc.dupe(u8, std.mem.asBytes(&cfg));
+}
+
+test "vm.amd64_u runs a dnu guest over the fs and http devices" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const mock = @import("../io/http_mock.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+    const rw = system.store.rw();
+
+    const program = (try usermodeElf(io, alloc, rw.wo(), "httpguest-amd64")) orelse return error.SkipZigTest;
+    defer program.deinit(alloc);
+    if (!hasQemu(io)) return error.SkipZigTest;
+
+    // A loopback server answers every path with "pong"; the granted client
+    // allows only the server's origin, so the request URL is the only host
+    // reachable.
+    var server = try mock.MockServer.init(alloc, io, "127.0.0.1", "pong");
+    defer server.deinit();
+    try server.start();
+    var std_http = std.http.Client{ .allocator = alloc, .io = io };
+    defer std_http.deinit();
+    var client = sys.http.HTTPClient{ .client = &std_http, .prefixes = &.{server.base_host}, .headers = &.{} };
+    const port = try system.add_port(.{ .http_client = &client });
+    defer system.drop_port(port);
+
+    // The read-only lower holds /url.txt naming the server.
+    try tmp.dir.createDirPath(io, "lower");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lower/url.txt", .data = server.base_host });
+    const lower = try importTmpFile(io, alloc, rw.wo(), tmp.dir, "lower");
+    defer lower.deinit(alloc);
+
+    const fs_off: u32 = 1048576;
+    const fs_len: u32 = 2107024;
+    const http_off: u32 = 3155600;
+    const http_len: u32 = 2101248;
+    const base: u64 = 0x0300_0000;
+    const cfg = try dnuSandboxConfig(alloc, fs_off, fs_len, http_off, http_len);
+    defer alloc.free(cfg);
+
+    const vtask = vm.AMD64UTask{
+        .program = program,
+        .config = cfg,
+        .mounts = &.{
+            .{ .addr = base + fs_off, .len = fs_len, .kind = .{ .fs = {} }, .lower = lower },
+            .{ .addr = base + http_off, .len = http_len, .kind = .{ .http = port } },
+        },
+    };
+    const task = sys.Task{
+        .op_name = try myccanon.SmallString.init(vm.OP_AMD64_U),
+        .input = try exec_root.task_marshaller.makeAnyValue(vm.AMD64UTask, io, rw.wo(), vtask),
+    };
+    const spawned = try system.spawnWithBudget(rw.ro(), task, .{
+        .memory = 512 << 20,
+        .cpu = sys.cpu_per_core,
+        .timeout = 120,
+    });
+    const res = spawned[1].await() catch |err| switch (err) {
+        error.Canceled => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok = switch (res) {
+        .ok => |ok| ok,
+        .err => |val| {
+            const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+            const fail = exec_root.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, rw.ro(), val) catch return error.UnexpectedFailure;
+            std.debug.print("vm.amd64_u failed: {s}\n", .{fail.code});
+            return error.UnexpectedFailure;
+        },
+    };
+    const vres = try exec_root.task_marshaller.unwrapAnyValue(vm.VmResult, io, alloc, rw.ro(), ok.value);
+    const seg = switch (vres.output) {
+        .virtiofs => |s| s,
+        .none => return error.MissingOutput,
+        .block => return error.UnexpectedBlockOutput,
+    };
+    defer seg.deinit(alloc);
+    const out = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "out.txt");
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("pong", out);
+}
+
+test "vm.amd64_u runs the github upload guest over the http device" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const github_mock = @import("github_mock.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+    const rw = system.store.rw();
+
+    const program = (try usermodeElf(io, alloc, rw.wo(), "github-guest-amd64")) orelse return error.SkipZigTest;
+    defer program.deinit(alloc);
+    if (!hasQemu(io)) return error.SkipZigTest;
+
+    var server = try github_mock.MockServer.init(alloc, io, "127.0.0.1");
+    defer server.deinit();
+    // Exercise the replace path: a.txt already exists on the release.
+    server.existing_assets = &.{"a.txt"};
+    try server.start();
+
+    var std_http = std.http.Client{ .allocator = alloc, .io = io };
+    defer std_http.deinit();
+    var client = sys.http.HTTPClient{ .client = &std_http, .prefixes = &.{server.base_host}, .headers = &.{} };
+    const port = try system.add_port(.{ .http_client = &client });
+    defer system.drop_port(port);
+
+    // The mounted lower tree: the request and the two asset files.
+    const req = try std.fmt.allocPrint(alloc, "{s}\no\nr\nv1\na.txt\nb.bin\n", .{server.base_host});
+    defer alloc.free(req);
+    try tmp.dir.createDirPath(io, "lower/assets");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lower/request", .data = req });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lower/assets/a.txt", .data = "alpha" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lower/assets/b.bin", .data = "beta" });
+    const lower = try importTmpFile(io, alloc, rw.wo(), tmp.dir, "lower");
+    defer lower.deinit(alloc);
+
+    const fs_off: u32 = 1048576;
+    const fs_len: u32 = 2107024;
+    const http_off: u32 = 3155600;
+    const http_len: u32 = 2101248;
+    const base: u64 = 0x0300_0000;
+    const cfg = try dnuSandboxConfig(alloc, fs_off, fs_len, http_off, http_len);
+    defer alloc.free(cfg);
+
+    const vtask = vm.AMD64UTask{
+        .program = program,
+        .config = cfg,
+        .mounts = &.{
+            .{ .addr = base + fs_off, .len = fs_len, .kind = .{ .fs = {} }, .lower = lower },
+            .{ .addr = base + http_off, .len = http_len, .kind = .{ .http = port } },
+        },
+    };
+    const task = sys.Task{
+        .op_name = try myccanon.SmallString.init(vm.OP_AMD64_U),
+        .input = try exec_root.task_marshaller.makeAnyValue(vm.AMD64UTask, io, rw.wo(), vtask),
+    };
+    const spawned = try system.spawnWithBudget(rw.ro(), task, .{
+        .memory = 512 << 20,
+        .cpu = sys.cpu_per_core,
+        .timeout = 120,
+    });
+    const res = spawned[1].await() catch |err| switch (err) {
+        error.Canceled => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok = switch (res) {
+        .ok => |ok| ok,
+        .err => |val| {
+            const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+            const fail = exec_root.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, rw.ro(), val) catch return error.UnexpectedFailure;
+            std.debug.print("vm.amd64_u failed: {s}\n", .{fail.code});
+            return error.UnexpectedFailure;
+        },
+    };
+    const vres = try exec_root.task_marshaller.unwrapAnyValue(vm.VmResult, io, alloc, rw.ro(), ok.value);
+    const seg = switch (vres.output) {
+        .virtiofs => |s| s,
+        .none => return error.MissingOutput,
+        .block => return error.UnexpectedBlockOutput,
+    };
+    defer seg.deinit(alloc);
+
+    const out_json = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "result.json");
+    defer alloc.free(out_json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out_json, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, 1), obj.get("release_id").?.integer);
+    try std.testing.expectEqual(@as(usize, 2), obj.get("assets").?.array.items.len);
+
+    // The mock saw the release lookup, the delete of the existing asset, and
+    // one upload per file.
+    try std.testing.expect(github_mock.Request.find(server.requests.items, .GET, "/releases/tags/v1") != null);
+    try std.testing.expect(github_mock.Request.find(server.requests.items, .DELETE, "/releases/assets/50") != null);
+    try std.testing.expect(github_mock.Request.find(server.requests.items, .POST, "?name=a.txt") != null);
+    try std.testing.expect(github_mock.Request.find(server.requests.items, .POST, "?name=b.bin") != null);
+}
+
+test "vm.amd64_u runs the cloudflare deploy guest over the http device" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const cf_mock = @import("cloudflare_mock.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+    const rw = system.store.rw();
+
+    const program = (try usermodeElf(io, alloc, rw.wo(), "cloudflare-guest-amd64")) orelse return error.SkipZigTest;
+    defer program.deinit(alloc);
+    if (!hasQemu(io)) return error.SkipZigTest;
+
+    const deployment_json = "{\"success\":true,\"result\":{\"id\":\"dep1\",\"url\":\"https://proj.pages.dev\",\"environment\":\"production\",\"short_id\":\"s1\",\"project_name\":\"proj\"}}";
+    var server = try cf_mock.MockServer.init(alloc, io, "127.0.0.1", deployment_json);
+    defer server.deinit();
+    try server.start();
+
+    // The client carries the account API token as its credential header; the
+    // guest's JWT requests must override it, while upload-token/deployments
+    // get the API token from the host.
+    var std_http = std.http.Client{ .allocator = alloc, .io = io };
+    defer std_http.deinit();
+    var api_headers = [_]sys.http.Header{.{ .key = "authorization", .value = "Bearer api-token" }};
+    var api_params = [_]sys.http.Parameter{.{ "CLOUDFLARE_ACCOUNT_ID", "acct" }};
+    var client = sys.http.HTTPClient{ .client = &std_http, .prefixes = &.{server.base_host}, .headers = &api_headers, .parameters = &api_params };
+    const port = try system.add_port(.{ .http_client = &client });
+    defer system.drop_port(port);
+
+    // base, project, branch (empty = production), message (empty). The account
+    // is a host-resolved placeholder.
+    const req = try std.fmt.allocPrint(alloc, "{s}\nproj\n\n\n", .{server.api_base});
+    defer alloc.free(req);
+    try tmp.dir.createDirPath(io, "lower/assets/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lower/request", .data = req });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lower/assets/index.html", .data = "<html>hi</html>" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lower/assets/sub/app.js", .data = "console.log(1)" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lower/assets/logo.png", .data = "PNGDATA" });
+    const lower = try importTmpFile(io, alloc, rw.wo(), tmp.dir, "lower");
+    defer lower.deinit(alloc);
+
+    const fs_off: u32 = 1048576;
+    const fs_len: u32 = 2107024;
+    const http_off: u32 = 3155600;
+    const http_len: u32 = 2101248;
+    const base: u64 = 0x0300_0000;
+    const cfg = try dnuSandboxConfig(alloc, fs_off, fs_len, http_off, http_len);
+    defer alloc.free(cfg);
+
+    const vtask = vm.AMD64UTask{
+        .program = program,
+        .config = cfg,
+        .mounts = &.{
+            .{ .addr = base + fs_off, .len = fs_len, .kind = .{ .fs = {} }, .lower = lower },
+            .{ .addr = base + http_off, .len = http_len, .kind = .{ .http = port } },
+        },
+    };
+    const task = sys.Task{
+        .op_name = try myccanon.SmallString.init(vm.OP_AMD64_U),
+        .input = try exec_root.task_marshaller.makeAnyValue(vm.AMD64UTask, io, rw.wo(), vtask),
+    };
+    const spawned = try system.spawnWithBudget(rw.ro(), task, .{
+        .memory = 512 << 20,
+        .cpu = sys.cpu_per_core,
+        .timeout = 120,
+    });
+    const res = spawned[1].await() catch |err| switch (err) {
+        error.Canceled => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok = switch (res) {
+        .ok => |ok| ok,
+        .err => |val| {
+            const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+            const fail = exec_root.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, rw.ro(), val) catch return error.UnexpectedFailure;
+            std.debug.print("vm.amd64_u failed: {s}\n", .{fail.code});
+            return error.UnexpectedFailure;
+        },
+    };
+    const vres = try exec_root.task_marshaller.unwrapAnyValue(vm.VmResult, io, alloc, rw.ro(), ok.value);
+    const seg = switch (vres.output) {
+        .virtiofs => |s| s,
+        .none => return error.MissingOutput,
+        .block => return error.UnexpectedBlockOutput,
+    };
+    defer seg.deinit(alloc);
+
+    const out_json = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "result.json");
+    defer alloc.free(out_json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out_json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("https://proj.pages.dev", parsed.value.object.get("url").?.string);
+
+    const token_req = cf_mock.Request.find(server.requests.items, .GET, "/upload-token") orelse return error.MissingUploadToken;
+    try std.testing.expectEqualStrings("Bearer api-token", token_req.authorization);
+    const check_req = cf_mock.Request.find(server.requests.items, .POST, "/check-missing") orelse return error.MissingCheckMissing;
+    try std.testing.expectEqualStrings("Bearer test-upload-jwt", check_req.authorization);
+    const upload_req = cf_mock.Request.find(server.requests.items, .POST, "/assets/upload") orelse return error.MissingUpload;
+    try std.testing.expectEqualStrings("Bearer test-upload-jwt", upload_req.authorization);
+    try std.testing.expect(cf_mock.Request.find(server.requests.items, .POST, "/upsert-hashes") != null);
+    const dep_req = cf_mock.Request.find(server.requests.items, .POST, "/deployments") orelse return error.MissingDeployment;
+    try std.testing.expectEqualStrings("Bearer api-token", dep_req.authorization);
+    try std.testing.expect(std.mem.indexOf(u8, dep_req.body, "\"manifest\"") != null);
 }

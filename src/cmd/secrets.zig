@@ -8,7 +8,7 @@
 //! rest of the path is looked up in the config's secret directory (see
 //! Config.getSecret/getSecrets), so `--secrets cloudflare:@map.sp` loads the
 //! map kept at $WANT_CONFIG_DIR/secret/map.sp. Both forms are matched against
-//! the names a WANT's `.secrets` grants declare; the build attaches the
+//! the names a WANT's `.allow` grants declare; the build attaches the
 //! resulting ports to the build and sink contexts of the matching planning
 //! files.
 //!

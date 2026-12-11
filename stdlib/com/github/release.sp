@@ -1,9 +1,19 @@
-b = (#import "build")
+b   = (#import "build")
+dnu = (#import "dnu")
+vm  = (#import "vm")
+str = (#import "core:strings")
 
-/// release.sp uploads a directory of artifacts to an existing GitHub release
-/// through the io.push_github_release op. The release is selected by its tag;
-/// every top-level file in the asset tree becomes one release asset, and an
-/// asset whose name already exists on the release is replaced.
+/// release.sp uploads a directory of artifacts to an existing GitHub release.
+/// The release is selected by its tag; every top-level file in the asset tree
+/// becomes one release asset, and an asset whose name already exists on the
+/// release is replaced.
+///
+/// The upload runs as the dnu guest in this package: uploadRelease assembles
+/// the embedded sources into a tree, builds bin/github with the pinned Zig
+/// toolchain, then boots the guest under vm.amd64_u with the assets (and the
+/// /request file) on an fs mount and the context's HTTP client on an http
+/// mount. A request failure exits the guest non-zero, which fails the VM job
+/// and so the build.
 
 /// UploadOpts groups the release selection: the owner and repository that
 /// hold the release, and the tag that names it.
@@ -13,48 +23,50 @@ b = (#import "build")
 	.tag   = String
 })
 
-/// UploadTask is the io.push_github_release op's input: the release selection,
-/// the asset tree, and the credential port. The field order mirrors the
-/// host's github.ReleaseUploadTask, which unwraps it.
-.UploadTask = (#Struct {
-	.owner   = String
-	.repo    = String
-	.tag     = String
-	.assets  = b.FS
-	.secrets = (#Port Unit Unit)
-})
-
-/// mkUploadTask builds an op task from the GitHub context, the release
-/// options, and the asset tree.
-mkUploadTask = \(ctx: Ctx, opts: UploadOpts, assets: b.FS) UploadTask {
-	{.owner = opts.owner .repo = opts.repo .tag = opts.tag .assets = assets .secrets = ctx.secrets}
+appendLine = \(s: String, line: String) String {
+	(str.appendByte (#concat s line) (Byte 10))
 }
 
-/// Asset is one uploaded release asset, as GitHub reports it.
-.Asset = (#Struct {
-	.id                   = B64
-	.name                 = String
-	.size                 = B64
-	.content_type         = String
-	.browser_download_url = String
-})
+joinLinesFrom = \(lines: (#List String), i: B32, acc: String) String {
+	(#match (#listlen lines) {
+		i => acc,
+		_ => (#apply self ((#Product (#List String) B32 String) {lines, (#add i 1), (appendLine acc (lines i))})),
+	})
+}
 
-/// ReleaseUpload is the op's result: the release and the assets it now
-/// carries.
-.ReleaseUpload = (#Struct {
-	.owner      = String
-	.repo       = String
-	.tag        = String
-	.release_id = B64
-	.assets     = (#List Asset)
-})
+/// mkRequest is the guest's /request file: the API base, owner, repo, and tag,
+/// each on its own line, then one line per asset name. The guest splits on
+/// newlines, so no value may contain one.
+mkRequest = \(opts: UploadOpts, names: (#List String)) String {
+	head = (appendLine (appendLine (appendLine (appendLine "" apiBase) opts.owner) opts.repo) opts.tag)
+
+	(joinLinesFrom names 0 head)
+}
+
+/// someHttp is the Some case of the `.http` optional in dnu.Sandbox. `vm.some`
+/// is the FS-typed optional, so the port optional needs its own constructor.
+someHttp = \(p: (#Port Unit Unit)) (#Sum Unit (#Port Unit Unit)) {
+	((#Sum Unit (#Port Unit Unit)) 1: p)
+}
 
 /// uploadRelease uploads every top-level file in `assets` as a release asset
 /// on the existing release named by `opts`. An asset whose name already
 /// exists on the release is deleted and re-uploaded, so a repeat run leaves
-/// the release carrying exactly the tree's files.
-.uploadRelease = \(ctx: Ctx, opts: UploadOpts, assets: b.FS) ReleaseUpload {
-	task = (mkUploadTask ctx opts assets)
+/// the release carrying exactly the tree's files. The result is the guest's
+/// VmResult; its output tree is the writable upper, holding the guest's
+/// /result.json (and /error.txt on a failure).
+.uploadRelease = \(ctx: Ctx, opts: UploadOpts, assets: b.FS) vm.VmResult {
+	jc    = ctx.jobs
+	prog  = (buildGuest jc)
+	names = (b.ls jc assets "")
+	req   = (mkRequest opts names)
+	reqfs = (b.fsAssemble jc [(b.ent "request" (b.file jc req 0o100644))])
+	lower = (b.merge jc [reqfs (b.place jc assets "assets/")])
+	sb    = (dnu.Sandbox {
+		.program = prog
+		.lower   = (vm.some lower)
+		.http    = (someHttp ctx.http)
+	})
 
-	(#unwrap ReleaseUpload (b.await ctx.jobs (b.spawn ctx.jobs (b.budget ctx.jobs) (b.SmallString "io.push_github_release") (#anyValue task))))
+	(dnu.runAmd64 jc (b.budget jc) sb)
 }

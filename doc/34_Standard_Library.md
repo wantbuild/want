@@ -206,30 +206,70 @@ git binary with no package manager or network.
 
 ## `github`
 Upload release assets to an existing GitHub release (`stdlib/com/github`).
-Credentials come from a `--secrets` map whose only required export is
-`.GITHUB_TOKEN`, a token with write access to the repository's releases
-(contents: write).  The preferred setup is a spore file:
+The upload runs as a dnu usermode guest over the HTTP device: the spore
+package embeds the guest sources and the `dnu` sources, builds them with the
+pinned Zig toolchain, and runs the guest with the asset tree and a request
+file on a virtiofs mount and a granted HTTP client on an http mount. The token
+is never in the guest or a task: the `--http` client resolves it into an
+authorization header, and the guest sends only the per-request headers.
+
+The token is in the `--http` client spec itself: the authorization header
+carries the value, so a spec file holds its own secret and no `--secrets` map is
+needed.
+The WANT grants the client to the publishing file.
 
 ```spore
-.GITHUB_TOKEN = "..."
+// ~/.config/want/http/github: the client spec (it holds the token)
+http = (#import "want:http")
+(http.ClientSpec {
+    .allowed_prefixes = ["https://api.github.com/" "https://uploads.github.com/"]
+    .headers = [{.key = "Accept" .value = "application/vnd.github+json"} {.key = "authorization" .value = "Bearer <github token>"}]
+    .parameters = []
+})
 ```
 
 ```shell
-want build --publish --secrets github:~/.config/want/github.sp
+want build --publish --http github:@github
 ```
 
-- `Ctx`: the GitHub context (`(#Struct {.jobs = JobCtx .secrets = (#Port Unit
+- `Ctx`: the GitHub context (`(#Struct {.jobs = JobCtx .http = (#Port Unit
   Unit)})`); build it once with `new`.
-- `new jc secrets -> Ctx`: bind the job port and the secrets port granted by
-  the WANT's `.secrets`.
+- `new jc http -> Ctx`: bind the job port and the HTTP client granted by the
+  WANT's `.allow`.
 - `UploadOpts`: `(#Struct {.owner = String .repo = String .tag = String})`,
   naming the existing release to attach assets to.
-- `Asset`: one uploaded asset (`.id`, `.name`, `.size`, `.content_type`,
-  `.browser_download_url`).
-- `ReleaseUpload`: the op's result: the release and the assets it now carries.
-- `uploadRelease ctx opts assets -> ReleaseUpload`: upload every top-level
-  file in `assets` as an asset of the named release; an existing asset with
-  the same name is replaced.
+- `uploadRelease ctx opts assets -> vm.VmResult`: upload every top-level file
+  in `assets` as an asset of the named release; an existing asset with the
+  same name is replaced. The output tree is the writable upper holding the
+  guest's `/result.json` (and `/error.txt` on failure).
+
+## `cloudflare`
+Deploy a static site to a Cloudflare Pages project (`stdlib/com/cloudflare`).
+Like `github`, the deploy runs as a dnu usermode guest over the HTTP device.
+The account id stays out of the guest: the client spec declares a
+`{CLOUDFLARE_ACCOUNT_ID}` URL placeholder, and a `CLOUDFLARE_ACCOUNT_ID`
+parameter whose value the host substitutes into the request URL (and the
+allowed prefix) before the check. The API token is an
+authorization header value in the spec.
+
+- `Ctx`: `(#Struct {.jobs = JobCtx .http = (#Port Unit Unit)})`; `new jc http`.
+- `DeployOpts`: `(#Struct {.project = String .branch = String .commit_message
+  = String})`; an empty branch deploys to the project's production branch.
+- `deployPreview ctx opts assets -> vm.VmResult`: upload the asset tree and
+  create the deployment on the branch. The output tree holds the guest's
+  `/result.json`.
+
+The WANT grants the `cloudflare` http client, and `--http cloudflare:@cloudflare`
+supplies it (the spec file holds the token):
+
+```spore
+http = (#import "want:http")
+(http.ClientSpec {
+    .allowed_prefixes = ["https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/"]
+    .headers = [{.key = "authorization" .value = "Bearer <api token>"}]
+    .parameters = [("CLOUDFLARE_ACCOUNT_ID", "<account id>")]
+})
+```
 
 ## `go`
 The pinned Go toolchain (`stdlib/lang/go`).
