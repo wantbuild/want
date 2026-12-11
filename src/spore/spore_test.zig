@@ -15,6 +15,26 @@ fn evalScript(s: *spore.Session, comptime T: type, io: std.Io, allocator: std.me
     };
 }
 
+/// EmbedPair is the element of an `#embedFiles` result as a Zig type: the
+/// mycelium Product[String, String] core:spore's Files holds. A plain Zig
+/// array ([2][]const u8) cannot stand in here: its marshalled element pads
+/// the two String cells apart, while the list blob packs them.
+const EmbedPair = myc.Product(&.{ myc.String, myc.String });
+
+/// expectEmbedFiles reads each (path, contents) pair of an `#embedFiles`
+/// result out of the store and compares it with `want`.
+fn expectEmbedFiles(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, got: []const EmbedPair, want: []const [2][]const u8) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    for (got, want) |pair, exp| {
+        const path = try myc.List(u8).loadRun(pair.data.@"0", io, alloc, ro);
+        defer alloc.free(path.items);
+        const contents = try myc.List(u8).loadRun(pair.data.@"1", io, alloc, ro);
+        defer alloc.free(contents.items);
+        try std.testing.expectEqualStrings(exp[0], path.items);
+        try std.testing.expectEqualStrings(exp[1], contents.items);
+    }
+}
+
 test "session builds a simple multi-file package" {
     // The Session owns the loaded source FileSlices, so an arena is used to
     // release them all at once.
@@ -362,6 +382,23 @@ test "session compiles the bits stdlib package" {
     _ = try buildExpectClean(&session, "core:bits");
 }
 
+test "session compiles the spore stdlib package" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    // core:spore exports the Files type #embedFiles produces; building it
+    // proves the alias resolves to (#List (#Product String String)).
+    const pkg = try buildExpectClean(&session, "core:spore");
+    try std.testing.expectEqual(@as(usize, 1), pkg.ns.len);
+}
+
 test "session compiles the strings stdlib package" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -662,4 +699,105 @@ test "session build compiles a file path as a script" {
 
     const entry = try pkg.main(io, allocator, store.ro());
     try std.testing.expectEqual(myc.TypeCode.PROC, entry._type.type2.code);
+}
+
+test "DirSource embedFiles returns a sorted directory tree" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // A file outside assets/ is not part of the embedded tree.
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "not embedded" });
+    try tmp.dir.createDirPath(io, "assets/sub");
+    // Written out of order so the test proves the result is sorted by path.
+    try tmp.dir.writeFile(io, .{ .sub_path = "assets/sub/c.txt", .data = "sea" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "assets/b.txt", .data = "bee" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "assets/a.txt", .data = "ay" });
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var ds = spore.DirSource.init(tmp.dir, null);
+    var session = try spore.Session.init(allocator, &.{ds.source()}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    const got = try evalScript(&session, []const EmbedPair, io, allocator, "(#embedFiles \"assets\")\n");
+    // A nested file is named by its path relative to the embedded directory;
+    // the file outside assets/ is not part of the tree.
+    try expectEmbedFiles(io, allocator, store.ro(), got, &.{
+        .{ "a.txt", "ay" },
+        .{ "b.txt", "bee" },
+        .{ "sub/c.txt", "sea" },
+    });
+}
+
+test "JSONSource embedFiles returns the string keys under a directory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var js = spore.JSONSource.init(
+        "{\"assets/b.txt\":\"bee\",\"assets/a.txt\":\"ay\",\"assets/sub/c.txt\":\"sea\",\"outside.txt\":\"no\"}",
+    );
+    var session = try spore.Session.init(allocator, &.{js.source()}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    const got = try evalScript(&session, []const EmbedPair, std.testing.io, allocator, "(#embedFiles \"assets\")\n");
+    try expectEmbedFiles(std.testing.io, allocator, store.ro(), got, &.{
+        .{ "a.txt", "ay" },
+        .{ "b.txt", "bee" },
+        .{ "sub/c.txt", "sea" },
+    });
+}
+
+test "WantFSSource embedFiles walks the segment's regular files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var w = try wantfs.Writer.init(allocator, store.wo());
+    defer w.deinit();
+    // wantfs requires keys in ascending order.
+    try w.putFile(io, "assets/a.txt", 0o100644, "ay");
+    try w.putFile(io, "assets/b.txt", 0o100644, "bee");
+    try w.putFile(io, "assets/sub/c.txt", 0o100644, "sea");
+    try w.putFile(io, "outside.txt", 0o100644, "no");
+    const root = try (try w.flush(io)).clone(std.testing.allocator);
+    defer root.deinit(std.testing.allocator);
+
+    var wf = spore.WantFSSource.init(store.ro(), root);
+    var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    const got = try evalScript(&session, []const EmbedPair, io, allocator, "(#embedFiles \"assets\")\n");
+    try expectEmbedFiles(io, allocator, store.ro(), got, &.{
+        .{ "a.txt", "ay" },
+        .{ "b.txt", "bee" },
+        .{ "sub/c.txt", "sea" },
+    });
+}
+
+test "embedFiles reports a missing directory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // No unnamed worktree source, so the directory cannot be loaded.
+    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    try std.testing.expectError(error.CompileFailed, session.evalScript([]const EmbedPair, std.testing.io, allocator, "(#embedFiles \"nope\")\n"));
 }

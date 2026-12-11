@@ -295,6 +295,9 @@ test "JobCompilation compiles a package and a script through jobs" {
     // A package with one imported file, so the build graph has two nodes.
     var w = try wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
+    // wantfs requires keys in ascending order.
+    try w.putFile(io, "assets/a.txt", 0o100644, "ay");
+    try w.putFile(io, "assets/b.txt", 0o100644, "bee");
     try w.putFile(io, "data.txt", 0o100644, "embedded in a job\n");
     try w.putFile(io, "lib/lib.sp", 0o100644, "a = (#import \"mod/a.sp\")\n.y = 2\n");
     try w.putFile(io, "mod/a.sp", 0o100644, ".x = 1\n");
@@ -363,4 +366,26 @@ test "JobCompilation compiles a package and a script through jobs" {
     const embedded = try session.evalScript([]const u8, io, alloc, "(#embedFile \"data.txt\")\n");
     defer alloc.free(embedded);
     try std.testing.expectEqualStrings("embedded in a job\n", embedded);
+
+    // The #embedFiles directory blob likewise travels in the compile task's
+    // EmbedTable (tagged with a sentinel key, so no new wire field is needed)
+    // and survives the job boundary: the decoded pairs unmarshal as the
+    // Product[String, String] elements of core:spore's Files.
+    const Pair = myc.Product(&.{ myc.String, myc.String });
+    const files = try session.evalScript([]const Pair, io, alloc, "(#embedFiles \"assets\")\n");
+    defer alloc.free(files);
+    try std.testing.expectEqual(@as(usize, 2), files.len);
+    try expectEmbedString(io, alloc, rw.ro(), files[0].data.@"0", "a.txt");
+    try expectEmbedString(io, alloc, rw.ro(), files[0].data.@"1", "ay");
+    try expectEmbedString(io, alloc, rw.ro(), files[1].data.@"0", "b.txt");
+    try expectEmbedString(io, alloc, rw.ro(), files[1].data.@"1", "bee");
+}
+
+/// expectEmbedString reads the String `s` out of the store and compares it
+/// with `want`; the bytes of an #embedFiles pair live in the store, not in the
+/// unmarshalled value.
+fn expectEmbedString(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, s: myc.String, want: []const u8) !void {
+    const run = try myc.List(u8).loadRun(s, io, alloc, ro);
+    defer alloc.free(run.items);
+    try std.testing.expectEqualStrings(want, run.items);
 }

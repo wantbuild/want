@@ -19,7 +19,13 @@ pub fn init(data: []const u8) JSONSource {
 // source erases the importer into a Source callback bound to this
 // instance.
 pub fn source(self: *const JSONSource) Source {
-    return .{ .data = @ptrCast(@constCast(self)), .func = jsonImportFn, .is_file = jsonIsFileFn, .read_file = jsonReadFileFn };
+    return .{
+        .data = @ptrCast(@constCast(self)),
+        .func = jsonImportFn,
+        .is_file = jsonIsFileFn,
+        .read_file = jsonReadFileFn,
+        .read_dir = jsonReadDirFn,
+    };
 }
 
 // load materializes the FileSlice for `path` out of the JSON object.
@@ -132,6 +138,53 @@ fn readFile(self: *const JSONSource, io: std.Io, alloc: std.mem.Allocator, path:
 fn jsonReadFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror![]u8 {
     const j: *const JSONSource = @ptrCast(@alignCast(data));
     return j.readFile(io, alloc, path);
+}
+
+// readDir returns every string-valued key under `dir` (at any depth), named
+// by its path relative to `dir`, for `#embedFiles`. A `dir` of "" is the whole
+// object. A directory with no keys beneath it is ImportNotFound: the JSON
+// object has no directories of its own, so an empty result means the path
+// names nothing.
+fn readDir(self: *const JSONSource, io: std.Io, alloc: std.mem.Allocator, dir: []const u8) !FileSlice {
+    _ = io;
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, self.data, .{});
+    defer parsed.deinit();
+    const entries = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return error.NotJSONObject,
+    };
+
+    var files: std.ArrayList(File) = .empty;
+    errdefer {
+        for (files.items) |file| {
+            alloc.free(file.contents);
+            alloc.free(file.name);
+        }
+        files.deinit(alloc);
+    }
+
+    const prefix = if (dir.len == 0) "" else try std.fmt.allocPrint(alloc, "{s}/", .{dir});
+    defer if (dir.len != 0) alloc.free(prefix);
+
+    var it = entries.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        if (kv.value_ptr.* != .string) continue;
+        if (!std.mem.startsWith(u8, key, prefix)) continue;
+        const rest = key[prefix.len..];
+        if (rest.len == 0) continue;
+        const name = try alloc.dupe(u8, rest);
+        errdefer alloc.free(name);
+        try files.append(alloc, .{ .name = name, .contents = try alloc.dupe(u8, kv.value_ptr.string) });
+    }
+    if (files.items.len == 0) return error.ImportNotFound;
+    std.mem.sort(File, files.items, {}, lessThanFile);
+    return files.toOwnedSlice(alloc);
+}
+
+fn jsonReadDirFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!FileSlice {
+    const j: *const JSONSource = @ptrCast(@alignCast(data));
+    return j.readDir(io, alloc, path);
 }
 
 // basename returns the final path element of `path`, dropping any leading

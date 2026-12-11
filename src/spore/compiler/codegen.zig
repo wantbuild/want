@@ -2332,6 +2332,51 @@ pub fn compileEmbedFile(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     return conform(io, wo, gen, scope, diags, result, expected, node);
 }
 
+/// compileEmbedFiles lowers `(#embedFiles "dir")` to a constant
+/// `(#List (#Product String String))` (core:spore's Files): one (relative
+/// path, contents) pair per regular file under `dir`, sorted by path. The
+/// files come from the file scope's EmbedTable, where the Session stored them
+/// as one encoded blob under the EMBED_FILES_TAG-prefixed directory path. An
+/// absent directory means it could not be read, reported at the call node.
+pub fn compileEmbedFiles(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
+    if (children.len != 2) return error.EmbedArity;
+    if (children[1].tag != .String) return error.EmbedPath;
+    const dir = try gen.ab.tree().stringValue(gen.alloc, children[1]);
+    defer gen.alloc.free(dir);
+    const blob = gen.file_scope.embeds.getFilesBlob(dir) orelse {
+        diags.setDetail(error.EmbedFileNotFound, "no directory named {s} to embed", .{dir});
+        return error.EmbedFileNotFound;
+    };
+    const files = try sc.decodeEmbedFiles(gen.alloc, blob);
+    defer gen.alloc.free(files);
+
+    // Each pair is a mycelium Product[String, String] of two posted String
+    // values; the whole run of pairs is posted as the list's data blob. Posting
+    // the value here (rather than emitting CONCAT/POST_RUN nodes) keeps the
+    // program a single constant no matter how many files the directory holds.
+    const Pair = myc.Product(&.{ myc.String, myc.String });
+    const pairs = try gen.alloc.alloc(Pair, files.len);
+    defer gen.alloc.free(pairs);
+    for (files, 0..) |f, i| {
+        pairs[i] = .{ .data = .{
+            .@"0" = try myc.String.init(io, wo, f.path),
+            .@"1" = try myc.String.init(io, wo, f.contents),
+        } };
+    }
+    const list = try myc.List(Pair).initPacked(io, gen.alloc, wo, pairs);
+
+    const byte_ty = try anyTypeFor(io, wo, try byteType(io, wo));
+    const string_at = try anyTypeFor(io, wo, .{ .list = .{ .elem = byte_ty } });
+    const pair_at = try anyTypeFor(io, wo, .{ .product = &.{ string_at, string_at } });
+    const list_ty: myc.DynType = .{ .list = .{ .elem = pair_at } };
+    const list_at = try anyTypeFor(io, wo, list_ty);
+    const result = Code{
+        .node = try gen.addConst(tightBytes(myc.List(Pair), &list), list_at),
+        .ty = list_ty,
+    };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
 /// compileCidLiteral compiles a CID literal (`@<64 hex>`) to a 256-bit
 /// content-address constant. In a `(Ref T)` position it coerces to the
 /// typed reference (the same 256 bits tagged with T); in a 256-bit
@@ -3267,6 +3312,12 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             // The result is an ordinary compile-time String constant, exactly
             // like a string literal.
             .embedFile => return compileEmbedFile(io, wo, gen, scope, diags, node, kids, expected),
+            // embedFiles("dir") => (#List (#Product String String)): one
+            // (relative path, contents) pair per regular file under the
+            // directory, sorted by path. The Session read the directory and
+            // encoded it into the file scope's EmbedTable; the whole list is a
+            // compile-time constant.
+            .embedFiles => return compileEmbedFiles(io, wo, gen, scope, diags, node, kids, expected),
             // cast(T, x) => T: retype x as T without changing its bits. T is
             // a type expression resolved at compile time; the mycelium checker
             // enforces the same-width and ref-compatibility rules.

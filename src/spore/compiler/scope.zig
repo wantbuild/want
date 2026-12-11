@@ -54,6 +54,12 @@ pub const ValueIndex = std.HashMapUnmanaged(
 /// the file's bytes. The Session loads each path (the compiler cannot read
 /// files) and the compiler lowers the bytes to a String constant. A path
 /// absent from the table is error.EmbedFileNotFound.
+///
+/// An `#embedFiles` directory shares the same table: its key is the directory
+/// path prefixed with EMBED_FILES_TAG (a NUL-delimited sentinel no real path
+/// can carry) and its contents are the directory's encoded entries (see
+/// encodeEmbedFiles). That keeps one wire form for both forms, so the
+/// CompileTask needs no extra field.
 pub const EmbedTable = struct {
     entries: []const Entry = &.{},
 
@@ -71,7 +77,88 @@ pub const EmbedTable = struct {
         }
         return null;
     }
+
+    /// getFilesBlob returns the encoded directory blob an `#embedFiles`
+    /// directory loaded under `dir`, or null when the table does not hold it.
+    /// It is `get` on the sentinel-tagged key, so the two forms cannot
+    /// collide: a real file path never contains a NUL byte.
+    pub fn getFilesBlob(self: EmbedTable, dir: []const u8) ?[]const u8 {
+        for (self.entries) |e| {
+            if (!std.mem.startsWith(u8, e.path, EMBED_FILES_TAG)) continue;
+            if (std.mem.eql(u8, e.path[EMBED_FILES_TAG.len..], dir)) return e.contents;
+        }
+        return null;
+    }
 };
+
+/// EMBED_FILES_TAG prefixes an EmbedTable key that names an `#embedFiles`
+/// directory rather than an `#embedFile` file. The NUL bytes keep it out of
+/// the space of real paths (a path is a NUL-free byte string), so a tagged key
+/// can never shadow or be shadowed by a file.
+pub const EMBED_FILES_TAG = "\x00embedfiles\x00";
+
+/// EmbedFile is one file of an `#embedFiles` directory: its path relative to
+/// the embedded directory (no leading slash) and its bytes.
+pub const EmbedFile = struct {
+    path: []const u8,
+    contents: []const u8,
+};
+
+/// encodeEmbedFiles packs a directory's files into one blob so they travel in
+/// an EmbedTable entry's `contents` (and so through the CompileTask wire form)
+/// without a second wire field. The layout is a u32 count followed, per entry,
+/// by a u32 path length, the path bytes, a u32 contents length and the
+/// contents bytes; all integers are little-endian. The result is owned by
+/// `alloc`.
+pub fn encodeEmbedFiles(alloc: std.mem.Allocator, files: []const EmbedFile) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try appendU32(alloc, &out, @intCast(files.len));
+    for (files) |f| {
+        try appendU32(alloc, &out, @intCast(f.path.len));
+        try out.appendSlice(alloc, f.path);
+        try appendU32(alloc, &out, @intCast(f.contents.len));
+        try out.appendSlice(alloc, f.contents);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn appendU32(alloc: std.mem.Allocator, out: *std.ArrayList(u8), v: u32) !void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, v, .little);
+    try out.appendSlice(alloc, &buf);
+}
+
+/// decodeEmbedFiles reads back encodeEmbedFiles' blob. The returned slice is
+/// owned by `alloc`; each path and contents is a slice into `blob`, so `blob`
+/// must outlive the result. A truncated or inconsistent blob is
+/// error.InvalidEmbedFiles.
+pub fn decodeEmbedFiles(alloc: std.mem.Allocator, blob: []const u8) ![]EmbedFile {
+    var off: usize = 0;
+    const count = try readU32(blob, &off);
+    const out = try alloc.alloc(EmbedFile, count);
+    errdefer alloc.free(out);
+    for (out) |*entry| {
+        const path_len = try readU32(blob, &off);
+        if (off + path_len > blob.len) return error.InvalidEmbedFiles;
+        const path = blob[off .. off + path_len];
+        off += path_len;
+        const contents_len = try readU32(blob, &off);
+        if (off + contents_len > blob.len) return error.InvalidEmbedFiles;
+        const contents = blob[off .. off + contents_len];
+        off += contents_len;
+        entry.* = .{ .path = path, .contents = contents };
+    }
+    if (off != blob.len) return error.InvalidEmbedFiles;
+    return out;
+}
+
+fn readU32(blob: []const u8, off: *usize) !u32 {
+    if (off.* + 4 > blob.len) return error.InvalidEmbedFiles;
+    const v = std.mem.readInt(u32, blob[off.*..][0..4], .little);
+    off.* += 4;
+    return v;
+}
 
 /// FnrDef is a find-and-replace macro: a tuple of parameter symbols whose
 /// occurrences in `body` are replaced by the call's argument forms.
@@ -156,6 +243,12 @@ pub const Prim = enum {
     /// referenced file's bytes. The bytes are loaded by the Session (the
     /// compiler cannot read files) and supplied through an EmbedTable.
     embedFile,
+    /// embedFiles takes a String directory path and evaluates to a
+    /// `(#List (#Product String String))` (core:spore's Files): one
+    /// (relative path, contents) pair per regular file under the directory,
+    /// sorted by path. The files are read by the Session and supplied through
+    /// an EmbedTable entry keyed with EMBED_FILES_TAG.
+    embedFiles,
     /// main is retained only to recognize the removed `#main` directive and
     /// reject it with a clear error from the compiler.
     main,
@@ -244,6 +337,7 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "anyType", Prim.anyType },
         .{ "import", Prim.import },
         .{ "embedFile", Prim.embedFile },
+        .{ "embedFiles", Prim.embedFiles },
         .{ "main", Prim.main },
         .{ "test", Prim._test },
         .{ "match", Prim.match },

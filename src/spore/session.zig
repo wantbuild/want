@@ -224,6 +224,13 @@ pub const Source = struct {
     // `.sp` sources. `#embedFile` uses it; `path` is prefix-stripped before
     // the callback runs, and ImportNotFound means this source has no such file.
     read_file: *const fn (data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror![]u8,
+    // read_dir returns every regular file under the directory named by
+    // `path`, recursively, each with its path relative to that directory (no
+    // leading slash) and sorted by path. `#embedFiles` uses it; `path` is
+    // prefix-stripped before the callback runs, and ImportNotFound means this
+    // source has no such directory. The File names and contents are owned by
+    // `alloc`.
+    read_dir: *const fn (data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!FileSlice,
 
     // import returns ImportNotFound unless `path` starts with `prefix`; when
     // it does, it strips the prefix and dispatches the remainder to `func`.
@@ -250,6 +257,16 @@ pub const Source = struct {
             return error.ImportNotFound;
         }
         return self.read_file(self.data, io, alloc, path[self.prefix.len..]);
+    }
+
+    // readDir returns the regular files under the directory at `path`, for
+    // `#embedFiles`. Like readFile, `path` must carry this source's prefix,
+    // which is stripped before the callback runs.
+    pub fn readDir(self: Source, io: std.Io, alloc: std.mem.Allocator, path: []const u8) !FileSlice {
+        if (!std.mem.startsWith(u8, path, self.prefix)) {
+            return error.ImportNotFound;
+        }
+        return self.read_dir(self.data, io, alloc, path[self.prefix.len..]);
     }
 };
 
@@ -703,20 +720,32 @@ pub const Session = struct {
         return self.compileFiles(ctx, current, path, file_slice, include_tests, chain);
     }
 
-    // buildEmbedTable loads the bytes for each raw `#embedFile` path of a
-    // package. Each path is qualified against the importing source (exactly
-    // like an import) and read raw, without the `.sp` filter imports apply. A
-    // path that cannot be read is omitted, so the compiler reports it at the
-    // `#embedFile` node instead. Entries live in ctx.alloc (the build arena).
+    // buildEmbedTable loads the bytes for each raw embed path of a package.
+    // Each path is qualified against the importing source (exactly like an
+    // import) and read raw, without the `.sp` filter imports apply. A path
+    // that cannot be read is omitted, so the compiler reports it at the
+    // `#embedFile`/`#embedFiles` node instead. A path tagged with
+    // EMBED_FILES_TAG names an `#embedFiles` directory: it is read with
+    // readDir and its files encoded into the entry's contents, keeping both
+    // embed forms in one table (and so in one wire form). Entries live in
+    // ctx.alloc (the build arena).
     fn buildEmbedTable(self: *Self, ctx: *BuildCtx, current: ?Source, embeds: [][]const u8) !compiler.EmbedTable {
         const entries = try ctx.alloc.alloc(compiler.EmbedTable.Entry, embeds.len);
         var n: usize = 0;
         for (embeds) |raw| {
-            const q = try self.qualify(ctx.alloc, current, raw);
+            const tagged = std.mem.startsWith(u8, raw, compiler.EMBED_FILES_TAG);
+            const spelled = if (tagged) raw[compiler.EMBED_FILES_TAG.len..] else raw;
+            const q = try self.qualify(ctx.alloc, current, spelled);
             const src = self.sourceFor(q) orelse continue;
-            const contents = src.readFile(ctx.io, ctx.alloc, q) catch continue;
-            // Keyed by the raw spelling: codegen looks up the path exactly as
-            // it appears in the `#embedFile` form, not its qualified form.
+            const contents = if (tagged) blk: {
+                const files = src.readDir(ctx.io, ctx.alloc, q) catch continue;
+                const packed_files = try ctx.alloc.alloc(compiler.EmbedFile, files.len);
+                for (files, 0..) |f, i| packed_files[i] = .{ .path = f.name, .contents = f.contents };
+                break :blk try compiler.encodeEmbedFiles(ctx.alloc, packed_files);
+            } else src.readFile(ctx.io, ctx.alloc, q) catch continue;
+            // Keyed by the raw spelling (tag included): codegen looks up the
+            // path exactly as it appears in the embed form, not its qualified
+            // form.
             entries[n] = .{ .path = raw, .contents = contents };
             n += 1;
         }

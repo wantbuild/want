@@ -29,7 +29,13 @@ fn nullFilter(_: []const u8) bool {
 // source erases the importer into a Source callback bound to this
 // instance.
 pub fn source(self: *DirSource) Source {
-    return .{ .data = @ptrCast(self), .func = dirImportFn, .is_file = dirIsFileFn, .read_file = dirReadFileFn };
+    return .{
+        .data = @ptrCast(self),
+        .func = dirImportFn,
+        .is_file = dirIsFileFn,
+        .read_file = dirReadFileFn,
+        .read_dir = dirReadDirFn,
+    };
 }
 
 // load materializes the FileSlice for `path`: a directory's immediate
@@ -107,6 +113,58 @@ fn dirIsFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []c
 fn dirReadFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror![]u8 {
     const ds: *DirSource = @ptrCast(@alignCast(data));
     return ds.readFile(io, alloc, path);
+}
+
+// readDir returns every regular file under the directory at `dir`,
+// recursively, named by its path relative to `dir` and sorted by path, for
+// `#embedFiles`. A non-directory or absent path is ImportNotFound. The filter
+// applies to each file's root-relative path, so a filtered-out subtree is
+// invisible here too.
+fn readDir(self: *DirSource, io: std.Io, alloc: std.mem.Allocator, dir: []const u8) !FileSlice {
+    if (!try self.isDir(io, dir)) return error.ImportNotFound;
+    if (dir.len != 0 and !self.filter(dir)) return error.ImportNotFound;
+
+    var files: std.ArrayList(File) = .empty;
+    errdefer {
+        for (files.items) |file| {
+            alloc.free(file.name);
+            alloc.free(file.contents);
+        }
+        files.deinit(alloc);
+    }
+
+    const root = if (dir.len == 0) self.dir else self.dir.openDir(io, dir, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return error.ImportNotFound,
+        else => return err,
+    };
+    defer if (dir.len != 0) root.close(io);
+
+    var walker = try root.walk(alloc);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        // The filter is defined over paths relative to the source root, so a
+        // walked path is rejoined with the embedded directory first.
+        const full = if (dir.len == 0)
+            try alloc.dupe(u8, entry.path)
+        else
+            try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, entry.path });
+        defer alloc.free(full);
+        if (!self.filter(full)) continue;
+        const contents = entry.dir.readFileAlloc(io, entry.basename, alloc, .unlimited) catch continue;
+        errdefer alloc.free(contents);
+        const name = try alloc.dupe(u8, entry.path);
+        errdefer alloc.free(name);
+        try files.append(alloc, .{ .name = name, .contents = contents });
+    }
+
+    std.mem.sort(File, files.items, {}, lessThanFile);
+    return files.toOwnedSlice(alloc);
+}
+
+fn dirReadDirFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!FileSlice {
+    const ds: *DirSource = @ptrCast(@alignCast(data));
+    return ds.readDir(io, alloc, path);
 }
 
 // basename returns the final path element of `path`, dropping any leading

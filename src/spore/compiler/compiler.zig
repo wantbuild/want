@@ -58,6 +58,14 @@ pub const ImportMap = std.StringHashMap(Package);
 /// compile's duration.
 pub const EmbedTable = sc.EmbedTable;
 
+/// EMBED_FILES_TAG prefixes an EmbedTable key naming an `#embedFiles`
+/// directory; EmbedFile/encodeEmbedFiles/decodeEmbedFiles are that entry's
+/// contents format. The Session builds the entry, codegen decodes it.
+pub const EMBED_FILES_TAG = sc.EMBED_FILES_TAG;
+pub const EmbedFile = sc.EmbedFile;
+pub const encodeEmbedFiles = sc.encodeEmbedFiles;
+pub const decodeEmbedFiles = sc.decodeEmbedFiles;
+
 /// Tests are exported in the package namespace as `test/<description>`: each
 /// `(test ...)` directive registers its Proc under that name, so a runner
 /// finds every test by scanning ns for the `test/` prefix.
@@ -741,11 +749,14 @@ pub const Compiler = struct {
     }
 
     // scanEmbeds returns the unique raw paths named by `(#embedFile "path")`
-    // forms anywhere in `package`, in no particular order. Unlike an import (a
-    // file-scope assignment), an `#embedFile` is an ordinary expression that
-    // may appear in any value position, so the whole AST is walked. Only
-    // well-formed forms contribute a path; a malformed one is reported by the
-    // compile pass. The returned strings and slice are owned by `alloc`.
+    // and `(#embedFiles "dir")` forms anywhere in `package`, in no particular
+    // order. Unlike an import (a file-scope assignment), an embed is an
+    // ordinary expression that may appear in any value position, so the whole
+    // AST is walked. Only well-formed forms contribute a path; a malformed one
+    // is reported by the compile pass. An `#embedFiles` directory is returned
+    // prefixed with EMBED_FILES_TAG, so the Session knows to read a directory
+    // instead of a file (and the two kinds cannot collide). The returned
+    // strings and slice are owned by `alloc`.
     pub fn scanEmbeds(self: *Self, alloc: std.mem.Allocator, package: FileSlice) ![][]const u8 {
         _ = self;
         var seen = std.StringHashMap(void).init(alloc);
@@ -768,8 +779,13 @@ pub const Compiler = struct {
                 switch (c.tree.asUnion(node)) {
                     .SExpr => |children| {
                         if (resolveHeadPrim(c.tree, children)) |p| {
-                            if (p == .embedFile and children.len == 2 and children[1].tag == .String) {
-                                const path = try c.tree.stringValue(c.alloc, children[1]);
+                            if ((p == .embedFile or p == .embedFiles) and children.len == 2 and children[1].tag == .String) {
+                                const raw = try c.tree.stringValue(c.alloc, children[1]);
+                                defer c.alloc.free(raw);
+                                const path = if (p == .embedFiles)
+                                    try std.mem.concat(c.alloc, u8, &.{ EMBED_FILES_TAG, raw })
+                                else
+                                    try c.alloc.dupe(u8, raw);
                                 if (c.seen.contains(path)) {
                                     c.alloc.free(path);
                                 } else {

@@ -21,7 +21,13 @@ pub fn init(ro: stores.RO, segment: wantfs.Segment) Self {
 // source erases the importer into a Source callback bound to this
 // instance.
 pub fn source(self: *Self) Source {
-    return .{ .data = @ptrCast(self), .func = wantfsImportFn, .is_file = wantfsIsFileFn, .read_file = wantfsReadFileFn };
+    return .{
+        .data = @ptrCast(self),
+        .func = wantfsImportFn,
+        .is_file = wantfsIsFileFn,
+        .read_file = wantfsReadFileFn,
+        .read_dir = wantfsReadDirFn,
+    };
 }
 
 // load materializes the FileSlice for `path` out of the Segment.
@@ -79,6 +85,57 @@ fn readFileAny(self: *Self, io: std.Io, alloc: std.mem.Allocator, path: []const 
 fn wantfsReadFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror![]u8 {
     const wf: *Self = @ptrCast(@alignCast(data));
     return wf.readFileAny(io, alloc, path);
+}
+
+// readDirAny returns every regular file under the directory at `dir`,
+// recursively, named by its path relative to `dir` and sorted by path, for
+// `#embedFiles`. A path that is not a directory is ImportNotFound.
+fn readDirAny(self: *Self, io: std.Io, alloc: std.mem.Allocator, dir: []const u8) !FileSlice {
+    const entries = try decodeEntries(alloc, io, self.ro, self.segment);
+    defer freeEntries(alloc, entries);
+    const is_dir = isDir(entries, dir) catch return error.ImportNotFound;
+    if (!is_dir) return error.ImportNotFound;
+
+    const prefix = if (dir.len == 0) "" else try std.fmt.allocPrint(alloc, "{s}/", .{dir});
+    defer if (dir.len != 0) alloc.free(prefix);
+
+    var files: std.ArrayList(File) = .empty;
+    errdefer {
+        for (files.items) |file| {
+            alloc.free(file.contents);
+            alloc.free(file.name);
+        }
+        files.deinit(alloc);
+    }
+
+    for (entries) |entry| {
+        // Only the info entry names a path once; extents repeat it.
+        if (entry.key.end_at != 0) continue;
+        const mode = switch (entry.value) {
+            .info => |info| info.mode,
+            .extent => continue,
+        };
+        // Regular files only: directories, symlinks and devices have no
+        // contents to embed.
+        if ((mode & 0o170000) != 0o100000) continue;
+        const p = entry.key.path;
+        if (!std.mem.startsWith(u8, p, prefix)) continue;
+        const rest = p[prefix.len..];
+        if (rest.len == 0) continue;
+        const contents = try readFile(alloc, io, self.ro, entries, p);
+        errdefer alloc.free(contents);
+        const name = try alloc.dupe(u8, rest);
+        errdefer alloc.free(name);
+        try files.append(alloc, .{ .name = name, .contents = contents });
+    }
+
+    std.mem.sort(File, files.items, {}, lessThanFile);
+    return files.toOwnedSlice(alloc);
+}
+
+fn wantfsReadDirFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!FileSlice {
+    const wf: *Self = @ptrCast(@alignCast(data));
+    return wf.readDirAny(io, alloc, path);
 }
 
 // decodeEntries reconstructs full Keys from their delta-encoded wire form via
