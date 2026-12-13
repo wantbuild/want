@@ -8,6 +8,7 @@
 //
 // `want cat stdlib/vm/virtiofs_smoke/result.txt` prints "virtiofs works".
 build = (#import "want:build")
+linux = (#import "want:linux")
 vm    = (#import "want:vm")
 
 // vmBudget is the ceiling the smoke's VM runs under: the guest just mounts and
@@ -36,7 +37,7 @@ for m in virtio virtio_ring virtio_pci virtiofs fuse; do
 	modprobe $m 2>/dev/null
 done
 mkdir -p /mnt
-mount -t virtiofs root /mnt
+mount -t virtiofs -o writeback root /mnt 2>/dev/null || mount -t virtiofs root /mnt
 cat /mnt/in/hello.txt > /mnt/out/result.txt
 sync
 poweroff -f
@@ -46,11 +47,11 @@ poweroff -f
 
 .do = \(ctx: build.Ctx) build.FS {
 	jc      = ctx.jobs
-	kernel  = (vm.kernel jc)
+	kernel  = (linux.kernel jc)
 	overlay = (build.fsAssemble jc [
 		(build.ent "init" (build.file jc guestInit 0o100755)),
 	])
-	initrd  = (vm.initrd jc overlay)
+	initrd  = (linux.initrd jc overlay)
 	snapshot = (build.fsAssemble jc [
 		(build.ent "hello.txt" (build.file jc hello 0o100644)),
 	])

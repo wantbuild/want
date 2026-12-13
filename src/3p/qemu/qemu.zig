@@ -54,6 +54,17 @@ pub const Arch = enum {
     fn accelerated(self: Arch) bool {
         return hostArch() == self;
     }
+
+    /// fsIsMmio reports whether a virtio-fs share attaches to the virtio-mmio
+    /// bus rather than PCI. The `virt` machine (arm64, riscv64) exposes
+    /// virtio-mmio slots; q35 does not, so amd64 keeps PCI. Getting mmio on
+    /// amd64 means `microvm`, whose boot/console are a separate change.
+    fn fsIsMmio(self: Arch) bool {
+        return switch (self) {
+            .amd64 => false,
+            .arm64, .riscv64 => true,
+        };
+    }
 };
 
 /// tcg_cpu is the CPU model emulated for a guest that does not match the host.
@@ -95,6 +106,10 @@ pub const Share = struct {
     /// tag is the virtio-fs tag the guest mounts, by convention fs0, fs1, ...
     /// in task order (the root share is tagged `root`).
     tag: []const u8,
+    /// num_request_queues is how many request queues the guest may use. It
+    /// must match the backend's `virtio_fs_config.num_request_queues`; the
+    /// executor sets both from `vhost_fs.request_queue_count`.
+    num_request_queues: u16 = 1,
 };
 
 /// RunSpec describes one QEMU invocation. Paths are built from `job_dir`,
@@ -320,7 +335,8 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
         try argv.append(alloc, "-chardev");
         try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id=fs{d},path={s}", .{ i, share.socket }));
         try argv.append(alloc, "-device");
-        try argv.append(alloc, try std.fmt.allocPrint(alloc, "vhost-user-fs-pci,chardev=fs{d},tag={s}", .{ i, share.tag }));
+        const dev = if (arch.fsIsMmio()) "vhost-user-fs-device" else "vhost-user-fs-pci";
+        try argv.append(alloc, try std.fmt.allocPrint(alloc, "{s},chardev=fs{d},tag={s},num-request-queues={d}", .{ dev, i, share.tag, share.num_request_queues }));
     }
     // Each network interface is a virtio-net device whose queues QEMU exports
     // to a vhost-user backend over the given socket. No TAP and no host

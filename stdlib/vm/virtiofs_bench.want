@@ -1,0 +1,86 @@
+// virtiofs_bench boots an Alpine guest whose /init mounts the executor's
+// virtio-fs share and times the backend through the mount: a 64 MiB write, a
+// 64 MiB read, 500 file creates, a readdir, and 500 stats. It prints
+// `virtiofs-bench <label>: <ms> ms` lines to the job's stderr log.
+//
+// Run it manually with `want build stdlib/vm/virtiofs_bench` (it fetches the
+// pinned Alpine kernel and needs the network). The numbers are host- and
+// build-dependent, so this is a manual gate to compare before/after a change,
+// not a pass/fail test.
+//
+// Linux DAX is not exercised: mainline QEMU cannot advertise the virtio-fs
+// cache window, so DAX needs a patched QEMU (a later project). See
+// stdlib/dnu/svc/VIRTIOFS_PERF.md.
+build = (#import "want:build")
+linux = (#import "want:linux")
+vm    = (#import "want:vm")
+
+// vmBudget gives the guest enough RAM for a 64 MiB file plus page cache.
+vmBudget = (build.Cost {
+	.memory  = 1073741824
+	.cpu     = 2000000
+	.timeout = 900
+})
+
+// guestInit mounts the share and times each workload. `now` reads nanoseconds
+// from busybox `date`; `report` prints the elapsed milliseconds for a label.
+guestInit = (String `#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sys /sys 2>/dev/null
+mount -t devtmpfs dev /dev 2>/dev/null
+for m in virtio virtio_ring virtio_pci virtiofs fuse; do
+	modprobe $m 2>/dev/null
+done
+now() { date +%s%N; }
+report() {
+	end=$(now)
+	echo "virtiofs-bench $1: $(( (end - $2) / 1000000 )) ms"
+}
+mkdir -p /mnt
+# The Alpine kernels reject the writeback virtiofs option, so try it and
+# fall back; a mount failure powers off instead of leaving the bench to run
+# against a missing mount and panic init.
+if ! mount -t virtiofs -o writeback root /mnt 2>/dev/null; then
+	if ! mount -t virtiofs root /mnt; then
+		echo "virtiofs-bench mount FAILED"
+		poweroff -f
+	fi
+fi
+t=$(now); dd if=/dev/zero of=/mnt/out/big bs=1M count=64 2>/dev/null; sync; report write-64MiB "$t"
+t=$(now); dd if=/mnt/out/big of=/dev/null bs=1M 2>/dev/null; report read-64MiB "$t"
+t=$(now); i=0; while [ $i -lt 500 ]; do : > /mnt/out/f$i 2>/dev/null; i=$((i + 1)); done; report create-500 "$t"
+t=$(now); ls /mnt/out > /dev/null; report readdir-500 "$t"
+t=$(now); for f in /mnt/out/f*; do wc -c "$f" > /dev/null 2>&1; done; report stat-500 "$t"
+sync
+poweroff -f
+`)
+
+.input = []
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc       = ctx.jobs
+	kernel   = (linux.kernel jc)
+	overlay  = (build.fsAssemble jc [
+		(build.ent "init" (build.file jc guestInit 0o100755)),
+	])
+	initrd   = (linux.initrd jc overlay)
+	snapshot = (build.fsAssemble jc [
+		(build.ent "readme.txt" (build.file jc "bench\n" 0o100644)),
+	])
+	res      = (vm.amd64 jc vmBudget {
+		.kernel  = kernel
+		.kargs   = []
+		.initrd  = (vm.some initrd)
+		.devices = [
+			(vm.fsDevice [
+				(vm.mount "/in" (vm.snapshot snapshot)),
+				(vm.mount "/out" (vm.output (vm.none) (B64 268435456))),
+			]),
+		]
+		.stdio   = (vm.stdioLog)
+	})
+
+	(vm.outputTree res)
+}

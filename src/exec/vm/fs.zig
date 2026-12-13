@@ -132,6 +132,10 @@ pub const Overlay = struct {
         /// It is filled in by `fdFor`; the default is only a placeholder so
         /// callers can build the rest of the descriptor without it.
         path: []u8 = &.{},
+        /// lock serializes operations on this handle that touch mutable state:
+        /// the lower `wantfs.File`'s one-extent cache and the sequential
+        /// cursor. Positional host reads and writes do not need it.
+        lock: std.Io.Mutex = .init,
     };
 
     /// init wraps `lower` and `upper`. At least one must be non-null.
@@ -151,11 +155,7 @@ pub const Overlay = struct {
     /// upper themselves are owned by the caller.
     pub fn deinit(self: *Overlay) void {
         var it = self.fds.valueIterator();
-        while (it.next()) |f| {
-            if (f.host) |host| host.close(self.io);
-            if (f.lower_file) |*lf| lf.close(self.alloc);
-            self.alloc.free(f.path);
-        }
+        while (it.next()) |f| self.freeFd(f);
         self.fds.deinit(self.alloc);
         self.cwd.deinit(self.alloc);
     }
@@ -300,10 +300,9 @@ pub const Overlay = struct {
         return n;
     }
 
-    fn freeFd(self: *Overlay, f: Fd) void {
+    fn freeFd(self: *Overlay, f: *Fd) void {
         if (f.host) |host| host.close(self.io);
-        var f_mut = f;
-        if (f_mut.lower_file) |*lf| lf.close(self.alloc);
+        if (f.lower_file) |*lf| lf.close(self.alloc);
         self.alloc.free(f.path);
     }
 
@@ -377,8 +376,8 @@ pub const Overlay = struct {
     fn closeFn(ud: ?*anyopaque, io: std.Io, fd: i64) i64 {
         _ = io;
         const self = ov(ud);
-        const f = self.fds.fetchRemove(fd) orelse return -Errno.BADF;
-        self.freeFd(f.value);
+        var f = self.fds.fetchRemove(fd) orelse return -Errno.BADF;
+        self.freeFd(&f.value);
         return 0;
     }
 
@@ -400,7 +399,7 @@ pub const Overlay = struct {
     fn writeFn(ud: ?*anyopaque, io: std.Io, fd: i64, bytes: []const u8) i64 {
         const self = ov(ud);
         const f = self.fds.getPtr(fd) orelse return -Errno.BADF;
-        const n = writeAt(self, io, f.*, bytes, f.offset);
+        const n = writeAt(self, io, f, bytes, f.offset);
         if (n < 0) return n;
         f.offset += @intCast(n);
         return n;
@@ -408,14 +407,16 @@ pub const Overlay = struct {
 
     fn pwriteFn(ud: ?*anyopaque, io: std.Io, fd: i64, bytes: []const u8, offset: u64) i64 {
         const self = ov(ud);
-        const f = self.fds.get(fd) orelse return -Errno.BADF;
+        const f = self.fds.getPtr(fd) orelse return -Errno.BADF;
         return writeAt(self, io, f, bytes, offset);
     }
 
     fn lseekFn(ud: ?*anyopaque, io: std.Io, fd: i64, offset: i64, whence: u32) i64 {
         const self = ov(ud);
         const f = self.fds.getPtr(fd) orelse return -Errno.BADF;
-        const len: i64 = if (f.dir) 0 else if (f.host) |h| @intCast((h.stat(io) catch return -Errno.IO).size) else if (f.lower_file) |lf| @intCast(lf.size()) else 0;
+        f.lock.lockUncancelable(io);
+        defer f.lock.unlock(io);
+        const len: i64 = if (f.dir) 0 else if (f.host) |h| @intCast((h.stat(io) catch return -Errno.IO).size) else if (f.lower_file) |*lf| @intCast(lf.size()) else 0;
         const base: i64 = switch (whence) {
             0 => 0,
             1 => @intCast(f.offset),
@@ -430,7 +431,7 @@ pub const Overlay = struct {
 
     fn fstatFn(ud: ?*anyopaque, io: std.Io, fd: i64, out: *Stat) i64 {
         const self = ov(ud);
-        const f = self.fds.get(fd) orelse return -Errno.BADF;
+        const f = self.fds.getPtr(fd) orelse return -Errno.BADF;
         if (f.host) |h| {
             out.* = statFromHost(h.stat(io) catch return -Errno.IO);
             return 0;
@@ -439,7 +440,7 @@ pub const Overlay = struct {
             out.* = .{ .kind = @backingInt(Kind.directory), .mode = 0o040755 };
             return 0;
         }
-        if (f.lower_file) |lf| {
+        if (f.lower_file) |*lf| {
             out.* = .{ .kind = @backingInt(Kind.regular), .mode = lf.mode(), .size = lf.size() };
             return 0;
         }
@@ -877,13 +878,17 @@ pub const Overlay = struct {
             return @intCast(n);
         }
         if (f.lower_file) |*lf| {
+            // The lower file keeps a one-extent cache, so two reads on the same
+            // handle must not overlap; reads on different handles can.
+            f.lock.lockUncancelable(io);
+            defer f.lock.unlock(io);
             const n = lf.read(io, self.alloc, self.ro, offset, buf) catch return -Errno.IO;
             return @intCast(n);
         }
         return -Errno.BADF;
     }
 
-    fn writeAt(self: *Overlay, io: std.Io, f: Fd, bytes: []const u8, offset: u64) i64 {
+    fn writeAt(self: *Overlay, io: std.Io, f: *Fd, bytes: []const u8, offset: u64) i64 {
         _ = self;
         if (!f.writable) return -Errno.BADF;
         const h = f.host orelse return -Errno.BADF;
@@ -911,6 +916,32 @@ pub const Overlay = struct {
     }
     pub fn writeRel(self: *Overlay, fd: i64, bytes: []const u8, offset: u64) i64 {
         return pwriteFn(self, self.io, fd, bytes, offset);
+    }
+    /// lseekRel resolves a descriptor offset against the start, the current
+    /// position, or the end. The open handle carries the position, so the
+    /// caller can compute SEEK_DATA/SEEK_HOLE itself if it ever needs to.
+    pub fn lseekRel(self: *Overlay, fd: i64, offset: i64, whence: u32) i64 {
+        return lseekFn(self, self.io, fd, offset, whence);
+    }
+    /// fsyncRel flushes the descriptor's host file to its backing store. A
+    /// lower-only (read-only) descriptor has nothing to flush.
+    pub fn fsyncRel(self: *Overlay, fd: i64) i64 {
+        const f = self.fds.get(fd) orelse return -Errno.BADF;
+        if (f.host) |h| h.sync(self.io) catch return -Errno.IO;
+        return 0;
+    }
+    /// fallocateRel extends the descriptor's host file to `offset + length`
+    /// (mode 0). Hole punching and collapse modes are not supported; the
+    /// caller maps the returned `OPNOTSUPP` to the guest.
+    pub fn fallocateRel(self: *Overlay, fd: i64, offset: u64, length: u64, mode: u32) i64 {
+        if (mode != 0) return -Errno.OPNOTSUPP;
+        const f = self.fds.get(fd) orelse return -Errno.BADF;
+        if (!f.writable) return -Errno.BADF;
+        const h = f.host orelse return -Errno.BADF;
+        const end = offset + length;
+        const cur: u64 = @intCast((h.stat(self.io) catch return -Errno.IO).size);
+        if (end > cur) h.setLength(self.io, end) catch return -Errno.IO;
+        return 0;
     }
     pub fn fstatRel(self: *Overlay, fd: i64, out: *Stat) i64 {
         return fstatFn(self, self.io, fd, out);

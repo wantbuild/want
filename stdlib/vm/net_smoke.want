@@ -8,6 +8,7 @@
 // `want cat stdlib/vm/net_smoke/result.txt` prints the marker ("ok"). It needs
 // KVM, QEMU, and the pinned Alpine netboot download the first time.
 build = (#import "want:build")
+linux = (#import "want:linux")
 vm    = (#import "want:vm")
 
 // downloadBudget bounds the checked smoke run: the fetch is I/O-bound, so one
@@ -52,7 +53,7 @@ ip link set eth0 up
 ip addr add 10.0.2.15/24 dev eth0
 ip route add default via 10.0.2.2
 mkdir -p /mnt /tmp
-mount -t virtiofs root /mnt
+mount -t virtiofs -o writeback root /mnt 2>/dev/null || mount -t virtiofs root /mnt
 if wget -q -O /tmp/fetched "$(cat /mnt/in/url.txt)"; then
 	echo ok > /mnt/out/result.txt
 fi
@@ -80,7 +81,7 @@ vmBudget = (build.Cost {
 // fetch is the download.checked callback: it boots the VM with an internet
 // interface and returns the output share. It is a capture-free Proc so the
 // download executor can apply it directly. The guest initramfs is assembled
-// host-side by vm.initrd from the pinned netboot image, so no container step
+// host-side by linux.initrd from the pinned netboot image, so no container step
 // can mis-pack it.
 fetch = \(dc: build.DownloadCtx, pin: AnyValue) build.FS {
 	p     = (#unwrap Pin pin)
@@ -88,7 +89,7 @@ fetch = \(dc: build.DownloadCtx, pin: AnyValue) build.FS {
 	over  = (build.fsAssemble jc [
 		(build.ent "init" (build.file jc guestInit 0o100755)),
 	])
-	initrd = (vm.initrd jc over)
+	initrd = (linux.initrd jc over)
 	vres   = (vm.amd64 jc vmBudget {
 		.kernel  = p.kernel
 		.kargs   = []

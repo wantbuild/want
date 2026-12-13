@@ -37,18 +37,23 @@ qemuHash = (B256 @6ebee876ef2808c7967ab4a4f09a25508e630a29a1f62b61176d36fc608221
 	pkgfs  = (build.pickRoot jc input "build/zig-pkg")
 	zigctx = (zig.withPkgfs zigctx pkgfs)
 	// The dnu integration harness spawns qemu-system-* inside this container,
-	// so mount the Alpine QEMU snapshot at /qemu. The tests resolve QEMU by
+	// so mount the Alpine QEMU snapshot at /qemu, and the guest tests' kernel
+	// and initramfs (from the vm package) at /testvm. The tests resolve QEMU by
 	// name (PATH) and by the WANT_QEMU_* variables; name both the wrappers'
 	// directory and their absolute paths, because the build runner does not
 	// necessarily pass PATH through to the test process.
 	qfs    = (qemu.snapshot jc qemuHash)
-	zigctx = (zig.withMounts zigctx [(linux.mount "/qemu" (linux.snapshot qfs))])
-	zigctx = (zig.withEnv zigctx [
+	tests  = (linux.testGuests jc "/testvm")
+	zigctx = (zig.withMounts zigctx [
+		(linux.mount "/qemu" (linux.snapshot qfs)),
+		(linux.mount "/testvm" (linux.snapshot (tests 0))),
+	])
+	zigctx = (zig.withEnv zigctx (#concat [
 		"PATH=/qemu/bin:/git:/usr/bin:/bin",
 		"WANT_QEMU_RISCV64=/qemu/bin/qemu-system-riscv64",
 		"WANT_QEMU_AMD64=/qemu/bin/qemu-system-x86_64",
 		"WANT_QEMU_ARM64=/qemu/bin/qemu-system-aarch64",
-	])
+	] (tests 1)))
 	res    = (zig.buildArgs zigctx input ["test"])
 	_ = (zig.checkExit (res 0))
 

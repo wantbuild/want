@@ -4,6 +4,213 @@ host  = (#import "host")
 vm    = (#import "vm")
 str   = (#import "core:strings")
 
+/// Pinned Alpine 3.23.2 netboot inputs, audited against the bytes fetched.
+/// The versioned netboot-3.23.2/ directory is immutable; the unversioned
+/// netboot/ path moves with each point release and must not be pinned. The
+/// kernel and initramfs are the same release, so the initramfs's kernel
+/// modules match the kernel. Both are used to boot a guest whose /init is
+/// supplied by the caller (see initrd).
+kernelURL     = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/netboot-3.23.2/vmlinuz-virt"
+kernelHash    = (B256 @ce9459a6b89faa1030ddd7e364c9d4d4a8cbe3a113e832538defad9bcf82eec8)
+initramfsURL  = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/netboot-3.23.2/initramfs-virt"
+initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc28727adf9c2)
+
+/// kernel downloads the pinned Alpine netboot kernel.
+.kernel = \(jc: build.JobCtx) build.FS {
+	(build.downloadFile jc {
+		.urls        = [kernelURL]
+		.hash        = kernelHash
+		.algo        = build.HashAlgo.SHA256
+		.compression = build.CompressionFormat.NONE
+	})
+}
+
+/// initrd assembles the guest initramfs from the pinned Alpine netboot image:
+/// the download decompresses it to an uncompressed newc CPIO archive,
+/// build.uncpio expands it to a tree, `overlay` is merged over it, and
+/// build.cpio re-serializes it. `overlay` is a tree laid over the root (later
+/// wins), typically holding /init (the prelude or a script) and any binary it
+/// execs. The result is what AMD64Task.initrd takes. No host container is
+/// involved.
+.initrd = \(jc: build.JobCtx, overlay: build.FS) build.FS {
+	initram = (build.downloadFile jc {
+		.urls        = [initramfsURL]
+		.hash        = initramfsHash
+		.algo        = build.HashAlgo.SHA256
+		.compression = build.CompressionFormat.GZIP
+	})
+	base    = (build.uncpio jc initram)
+	tree    = (build.merge jc [base, overlay])
+
+	(build.cpio jc tree)
+}
+
+/// initramfsTree unpacks the pinned Alpine netboot initramfs to a tree: the
+/// minimal busybox userland a task with no root mount falls back on.
+.initramfsTree = \(jc: build.JobCtx) build.FS {
+	initram = (build.downloadFile jc {
+		.urls        = [initramfsURL]
+		.hash        = initramfsHash
+		.algo        = build.HashAlgo.SHA256
+		.compression = build.CompressionFormat.GZIP
+	})
+
+	(build.uncpio jc initram)
+}
+
+/// arm64KernelURL/arm64InitramfsURL pin the aarch64 Alpine netboot input, the
+/// arm64 counterpart of kernelURL/initramfsURL. They are the same release, so
+/// the initramfs's modules match the kernel.
+arm64KernelURL     = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/aarch64/netboot-3.23.2/vmlinuz-virt"
+arm64KernelHash    = (B256 @7bb44b5d23d22f371564a7cf97726748a38290f5dae18cc8f97045b09405081e)
+arm64InitramfsURL  = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/aarch64/netboot-3.23.2/initramfs-virt"
+arm64InitramfsHash = (B256 @9b2ec07c261668fcdadfd93ffbf768d495ade20a565ae49b94bb72868f41aad9)
+
+/// arm64Kernel downloads the pinned aarch64 Alpine netboot kernel.
+.arm64Kernel = \(jc: build.JobCtx) build.FS {
+	(build.downloadFile jc {
+		.urls        = [arm64KernelURL]
+		.hash        = arm64KernelHash
+		.algo        = build.HashAlgo.SHA256
+		.compression = build.CompressionFormat.NONE
+	})
+}
+
+/// arm64Initrd is `initrd` over the aarch64 netboot base.
+.arm64Initrd = \(jc: build.JobCtx, overlay: build.FS) build.FS {
+	initram = (build.downloadFile jc {
+		.urls        = [arm64InitramfsURL]
+		.hash        = arm64InitramfsHash
+		.algo        = build.HashAlgo.SHA256
+		.compression = build.CompressionFormat.GZIP
+	})
+	base    = (build.uncpio jc initram)
+	tree    = (build.merge jc [base, overlay])
+
+	(build.cpio jc tree)
+}
+
+// ---- guest test fixtures ------------------------------------------------
+//
+// The vm executor's guest tests read a kernel and initramfs from the
+// WANT_TEST_VM_* variables and skip when any is unset. These procs supply the
+// pinned Alpine netboot images plus small /init overlays that drive the
+// behavior each test looks for, as a tree a caller mounts and an env list it
+// appends. They live here, next to kernel/initrd, so a test target names one
+// proc instead of carrying the fixtures itself.
+
+/// GuestTests is the tree `testGuests` returns and the WANT_TEST_VM_*
+/// environment that names each file under the caller's mount point.
+.GuestTests = (#Struct {
+	.files = build.FS
+	.env   = (#List String)
+})
+
+poweroffInit = (String `#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sys /sys 2>/dev/null
+mount -t devtmpfs dev /dev 2>/dev/null
+poweroff -f
+`)
+
+consoleInit = (String `#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sys /sys 2>/dev/null
+mount -t devtmpfs dev /dev 2>/dev/null
+for m in virtio virtio_ring virtio_pci virtio_console; do modprobe $m 2>/dev/null; done
+stdin_dev=; stdout_dev=; stderr_dev=
+for a in 1 2 3 4 5 6 7 8 9 10; do
+  for p in /sys/class/virtio-ports/*; do
+    [ -e "$p/name" ] || continue
+    n=$(cat "$p/name" 2>/dev/null) || continue
+    case "$n" in
+      stdin) stdin_dev="/dev/${p##*/}";;
+      stdout) stdout_dev="/dev/${p##*/}";;
+      stderr) stderr_dev="/dev/${p##*/}";;
+    esac
+  done
+  [ -n "$stdout_dev" ] && [ -n "$stderr_dev" ] && break
+  sleep 0.1
+done
+[ -n "$stdout_dev" ] && echo "stdout-line" > "$stdout_dev"
+[ -n "$stderr_dev" ] && echo "stderr-line" > "$stderr_dev"
+poweroff -f
+`)
+
+netInit = (String `#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sys /sys 2>/dev/null
+mount -t devtmpfs dev /dev 2>/dev/null
+for m in virtio virtio_ring virtio_pci virtio_net; do modprobe $m 2>/dev/null; done
+ip link set eth0 up 2>/dev/null
+ip addr add 10.0.2.15/24 dev eth0 2>/dev/null
+sleep 1
+poweroff -f
+`)
+
+// mmioInit mounts the fs share the arm64 virtio-mmio test declares and writes
+// its result, then powers off. The Alpine kernels reject the writeback option,
+// so it tries it and falls back.
+mmioInit = (String `#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sys /sys 2>/dev/null
+mount -t devtmpfs dev /dev 2>/dev/null
+modprobe virtio_mmio 2>/dev/null
+modprobe fuse 2>/dev/null
+modprobe virtiofs 2>/dev/null
+mkdir -p /mnt
+if mount -t virtiofs -o writeback root /mnt 2>/dev/null || mount -t virtiofs root /mnt; then
+  if [ -f /mnt/in/hello.txt ]; then
+    echo "mmio result" > /mnt/out/result.txt
+  fi
+  sync
+fi
+poweroff -f
+`)
+
+/// overlayOf assembles a one-entry overlay tree holding `/init` = `script`.
+overlayOf = \(jc: build.JobCtx, script: String) build.FS {
+	(build.fsAssemble jc [
+		(build.ent "init" (build.file jc script 0o100755)),
+	])
+}
+
+/// testGuests builds the kernel/initramfs tree the guest tests read and the
+/// WANT_TEST_VM_* environment that names each file under `dir`.
+.testGuests = \(jc: build.JobCtx, dir: String) GuestTests {
+	files = (build.fsAssemble jc [
+		(build.ent "vmlinuz" (kernel jc)),
+		(build.ent "initramfs" (initrd jc (overlayOf jc poweroffInit))),
+		(build.ent "console-initramfs" (initrd jc (overlayOf jc consoleInit))),
+		(build.ent "net-initramfs" (initrd jc (overlayOf jc netInit))),
+		(build.ent "arm64-vmlinuz" (arm64Kernel jc)),
+		(build.ent "arm64-initramfs" (arm64Initrd jc (overlayOf jc poweroffInit))),
+		(build.ent "arm64-mmio-initramfs" (arm64Initrd jc (overlayOf jc mmioInit))),
+	])
+	env   = [
+		(#concat "WANT_TEST_VM_KERNEL=" (#concat dir "/vmlinuz")),
+		(#concat "WANT_TEST_VM_INITRD=" (#concat dir "/initramfs")),
+		(#concat "WANT_TEST_VM_CONSOLE_INITRD=" (#concat dir "/console-initramfs")),
+		(#concat "WANT_TEST_VM_NET_INITRD=" (#concat dir "/net-initramfs")),
+		(#concat "WANT_TEST_VM_ARM64_KERNEL=" (#concat dir "/arm64-vmlinuz")),
+		(#concat "WANT_TEST_VM_ARM64_INITRD=" (#concat dir "/arm64-initramfs")),
+		(#concat "WANT_TEST_VM_ARM64_MMIO_INITRD=" (#concat dir "/arm64-mmio-initramfs")),
+	]
+
+	(GuestTests {
+		.files = files
+		.env   = env
+	})
+}
+
 /// Overlay is the payload of an overlay mount: the read-only lower layer and
 /// the writable upper layer, each itself a mount source. They are carried as
 /// AnyValues so MountSrc can nest without a recursive type.
@@ -388,7 +595,7 @@ rootFS = \(jc: build.JobCtx, cspec: CSpec) build.FS {
 
 	(#match (#which lower) {
 		1 => (lower 1),
-		0 => (vm.initramfsTree jc),
+		0 => (initramfsTree jc),
 	})
 }
 
@@ -412,7 +619,7 @@ done
 [ -n "$stdout_dev" ] && exec 1>"$stdout_dev"
 [ -n "$stderr_dev" ] && exec 2>"$stderr_dev"
 mkdir -p /newroot
-mount -t virtiofs root /newroot || echo "prelude: root mount FAILED"
+mount -t virtiofs -o writeback root /newroot 2>/dev/null || mount -t virtiofs root /newroot || echo "prelude: root mount FAILED"
 mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/dev/pts /newroot/tmp /newroot/run
 mount --move /proc /newroot/proc 2>/dev/null
 mount --move /sys /newroot/sys 2>/dev/null
@@ -511,7 +718,7 @@ vmStdio = \(cspec: CSpec) vm.Stdio {
 }
 
 vmTask = \(jc: build.JobCtx, cspec: CSpec) vm.AMD64Task {
-	{.kernel = (vm.kernel jc) .kargs = [] .initrd = (vm.some (vm.initrd jc (build.fsAssemble jc [(build.ent "init" (build.file jc vmPrelude 0o100755))]))) .devices = (#concat [(vm.fsDevice (#concat [(vm.mount "/" (vm.drive (vm.some (build.merge jc [(rootFS jc cspec), (specTree jc cspec)])) (B64 0)))] (vmDiskMounts jc cspec.mounts)))] (vmNetDevices cspec.network)) .stdio = (vmStdio cspec)}
+	{.kernel = (kernel jc) .kargs = [] .initrd = (vm.some (initrd jc (build.fsAssemble jc [(build.ent "init" (build.file jc vmPrelude 0o100755))]))) .devices = (#concat [(vm.fsDevice (#concat [(vm.mount "/" (vm.drive (vm.some (build.merge jc [(rootFS jc cspec), (specTree jc cspec)])) (B64 0)))] (vmDiskMounts jc cspec.mounts)))] (vmNetDevices cspec.network)) .stdio = (vmStdio cspec)}
 }
 
 /// amd64_cspawn runs an amd64 container through the legacy linux.cspawn

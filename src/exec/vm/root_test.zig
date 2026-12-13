@@ -1124,6 +1124,82 @@ test "vm.arm64 boots a real guest under emulation" {
     _ = job.await() catch {};
 }
 
+test "vm.arm64 mounts a virtio-fs share over virtio-mmio" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    // An arm64 kernel and an initrd whose /init mounts the shared tag over
+    // virtio-mmio and writes to the output mount. No KVM: arm64 on amd64 runs
+    // under TCG, so this is slow and opt-in.
+    const kernel_env = std.c.getenv("WANT_TEST_VM_ARM64_KERNEL") orelse return error.SkipZigTest;
+    const initrd_env = std.c.getenv("WANT_TEST_VM_ARM64_MMIO_INITRD") orelse return error.SkipZigTest;
+    if (!hasQemuArch(io, .arm64)) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const wo = rw.wo();
+
+    const kernel = try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env));
+    const initrd = try wantfs.importPath(io, alloc, wo, std.mem.span(initrd_env));
+
+    try tmp.dir.createDirPath(io, "in-tree");
+    try tmp.dir.writeFile(io, .{ .sub_path = "in-tree/hello.txt", .data = "hello\n" });
+    const tree = try importTmpFile(io, alloc, wo, tmp.dir, "in-tree");
+    const shares = [_]vm.FSMount{
+        .{ .dst = "/in", .src = .{ .snapshot = tree } },
+        .{ .dst = "/out", .src = .{ .output = .{ .size = 1 << 20 } } },
+    };
+    const vtask = vm.MachineTask{
+        .kernel = kernel,
+        .kargs = &.{},
+        .initrd = initrd,
+        .devices = try devices(alloc, shares[0..], &.{}, &.{}),
+    };
+    const task = try makeTaskOp(io, wo, vm.OP_ARM64, vtask);
+    const spawned = try system.spawnWithBudget(rw.ro(), task, .{
+        .memory = 512 << 20,
+        .cpu = sys.cpu_per_core,
+        .timeout = 420,
+    });
+    const res = spawned[1].await() catch |err| switch (err) {
+        error.Canceled => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok = switch (res) {
+        .ok => |ok| ok,
+        .err => |val| {
+            _ = exec_root.task_marshaller.unwrapAnyValue(u8, io, alloc, rw.ro(), val) catch return error.UnexpectedFailure;
+            return error.SkipZigTest;
+        },
+    };
+    const vres = try exec_root.task_marshaller.unwrapAnyValue(vm.VmResult, io, alloc, rw.ro(), ok.value);
+    const share = switch (vres.output) {
+        .virtiofs => |seg| seg,
+        else => return error.WrongOutputKind,
+    };
+    var mat = std.testing.tmpDir(.{ .iterate = true });
+    defer mat.cleanup();
+    try wantfs.materialize(io, alloc, rw.ro(), share, mat.dir);
+    var buf: [64]u8 = undefined;
+    const got = mat.dir.readFile(io, "result.txt", &buf) catch |err| {
+        const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
+        var cbuf: [1 << 16]u8 = undefined;
+        const console_path = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
+        const con = std.Io.Dir.cwd().readFile(io, console_path, &cbuf) catch "";
+        std.debug.print("arm64 mmio: no result.txt: {s}\nconsole:\n{s}\n", .{ @errorName(err), con });
+        return err;
+    };
+    try std.testing.expectEqualStrings("mmio result\n", got);
+}
+
 // ---------------------------------------------------------------------------
 // vm.amd64_u (the QEMU/dnu usermode sandbox)
 // ---------------------------------------------------------------------------

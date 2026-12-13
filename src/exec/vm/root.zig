@@ -461,7 +461,12 @@ pub const Executor = struct {
             const fs_cfg = vhost_fs.Config{ .mounts = fs_mounts.items, .ro = ro, .tag = "root" };
             const th = try std.Thread.spawn(.{}, serveFs, .{ jc.allocator, io, listen_fd, fs_cfg, stop_fd });
             try sock_threads.append(alloc, th);
-            try shares.append(alloc, .{ .path = "", .socket = sock_path, .tag = "root" });
+            try shares.append(alloc, .{
+                .path = "",
+                .socket = sock_path,
+                .tag = "root",
+                .num_request_queues = @intCast(vhost_fs.request_queue_count),
+            });
         }
 
         // Block devices, staged in order; the guest sees them as vda, vdb, ...
