@@ -52,6 +52,7 @@ fn wire(b: *std.Build, target: std.Build.ResolvedTarget) Modules {
         .imports = &.{
             .{ .name = "dnu/plan", .module = plan_mod },
             .{ .name = "dnu/svc", .module = svc },
+            .{ .name = "dnu/mach", .module = mach },
         },
     });
     const user = b.addModule("dnu/user", .{

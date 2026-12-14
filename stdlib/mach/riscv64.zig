@@ -117,6 +117,14 @@ pub const Thread = extern struct {
     }
 };
 
+/// UThread is the usermode-visible thread state. Every field of `Thread` is
+/// architectural state an unprivileged program can observe: the integer
+/// registers, `pc`, the read-only `cycle`/`instret` counters, the A
+/// extension's load reservation (observable through `sc`), and the F/D
+/// registers and `fcsr`. The kernel's own per-hart state lives in `Hart`, so
+/// the usermode thread is the thread.
+pub const UThread = Thread;
+
 /// Pte is one RISC-V Sv48 page-table entry. Bits 0-7 are the flags, bits 8-9
 /// are reserved for supervisor software, bits 10-53 are the physical page
 /// number, and bits 54-63 are reserved. A non-leaf entry names the next level

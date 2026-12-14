@@ -22,6 +22,8 @@ const boot_image_arm64 = @import("boot_image_arm64");
 const testinit_image_arm64 = @import("testinit_image_arm64");
 const user_guest_arm64 = @import("user_guest_arm64");
 const plan_mod = @import("dnu/plan");
+const elf_mod = @import("elf");
+const mach = @import("dnu/mach");
 const virtio = @import("dnu/dev").virtio;
 const contract = @import("testdata/test_virtio.zig");
 
@@ -97,6 +99,118 @@ fn scenarioBlob(a: std.mem.Allocator, elf: []const u8, plan: plan_mod.Plan) ![]u
     return blob;
 }
 
+/// page_bytes is the page size the boot maps at and the adapter aligns to.
+const page_bytes: u64 = 4096;
+/// scenario_va is where `testinit` reads the host's scenario blob.
+const scenario_va: u64 = 0x6_0000_0000;
+/// stack_top is the initial stack pointer, and stack_pages its size. It is a
+/// fixed guest address, above the image the host loads.
+const stack_top: u64 = 0x2_0000_0000;
+const stack_pages: u64 = 2048;
+/// cfg_va is where the boot places the first process's `InitConfig`.
+const cfg_va: u64 = 0x5_0000_0000;
+/// scenario_max is the scenario region the boot maps. It is larger than the
+/// blob so a scenario ELF's in-memory (BSS) extent, which `testinit` mints
+/// from the region, stays inside it.
+const scenario_max: u64 = 8 << 20;
+
+/// padTo appends zeros until `blob`'s length is a multiple of `align_to`.
+fn padTo(blob: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, align_to: u64) !void {
+    const want = std.mem.alignForward(u64, blob.items.len, align_to);
+    if (want > blob.items.len) try blob.appendNTimes(a, 0, @intCast(want - blob.items.len));
+}
+
+/// imageFromProgram folds a program ELF and an optional scenario blob into the
+/// `boot.Image` the boot maps. It is the host-side counterpart of the old
+/// boot's guest-side ELF loading: each PT_LOAD segment becomes a `mem` mount at
+/// its virtual address, the stack and the `InitConfig` are boot-provided, and
+/// the initial thread is `mach.setEntry` for the guest architecture. Nothing
+/// about the program is compiled into the boot; only this descriptor changes.
+///
+/// Every allocation comes from `a`, which must outlive `qemuArgs`.
+fn imageFromProgram(a: std.mem.Allocator, arch: Arch, elf_bytes: []const u8, scenario: ?[]const u8, ram_bytes: u64) !boot_mod.Image {
+    const parsed = try elf_mod.parse(a, elf_bytes);
+    const boot_arch = bootArchOf(arch);
+    const cfg = boot_mod.archConfig(boot_arch);
+    const reserve: u64 = if (boot_arch == .amd64) 4 << 20 else 0;
+
+    var blob: std.ArrayListUnmanaged(u8) = .empty;
+    var mounts: std.ArrayListUnmanaged(boot_mod.Mount) = .empty;
+    const Patch = struct { slot: usize, off: u64 };
+    var patches: std.ArrayListUnmanaged(Patch) = .empty;
+
+    for (parsed.segments) |seg| {
+        // A segment begins `head` bytes into its first page; the mapping is
+        // page-aligned, so the bytes go `head` into the page too.
+        const head = seg.vaddr & (page_bytes - 1);
+        const dst = seg.vaddr - head;
+        try padTo(&blob, a, page_bytes);
+        const off: u64 = @intCast(blob.items.len);
+        try blob.appendNTimes(a, 0, @intCast(head));
+        try blob.appendSlice(a, seg.bytes(elf_bytes));
+        const len = std.mem.alignForward(u64, head + seg.memsz, page_bytes);
+        try blob.appendNTimes(a, 0, @intCast(len - head - seg.filesz));
+        try mounts.append(a, .{ .dst = dst, .src = .{ .mem = .{ .phys = off, .len = len } } });
+        try patches.append(a, .{ .slot = mounts.items.len - 1, .off = off });
+    }
+
+    var scenario_len: u64 = 0;
+    if (scenario) |s| {
+        if (s.len > scenario_max) return error.ScenarioTooLarge;
+        scenario_len = scenario_max;
+        // The scenario keeps its fixed hardware address: a host-served device
+        // computes physical addresses relative to it.
+        try mounts.append(a, .{ .dst = scenario_va, .src = .{ .mem = .{ .phys = cfg.scenario_addr, .len = scenario_max } } });
+    }
+
+    const stack_len = stack_pages * page_bytes;
+    try mounts.append(a, .{ .dst = stack_top - stack_len, .src = .{ .zero = stack_len } });
+    try mounts.append(a, .{ .dst = cfg_va, .src = .handoff });
+
+    const image_bytes = std.mem.alignForward(u64, blob.items.len, page_bytes);
+    const image_addr = cfg.ram_base + ram_bytes - reserve - image_bytes;
+    for (patches.items) |p| mounts.items[p.slot].src.mem.phys = image_addr + p.off;
+
+    // The initial thread: entry, stack, and the boot handoff registers. The
+    // last register points at the `InitConfig`; a0/a1 name the scenario.
+    const max_thread = @max(@sizeOf(mach.riscv64.Thread), @max(@sizeOf(mach.amd64.Thread), @sizeOf(mach.arm64.Thread)));
+    var state: [max_thread]u8 align(16) = @splat(0);
+    const thread: []const u8 = switch (boot_arch) {
+        .riscv64 => blk: {
+            const t: *mach.riscv64.Thread = @ptrCast(@alignCast(&state));
+            mach.riscv64.setEntry(t, parsed.entry, stack_top, cfg_va, scenario_va, scenario_len);
+            break :blk std.mem.asBytes(t);
+        },
+        .amd64 => blk: {
+            const t: *mach.amd64.Thread = @ptrCast(@alignCast(&state));
+            mach.amd64.setEntry(t, parsed.entry, stack_top, cfg_va, scenario_va, scenario_len);
+            break :blk std.mem.asBytes(t);
+        },
+        .arm64 => blk: {
+            const t: *mach.arm64.Thread = @ptrCast(@alignCast(&state));
+            mach.arm64.setEntry(t, parsed.entry, stack_top, cfg_va, scenario_va, scenario_len);
+            break :blk std.mem.asBytes(t);
+        },
+    };
+
+    const loaders = try a.alloc(boot_mod.Image.Loader, 2);
+    var loader_n: usize = 0;
+    if (blob.items.len != 0) {
+        loaders[loader_n] = .{ .bytes = blob.items, .addr = image_addr };
+        loader_n += 1;
+    }
+    if (scenario) |s| {
+        loaders[loader_n] = .{ .bytes = s, .addr = cfg.scenario_addr };
+        loader_n += 1;
+    }
+
+    return .{
+        .thread = thread,
+        .mounts = mounts.items,
+        .loaders = loaders[0..loader_n],
+    };
+}
+
 /// boot loads the kernel, `testinit`, and one scenario under QEMU and returns
 /// the serial output. The image is built by `boot.createBootImage`: the host
 /// picks the program's address and the scratch size, and the boot reads them
@@ -141,16 +255,11 @@ fn bootSerial(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, pla
     // owned by `a` and returned to the caller.
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    const image = try boot_mod.createBootImage(kernelFor(arch), testinitFor(arch), .{
-        .scenario = scenario,
+    const image = try boot_mod.createBootImage(kernelFor(arch), try imageFromProgram(arena_state.allocator(), arch, testinitFor(arch), scenario, boot_mod.default_ram), .{
         .scratch_bytes = scratch_bytes,
         .serial = serial_arg,
         .cores = cores,
-        .arch = switch (arch) {
-            .riscv64 => .riscv64,
-            .amd64 => .amd64,
-            .arm64 => .arm64,
-        },
+        .arch = bootArchOf(arch),
     });
     const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe(arch));
 
@@ -191,13 +300,9 @@ fn bootProgram(a: std.mem.Allocator, io: std.Io, arch: Arch, program: []const u8
 
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    const image = try boot_mod.createBootImage(kernelFor(arch), program, .{
+    const image = try boot_mod.createBootImage(kernelFor(arch), try imageFromProgram(arena_state.allocator(), arch, program, null, boot_mod.default_ram), .{
         .scratch_bytes = scratch_bytes,
-        .arch = switch (arch) {
-            .riscv64 => .riscv64,
-            .amd64 => .amd64,
-            .arm64 => .arm64,
-        },
+        .arch = bootArchOf(arch),
     });
     const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe(arch));
 
@@ -654,10 +759,9 @@ test "prog17: a host-served virtio ring moves data through QEMU" {
 
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    const image = try boot_mod.createBootImage(kernelFor(arch), prog(arch, "prog17"), .{
-        .scenario = blob,
+    const image = try boot_mod.createBootImage(kernelFor(arch), try imageFromProgram(arena_state.allocator(), arch, prog(arch, "prog17"), blob, ram_bytes), .{
         .ram_bytes = ram_bytes,
-        .arch = .amd64,
+        .arch = bootArchOf(arch),
         .shared_ram = ram_path,
     });
     const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe(arch));
@@ -731,8 +835,7 @@ fn bootRaw(a: std.mem.Allocator, io: std.Io, arch: Arch, program: []const u8, sc
 
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    const image = try boot_mod.createBootImage(kernelFor(arch), program, .{
-        .scenario = scenario,
+    const image = try boot_mod.createBootImage(kernelFor(arch), try imageFromProgram(arena_state.allocator(), arch, program, scenario, boot_mod.default_ram), .{
         .serial = serial_arg,
         .arch = bootArchOf(arch),
         .extra_args = extra_args,

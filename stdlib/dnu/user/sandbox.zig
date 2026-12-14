@@ -2,11 +2,12 @@
 //! as PID 1: it maps the boot memory capability, and wires the service queues
 //! the scenario config names into the guest.
 //!
-//! The host (`src/exec/vm/user.zig`) places the scenario blob in the boot's
-//! scenario region and maps each service mount at a guest physical address
-//! inside it. The guest reads the fixed `Config` at `scenario_va`, maps the
-//! memory capability, and builds a `virtiofs.Client` for the `.fs` region and
-//! an `http.Client` for the `.http` region.
+//! The host places the scenario blob and the service windows at guest virtual
+//! addresses; the boot hands the guest a virtual→physical map (`InitConfig`).
+//! The guest reads the fixed `Config` at `scenario_va`, maps the memory
+//! capability, translates each window's virtual base through the map, and
+//! builds a `virtiofs.Client` for the `.fs` region and an `http.Client` for
+//! the `.http` region.
 //! No capability is needed for the queues themselves: both ends map the same
 //! shared RAM, exactly as the executor's virtio-fs service does.
 //!
@@ -15,7 +16,6 @@
 //! its services, so it reads them from the boot scenario instead.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const boot = @import("dnu/boot");
 const dev = @import("dnu/dev");
 const svc = @import("dnu/svc");
@@ -25,15 +25,6 @@ const http = svc.http;
 /// scenario_va is where the boot maps the host's scenario blob; it is fixed by
 /// the boot for the architectures that can host a dnu guest.
 const scenario_va: u64 = 0x6_0000_0000;
-
-/// scenario_phys is the guest physical base the boot maps at `scenario_va`.
-/// The virtio-fs buffers' device-visible addresses are relative to it.
-const scenario_phys: u64 = switch (builtin.cpu.arch) {
-    .x86_64 => 0x0300_0000,
-    .riscv64 => 0x8110_0000,
-    .aarch64 => 0x4300_0000,
-    else => @compileError("sandbox: no scenario physical base for " ++ @tagName(builtin.cpu.arch)),
-};
 
 /// mem_va is where the guest maps the memory capability the boot granted. It
 /// sits above the program and its stack and below the scenario's own window.
@@ -72,10 +63,9 @@ pub const Sandbox = struct {
     has_fs: bool = false,
     has_http: bool = false,
 
-    /// init wires the services the scenario config names. `caps` is the
-    /// capability client the boot handed ID 1 and `memory` is the boot's
-    /// memory capability list; both come from `user.Init`.
-    pub fn init(self: *Sandbox, caps: *svc.caps.Client, io: std.Io, memory: boot.TokenSlice) !void {
+    /// init wires the services the scenario config names. `caps` and
+    /// `boot_cfg` are what the boot handed ID 1; both come from `user.Init`.
+    pub fn init(self: *Sandbox, caps: *svc.caps.Client, io: std.Io, boot_cfg: *const boot.InitConfig) !void {
         const cfg: *const Config = @ptrFromInt(scenario_va);
         if (cfg.magic != magic) return error.BadConfig;
         self.io = io;
@@ -83,14 +73,14 @@ pub const Sandbox = struct {
         // The boot's memory capability is the guest's whole heap: map it, then
         // hand out pages from the free-list allocator over it.
         const me = try caps.whoami(io);
-        const scratch_len = try boot.mountMemory(caps, io, me.cap, memory, mem_va);
+        const scratch_len = try boot.mountMemory(caps, io, me.cap, boot_cfg.memory, mem_va);
         self.pool = Pool.init((@as([*]u8, @ptrFromInt(mem_va)))[0..@intCast(scratch_len)]);
 
         self.has_fs = cfg.fs_len != 0;
         if (self.has_fs) {
             const region = (@as([*]u8, @ptrFromInt(scenario_va + cfg.fs_off)))[0..@intCast(cfg.fs_len)];
             const queue = try dev.virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num);
-            const phys = scenario_phys + cfg.fs_off;
+            const phys = boot.regionPhys(boot_cfg, scenario_va + cfg.fs_off) orelse return error.MissingRegion;
             self.vfs = virtiofs.Client.init(
                 queue,
                 virtiofs.Layout.req(region),

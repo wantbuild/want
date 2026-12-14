@@ -1,0 +1,1207 @@
+//! Executor is the vm executor: it boots guest VMs with QEMU, one per task,
+//! for the guest architecture the op name selects. The machine-mode task and
+//! result types (and the op names and environment) live in `mtasks.zig`; the
+//! usermode task shapes live in `utasks.zig`. A usermode task is booted
+//! directly as the dnu environment's first process: the executor folds its
+//! `utasks.Mount`s and `UThread` into a `boot.Image`, and the boot's shutdown
+//! hook frames the final thread on the serial console.
+const std = @import("std");
+const builtin = @import("builtin");
+const linux = std.os.linux;
+const sys = @import("sys");
+const exec_root = @import("../root.zig");
+const stores = @import("stores");
+const myccanon = @import("myccanon");
+const wantfs = @import("wantfs");
+const qemu = @import("qemu");
+const cache_dir = @import("../cache_dir.zig");
+const vhost_net = @import("vhost_net.zig");
+const vhost_fs = @import("vhost_fs.zig");
+const vhost_user = @import("vhost_user.zig");
+const proc = @import("proc.zig");
+const elf = @import("elf");
+const boot = @import("dnu/boot");
+const svc = @import("dnu/svc");
+const virtiofs = svc.virtiofs;
+const http = svc.http;
+const http_dev = @import("http.zig");
+const overlay_mod = @import("fs.zig");
+const boot_image = @import("boot_image");
+const boot_image_amd64 = @import("boot_image_amd64");
+
+// The machine-mode task API lives in `mtasks.zig`; the usermode task shapes in
+// `utasks.zig`. Alias them so the executor body reads unqualified. Unused
+// aliases are harmless (Zig allows unused container-level declarations).
+const mtasks = @import("mtasks.zig");
+const utasks = @import("utasks.zig");
+const AMD64UTask = utasks.AMD64UTask;
+const RISCV64UTask = utasks.RISCV64UTask;
+const ARM64UTask = utasks.ARM64UTask;
+const LoadElfTask = mtasks.LoadElfTask;
+const LoadElfResult = mtasks.LoadElfResult;
+const NetBackend = mtasks.NetBackend;
+const NetworkConfig = mtasks.NetworkConfig;
+const FSSource = mtasks.FSSource;
+const FSMount = mtasks.FSMount;
+const FSBackend = mtasks.FSBackend;
+const ShmRegion = mtasks.ShmRegion;
+const DeviceBackend = mtasks.DeviceBackend;
+const DeviceMount = mtasks.DeviceMount;
+const StdioIn = mtasks.StdioIn;
+const StdioOut = mtasks.StdioOut;
+const Stdio = mtasks.Stdio;
+const MachineTask = mtasks.MachineTask;
+const BlockDev = mtasks.BlockDev;
+const OP_AMD64 = mtasks.OP_AMD64;
+const OP_ARM64 = mtasks.OP_ARM64;
+const OP_RISCV64 = mtasks.OP_RISCV64;
+const OP_AMD64_U = mtasks.OP_AMD64_U;
+const OP_RISCV64_U = mtasks.OP_RISCV64_U;
+const OP_LOAD_ELF = mtasks.OP_LOAD_ELF;
+const ENV_QEMU = mtasks.ENV_QEMU;
+const Output = mtasks.Output;
+const VmResult = mtasks.VmResult;
+
+/// Executor runs guest VMs with QEMU (https://www.qemu.org): one VM per Task,
+/// for the guest architecture the op name selects. The executor stages the
+/// task's Segments into the job's scratch dir, serves each virtio-fs share
+/// from an in-process vhost-user-fs backend, starts the arch's QEMU system
+/// emulator, streams the serial console, the guest's stdout/stderr, and QEMU's
+/// own logs to the job logs, and captures the task's output device, if any,
+/// once the guest stops.
+pub const Executor = struct {
+    state_dir: std.Io.Dir,
+    /// qemu_path overrides the QEMU binary to run; null resolves the
+    /// WANT_QEMU environment variable, then "qemu-system-x86_64" on PATH. An
+    /// explicit binary also skips the /dev/kvm pre-check: the caller chose it,
+    /// so it owns the host's suitability (tests use this hook for the path
+    /// that cannot be run at all).
+    qemu_path: ?[]const u8 = null,
+
+    pub fn init(state_dir: std.Io.Dir) Executor {
+        return .{ .state_dir = state_dir };
+    }
+
+    /// op_names is offered on Linux for every guest architecture. A full-machine
+    /// or usermode guest that matches the host runs under KVM; the others run
+    /// under QEMU's TCG emulation, so there is no host-arch gate.
+    pub const op_names: []const []const u8 = if (builtin.os.tag == .linux)
+        &.{ OP_AMD64, OP_ARM64, OP_RISCV64, OP_AMD64_U, OP_RISCV64_U, OP_LOAD_ELF }
+    else
+        &.{};
+
+    /// ops writes all the supported operations to out
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
+        _ = io;
+        _ = s;
+        for (op_names) |name| {
+            try out.append(try myccanon.SmallString.init(name));
+        }
+    }
+
+    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
+        var arena = std.heap.ArenaAllocator.init(jc.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        const taskUnion = try sys.unmarshalTask(
+            .{
+                .{ "amd64", OP_AMD64, MachineTask },
+                .{ "arm64", OP_ARM64, MachineTask },
+                .{ "riscv64", OP_RISCV64, MachineTask },
+                .{ "amd64_u", OP_AMD64_U, AMD64UTask },
+                .{ "riscv64_u", OP_RISCV64_U, RISCV64UTask },
+                .{ "loadELF", OP_LOAD_ELF, LoadElfTask },
+            },
+            exec_root.task_marshaller,
+            alloc,
+            jc.io,
+            jc.store.ro(),
+            task,
+        );
+        return switch (taskUnion) {
+            .amd64 => |t| self.run(jc, alloc, .amd64, t),
+            .arm64 => |t| self.run(jc, alloc, .arm64, t),
+            .riscv64 => |t| self.run(jc, alloc, .riscv64, t),
+            .amd64_u => |t| self.runUser(jc, alloc, .amd64, t),
+            .riscv64_u => |t| self.runUser(jc, alloc, .riscv64, t),
+            .loadELF => |t| self.loadElf(jc, alloc, t),
+        };
+    }
+
+    /// runUser is the body of `vm.<arch>_u`: fold the task into a `boot.Image`,
+    /// boot it, run it, and return the final `utasks.UOutcome`. The outcome is
+    /// the ok branch when the task's `check` passes and the error branch
+    /// otherwise.
+    fn runUser(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: anytype) !sys.Result {
+        const UThread = @TypeOf(task.thread);
+        const outcome = self.runUserInner(jc, alloc, arch, task) catch |err| {
+            std.log.err("vm.{s}: usermode task failed: {s}", .{ @tagName(arch), @errorName(err) });
+            return err;
+        };
+        const value = try exec_root.task_marshaller.makeAnyValue(utasks.UOutcome(UThread), jc.io, jc.store.wo(), outcome);
+        for (outcome.fs) |f| f.fs.deinit(alloc);
+        if (checkPasses(task.check, @bitCast(outcome.thread.ret()))) return .{ .ok = .{ .value = value } };
+        return .{ .err = value };
+    }
+
+    /// loadElf is the body of `vm.loadELF`: parse a static usermode ELF and
+    /// return the `utasks.Mount` image that places its loadable segments.
+    fn loadElf(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, task: LoadElfTask) !sys.Result {
+        _ = self;
+        const bytes = try readFlat(jc.io, alloc, jc.store.ro(), task.elf);
+        defer alloc.free(bytes);
+        const result = try loadElfImage(alloc, bytes);
+        defer {
+            for (result.mounts) |m| alloc.free(m.src.bytes_ro);
+            alloc.free(result.mounts);
+        }
+        const value = try exec_root.task_marshaller.makeAnyValue(LoadElfResult, jc.io, jc.store.wo(), result);
+        return .{ .ok = .{ .value = value } };
+    }
+
+    /// runUserInner folds `task` into a `boot.Image`, boots it as the dnu
+    /// environment's first process under QEMU, serves the task's devices from
+    /// shared RAM, and reads the final thread (framed on the serial by the
+    /// boot's shutdown hook) and captured filesystems back out.
+    fn runUserInner(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: anytype) !utasks.UOutcome(@TypeOf(task.thread)) {
+        const UThread = @TypeOf(task.thread);
+        const io = jc.io;
+        const ro = jc.store.ro();
+        try task.validate();
+        const boot_arch: boot.Arch = switch (arch) {
+            .amd64 => .amd64,
+            .riscv64 => .riscv64,
+            else => return error.UnsupportedArch,
+        };
+        const boot_elf: []const u8 = switch (arch) {
+            .amd64 => boot_image_amd64.elf,
+            .riscv64 => boot_image.elf,
+            else => return error.UnsupportedArch,
+        };
+        const job_dir = try jc.dir();
+        const job_abs = try realDirPath(io, alloc, job_dir);
+        const budget = sys.executorClaim(jc.budget);
+        try jc.claim(budget);
+        defer jc.release(budget);
+        const claimed: u64 = if (budget.memory == 0) boot.default_ram else budget.memory;
+        const ram_bytes: u64 = std.mem.alignBackward(u64, claimed, 1 << 20);
+        const cfg = boot.archConfig(boot_arch);
+        const ram_base = cfg.ram_base;
+        const ram_top = ram_base + ram_bytes;
+        // QEMU's PVH boot writes its `hvm_start_info` at the top of RAM, so the
+        // amd64 task image is placed below a margin.
+        const reserve: u64 = if (boot_arch == .amd64) 4 << 20 else 0;
+
+        const ram_rel = "ram.bin";
+        {
+            var f = try job_dir.createFile(io, ram_rel, .{ .truncate = true });
+            defer f.close(io);
+            try f.setLength(io, ram_bytes);
+        }
+        const ram_path = try std.fs.path.join(alloc, &.{ job_abs, ram_rel });
+
+        // The boot's shutdown hook writes the final thread to the serial
+        // console; send it to a file we read back once the guest stops.
+        const serial_rel = "serial.log";
+        const serial_abs = try std.fs.path.join(alloc, &.{ job_abs, serial_rel });
+        const serial_arg = try std.fmt.allocPrint(alloc, "file:{s}", .{serial_abs});
+
+        // `image_blob` is the task image: the memory-mount bytes, loaded by
+        // QEMU at the top of RAM. Each memory mount names its slice of it.
+        var image_blob: std.ArrayListUnmanaged(u8) = .empty;
+        defer image_blob.deinit(alloc);
+        var mounts: std.ArrayListUnmanaged(boot.Mount) = .empty;
+        defer mounts.deinit(alloc);
+        const Patch = struct { slot: usize, off: u64 };
+        var patches: std.ArrayListUnmanaged(Patch) = .empty;
+        defer patches.deinit(alloc);
+        // Device regions live in shared RAM below the arena, where the host
+        // serves them; `scenario_addr` names that now-unused gap.
+        var dev_phys: u64 = cfg.scenario_addr;
+
+        var overlays: std.ArrayListUnmanaged(overlay_mod.Overlay) = .empty;
+        var upper_dirs: std.ArrayListUnmanaged(std.Io.Dir) = .empty;
+        const Phys = struct { phys: u64 };
+        var vfs_phys: std.ArrayListUnmanaged(Phys) = .empty;
+        const HttpMount = struct { client: *sys.http.HTTPClient };
+        var http_mounts: std.ArrayListUnmanaged(HttpMount) = .empty;
+        defer http_mounts.deinit(alloc);
+        var http_phys: std.ArrayListUnmanaged(Phys) = .empty;
+        defer http_phys.deinit(alloc);
+
+        for (task.mounts, 0..) |m, i| {
+            const dst = m.dst.start();
+            const prefix_len = m.dst.size();
+            switch (m.src) {
+                .undef => try mounts.append(alloc, .{ .dst = dst, .src = .{ .zero = prefix_len } }),
+                .memset => |fill| try mounts.append(alloc, .{ .dst = dst, .src = .{ .fill = .{ .byte = fill, .len = prefix_len } } }),
+                .bytes_ro => |bytes| {
+                    const off: u64 = @intCast(image_blob.items.len);
+                    try image_blob.appendSlice(alloc, bytes);
+                    if (prefix_len > bytes.len) try image_blob.appendNTimes(alloc, 0, @intCast(prefix_len - bytes.len));
+                    try mounts.append(alloc, .{ .dst = dst, .src = .{ .mem = .{ .phys = off, .len = prefix_len } } });
+                    try patches.append(alloc, .{ .slot = mounts.items.len - 1, .off = off });
+                },
+                .file => |seg| {
+                    const off: u64 = @intCast(image_blob.items.len);
+                    try appendSegment(io, alloc, ro, &image_blob, seg);
+                    if (image_blob.items.len < off + prefix_len) {
+                        try image_blob.appendNTimes(alloc, 0, @intCast(off + prefix_len - image_blob.items.len));
+                    }
+                    try mounts.append(alloc, .{ .dst = dst, .src = .{ .mem = .{ .phys = off, .len = prefix_len } } });
+                    try patches.append(alloc, .{ .slot = mounts.items.len - 1, .off = off });
+                },
+                .virtiofs => |fs| {
+                    const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{i});
+                    const dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
+                    try upper_dirs.append(alloc, dir);
+                    const lower: ?wantfs.Segment = switch (fs) {
+                        .scratch, .overlay => null,
+                        .snapshot => |seg| seg,
+                    };
+                    try overlays.append(alloc, try overlay_mod.Overlay.init(alloc, io, ro, lower, dir));
+                    const len = virtiofs.Layout.total;
+                    dev_phys = std.mem.alignForward(u64, dev_phys, 4096);
+                    try mounts.append(alloc, .{ .dst = dst, .src = .{ .mem = .{ .phys = dev_phys, .len = len } } });
+                    try vfs_phys.append(alloc, .{ .phys = dev_phys });
+                    dev_phys += std.mem.alignForward(u64, len, 4096);
+                },
+                .port_http => |port| {
+                    const cap = jc.lookupPort(port) orelse return error.UnknownPort;
+                    const client = switch (cap) {
+                        .http_client => |c| c,
+                        else => return error.InvalidHttpPort,
+                    };
+                    try http_mounts.append(alloc, .{ .client = client });
+                    const len = http.Layout.total;
+                    dev_phys = std.mem.alignForward(u64, dev_phys, 4096);
+                    try mounts.append(alloc, .{ .dst = dst, .src = .{ .mem = .{ .phys = dev_phys, .len = len } } });
+                    try http_phys.append(alloc, .{ .phys = dev_phys });
+                    dev_phys += std.mem.alignForward(u64, len, 4096);
+                },
+            }
+        }
+
+        // The device regions must stay in the gap below the boot's arena.
+        if (dev_phys > cfg.arena_start) return error.ScenarioTooLarge;
+
+        const image_bytes = std.mem.alignForward(u64, image_blob.items.len, 4096);
+        const image_addr = ram_top - reserve - image_bytes;
+        for (patches.items) |p| mounts.items[p.slot].src.mem.phys = image_addr + p.off;
+
+        const loaders_buf = try alloc.alloc(boot.Image.Loader, 1);
+        var loader_n: usize = 0;
+        if (image_blob.items.len != 0) {
+            loaders_buf[0] = .{ .bytes = image_blob.items, .addr = image_addr };
+            loader_n = 1;
+        }
+        // Fold in the boot handoff: a usermode program reaches the resources
+        // the boot owns through `boot.InitConfig`, and never names its
+        // address.
+        const base = boot.Image{
+            .thread = std.mem.asBytes(&task.thread),
+            .mounts = mounts.items,
+            .loaders = loaders_buf[0..loader_n],
+        };
+        const user_image = try boot.userImage(alloc, boot_arch, base, boot.handoff_va);
+        const image = try boot.createBootImage(boot_elf, user_image, .{
+            .arch = boot_arch,
+            .ram_bytes = ram_bytes,
+            .shared_ram = ram_path,
+            .serial = serial_arg,
+        });
+        const qemu_bin = try qemu.resolveBinary(alloc, io, arch, self.qemu_path);
+        const argv = try image.qemuArgs(alloc, job_dir, io, qemu_bin);
+        const vmm_log = jc.openLog(sys.logName("vmm")).file_writer.file;
+        const child = proc.spawnChild(io, alloc, argv, vmm_log, vmm_log) catch |err| switch (err) {
+            error.FileNotFound => return error.QemuNotFound,
+            else => return err,
+        };
+        jc.kill_pgid().store(child.pid, .seq_cst);
+        defer jc.kill_pgid().store(0, .seq_cst);
+
+        const ram_file = try job_dir.openFile(io, ram_rel, .{ .mode = .read_write });
+        defer ram_file.close(io);
+        const ram = std.posix.mmap(null, @intCast(ram_bytes), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, ram_file.handle, 0) catch return error.MmapFailed;
+        defer std.posix.munmap(ram);
+
+        // Serve the device regions in place, over the shared RAM.
+        var vfs_list: std.ArrayListUnmanaged(overlay_mod.Vfs) = .empty;
+        for (overlays.items) |*ovl| try vfs_list.append(alloc, try overlay_mod.Vfs.init(alloc, ovl));
+        var servers: std.ArrayListUnmanaged(virtiofs.Server) = .empty;
+        defer servers.deinit(alloc);
+        for (vfs_list.items, vfs_phys.items) |*v, vp| {
+            const region = ram[@intCast(vp.phys - ram_base)..][0..virtiofs.Layout.total];
+            try servers.append(alloc, try virtiofs.Server.initInRam(v.service(), virtiofs.Layout.ring(region), virtiofs.Layout.num, ram, ram_base));
+        }
+        var http_services: std.ArrayListUnmanaged(http_dev.HttpService) = .empty;
+        defer {
+            for (http_services.items) |*hs| hs.deinit();
+            http_services.deinit(alloc);
+        }
+        for (http_mounts.items) |hm| try http_services.append(alloc, http_dev.HttpService.init(jc, hm.client));
+        var http_servers: std.ArrayListUnmanaged(http.Server) = .empty;
+        defer http_servers.deinit(alloc);
+        for (http_services.items, http_phys.items) |*hs, hp| {
+            const region = ram[@intCast(hp.phys - ram_base)..][0..http.Layout.total];
+            try http_servers.append(alloc, try http.Server.initInRam(hs.service(), region));
+        }
+
+        var group: std.Io.Group = .init;
+        // Await on the way out too: an early return (e.g. a bad result) must
+        // stop the fs/http server tasks before their backing state is freed by
+        // the defers below, or they can touch freed memory.
+        defer {
+            group.cancel(io);
+            group.await(io) catch {};
+        }
+        for (servers.items) |*srv| group.async(io, serveUsermodeFs, .{ io, srv });
+        for (http_servers.items) |*srv| group.async(io, http_dev.serveHttp, .{ io, srv });
+
+        const term = try child.wait(io);
+        group.cancel(io);
+        group.await(io) catch {};
+
+        // The boot's shutdown hook framed the final thread on the serial file.
+        var final: UThread = .{};
+        {
+            const wire = job_dir.readFileAlloc(io, serial_rel, alloc, .unlimited) catch |err| switch (err) {
+                error.FileNotFound => return error.BadResult,
+                else => return err,
+            };
+            defer alloc.free(wire);
+            if (!findResult(UThread, wire, &final)) return error.BadResult;
+        }
+        _ = term;
+
+        // Capture the filesystems the task asked for.
+        var fs_out: std.ArrayListUnmanaged(utasks.UOutcome(UThread).FSOutcome) = .empty;
+        for (task.collect_fs) |idx| {
+            if (idx >= task.mounts.len) return error.CollectIndexOOB;
+            const m = task.mounts[idx];
+            if (m.src != .virtiofs) return error.CollectNotFS;
+            const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{idx});
+            const abs = try std.fs.path.join(alloc, &.{ job_abs, name });
+            try fs_out.append(alloc, .{ .index = idx, .fs = try wantfs.importPath(io, alloc, jc.store.wo(), abs) });
+        }
+        for (vfs_list.items) |*v| v.deinit();
+        for (overlays.items) |*ovl| ovl.deinit();
+        for (upper_dirs.items) |dir| dir.close(io);
+
+        return .{ .thread = final, .fs = fs_out.items };
+    }
+
+    fn run(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, arch: qemu.Arch, task: MachineTask) !sys.Result {
+        const io = jc.io;
+        const ro = jc.store.ro();
+        // The job's scratch dir is set up lazily; blocks until ready.
+        const job_dir = try jc.dir();
+
+        // Claim a slice of the job's budget for the guest; the rest stays
+        // available for this executor's own Ctx.allocator scratch. The guest's
+        // RAM and cores are exactly what the task's budget carries: sizing is
+        // the caller's policy (see build.downloadBudget / build.buildBudget),
+        // not the executor's.
+        const budget = sys.executorClaim(jc.budget);
+        try jc.claim(budget);
+        defer jc.release(budget);
+
+        // Which device, if any, the run's output comes from. Validating here
+        // keeps a task that declares two outputs from booting a VM at all.
+        const out = try selectOutput(task);
+
+        // Inputs are staged into the job dir as plain files and dirs: QEMU
+        // opens paths, and the Segments are content addressed, so the staged
+        // bytes are exactly the task's inputs. They are removed when the task
+        // ends: a block image can far exceed the rest of the job dir in size.
+        var staged: std.ArrayList(Staged) = .empty;
+        defer cleanupStaged(io, alloc, job_dir, staged.items);
+
+        try stageFile(jc, alloc, ro, task.kernel, job_dir, "kernel");
+        try staged.append(alloc, .{ .name = "kernel" });
+
+        var initrd: ?[]const u8 = null;
+        if (task.initrd) |seg| {
+            try stageFile(jc, alloc, ro, seg, job_dir, "initrd");
+            try staged.append(alloc, .{ .name = "initrd" });
+            initrd = "initrd";
+        }
+
+        // Absolute paths: the child inherits want's working directory, not
+        // the job dir, so relative names would resolve somewhere else. Share
+        // paths in particular may point outside the job dir (a cache volume),
+        // so they are absolute from here on.
+        const job_abs = try realDirPath(io, alloc, job_dir);
+
+        // The vhost-user backends (fs and net) listen on AF_UNIX sockets under
+        // this directory before QEMU starts. Prefer the job's scratch dir,
+        // removed with the rest of the job when the run ends; see openSockDir
+        // for the path-length fallback.
+        var sock_threads: std.ArrayList(std.Thread) = .empty;
+        var sock_listeners: std.ArrayList(i32) = .empty;
+        var sock_stops: std.ArrayList(i32) = .empty;
+        var sock_dir: ?[]const u8 = null;
+        defer {
+            for (sock_stops.items) |fd| vhost_user.wake(fd);
+            for (sock_threads.items) |th| th.join();
+            for (sock_stops.items) |fd| _ = linux.close(fd);
+            for (sock_listeners.items) |fd| _ = linux.close(fd);
+            if (sock_dir) |d| std.Io.Dir.cwd().deleteTree(io, d) catch {};
+        }
+        sock_dir = try openSockDir(io, alloc, job_abs);
+
+        // The guest's stdout and stderr are virtio-serial ports whose chardevs
+        // write straight to these job logs; the kernel serial console writes
+        // to log/console, so boot and panic output does not interleave with
+        // the process logs. Opening the vmm log creates the log directory
+        // before QEMU does.
+        const vmm_log = jc.openLog(sys.logName("vmm")).file_writer.file;
+        var stdout_path: ?[]const u8 = try std.fs.path.join(alloc, &.{ job_abs, "log/stdout" });
+        var stderr_path: ?[]const u8 = try std.fs.path.join(alloc, &.{ job_abs, "log/stderr" });
+        const console_path = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
+        // QEMU's QMP monitor classifies a stop: a guest shutdown is the success
+        // signal, a reset or panic a failure. It is shorter than the longest
+        // vhost-user socket name, so openSockDir's length check covers it too.
+        const qmp_path = try std.fmt.allocPrint(alloc, "{s}/qmp.sock", .{sock_dir.?});
+
+        // Host stdio. A `.port` stream is forwarded over an inherited socket
+        // pair: QEMU gets one end as a virtio-serial chardev and the executor
+        // pumps the other end to/from the port's stream. `.log` keeps the job
+        // log file, and `.none` omits the port.
+        var stdin_fd: ?i32 = null;
+        var stdout_fd: ?i32 = null;
+        var stderr_fd: ?i32 = null;
+        var stdin_pump: ?Pump = null;
+        var stdout_pump: ?Pump = null;
+        var stderr_pump: ?Pump = null;
+        switch (task.stdio.stdin) {
+            .closed, .empty => {},
+            .port => |token| {
+                const port = jc.lookupPort(token) orelse return error.UnknownPort;
+                const reader = switch (port) {
+                    .bytes_in => |r| r,
+                    else => return error.InvalidStdinPort,
+                };
+                const pair = try makeSocketpair();
+                clearCloexec(pair[0]);
+                stdin_fd = pair[0];
+                stdin_pump = .{ .fd = pair[1], .reader = reader };
+            },
+        }
+        switch (task.stdio.stdout) {
+            .none => stdout_path = null,
+            .log => {},
+            .port => |token| {
+                const port = jc.lookupPort(token) orelse return error.UnknownPort;
+                const writer = switch (port) {
+                    .bytes_out => |w| w,
+                    else => return error.InvalidStdoutPort,
+                };
+                const pair = try makeSocketpair();
+                clearCloexec(pair[0]);
+                stdout_fd = pair[0];
+                stdout_pump = .{ .fd = pair[1], .writer = writer };
+                stdout_path = null;
+            },
+        }
+        switch (task.stdio.stderr) {
+            .none => stderr_path = null,
+            .log => {},
+            .port => |token| {
+                const port = jc.lookupPort(token) orelse return error.UnknownPort;
+                const writer = switch (port) {
+                    .bytes_out => |w| w,
+                    else => return error.InvalidStderrPort,
+                };
+                const pair = try makeSocketpair();
+                clearCloexec(pair[0]);
+                stderr_fd = pair[0];
+                stderr_pump = .{ .fd = pair[1], .writer = writer };
+                stderr_path = null;
+            },
+        }
+
+        // Partition the device list: exactly one fs device (the mount table),
+        // any number of block devices, and any number of network interfaces.
+        var fs_mounts: std.ArrayList(vhost_fs.Mount) = .empty;
+        var block_devs: std.ArrayList(BlockDev) = .empty;
+        var net_devs: std.ArrayList(NetworkConfig) = .empty;
+        var have_fs = false;
+        var output_name: ?[]const u8 = null;
+        for (task.devices) |d| switch (d.backend) {
+            .fs => |f| {
+                if (have_fs) return error.MultipleFsDevices;
+                have_fs = true;
+                try appendFsMounts(jc, alloc, io, ro, self, job_dir, job_abs, f.mounts, &fs_mounts, &staged, &output_name);
+            },
+            .block => |b| try block_devs.append(alloc, b),
+            .net => |n| try net_devs.append(alloc, n),
+            .shm => return error.ShmNotSupported,
+        };
+
+        // The single fs device is served by one in-process vhost-user-fs
+        // backend whose mount table routes every guest path to its mount.
+        var shares: std.ArrayList(qemu.Share) = .empty;
+        if (have_fs) {
+            const sock_path = try std.fmt.allocPrint(alloc, "{s}/fs.sock", .{sock_dir.?});
+            const listen_fd = try vhost_user.listenUnix(sock_path);
+            try sock_listeners.append(alloc, listen_fd);
+            const stop_fd = try vhost_user.makeWakeFd();
+            try sock_stops.append(alloc, stop_fd);
+            const fs_cfg = vhost_fs.Config{ .mounts = fs_mounts.items, .ro = ro, .tag = "root" };
+            const th = try std.Thread.spawn(.{}, serveFs, .{ jc.allocator, io, listen_fd, fs_cfg, stop_fd });
+            try sock_threads.append(alloc, th);
+            try shares.append(alloc, .{
+                .path = "",
+                .socket = sock_path,
+                .tag = "root",
+                .num_request_queues = @intCast(vhost_fs.request_queue_count),
+            });
+        }
+
+        // Block devices, staged in order; the guest sees them as vda, vdb, ...
+        var block_names: std.ArrayList([]const u8) = .empty;
+        for (block_devs.items, 0..) |dev, i| {
+            const name = try std.fmt.allocPrint(alloc, "blk-{d}", .{i});
+            switch (dev.source) {
+                .raw => |seg| try stageFile(jc, alloc, ro, seg, job_dir, name),
+                .qcow2 => |seg| try stageFile(jc, alloc, ro, seg, job_dir, name),
+                // The output disk starts empty; its holes cost nothing.
+                .output => |size| try createSparse(io, job_dir, name, size),
+            }
+            try staged.append(alloc, .{ .name = name });
+            try block_names.append(alloc, name);
+        }
+
+        // The guest's ceilings come from the claimed slice: guest RAM maps to
+        // the memory claim and the CPU bandwidth to the vCPU count. Zero means
+        // no ceiling was set, so QEMU's defaults stand.
+        const cpus: u64 = if (budget.cpu == 0) 0 else @max(@as(u64, 1), budget.cpu / sys.cpu_per_core);
+
+        var block_specs: std.ArrayList(qemu.Block) = .empty;
+        for (block_names.items, block_devs.items) |name, dev| {
+            const format: qemu.Format = switch (dev.source) {
+                .qcow2 => .qcow2,
+                else => .raw,
+            };
+            try block_specs.append(alloc, .{ .name = name, .read_only = dev.read_only, .format = format });
+        }
+
+        // Network interfaces: one vhost-user-net backend per device. The
+        // backend listens on a socket under the run dir before QEMU starts,
+        // and QEMU connects to it as a virtio-net frontend. The guest sees
+        // the fixed addressing the userspace stack (usnet) expects: guest
+        // 10.0.2.15, gateway 10.0.2.2.
+        var net_socks: std.ArrayList([]const u8) = .empty;
+        for (net_devs.items, 0..) |n, i| {
+            if (n.name.len == 0) return error.InvalidInterfaceName;
+            const forward = switch (n.backend) {
+                .loopback, .private => false,
+                .internet => |token| blk: {
+                    const port = jc.lookupPort(token) orelse return error.UnknownPort;
+                    switch (port) {
+                        .internet => {},
+                        else => return error.InvalidInternetPort,
+                    }
+                    break :blk true;
+                },
+                .log => |token| blk: {
+                    const port = jc.lookupPort(token) orelse return error.UnknownPort;
+                    switch (port) {
+                        .bytes_out => {},
+                        else => return error.InvalidLogPort,
+                    }
+                    break :blk false;
+                },
+            };
+            const sock_path = try std.fmt.allocPrint(alloc, "{s}/net-{d}.sock", .{ sock_dir.?, i });
+            const listen_fd = try vhost_user.listenUnix(sock_path);
+            try sock_listeners.append(alloc, listen_fd);
+            const stop_fd = try vhost_user.makeWakeFd();
+            try sock_stops.append(alloc, stop_fd);
+            const net_cfg = vhost_net.Config{
+                .ip = .{ 10, 0, 2, 15 },
+                .peer = .{ 10, 0, 2, 2 },
+                .log_fd = -1,
+                .forward = forward,
+            };
+            const th = try std.Thread.spawn(.{}, serveNet, .{ jc.allocator, listen_fd, net_cfg, stop_fd });
+            try sock_threads.append(alloc, th);
+            try net_socks.append(alloc, sock_path);
+        }
+
+        // Resolve QEMU now that the task is known to be well-formed. A
+        // malformed task (a tree handed in as a file, two outputs, ...) must
+        // fail as such on every host, whether or not a QEMU exists: the
+        // host's missing VMM cannot mask a task bug. The binary is resolved
+        // before the fork so a missing one fails as QemuNotFound without
+        // leaving a child unreaped.
+        const command = try qemu.command(alloc, io, .{
+            .arch = arch,
+            .explicit_path = self.qemu_path,
+            .job_dir = job_abs,
+            .kernel = "kernel",
+            .initrd = initrd,
+            .blocks = block_specs.items,
+            .shares = shares.items,
+            .nets = net_socks.items,
+            .stdout_path = stdout_path,
+            .stderr_path = stderr_path,
+            .stdin_fd = stdin_fd,
+            .stdout_fd = stdout_fd,
+            .stderr_fd = stderr_fd,
+            .console_path = console_path,
+            .qmp_socket = qmp_path,
+            .kargs = task.kargs,
+            .memory_bytes = budget.memory,
+            .cpus = cpus,
+        });
+
+        // stdin is /dev/null: there is no console to feed a build. The child
+        // leads a fresh process group, so the job's cancellation path
+        // (kill_pgid below) kills the VM and everything QEMU spawned. QEMU's
+        // own stdout and stderr both go to the vmm log; the guest's serial
+        // console and process streams go to their own logs through the
+        // chardevs built above.
+        const child = proc.spawnChild(io, alloc, command.argv, vmm_log, vmm_log) catch |err| switch (err) {
+            // The binary resolved above, but it can disappear (or stop being
+            // executable) before the fork.
+            error.FileNotFound => return error.QemuNotFound,
+            else => return err,
+        };
+
+        // The parent no longer needs the QEMU ends of the stdio socket pairs:
+        // the child inherited them, so close them here. The pumps close their
+        // own ends when the streams end.
+        if (stdin_fd) |fd| _ = linux.close(fd);
+        if (stdout_fd) |fd| _ = linux.close(fd);
+        if (stderr_fd) |fd| _ = linux.close(fd);
+        var stdio_threads: std.ArrayList(std.Thread) = .empty;
+        defer for (stdio_threads.items) |th| th.join();
+        if (stdout_pump) |p| try stdio_threads.append(alloc, try std.Thread.spawn(.{}, pumpFdToWriter, .{ p.fd, p.writer.? }));
+        if (stderr_pump) |p| try stdio_threads.append(alloc, try std.Thread.spawn(.{}, pumpFdToWriter, .{ p.fd, p.writer.? }));
+        if (stdin_pump) |p| try stdio_threads.append(alloc, try std.Thread.spawn(.{}, pumpReaderToFd, .{ p.reader.?, p.fd }));
+
+        // Register the VM's process group so cancellation (a cancelled job,
+        // or the CLI's signal handler) can kill it. The wait is an async
+        // child wait (a zio/io_uring waitid): it does not block the runtime
+        // thread, and it is a cancellation point, so a cancelled job
+        // interrupts it after killContainer has killed QEMU's group.
+        jc.kill_pgid().store(child.pid, .seq_cst);
+        // Watch QEMU's QMP monitor so a guest shutdown (success) can be told
+        // from a reset or panic (failure). The watcher stops QEMU once it has
+        // an answer, which releases the wait below.
+        var qmp_outcome = std.atomic.Value(u8).init(@backingInt(qemu.qmp.Outcome.unknown));
+        const qmp_thread = try std.Thread.spawn(.{}, qmpWatch, .{ io, qmp_path, &qmp_outcome, child.pid });
+        defer qmp_thread.join();
+
+        const term = child.wait(io) catch |err| {
+            jc.kill_pgid().store(0, .seq_cst);
+            return err;
+        };
+        jc.kill_pgid().store(0, .seq_cst);
+
+        // A guest shutdown is the only success. A status of 0 without that
+        // event means QEMU stopped for some other reason, so it fails too.
+        const outcome: qemu.qmp.Outcome = @fromBackingInt(@intCast(qmp_outcome.load(.acquire)));
+        const exit_code: u8 = if (outcome == .success) 0 else switch (term) {
+            .exited => |code| if (code == 0) 1 else code,
+            .signal => 255,
+            else => return error.UnexpectedExit,
+        };
+
+        // Only a clean stop is a result. Any other status is an application
+        // failure carrying the VMM's status: the VMM or the host failed, so
+        // the failure is never cached. A failed run produces no output, the
+        // staged devices go away with the job.
+        if (exit_code != 0) {
+            // warn, not err: a non-zero status is a legitimate failure value
+            // this path returns on purpose (e.g. the bogus-kernel test), so it
+            // must not trip the test harness's error-log accounting.
+            std.log.warn("vm.{s}: QEMU exited with status {d} (see this job's vmm log for its output)", .{ @tagName(arch), exit_code });
+            return .{ .err = try exec_root.task_marshaller.makeAnyValue(u8, io, jc.store.wo(), exit_code) };
+        }
+
+        // Capture the output device the task declared, if any. A block
+        // output is a disk image (flat file); a virtio-fs output is the
+        // share directory (tree).
+        const wo = jc.store.wo();
+        const output: Output = switch (out) {
+            .none => .none,
+            .block => |i| .{ .block = try importStaged(io, alloc, wo, job_abs, block_names.items[i]) },
+            .fs => .{ .virtiofs = try importStaged(io, alloc, wo, job_abs, output_name orelse return error.MissingOutputName) },
+        };
+
+        const result = VmResult{ .exit_code = exit_code, .output = output };
+        const value = try exec_root.task_marshaller.makeAnyValue(VmResult, io, wo, result);
+        // The output Segment's paths were only needed to marshal the result.
+        switch (output) {
+            .none => {},
+            .block, .virtiofs => |seg| seg.deinit(alloc),
+        }
+        return .{ .ok = .{ .value = value } };
+    }
+};
+
+/// findResult scans `wire` for the boot's framed final thread and, on the first
+/// valid frame, copies the `mach.Thread` bytes into `out`.
+fn findResult(comptime T: type, wire: []const u8, out: *T) bool {
+    if (wire.len < 8) return false;
+    var i: usize = 0;
+    while (i + 8 <= wire.len) : (i += 1) {
+        if (std.mem.readInt(u32, wire[i..][0..4], .little) != boot.result_magic) continue;
+        const len = std.mem.readInt(u32, wire[i + 4 ..][0..4], .little);
+        if (len != @sizeOf(T)) return false;
+        if (i + 8 + len > wire.len) return false;
+        @memcpy(std.mem.asBytes(out), wire[i + 8 ..][0..len]);
+        return true;
+    }
+    return false;
+}
+
+/// checkPasses applies a task's `utasks.Check` to the guest's exit code.
+fn checkPasses(check: utasks.Check, exit_code: i64) bool {
+    return switch (check) {
+        .none => true,
+        .exitcode_in => |list| for (list) |c| {
+            if (@as(i64, c) == exit_code) return true;
+        } else false,
+    };
+}
+
+/// appendSegment appends the bytes of a flat single-file Segment to `out`,
+/// rejecting a tree where a file was expected.
+fn appendSegment(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, out: *std.ArrayListUnmanaged(u8), seg: wantfs.Segment) !void {
+    var it = try wantfs.Iter.init(io, alloc, ro, seg, .{});
+    defer it.deinit();
+    const first = (try it.next(io)) orelse return error.MissingInfoEntry;
+    if (first.key.path.len != 0) return error.NotAFile;
+    const buf = try alloc.alloc(u8, stores.MAX_BLOB_SIZE);
+    defer alloc.free(buf);
+    while (try it.next(io)) |entry| {
+        const ext = switch (entry.value) {
+            .extent => |e| e,
+            .info => return error.UnexpectedInfoEntry,
+        };
+        const n = try ro.get(io, ext.ref, buf[0..ext.len]);
+        try out.appendSlice(alloc, buf[0..n]);
+    }
+}
+
+/// readFlat reads a flat single-file Segment into a fresh slice owned by `alloc`.
+fn readFlat(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: wantfs.Segment) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try appendSegment(io, alloc, ro, &out, seg);
+    return out.toOwnedSlice(alloc);
+}
+
+/// page_bytes is the granularity an ELF segment is page-aligned to.
+const page_bytes: u64 = 4096;
+
+/// loadElfImage parses a static ELF for any architecture and returns the entry
+/// point plus one `utasks.Mount` per PT_LOAD span. Each span is zero-filled
+/// first, so a segment's page head and its BSS are correct; the file bytes are
+/// copied in at the segment's head offset.
+pub fn loadElfImage(alloc: std.mem.Allocator, bytes: []const u8) !LoadElfResult {
+    const image = try elf.parse(alloc, bytes);
+    defer alloc.free(image.segments);
+    var mounts: std.ArrayListUnmanaged(utasks.Mount) = .empty;
+    errdefer mounts.deinit(alloc);
+    for (image.segments) |seg| {
+        const head = seg.vaddr & (page_bytes - 1);
+        const span_len = std.mem.alignForward(u64, head + seg.memsz, page_bytes);
+        const buf = try alloc.alloc(u8, @intCast(span_len));
+        @memset(buf, 0);
+        @memcpy(buf[@intCast(head)..][0..@intCast(seg.filesz)], seg.bytes(bytes));
+        var log_size: u6 = 0;
+        while ((@as(u64, 1) << log_size) < span_len) : (log_size += 1) {}
+        try mounts.append(alloc, .{
+            .dst = .{ .addr = @intCast((seg.vaddr - head) >> 6), .log_size = log_size },
+            .src = .{ .bytes_ro = buf },
+        });
+    }
+    // Return an owned slice: the caller frees `mounts` and its segment buffers,
+    // and freeing a slice whose len is less than the list's capacity would be
+    // an invalid free.
+    return .{ .entry = image.entry, .mounts = try mounts.toOwnedSlice(alloc) };
+}
+
+/// serveUsermodeFs drains one usermode virtio-fs ring until the group is
+/// cancelled. The guest is a separate process, so the server yields instead of
+/// parking; the sleep is a cancellation point.
+fn serveUsermodeFs(io: std.Io, server: *virtiofs.Server) std.Io.Cancelable!void {
+    while (true) {
+        var served = false;
+        while (server.tryServeOne(io)) served = true;
+        if (!served) std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch return error.Canceled;
+    }
+}
+
+/// fsHostPath resolves an fs capability's handle to the absolute host path it
+/// names. The system owns the handle for the port's lifetime, so /proc/self/fd
+/// resolves while the mount is built. `alloc` owns the returned slice.
+fn fsHostPath(io: std.Io, alloc: std.mem.Allocator, f: sys.Capability.FS) ![]const u8 {
+    var proc_buf: [32]u8 = undefined;
+    const proc_path = try std.fmt.bufPrint(&proc_buf, "/proc/self/fd/{d}", .{f.handle});
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try std.Io.Dir.readLinkAbsolute(io, proc_path, &buf);
+    return alloc.dupe(u8, buf[0..n]);
+}
+
+/// appendFsMounts turns a filesystem mount table into vhost_fs mounts: it
+/// stages each writable upper under the job dir (or opens its persistent
+/// cache), records the run's output upper in `output_name`, and appends the
+/// mount for the single fs device. A snapshot has no upper; a port serves the
+/// host directory directly.
+fn appendFsMounts(
+    jc: *sys.Ctx,
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    ro: stores.RO,
+    self: *Executor,
+    job_dir: std.Io.Dir,
+    job_abs: []const u8,
+    mounts: []const FSMount,
+    out: *std.ArrayList(vhost_fs.Mount),
+    staged: *std.ArrayList(Staged),
+    output_name: *?[]const u8,
+) !void {
+    _ = ro;
+    var upper_n: usize = 0;
+    for (mounts) |m| {
+        const sel: struct { lower: ?wantfs.Segment, upper: ?[]const u8, read_only: bool = false } = switch (m.src) {
+            .snapshot => |seg| .{ .lower = seg, .upper = null },
+            .output => |o| blk: {
+                const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{upper_n});
+                upper_n += 1;
+                var dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
+                dir.close(io);
+                try staged.append(alloc, .{ .name = name, .is_dir = true });
+                if (output_name.* != null) return error.TooManyOutputs;
+                output_name.* = name;
+                break :blk .{ .lower = o.lower, .upper = try std.fs.path.join(alloc, &.{ job_abs, name }) };
+            },
+            .drive => |d| blk: {
+                const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{upper_n});
+                upper_n += 1;
+                var dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
+                dir.close(io);
+                try staged.append(alloc, .{ .name = name, .is_dir = true });
+                break :blk .{ .lower = d.lower, .upper = try std.fs.path.join(alloc, &.{ job_abs, name }) };
+            },
+            .cache => |c| blk: {
+                var dir = try cache_dir.openCacheDir(io, self.state_dir, c.name);
+                const abs = try realDirPath(io, alloc, dir);
+                dir.close(io);
+                break :blk .{ .lower = c.lower, .upper = abs };
+            },
+            .port => |token| blk: {
+                const port = jc.lookupPort(token) orelse return error.UnknownPort;
+                const f = switch (port) {
+                    .fs => |f| f,
+                    else => return error.InvalidMountPort,
+                };
+                const path = try fsHostPath(io, alloc, f);
+                break :blk .{ .lower = null, .upper = path, .read_only = !f.flags.allow_write };
+            },
+        };
+        try out.append(alloc, .{ .dst = m.dst, .lower = sel.lower, .upper_path = sel.upper, .read_only = sel.read_only });
+    }
+}
+
+/// makeSocketpair creates a connected AF_UNIX socket pair.
+fn makeSocketpair() ![2]i32 {
+    var fds: [2]i32 = undefined;
+    switch (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, &fds))) {
+        .SUCCESS => return fds,
+        else => |e| return switch (e) {
+            .NOMEM, .MFILE, .NFILE, .AGAIN => error.SystemResources,
+            else => error.Unexpected,
+        },
+    }
+}
+
+/// Pump is one end of a stdio socket pair: `fd` is the executor's end, and
+/// exactly one of `writer`/`reader` is set.
+const Pump = struct {
+    fd: i32,
+    writer: ?*std.Io.Writer = null,
+    reader: ?*std.Io.Reader = null,
+};
+
+/// clearCloexec makes `fd` survive the exec into QEMU.
+fn clearCloexec(fd: i32) void {
+    const rc = linux.fcntl(fd, linux.F.GETFD, 0);
+    if (linux.errno(rc) == .SUCCESS) _ = linux.fcntl(fd, linux.F.SETFD, rc & ~@as(usize, linux.FD_CLOEXEC));
+}
+
+/// pumpFdToWriter copies guest output from the socket `fd` to the host stream
+/// `w` until the guest closes the port. It closes `fd` on the way out.
+fn pumpFdToWriter(fd: i32, w: *std.Io.Writer) void {
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = linux.read(fd, &buf, buf.len);
+        switch (linux.errno(n)) {
+            .SUCCESS => {
+                if (n == 0) break;
+                w.writeAll(buf[0..n]) catch break;
+            },
+            .INTR => continue,
+            else => break,
+        }
+    }
+    _ = linux.close(fd);
+}
+
+/// pumpReaderToFd copies host input from `r` to the guest's stdin socket `fd`,
+/// then closes `fd` so the guest sees EOF. It closes `fd` on the way out.
+fn pumpReaderToFd(r: *std.Io.Reader, fd: i32) void {
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = r.readSliceShort(buf[0..]) catch break;
+        if (n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const w = linux.write(fd, buf[off..].ptr, n - off);
+            switch (linux.errno(w)) {
+                .SUCCESS => off += @intCast(w),
+                .INTR => continue,
+                else => {
+                    _ = linux.close(fd);
+                    return;
+                },
+            }
+        }
+    }
+    _ = linux.close(fd);
+}
+
+/// serveNet runs one vhost-user-net backend, reporting a failure to the vmm
+/// log so a protocol or mapping error is not silently swallowed by the thread.
+fn serveNet(alloc: std.mem.Allocator, listen_fd: i32, cfg: vhost_net.Config, stop_fd: i32) void {
+    vhost_net.serve(alloc, listen_fd, cfg, stop_fd) catch |err| {
+        std.log.err("vm: vhost-user-net backend failed: {s}", .{@errorName(err)});
+    };
+}
+
+/// serveFs runs one vhost-user-fs backend, reporting a failure to the vmm log
+/// so a protocol or mapping error is not silently swallowed by the thread.
+fn serveFs(alloc: std.mem.Allocator, io: std.Io, listen_fd: i32, cfg: vhost_fs.Config, stop_fd: i32) void {
+    vhost_fs.serve(alloc, io, listen_fd, cfg, stop_fd) catch |err| {
+        std.log.err("vm: vhost-user-fs backend failed: {s}", .{@errorName(err)});
+    };
+}
+
+/// qmpWatch reads QEMU's QMP monitor and records why the VM stopped, then stops
+/// QEMU so the executor's child wait returns. It always stops QEMU, so a
+/// monitor that cannot be reached does not leave a guest-shutdown VM running.
+fn qmpWatch(io: std.Io, socket_path: []const u8, outcome: *std.atomic.Value(u8), pid: linux.pid_t) void {
+    const result = qemu.qmp.watch(io, socket_path);
+    outcome.store(@backingInt(result), .release);
+    _ = linux.kill(-pid, linux.SIG.TERM);
+}
+
+/// openSockDir chooses the directory for the vhost-user sockets. The job's
+/// scratch dir is preferred, so the sockets are removed with the rest of the
+/// job. An AF_UNIX pathname is capped near 108 bytes, though, and a deep state
+/// dir can exceed that, so fall back to a short per-run directory under /tmp
+/// when the preferred path leaves too little room for the longest socket name.
+/// The caller removes the returned directory (best effort) when the run ends.
+fn openSockDir(io: std.Io, alloc: std.mem.Allocator, job_abs: []const u8) ![]const u8 {
+    const preferred = try std.fs.path.join(alloc, &.{ job_abs, "sock" });
+    // "net-<n>.sock" is the longest name the executor creates; leave room for
+    // the slash, the name, and the NUL terminator the kernel counts.
+    if (preferred.len + "/net-9999.sock".len < 108) {
+        try std.Io.Dir.cwd().createDirPath(io, preferred);
+        std.Io.Dir.cwd().setFilePermissions(io, preferred, .fromMode(0o700), .{}) catch {};
+        return preferred;
+    }
+    var nonce_bytes: [8]u8 = undefined;
+    std.Io.random(io, &nonce_bytes);
+    const nonce = std.mem.readInt(u64, &nonce_bytes, .little);
+    const dir = try std.fmt.allocPrint(alloc, "/tmp/want-vm-{x}", .{nonce});
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    std.Io.Dir.cwd().setFilePermissions(io, dir, .fromMode(0o700), .{}) catch {};
+    return dir;
+}
+
+/// stageFile streams the flat single-file Segment `seg` into `dir` as `name`.
+/// The segment must hold exactly one regular file at its root (the shape
+/// importPath produces for a file); a tree segment is rejected. Extents are
+/// copied one blob at a time, so an image larger than the job's memory still
+/// stages. A partial file is removed on failure, so cleanup never sees one.
+fn stageFile(jc: *sys.Ctx, alloc: std.mem.Allocator, ro: stores.RO, seg: wantfs.Segment, dir: std.Io.Dir, name: []const u8) !void {
+    const io = jc.io;
+    var it = try wantfs.Iter.init(io, alloc, ro, seg, .{});
+    defer it.deinit();
+
+    const first = (try it.next(io)) orelse return error.MissingInfoEntry;
+    // A file's single entry sits at the empty path. A tree Segment's entries
+    // are the files inside it (the root directory is implicit), so a non-empty
+    // first path means a tree was handed in place of a file.
+    if (first.key.path.len != 0) return error.NotAFile;
+    const info = switch (first.value) {
+        .info => |info| info,
+        else => return error.MissingInfoEntry,
+    };
+    // An explicit directory entry means a tree too. Permission-only modes (no
+    // type bits) count as regular files.
+    if (info.mode & 0o170000 == 0o040000) return error.NotAFile;
+
+    var file = try dir.createFile(io, name, .{});
+    var complete = false;
+    defer {
+        file.close(io);
+        if (!complete) dir.deleteFile(io, name) catch {};
+    }
+
+    const buf = try alloc.alloc(u8, stores.MAX_BLOB_SIZE);
+    while (try it.next(io)) |entry| {
+        const ext = switch (entry.value) {
+            .extent => |ext| ext,
+            .info => return error.UnexpectedInfoEntry,
+        };
+        const n = try ro.get(io, ext.ref, buf[0..ext.len]);
+        if (n != ext.len) return error.InvalidLoadSize;
+        try file.writeStreamingAll(io, buf[0..n]);
+    }
+    complete = true;
+}
+
+/// Staged is one executor-created entry in the job's scratch dir: an input it
+/// wrote (a file) or a share it created (a directory).
+const Staged = struct {
+    name: []const u8,
+    is_dir: bool = false,
+};
+
+/// OutputSel says which device the run's output comes from, if any: an index
+/// into the task's `block` or `fs` list.
+const OutputSel = union(enum) {
+    none,
+    block: usize,
+    fs: usize,
+};
+
+/// selectOutput reports the task's output device, enforcing the task's
+/// contract: at most one output, counting block devices and shares together;
+/// an output device is writable and nonzero-sized. A violation is an
+/// application error (never cached): it is a property of the task, not of
+/// the host.
+fn selectOutput(task: MachineTask) !OutputSel {
+    var out: OutputSel = .none;
+    var block_i: usize = 0;
+    for (task.devices) |d| switch (d.backend) {
+        .block => |dev| {
+            defer block_i += 1;
+            const size = switch (dev.source) {
+                .output => |size| size,
+                else => continue,
+            };
+            if (size == 0) return error.InvalidOutputSize;
+            if (dev.read_only) return error.OutputNotWritable;
+            switch (out) {
+                .none => out = .{ .block = block_i },
+                else => return error.TooManyOutputs,
+            }
+        },
+        .fs => |f| for (f.mounts, 0..) |m, i| {
+            const size = switch (m.src) {
+                .output => |o| o.size,
+                else => continue,
+            };
+            if (size == 0) return error.InvalidOutputSize;
+            switch (out) {
+                .none => out = .{ .fs = i },
+                else => return error.TooManyOutputs,
+            }
+        },
+        else => {},
+    };
+    return out;
+}
+
+/// importStaged captures the staged file or directory `name` under `job_abs`
+/// into the store, as a flat Segment for a file and a tree Segment for a
+/// directory.
+fn importStaged(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, job_abs: []const u8, name: []const u8) !wantfs.Segment {
+    const full = try std.fs.path.join(alloc, &.{ job_abs, name });
+    defer alloc.free(full);
+    return wantfs.importPath(io, alloc, wo, full);
+}
+
+/// createSparse creates an empty file of `size` bytes in `dir`: the output
+/// disk's holes are free until the guest writes them.
+fn createSparse(io: std.Io, dir: std.Io.Dir, name: []const u8, size: u64) !void {
+    var file = try dir.createFile(io, name, .{});
+    var complete = false;
+    defer {
+        file.close(io);
+        if (!complete) dir.deleteFile(io, name) catch {};
+    }
+    try file.setLength(io, size);
+    complete = true;
+}
+
+/// setTreeReadOnly clears the write bits across the staged tree `dir`, so the
+/// guest cannot change a snapshot it was given. It is best-effort: the copy
+/// is discarded when the task ends, so a failure only means the guest could
+/// write into a directory that is about to be thrown away.
+fn setTreeReadOnly(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) void {
+    var walker = dir.walk(alloc) catch return;
+    defer walker.deinit();
+    while (walker.next(io) catch null) |entry| {
+        switch (entry.kind) {
+            .file, .directory => {},
+            else => continue,
+        }
+        const stat = entry.dir.statFile(io, entry.basename, .{}) catch continue;
+        const mode = stat.permissions.toMode() & 0o7777 & ~@as(std.posix.mode_t, 0o222);
+        entry.dir.setFilePermissions(io, entry.basename, .fromMode(mode), .{}) catch {};
+    }
+    dir.setPermissions(io, .fromMode(0o555)) catch {};
+}
+
+/// makeTreeWritable gives the directories of the staged tree `name` their
+/// write bit back, so cleanup can remove them: the children of a read-only
+/// directory cannot be unlinked otherwise. Best-effort, like cleanupStaged.
+fn makeTreeWritable(io: std.Io, alloc: std.mem.Allocator, parent: std.Io.Dir, name: []const u8) void {
+    var dir = parent.openDir(io, name, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var walker = dir.walk(alloc) catch return;
+    defer walker.deinit();
+    while (walker.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        const stat = entry.dir.statFile(io, entry.basename, .{}) catch continue;
+        const mode = stat.permissions.toMode() & 0o7777 | 0o200;
+        entry.dir.setFilePermissions(io, entry.basename, .fromMode(mode), .{}) catch {};
+    }
+    dir.setPermissions(io, .fromMode(0o755)) catch {};
+}
+
+/// cleanupStaged removes the staged inputs and share dirs when the task ends.
+/// It is best-effort: the result is already computed, so a failure leaves the
+/// entry (and the job dir cleanup can have it) rather than failing the task.
+/// The shield defers a cancellation delivered mid-cleanup so the entries
+/// still go.
+fn cleanupStaged(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, staged: []const Staged) void {
+    sys.beginShield();
+    defer sys.endShield();
+    for (staged) |s| {
+        if (s.is_dir) {
+            makeTreeWritable(io, alloc, job_dir, s.name);
+            job_dir.deleteTree(io, s.name) catch {};
+        } else {
+            job_dir.deleteFile(io, s.name) catch {};
+        }
+    }
+}
+
+// realDirPath resolves `dir` to an absolute host filesystem path.
+fn realDirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try std.Io.Dir.realPath(dir, io, &buf);
+    return alloc.dupe(u8, buf[0..n]);
+}

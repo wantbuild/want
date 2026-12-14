@@ -28,3 +28,4 @@
 - Don't bind `std.Io.File.stdout()`/`stderr()` as ports in tests.
 - Don't reach for `--error-style minimal`: it hides the `failed command:` line but not the `w` warning or the stderr behind it.
 - Don't avoid taking an allocator parameter by using `std.heap.page_allocator` outside of the main.
+- Don't add environment variables. Configuration belongs in task fields, CLI flags, or build inputs, not process-global state: an environment variable is invisible in the task graph, easy to leave stale, and already overused here (`WANT_STATE_DIR`, `WANT_QEMU`, `WANT_LOG_LEVEL`, the `WANT_TEST_*` knobs). If a test needs a knob, pass it through the test or skip; if a user needs a knob, make it a flag.

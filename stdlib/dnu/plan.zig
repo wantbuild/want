@@ -105,19 +105,49 @@ pub const action_write: u32 = 1;
 /// blob is caught before the first process runs.
 pub const boot_magic: u32 = 0x31425044; // "DPB1"
 
-/// BootPlan is the descriptor the boot reads to find the first process and how
-/// much memory to give it. The host writes it at the fixed `boot.plan_addr`
-/// with QEMU's `-device loader`; the boot reads it there, so no size or address
-/// is compiled into the image and a boot can run a program of any size.
+/// MountKind tags a `BootMount`'s source: the on-image form of `boot.Mount.Source`.
+pub const MountKind = enum(u32) {
+    /// mem: `len` hardware bytes at `arg` (a physical address) appear at dst.
+    mem = 0,
+    /// zero: `len` kernel-allocated zeroed bytes appear at dst.
+    zero = 1,
+    /// fill: `len` bytes, all `arg` (a byte), appear at dst.
+    fill = 2,
+    /// handoff: the kernel builds an `InitConfig` at dst over the resources it
+    /// owns (memory, cores, console, IRQs).
+    handoff = 3,
+};
+
+/// BootMount is one `Mount` as it appears on the image.
+pub const BootMount = extern struct {
+    /// dst is the guest address the source appears at.
+    dst: u64,
+    kind: MountKind = .mem,
+    /// len is the byte length for mem/zero/fill.
+    len: u64 = 0,
+    /// arg is the physical address (mem) or fill byte (fill).
+    arg: u64 = 0,
+    reserved: u64 = 0,
+};
+
+/// BootPlan is the descriptor the boot reads to build the new environment. The
+/// host writes it at the fixed per-arch plan address with QEMU's `-device loader`;
+/// the thread and the mount/cap tables follow it in the same blob, at the
+/// offsets below (all relative to `plan_addr`).
 pub const BootPlan = extern struct {
     magic: u32 = boot_magic,
     reserved: u32 = 0,
-    /// program_at and program_len locate the first process's ELF in RAM.
-    program_at: u64 = 0,
-    program_len: u64 = 0,
-    /// scratch_bytes is how much of the arena the first process may carve
-    /// child stacks, service buffers, and heaps from.
-    scratch_bytes: u64 = 0,
-    /// cores is how many harts the boot should bring up. Zero means one.
+    /// thread_len is the live prefix of the initial `mach.Thread` bytes.
+    thread_len: u32 = 0,
+    /// num_mounts is the live `BootMount` count.
+    num_mounts: u32 = 0,
+    /// thread_off and mounts_off are blob offsets of the thread bytes and the
+    /// `BootMount` array.
+    thread_off: u64 = 0,
+    mounts_off: u64 = 0,
+    /// scratch is how much RAM the boot may carve for zero/fill mounts.
+    scratch: u64 = 0,
+    /// cores is how many harts to bring up. Zero means one.
     cores: u32 = 1,
+    reserved2: u32 = 0,
 };

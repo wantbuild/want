@@ -148,6 +148,12 @@ pub const Thread = extern struct {
     }
 };
 
+/// UThread is the usermode-visible thread state. Every field of `Thread` is
+/// ring-3 architectural state: `rip`, `rflags`, the general-purpose
+/// registers, and the `fs` base the guest's TLS lives behind. The kernel's own
+/// per-core state lives in `Hart`, so the usermode thread is the thread.
+pub const UThread = Thread;
+
 /// ecall_cause is the cause value the amd64 trap path reports for a `syscall`
 /// instruction. The instruction does not itself carry a cause, so the entry
 /// stub names one: it is not a hardware exception vector.

@@ -8,7 +8,6 @@
 //! the allocator, the hart, and the ELF the host placed in RAM.
 
 const std = @import("std");
-const dev = @import("dnu/dev");
 const mach = @import("dnu/mach");
 const plan = @import("dnu/plan");
 const kernel_mod = @import("dnu/kernel");
@@ -29,14 +28,6 @@ const plan_addr: u64 = 0x0200_0000;
 /// arena_start is the first byte of RAM the boot hands the first process. It
 /// sits above the kernel image and the descriptor page.
 const arena_start: u64 = 0x0400_0000;
-/// scenario_addr is where the host places the scenario blob: a `plan.Plan`
-/// page followed by the scenario ELF. It sits below the arena.
-const scenario_addr: u64 = 0x0300_0000;
-/// scenario_max bounds the scenario region the boot maps into the first
-/// process.
-const scenario_max: u64 = 8 << 20;
-/// scenario_va is where that region appears in the first process.
-const scenario_va: u64 = 0x6_0000_0000;
 
 /// pool backs the kernel's allocator, including its page tables, the pipe, and
 /// the userspace pages.
@@ -227,23 +218,18 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
         serialWrite("dnu init: bad boot plan\n");
         halt();
     }
-    const image = @as([*]const u8, @ptrFromInt(bp.program_at))[0..@intCast(bp.program_len)];
-    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..@intCast(bp.program_at - arena_start)];
+    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..@intCast(bp.scratch)];
     const ncores: u32 = @min(if (bp.cores == 0) 1 else bp.cores, max_cores);
     const config = Config{
-        .image = image,
+        .plan = bp,
         .arena = arena,
-        .stack_top = 0x2_0000_0000,
-        .stack_pages = 2048,
         .caps_addr = 0x1_0000_8000,
         .uart_addr = 0x3f8,
         .uart_pages = 1,
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
-        .scenario_addr = scenario_addr,
-        .scenario_max = scenario_max,
-        .scenario_va = scenario_va,
         .cores = ncores,
+        .shutdown_sink = serialWrite,
     };
 
     fba_state = std.heap.FixedBufferAllocator.init(&pool);

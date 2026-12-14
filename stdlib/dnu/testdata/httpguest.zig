@@ -34,7 +34,7 @@ fn main(init: user.Init) !void {
     const caps = init.caps orelse user.exit(exit_no_caps);
 
     var sb: user.sandbox.Sandbox = undefined;
-    sb.init(caps, init.io, boot_cfg.memory) catch user.exit(exit_sandbox);
+    sb.init(caps, init.io, boot_cfg) catch user.exit(exit_sandbox);
     const vfs = sb.vfsClient() orelse user.exit(exit_no_fs);
     var fs_client = posix.Client.init(sb.pool.allocator(), init.io, vfs) catch user.exit(exit_no_fs);
     const fs = &fs_client;

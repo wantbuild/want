@@ -53,9 +53,9 @@ someHttp = \(p: (#Port Unit Unit)) (#Sum Unit (#Port Unit Unit)) {
 /// on the existing release named by `opts`. An asset whose name already
 /// exists on the release is deleted and re-uploaded, so a repeat run leaves
 /// the release carrying exactly the tree's files. The result is the guest's
-/// VmResult; its output tree is the writable upper, holding the guest's
-/// /result.json (and /error.txt on a failure).
-.uploadRelease = \(ctx: Ctx, opts: UploadOpts, assets: b.FS) vm.VmResult {
+/// usermode outcome; its output tree is the writable upper, holding the
+/// guest's /result.json (and /error.txt on a failure).
+.uploadRelease = \(ctx: Ctx, opts: UploadOpts, assets: b.FS) vm.AMD64UResult {
 	jc    = ctx.jobs
 	prog  = (buildGuest jc)
 	names = (b.ls jc assets "")

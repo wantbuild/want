@@ -100,7 +100,7 @@ comptime {
     comptimeExpectSameType(zigcelium.typeOfMarshal(u1), u1);
     comptimeExpectSameType(zigcelium.typeOfMarshal(u64), u64);
     comptimeExpectSameType(zigcelium.typeOfMarshal(void), void);
-    comptimeExpectSameType(zigcelium.typeOfMarshal([4]u8), [4]u8);
+    comptimeExpectSameType(zigcelium.typeOfMarshal([4]u8), mycelium.Array(u8, 4));
 
     // Slices -> List; byte slices -> String.
     comptimeExpectSameType(zigcelium.typeOfMarshal([]const u8), mycelium.String);

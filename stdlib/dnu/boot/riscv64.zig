@@ -33,19 +33,6 @@ const plan_addr: u64 = 0x8100_0000;
 /// the descriptor page, so nothing the boot already owns is reused.
 const arena_start: u64 = 0x8190_0000;
 
-/// scenario_addr is where the host places the scenario blob with QEMU's
-/// `-device loader`: a `plan.Plan` page followed by the scenario ELF. It sits
-/// below the arena, so the two never overlap.
-const scenario_addr: u64 = 0x8110_0000;
-/// scenario_max bounds the scenario region the boot maps into the first
-/// process.
-const scenario_max: u64 = 8 << 20;
-/// scenario_va is where that region appears in the first process.
-const scenario_va: u64 = 0x6_0000_0000;
-/// scratch_va is where the region the first process carves child memory from
-/// appears.
-const scratch_va: u64 = 0x7_0000_0000;
-
 /// pool backs the kernel's allocator, including its page tables, the pipe, and
 /// the userspace pages.
 var pool: [8 << 20]u8 align(4096) = undefined;
@@ -203,6 +190,11 @@ export fn _start() linksection(".text.boot") callconv(.naked) noreturn {
     );
 }
 
+/// shutdownSink writes the final machine state to the serial port.
+fn shutdownSink(bytes: []const u8) void {
+    uart.write(bytes);
+}
+
 export fn bootMain(hartid: u64) callconv(.c) noreturn {
     if (hartid != 0) secondaryMain(@intCast(hartid));
     uart.write("dnu init: riscv64 qemu virt\n");
@@ -216,14 +208,11 @@ export fn bootMain(hartid: u64) callconv(.c) noreturn {
         test_finisher.* = finisher_fail;
         unreachable;
     }
-    const image = @as([*]const u8, @ptrFromInt(bp.program_at))[0..@intCast(bp.program_len)];
-    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..@intCast(bp.program_at - arena_start)];
+    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..@intCast(bp.scratch)];
     const ncores: u32 = @min(if (bp.cores == 0) 1 else bp.cores, max_cores);
     const config = Config{
-        .image = image,
+        .plan = bp,
         .arena = arena,
-        .stack_top = 0x2_0000_0000,
-        .stack_pages = 2048,
         .caps_addr = 0x1_0000_8000,
         .uart_addr = uart0,
         .uart_pages = 1,
@@ -233,10 +222,8 @@ export fn bootMain(hartid: u64) callconv(.c) noreturn {
         .virtio_irq_count = 8,
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
-        .scenario_addr = scenario_addr,
-        .scenario_max = scenario_max,
-        .scenario_va = scenario_va,
         .cores = ncores,
+        .shutdown_sink = shutdownSink,
     };
 
     fba_state = std.heap.FixedBufferAllocator.init(&pool);

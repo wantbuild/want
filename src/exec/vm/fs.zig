@@ -90,7 +90,6 @@ const at_fdcwd: i64 = -100;
 /// matches overlayfs so the convention is familiar.
 const whiteout_prefix = ".wh.";
 
-
 /// Overlay serves one filesystem root: an optional read-only stored tree and an
 /// optional writable host directory shadowing it.
 pub const Overlay = struct {

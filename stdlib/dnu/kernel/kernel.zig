@@ -134,6 +134,12 @@ pub const Kernel = struct {
     /// shutdown is set once the root environment exits, or by the boot, so
     /// every core's run loop returns.
     shutdown: std.atomic.Value(bool) = .init(false),
+    /// shutdown_hook is called once when the kernel shuts down, with the
+    /// identity of the last environment to halt. The boot installs it to
+    /// capture that environment's final state before the machine stops.
+    shutdown_hook: ?*const fn (k: *Kernel, last: ID) void = null,
+    /// shutdown_ran guards `shutdown_hook` so it fires at most once.
+    shutdown_ran: std.atomic.Value(bool) = .init(false),
 
     pub const Config = struct {
         /// round_cycles is how long a full round of a core runs, in the
@@ -247,9 +253,13 @@ pub const Kernel = struct {
     }
 
     /// requestShutdown tells every core's run loop to return. The root
-    /// environment's exit does it automatically; a boot may also do it.
-    pub fn requestShutdown(self: *Kernel) void {
+    /// environment's exit does it automatically; a boot may also do it. `last`
+    /// is the identity of the environment whose halt ended the run.
+    pub fn requestShutdown(self: *Kernel, last: ID) void {
         self.shutdown.store(true, .release);
+        if (self.shutdown_hook) |hook| {
+            if (!self.shutdown_ran.swap(true, .acq_rel)) hook(self, last);
+        }
         self.wakeAll();
     }
 
@@ -548,7 +558,7 @@ pub const Kernel = struct {
             }
         }
         // The root environment (parent 0) exiting ends the run.
-        if (env.parent == 0) self.requestShutdown();
+        if (env.parent == 0) self.requestShutdown(caller);
     }
 
     /// notify wakes at most `num_waiter` waiters at the guest address `addr`.

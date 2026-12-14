@@ -630,7 +630,16 @@ pub const Server = struct {
         }
         const in = get(InHeader, req, 0);
         const op: Opcode = @fromBackingInt(@intCast(in.opcode));
-        const body = req[0..@min(@as(usize, in.len), req.len)];
+        // A request's body must at least hold the header it declares. A
+        // shorter (malformed or stale-ring) request has no arguments to
+        // parse; consume it with an empty used element instead of slicing
+        // past the body.
+        const body_len = @min(@as(usize, in.len), req.len);
+        if (body_len < in_payload_offset) {
+            self.device.pushUsed(head, 0);
+            return;
+        }
+        const body = req[0..body_len];
         const args = body[in_payload_offset..];
 
         // FORGET and BATCH_FORGET have no reply: consume the chain with an

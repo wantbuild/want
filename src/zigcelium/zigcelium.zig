@@ -243,6 +243,12 @@ fn typeOfMarshalCtx(comptime self: Marshaller, comptime T: type) type {
     // Ref, List, Sum, Product, ...) are stationary. Signed integers are not
     // supported even though `isValue` accepts them.
     if (comptime myc.isValue(T)) {
+        // Fixed arrays are values abstractly, but a `myc.Product` field must
+        // be a bit-packed `myc.Array`, not a raw `[N]T`.
+        switch (@typeInfo(T)) {
+            .array => |arr| return myc.Array(typeOfMarshalCtx(self, arr.child), arr.len),
+            else => {},
+        }
         if (comptime isSignedInt(T)) {
             @compileError("typeOfMarshal: only unsigned integers are supported");
         }
@@ -250,7 +256,7 @@ fn typeOfMarshalCtx(comptime self: Marshaller, comptime T: type) type {
     }
 
     return switch (@typeInfo(T)) {
-        .array => |arr_info| [arr_info.len]typeOfMarshalCtx(self, arr_info.child),
+        .array => |arr_info| myc.Array(typeOfMarshalCtx(self, arr_info.child), arr_info.len),
         .@"struct" => |struct_info| blk: {
             const field_types = comptime blk2: {
                 var ft: [struct_info.field_types.len]type = undefined;
@@ -333,15 +339,27 @@ fn marshalCtx(comptime self: Marshaller, comptime T: type, io: std.Io, s: stores
     if (comptime self.annotates(T)) {
         return .{ .inner = try marshalBase(self, T, io, s, x) };
     }
-    if (comptime myc.isValue(T)) return x;
+    if (comptime myc.isValue(T)) {
+        switch (@typeInfo(T)) {
+            .array => |arr| return blk: {
+                const M = typeOfMarshalCtx(self, T);
+                var slots: [arr.len]typeOfMarshalCtx(self, arr.child) = undefined;
+                for (0..arr.len) |i| slots[i] = try marshalCtx(self, arr.child, io, s, x[i]);
+                break :blk M.init(slots);
+            },
+            else => {},
+        }
+        return x;
+    }
 
     return switch (@typeInfo(T)) {
         .array => |arr_info| blk: {
-            var out: typeOfMarshalCtx(self, T) = undefined;
+            const M = typeOfMarshalCtx(self, T);
+            var slots: [arr_info.len]typeOfMarshalCtx(self, arr_info.child) = undefined;
             for (0..arr_info.len) |i| {
-                out[i] = try marshalCtx(self, arr_info.child, io, s, x[i]);
+                slots[i] = try marshalCtx(self, arr_info.child, io, s, x[i]);
             }
-            break :blk out;
+            break :blk M.init(slots);
         },
         .@"struct" => |struct_info| blk: {
             var out: typeOfMarshalCtx(self, T) = std.mem.zeroes(typeOfMarshalCtx(self, T));
@@ -416,13 +434,33 @@ fn unmarshalCtx(comptime self: Marshaller, comptime T: type, allocator: std.mem.
     if (comptime self.annotates(T)) {
         return unmarshalBase(self, T, allocator, io, ro, x.inner);
     }
-    if (comptime myc.isValue(T)) return x;
+    if (comptime myc.isValue(T)) {
+        switch (@typeInfo(T)) {
+            .array => |arr| return blk: {
+                const Child = arr.child;
+                const MT = typeOfMarshalCtx(self, Child);
+                const Raw = @Int(.unsigned, @bitSizeOf(MT));
+                var out: T = undefined;
+                inline for (0..arr.len) |i| {
+                    const bits: Raw = @truncate(x.slots >> @intCast(i * @bitSizeOf(MT)));
+                    out[i] = try unmarshalCtx(self, Child, allocator, io, ro, @bitCast(bits));
+                }
+                break :blk out;
+            },
+            else => {},
+        }
+        return x;
+    }
 
     return switch (@typeInfo(T)) {
         .array => |arr_info| blk: {
+            const Child = arr_info.child;
+            const MT = typeOfMarshalCtx(self, Child);
+            const Raw = @Int(.unsigned, @bitSizeOf(MT));
             var out: T = undefined;
-            for (0..arr_info.len) |i| {
-                out[i] = try unmarshalCtx(self, arr_info.child, allocator, io, ro, x[i]);
+            inline for (0..arr_info.len) |i| {
+                const bits: Raw = @truncate(x.slots >> @intCast(i * @bitSizeOf(MT)));
+                out[i] = try unmarshalCtx(self, Child, allocator, io, ro, @bitCast(bits));
             }
             break :blk out;
         },

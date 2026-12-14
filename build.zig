@@ -355,6 +355,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "usnet", .module = usnet_mod },
             .{ .name = "dnu/svc", .module = b.dependency("dnu", .{}).module("dnu/svc") },
             .{ .name = "dnu/boot", .module = b.dependency("dnu", .{}).module("dnu/boot") },
+            .{ .name = "dnu/mach", .module = b.dependency("dnu", .{}).module("dnu/mach") },
         },
         .error_tracing = is_native,
     });
@@ -373,6 +374,14 @@ pub fn build(b: *std.Build) void {
     // The want executor serializes a wantfs tree to a CPIO image; wire the
     // import after the fact since cpio is declared below the exec module.
     exec_mod.addImport("cpio", cpio_mod);
+
+    // `elf` parses static 64-bit ELF images without depending on the compile
+    // target, so `vm.loadELF` can read an image for any guest architecture.
+    const elf_mod = b.addModule("elf", .{
+        .root_source_file = b.path("src/3p/elf/elf.zig"),
+        .target = target,
+    });
+    exec_mod.addImport("elf", elf_mod);
 
     // `dirhash` is the directory-tree hashing library, a Zig port of Go's
     // sumdb/dirhash. It is standalone (std only). download.checked uses its
@@ -948,7 +957,7 @@ pub fn build(b: *std.Build) void {
     // they embed, the boot path, the benches, and the tests. stdlib/dnu/build.zig
     // owns them and hangs the dnu tests off the aggregate and check steps, so
     // nothing needs to be handed back.
-    const dnu_payloads = dnu_build.add(b, target, zio_module, exec_mod, test_step, test_fast_step, check_step);
+    const dnu_payloads = dnu_build.add(b, target, zio_module, exec_mod, elf_mod, test_step, test_fast_step, check_step);
 
     // The vm-executor tests boot the payloads installed under zig-out/bin/, so
     // they must depend on the install steps; otherwise changing linuxemu leaves

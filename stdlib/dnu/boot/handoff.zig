@@ -39,6 +39,17 @@ pub const TokenSlice = Slice(cap.Cap.Token);
 /// pieces, so 64 covers any region a machine hands over.
 pub const max_memory_pieces = 64;
 
+/// MapEntry is one boot-installed virtual→physical mapping: the boot placed
+/// `len` bytes of physical memory at virtual address `va`, backed by physical
+/// `phys`. A guest that knows a region's virtual base (for example a scenario
+/// service window) uses the map to name the device-visible physical address
+/// its virtio descriptors carry, instead of assuming a fixed layout.
+pub const MapEntry = extern struct {
+    va: u64,
+    phys: u64,
+    len: u64,
+};
+
 /// mountMemory mounts every piece of a `memory` slice at `base + offset`,
 /// concatenated, and returns the total length mapped. The pieces are
 /// power-of-two prefixes (a capability names nothing else), but taken together
@@ -50,6 +61,18 @@ pub fn mountMemory(caps: *cap.Client, io: std.Io, id: cap.Cap.Token, memory: Tok
         total += try caps.mount(io, id, .{ .start = @intCast(base + total), .log_size = 0 }, tok, std.math.maxInt(u64));
     }
     return total;
+}
+
+/// regionPhys translates `va`, a virtual address inside a region the boot
+/// mapped, to the physical address backing it, or null when no mapped region
+/// covers it. A guest names virtio buffers in device-visible physical
+/// addresses; the boot places regions wherever the machine's RAM is, so the
+/// map is the only truthful translation.
+pub fn regionPhys(config: *const InitConfig, va: u64) ?u64 {
+    for (config.mmap.slice()) |e| {
+        if (va >= e.va and va < e.va + e.len) return e.phys + (va - e.va);
+    }
+    return null;
 }
 
 /// InitConfig is the environment the boot hands ID 1. It is `extern`, so the
@@ -84,4 +107,8 @@ pub const InitConfig = extern struct {
     /// wires to userspace, in device-slot order. A holder binds one to a futex
     /// word so an interrupt wakes the word instead of being handled.
     irqs: Slice(cap.Cap.Token),
+    /// mmap is the boot's virtual→physical map of the memory regions it
+    /// installed. A guest translates the virtual base of a region it was told
+    /// about to the physical address its device descriptors must use.
+    mmap: Slice(MapEntry),
 };

@@ -40,7 +40,7 @@ fn main(init: user.Init) !void {
     const boot_cfg = init.boot orelse user.exit(exit_no_boot);
     const caps = init.caps orelse user.exit(exit_no_caps);
     var sb: user.sandbox.Sandbox = undefined;
-    sb.init(caps, init.io, boot_cfg.memory) catch user.exit(exit_sandbox);
+    sb.init(caps, init.io, boot_cfg) catch user.exit(exit_sandbox);
     const dev = sb.httpClient() orelse user.exit(exit_no_http);
 
     var arena = std.heap.ArenaAllocator.init(sb.pool.allocator());

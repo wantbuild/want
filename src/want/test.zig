@@ -113,7 +113,7 @@ test "want stdlib packages compile cleanly" {
     // same way, exercising the release upload wrapper. The list covers every
     // package the build's planning files reach, so a package that only a
     // planning file imports cannot rot unseen.
-    for ([_][]const u8{ "want:build", "want:http", "want:build/paths", "want:host", "want:docker", "want:linux", "want:dnu", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:appimage", "want:mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian", "want:vm/crosvm", "want:vm/qemu" }) |pkg| {
+    for ([_][]const u8{ "want:build", "want:http", "want:build/paths", "want:host", "want:docker", "want:linux", "want:dnu", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:appimage", "want:mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian", "want:vm/crosvm", "want:vm/qemu", "want:vm" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
@@ -203,6 +203,50 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
         stores.Null.wo(),
     );
     try expectSameAnyType(vmresult_at, host_vmresult);
+
+    // vm/utask's usermode task shapes: the initial thread, mounts, check, and
+    // collected filesystems the `vm.<arch>_u` executor now takes.
+    const uamd64_at = try resolveStdlibType(io, alloc, &session, "want:vm", "AMD64UTask");
+    const host_uamd64 = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(exec.vm.AMD64UTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(uamd64_at, host_uamd64);
+
+    const uriscv64_at = try resolveStdlibType(io, alloc, &session, "want:vm", "RISCV64UTask");
+    const host_uriscv64 = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(exec.vm.RISCV64UTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(uriscv64_at, host_uriscv64);
+
+    const loadelf_at = try resolveStdlibType(io, alloc, &session, "want:vm", "LoadElfResult");
+    const host_loadelf = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(exec.vm.LoadElfResult),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(loadelf_at, host_loadelf);
+
+    // vm/utask's outcomes: the final thread and collected filesystems a
+    // `vm.<arch>_u` run returns.
+    const uoamd64_at = try resolveStdlibType(io, alloc, &session, "want:vm", "AMD64UResult");
+    const host_uoamd64 = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(exec.vm.AMD64UOutcome),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(uoamd64_at, host_uoamd64);
+
+    const uoriscv64_at = try resolveStdlibType(io, alloc, &session, "want:vm", "RISCV64UResult");
+    const host_uoriscv64 = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(exec.vm.RISCV64UOutcome),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(uoriscv64_at, host_uoriscv64);
 
     // download.ArchiveFormat, an Enum Distinct over a 1-bit base.
     const arch_at = try resolveStdlibType(io, alloc, &session, "want:build", "ArchiveFormat");

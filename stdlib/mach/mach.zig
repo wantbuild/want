@@ -21,6 +21,10 @@ pub const amd64 = @import("amd64.zig");
 pub const arm64 = @import("arm64.zig");
 
 pub const Thread = Mach.Thread;
+/// UThread is the target's usermode-visible thread state. On every machine it
+/// is the same as `Thread`, whose fields are only the state an unprivileged
+/// program can observe.
+pub const UThread = Mach.UThread;
 /// Space is the target's address space: an Sv48 page table on riscv64, an
 /// x86-64 4-level page table on amd64.
 pub const Space = switch (builtin.cpu.arch) {

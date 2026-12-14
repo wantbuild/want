@@ -38,14 +38,6 @@ const plan_addr: u64 = 0x4200_0000;
 /// arena_start is the first byte of RAM the boot hands the first process. It
 /// sits above the kernel image and the descriptor page.
 const arena_start: u64 = 0x4400_0000;
-/// scenario_addr is where the host places the scenario blob: a `plan.Plan`
-/// page followed by the scenario ELF. It sits below the arena.
-const scenario_addr: u64 = 0x4300_0000;
-/// scenario_max bounds the scenario region the boot maps into the first
-/// process.
-const scenario_max: u64 = 8 << 20;
-/// scenario_va is where that region appears in the first process.
-const scenario_va: u64 = 0x6_0000_0000;
 
 /// pool backs the kernel's allocator, including its page tables, the pipe, and
 /// the userspace pages.
@@ -199,14 +191,11 @@ export fn bootMain() callconv(.c) noreturn {
         serialWrite("dnu init: bad boot plan\n");
         poweroff();
     }
-    const image = @as([*]const u8, @ptrFromInt(kv + bp.program_at))[0..@intCast(bp.program_len)];
-    const arena = @as([*]align(4096) u8, @ptrFromInt(kv + arena_start))[0..@intCast(bp.program_at - arena_start)];
+    const arena = @as([*]align(4096) u8, @ptrFromInt(kv + arena_start))[0..@intCast(bp.scratch)];
     const ncores: u32 = @min(if (bp.cores == 0) 1 else bp.cores, max_cores);
     const config = Config{
-        .image = image,
+        .plan = bp,
         .arena = arena,
-        .stack_top = 0x2_0000_0000,
-        .stack_pages = 64,
         .caps_addr = 0x1_0000_8000,
         .uart_addr = uart0,
         .uart_pages = 1,
@@ -216,11 +205,9 @@ export fn bootMain() callconv(.c) noreturn {
         .virtio_irq_count = 32,
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
-        .scenario_addr = scenario_addr,
-        .scenario_max = scenario_max,
-        .scenario_va = scenario_va,
         .cores = ncores,
         .phys_offset = mach.arm64.kernel_link_vma,
+        .shutdown_sink = serialWrite,
     };
 
     mach.arm64.identity_base = 0x4000_0000;

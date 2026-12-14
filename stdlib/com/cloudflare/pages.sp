@@ -44,9 +44,9 @@ someHttp = \(p: (#Port Unit Unit)) (#Sum Unit (#Port Unit Unit)) {
 /// deployPreview uploads `assets` to the existing project in `opts` and
 /// creates a deployment on `opts.branch`: empty deploys to the project's
 /// production branch, any other branch creates a preview. The result is the
-/// guest's VmResult; its output tree is the writable upper, holding
+/// guest's usermode outcome; its output tree is the writable upper, holding
 /// /result.json (and /error.txt on a failure).
-.deployPreview = \(ctx: Ctx, opts: DeployOpts, assets: b.FS) vm.VmResult {
+.deployPreview = \(ctx: Ctx, opts: DeployOpts, assets: b.FS) vm.AMD64UResult {
 	jc    = ctx.jobs
 	prog  = (buildGuest jc)
 	req   = (mkRequest opts)

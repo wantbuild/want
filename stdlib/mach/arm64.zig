@@ -115,6 +115,12 @@ pub const Thread = extern struct {
     }
 };
 
+/// UThread is the usermode-visible thread state. Every field of `Thread` is
+/// EL0 architectural state: the general registers, `sp_el0`, `pc`, the saved
+/// `pstate`, and the user thread pointer the TLS lives behind. The kernel's
+/// own per-core state lives in `Hart`, so the usermode thread is the thread.
+pub const UThread = Thread;
+
 comptime {
     // The exception entry's asm pins every field's offset.
     std.debug.assert(@offsetOf(Thread, "regs") == 0);

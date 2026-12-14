@@ -14,14 +14,13 @@
 //! into this image: the sandbox decides it.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const boot = @import("dnu/boot");
 const user = @import("dnu/user");
 const svc = @import("dnu/svc");
 const virtiofs = svc.virtiofs;
 const virtio = @import("dnu/dev").virtio;
 const linuxemu = @import("linuxemu");
 const posix = linuxemu.posix;
-
 
 pub const std_options: std.Options = .{
     .page_size_min = 4096,
@@ -31,13 +30,6 @@ pub const std_options: std.Options = .{
 /// scenario_va is where the boot maps the host's scenario blob; it is fixed by
 /// the boot and shared by both guest architectures.
 const scenario_va: u64 = 0x6_0000_0000;
-/// scenario_phys is the guest physical base the boot maps at `scenario_va`;
-/// the virtio-fs buffers' device-visible addresses are relative to it.
-const scenario_phys: u64 = switch (builtin.cpu.arch) {
-    .x86_64 => 0x0300_0000,
-    .riscv64 => 0x8110_0000,
-    else => @compileError("linuxemu: no scenario physical base for " ++ @tagName(builtin.cpu.arch)),
-};
 /// mem_va is where the sandbox root maps the memory capability the boot grants,
 /// below the guest's mmap region (0x7f00_0000_0000) and above its stack
 /// (0x2_0000_0000). The emulator allocates the guest's backing pages from it.
@@ -83,14 +75,13 @@ fn main(init: user.Init) !void {
     const scratch_len = user.mountMemory(caps, init.io, me.cap, boot_cfg.memory, mem_va) catch user.exit(0xa1);
     var pool = Pool.init((@as([*]u8, @ptrFromInt(mem_va)))[0..@intCast(scratch_len)]);
 
-
     // The filesystem is a virtio-fs device the sandbox host serves over this
     // region. The host is a separate process, so the driver polls the used
     // ring instead of parking on a futex the device cannot reach.
     if (cfg.fs_queue_len == 0) user.exit(0xee);
     const region = (@as([*]u8, @ptrFromInt(scenario_va + cfg.fs_queue_off)))[0..@intCast(cfg.fs_queue_len)];
     const queue = virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch user.exit(0xee);
-    const phys = scenario_phys + cfg.fs_queue_off;
+    const phys = boot.regionPhys(boot_cfg, scenario_va + cfg.fs_queue_off) orelse user.exit(0xee);
     var vfs = virtiofs.Client.init(
         queue,
         virtiofs.Layout.req(region),

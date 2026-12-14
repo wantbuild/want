@@ -290,15 +290,15 @@ pub const Server = struct {
     /// tryServeOne serves at most one published request and reports whether it
     /// did.
     pub fn tryServeOne(self: *Server, io: std.Io) bool {
-        if (@atomicLoad(u32, &self.ctrl.state, .acquire) != @intFromEnum(State.request)) return false;
+        if (@atomicLoad(u32, &self.ctrl.state, .acquire) != @backingInt(State.request)) return false;
         var resp = HostResponse{};
         const err = self.handle(io, &resp);
         const out = switch (err) {
             .OK => self.writeResponse(resp),
             else => err,
         };
-        self.ctrl.err = @intFromEnum(out);
-        @atomicStore(u32, &self.ctrl.state, @intFromEnum(State.response), .release);
+        self.ctrl.err = @backingInt(out);
+        @atomicStore(u32, &self.ctrl.state, @backingInt(State.response), .release);
         return true;
     }
 
@@ -308,8 +308,8 @@ pub const Server = struct {
         if (req_len < @sizeOf(ReqHeader) or req_len > self.req.len) return .BadRequest;
         const bytes = self.req[0..req_len];
         const h = std.mem.bytesToValue(ReqHeader, bytes[0..@sizeOf(ReqHeader)]);
-        if (h.method > @intFromEnum(Method.HEAD)) return .BadRequest;
-        const method: Method = @enumFromInt(h.method);
+        if (h.method > @backingInt(Method.HEAD)) return .BadRequest;
+        const method: Method = @fromBackingInt(@intCast(h.method));
         var off: usize = @sizeOf(ReqHeader);
         if (off + h.url_len + h.path_len + h.headers_len + h.body_len > bytes.len) return .BadRequest;
         const url = bytes[off..][0..h.url_len];
@@ -381,11 +381,11 @@ pub const Client = struct {
         if (need > self.req.len) return error.TooLarge;
         // The device is one request deep: a second request must wait for the
         // first reply, which `do` already did before returning.
-        if (@atomicLoad(u32, &self.ctrl.state, .acquire) != @intFromEnum(State.idle)) return error.Failed;
+        if (@atomicLoad(u32, &self.ctrl.state, .acquire) != @backingInt(State.idle)) return error.Failed;
 
         var off: usize = 0;
         const h = ReqHeader{
-            .method = @intFromEnum(req.method),
+            .method = @backingInt(req.method),
             .url_len = @intCast(req.url.len),
             .path_len = @intCast(req.path.len),
             .headers_len = @intCast(serializedHeadersLen(req.headers)),
@@ -402,20 +402,20 @@ pub const Client = struct {
         off += req.body.len;
 
         self.ctrl.req_len = @intCast(off);
-        self.ctrl.err = @intFromEnum(WireError.OK);
-        @atomicStore(u32, &self.ctrl.state, @intFromEnum(State.request), .release);
+        self.ctrl.err = @backingInt(WireError.OK);
+        @atomicStore(u32, &self.ctrl.state, @backingInt(State.request), .release);
 
         // Poll for the reply: the host is another process, so it cannot wake
         // this one. The host serves within a few milliseconds.
         while (true) {
-            if (@atomicLoad(u32, &self.ctrl.state, .acquire) == @intFromEnum(State.response)) break;
+            if (@atomicLoad(u32, &self.ctrl.state, .acquire) == @backingInt(State.response)) break;
             std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch return error.NoResponse;
         }
-        const wire: WireError = @enumFromInt(self.ctrl.err);
+        const wire: WireError = @fromBackingInt(@intCast(self.ctrl.err));
         const resp_len: usize = @intCast(self.ctrl.resp_len);
         // The reply is complete and the host will not touch the buffer again
         // until this is idle, so decode before releasing.
-        defer @atomicStore(u32, &self.ctrl.state, @intFromEnum(State.idle), .release);
+        defer @atomicStore(u32, &self.ctrl.state, @backingInt(State.idle), .release);
         try wire.asError();
         if (resp_len < @sizeOf(RespHeader) or resp_len > self.resp.len) return error.Failed;
         const bytes = self.resp[0..resp_len];
