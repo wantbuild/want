@@ -3,7 +3,7 @@
 // part of the suite can be run and debugged without the rest of `zig build
 // test`. The container mounts the Alpine QEMU snapshot from stdlib/vm/qemu
 // (there is no external QEMU in the Debian root) and the tests resolve the
-// emulators through WANT_QEMU_*.
+// emulators through the WANT_QEMU directory.
 build = (#import "want:build")
 paths = (#import "want:build/paths")
 zig   = (#import "want:lang/zig")
@@ -31,16 +31,14 @@ qemuHash = (B256 @6ebee876ef2808c7967ab4a4f09a25508e630a29a1f62b61176d36fc608221
 	zigctx = (zig.new jc (build.budget jc) zig.x86_64_linux zig.LATEST)
 	pkgfs  = (build.pickRoot jc input "build/zig-pkg")
 	zigctx = (zig.withPkgfs zigctx pkgfs)
-	// Mount the QEMU snapshot at /qemu and point the harness at the wrappers
-	// by absolute path: the build runner does not necessarily pass PATH
-	// through to the test process, and the wrappers name /qemu themselves.
+	// Mount the QEMU snapshot at /qemu and point the harness at the wrappers'
+	// directory: the build runner does not necessarily pass PATH through to
+	// the test process, and the wrappers name /qemu themselves.
 	qfs    = (qemu.snapshot jc qemuHash)
 	zigctx = (zig.withMounts zigctx [(linux.mount "/qemu" (linux.snapshot qfs))])
 	zigctx = (zig.withEnv zigctx [
 		"PATH=/qemu/bin:/git:/usr/bin:/bin",
-		"WANT_QEMU_RISCV64=/qemu/bin/qemu-system-riscv64",
-		"WANT_QEMU_AMD64=/qemu/bin/qemu-system-x86_64",
-		"WANT_QEMU_ARM64=/qemu/bin/qemu-system-aarch64",
+		"WANT_QEMU=/qemu/bin",
 	])
 	res    = (zig.buildArgs zigctx input ["dnu-test"])
 	_ = (zig.checkExit (res 0))

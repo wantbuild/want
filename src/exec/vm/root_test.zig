@@ -62,19 +62,19 @@ fn makeTaskOp(io: std.Io, wo: stores.WO, op: []const u8, vtask: vm.MachineTask) 
     };
 }
 
-/// qemuExe is the QEMU the executor resolves for `arch`: WANT_QEMU when set,
-/// the arch's default binary otherwise (looked up on PATH by the spawner).
-fn qemuExe(arch: qemu.Arch) []const u8 {
-    if (std.c.getenv(vm.ENV_QEMU)) |p| return std.mem.span(p);
-    return arch.binary();
-}
-
-/// hasQemuArch reports whether a usable QEMU exists at the path resolved for
-/// `arch`, probing with `--version` and discarded stdio so a path that cannot
-/// run counts as absent. Tests that need a real VMM skip without one.
+/// hasQemuArch reports whether a usable QEMU exists for `arch`, probing with
+/// `--version` and discarded stdio so a path that cannot run counts as
+/// absent. The executor resolves the arch's `qemu-system-*` under the
+/// WANT_QEMU directory, or on PATH when it is unset, so this mirrors that.
+/// Tests that need a real VMM skip without one.
 fn hasQemuArch(io: std.Io, arch: qemu.Arch) bool {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe: []const u8 = if (std.c.getenv(vm.ENV_QEMU)) |dir|
+        std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ std.mem.span(dir), arch.binary() }) catch return false
+    else
+        arch.binary();
     var child = std.process.spawn(io, .{
-        .argv = &.{ qemuExe(arch), "--version" },
+        .argv = &.{ exe, "--version" },
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
@@ -439,8 +439,8 @@ test "vm.arm64 and vm.riscv64 accept the shared task" {
 test "vm.amd64 runs the resolved qemu and surfaces its diagnostics" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
-    // Needs a real QEMU and a KVM host: WANT_QEMU, or "qemu-system-x86_64" on
-    // PATH.
+    // Needs a real QEMU and a KVM host: qemu-system-x86_64 under WANT_QEMU,
+    // or on PATH.
     if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -457,8 +457,8 @@ test "vm.amd64 runs the resolved qemu and surfaces its diagnostics" {
     const wo = rw.wo();
 
     // A file that is not a kernel: QEMU must refuse to boot it. The
-    // executor's resolution (qemu_path stays null, so WANT_QEMU, then PATH)
-    // is what this test exercises; the status is QEMU's.
+    // executor's resolution (qemu_path stays null, so WANT_QEMU's directory,
+    // then PATH) is what this test exercises; the status is QEMU's.
     try tmp.dir.writeFile(io, .{ .sub_path = "not-a-kernel", .data = "not a kernel\n" });
     const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "not-a-kernel");
 
@@ -495,8 +495,8 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
     // Opt-in: a KVM host with a bootable kernel and initrd set in the
-    // environment and a real QEMU to run (WANT_QEMU, or qemu-system-x86_64 on
-    // PATH). Shares are served in-process, so no virtiofsd is needed.
+    // environment and a real QEMU to run (qemu-system-x86_64 under WANT_QEMU,
+    // or on PATH). Shares are served in-process, so no virtiofsd is needed.
     const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
     const initrd_env = std.c.getenv("WANT_TEST_VM_INITRD") orelse return error.SkipZigTest;
     if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
@@ -516,7 +516,8 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     const rw = system.store.rw();
     const wo = rw.wo();
 
-    // qemu_path stays null: the executor resolves WANT_QEMU, then PATH.
+    // qemu_path stays null: the executor resolves WANT_QEMU's directory, then
+    // PATH.
     const kernel = try wantfs.importPath(io, alloc, wo, kernel_path);
     const initrd = try wantfs.importPath(io, alloc, wo, initrd_path);
     try tmp.dir.writeFile(io, .{ .sub_path = "root.img", .data = "disk-bytes" });

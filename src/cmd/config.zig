@@ -85,8 +85,8 @@ pub fn printConfig(io: std.Io, alloc: std.mem.Allocator, environ_map: anytype, s
     const stdout_writer = &stdout_file_writer.interface;
     try stdout_writer.print(ENV_STATE_DIR ++ " = {s}\n", .{state_path});
     try stdout_writer.print(ENV_CONFIG_DIR ++ " = {s}\n", .{config_path});
-    // The vm executor runs QEMU from this override when it is set, and from
-    // PATH otherwise.
+    // The vm executor runs the guest arch's qemu-system-* from this directory
+    // when it is set, and from PATH otherwise.
     try stdout_writer.print(exec.vm.ENV_QEMU ++ " = {s}\n", .{
         environ_map.get(exec.vm.ENV_QEMU) orelse "(unset; vm.<arch> runs the guest arch's qemu-system-* from PATH)",
     });

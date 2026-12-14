@@ -59,9 +59,9 @@ to nowhere, or to a host capability port. The executor forwards a port over an
 inherited socket pair that QEMU attaches as the named port, and the guest init
 wires those ports to fd 0/1/2. `stdlib/linux` uses this to run containers.
 
-The QEMU binary is resolved from `WANT_QEMU`, then the architecture's
-`qemu-system-*` on PATH. A guest matching the host runs under KVM; others run
-under TCG emulation.
+The QEMU binary is the architecture's `qemu-system-*` resolved under the
+`WANT_QEMU` directory, then on PATH. A guest matching the host runs under KVM;
+others run under TCG emulation.
 
 ## Linux Executor
 The Linux executor is removed; Linux workloads run on the VM executor.

@@ -38,21 +38,23 @@ const archs = [_]Arch{ .riscv64, .amd64, .arm64 };
 /// the two linuxemu scenarios stay off arm64.
 const linux_archs = [_]Arch{ .riscv64, .amd64 };
 
-/// qemuExe is the QEMU the test runs for `arch`: the arch's `WANT_QEMU_*`
-/// variable when set, then `WANT_QEMU`, and the arch's default binary.
-fn qemuExe(arch: Arch) []const u8 {
-    const env_name = switch (arch) {
-        .riscv64 => "WANT_QEMU_RISCV64",
-        .amd64 => "WANT_QEMU_AMD64",
-        .arm64 => "WANT_QEMU_ARM64",
-    };
-    if (std.c.getenv(env_name)) |p| return std.mem.span(p);
-    if (std.c.getenv("WANT_QEMU")) |p| return std.mem.span(p);
+/// qemuBinary is the QEMU system emulator name for `arch`.
+fn qemuBinary(arch: Arch) []const u8 {
     return switch (arch) {
         .riscv64 => "qemu-system-riscv64",
         .amd64 => "qemu-system-x86_64",
         .arm64 => "qemu-system-aarch64",
     };
+}
+
+/// qemuExe is the QEMU the test runs for `arch`: the arch's `qemu-system-*`
+/// under the `WANT_QEMU` directory when set, and the bare binary name
+/// otherwise (resolved on PATH).
+fn qemuExe(a: std.mem.Allocator, arch: Arch) ![]const u8 {
+    if (std.c.getenv("WANT_QEMU")) |dir| {
+        return std.fs.path.join(a, &.{ std.mem.span(dir), qemuBinary(arch) });
+    }
+    return qemuBinary(arch);
 }
 
 /// kernelFor and testinitFor pick the embedded images for `arch`.
@@ -261,7 +263,7 @@ fn bootSerial(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, pla
         .cores = cores,
         .arch = bootArchOf(arch),
     });
-    const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe(arch));
+    const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, try qemuExe(arena_state.allocator(), arch));
 
     const result = std.process.run(a, io, .{
         .argv = argv,
@@ -304,7 +306,7 @@ fn bootProgram(a: std.mem.Allocator, io: std.Io, arch: Arch, program: []const u8
         .scratch_bytes = scratch_bytes,
         .arch = bootArchOf(arch),
     });
-    const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe(arch));
+    const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, try qemuExe(arena_state.allocator(), arch));
 
     const result = try std.process.run(a, io, .{
         .argv = argv,
@@ -764,7 +766,7 @@ test "prog17: a host-served virtio ring moves data through QEMU" {
         .arch = bootArchOf(arch),
         .shared_ram = ram_path,
     });
-    const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe(arch));
+    const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, try qemuExe(arena_state.allocator(), arch));
 
     var child = try std.process.spawn(io, .{
         .argv = argv,
@@ -840,7 +842,7 @@ fn bootRaw(a: std.mem.Allocator, io: std.Io, arch: Arch, program: []const u8, sc
         .arch = bootArchOf(arch),
         .extra_args = extra_args,
     });
-    const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, qemuExe(arch));
+    const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, try qemuExe(arena_state.allocator(), arch));
 
     const result = std.process.run(a, io, .{
         .argv = argv,

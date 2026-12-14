@@ -40,9 +40,9 @@ vendorBudget = (b.Cost {
 /// and the musl toolchain links through gcc rather than its bundled rust-lld.
 ///
 /// The executor does not depend on this package: it runs whatever
-/// `qemu-system-x86_64` resolves to (WANT_QEMU or PATH). This package exists
-/// so a host can still get the pinned crosvm reproducibly, and so the pin can
-/// move with the repo.
+/// `qemu-system-x86_64` resolves to (the WANT_QEMU directory or PATH). This
+/// package exists so a host can still get the pinned crosvm reproducibly, and
+/// so the pin can move with the repo.
 
 /// source fetches the pinned crosvm tree.
 .source = \(jc: b.JobCtx) b.FS {

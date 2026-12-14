@@ -11,8 +11,9 @@ const builtin = @import("builtin");
 /// the success signal, a reset or panic is a failure.
 pub const qmp = @import("qmp.zig");
 
-/// ENV_QEMU names the QEMU binary the vm executor runs, overriding the PATH
-/// lookup. `want config` reports the resolved value.
+/// ENV_QEMU names the directory holding the QEMU system emulators the vm
+/// executor runs, overriding the PATH lookup. The arch's `qemu-system-*` is
+/// resolved under it. `want config` reports the value.
 pub const ENV_QEMU = "WANT_QEMU";
 
 /// Arch is the guest architecture a VM op boots. Each has its own QEMU system
@@ -119,10 +120,10 @@ pub const RunSpec = struct {
     /// arch is the guest architecture to boot: it selects the QEMU binary,
     /// machine, CPU model, and console device.
     arch: Arch = .amd64,
-    /// explicit_path overrides the binary; null resolves ENV_QEMU, then the
-    /// arch's default binary on PATH. An explicit binary also skips the
-    /// /dev/kvm pre-check: the caller chose it, so it owns the host's
-    /// suitability.
+    /// explicit_path overrides the binary; null resolves the arch's
+    /// `qemu-system-*` under the ENV_QEMU directory, then on PATH. An explicit
+    /// binary also skips the /dev/kvm pre-check: the caller chose it, so it
+    /// owns the host's suitability.
     explicit_path: ?[]const u8 = null,
     job_dir: []const u8,
     /// kernel is the staged kernel file's name under job_dir.
@@ -183,7 +184,7 @@ const DEFAULT_MEMORY_BYTES: u64 = 256 << 20;
 /// command resolves QEMU, checks the host, and builds the argv for one run.
 pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
     const arch = spec.arch;
-    const binary = try resolveQemu(alloc, io, binaryPath(arch, spec.explicit_path));
+    const binary = try resolveQemu(alloc, io, try binaryPath(alloc, arch, spec.explicit_path));
     // A native guest runs through KVM. Without it QEMU fails on its own (an
     // application failure, never cached), but the check turns the most common
     // host problem into a clear error before forking. An explicit binary skips
@@ -357,14 +358,17 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
 /// WANT_QEMU and an explicit override. It is the part of `command` a caller
 /// that builds its own argv (the usermode sandbox) needs.
 pub fn resolveBinary(alloc: std.mem.Allocator, io: std.Io, arch: Arch, explicit_path: ?[]const u8) ![]const u8 {
-    return resolveQemu(alloc, io, binaryPath(arch, explicit_path));
+    return resolveQemu(alloc, io, try binaryPath(alloc, arch, explicit_path));
 }
 
 /// binaryPath names the QEMU binary to run: the explicit override first, then
-/// WANT_QEMU, then the arch's default, which resolveQemu looks up on PATH.
-fn binaryPath(arch: Arch, explicit: ?[]const u8) []const u8 {
+/// the arch's `qemu-system-*` under the WANT_QEMU directory, then the arch's
+/// default, which resolveQemu looks up on PATH.
+fn binaryPath(alloc: std.mem.Allocator, arch: Arch, explicit: ?[]const u8) ![]const u8 {
     if (explicit) |p| return p;
-    if (std.c.getenv(ENV_QEMU)) |p| return std.mem.span(p);
+    if (std.c.getenv(ENV_QEMU)) |dir| {
+        return std.fs.path.join(alloc, &.{ std.mem.span(dir), arch.binary() });
+    }
     return arch.binary();
 }
 
@@ -380,13 +384,13 @@ fn checkKvm(io: std.Io) !void {
 }
 
 /// resolveQemu resolves the QEMU binary to run: a path with a directory
-/// component (an explicit override, or a WANT_QEMU value) is used as-is, and a
-/// bare name is searched on PATH. A binary that cannot be executed is reported
-/// as QemuNotFound here, without forking a child: the spawner forks first and
-/// reports the exec failure afterwards, and a child that fails before exec is
-/// left unreaped (a zombie until want exits). A file that exists but lacks
-/// execute permission is reported as AccessDenied, matching what an exec of it
-/// would return.
+/// component (an explicit override, or an arch binary under the WANT_QEMU
+/// directory) is used as-is, and a bare name is searched on PATH. A binary
+/// that cannot be executed is reported as QemuNotFound here, without forking
+/// a child: the spawner forks first and reports the exec failure afterwards,
+/// and a child that fails before exec is left unreaped (a zombie until want
+/// exits). A file that exists but lacks execute permission is reported as
+/// AccessDenied, matching what an exec of it would return.
 fn resolveQemu(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
     if (std.mem.indexOfScalar(u8, path, '/') != null) {
         std.Io.Dir.cwd().access(io, path, .{ .execute = true }) catch |err| switch (err) {

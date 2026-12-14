@@ -168,8 +168,8 @@ pub const OP_AMD64_U = "vm.amd64_u";
 /// OP_RISCV64_U is the vm.riscv64_u op name: the riscv64 twin of vm.amd64_u.
 pub const OP_RISCV64_U = "vm.riscv64_u";
 
-/// ENV_QEMU names the QEMU binary the vm executor runs, overriding the PATH
-/// lookup. `want config` reports the resolved value.
+/// ENV_QEMU names the directory holding the QEMU system emulators the vm
+/// executor runs, overriding the PATH lookup. `want config` reports the value.
 pub const ENV_QEMU = qemu.ENV_QEMU;
 
 /// Output is what a run produced: nothing, a disk image the guest wrote (a

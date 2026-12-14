@@ -71,8 +71,8 @@ const VmResult = mtasks.VmResult;
 /// once the guest stops.
 pub const Executor = struct {
     state_dir: std.Io.Dir,
-    /// qemu_path overrides the QEMU binary to run; null resolves the
-    /// WANT_QEMU environment variable, then "qemu-system-x86_64" on PATH. An
+    /// qemu_path overrides the QEMU binary to run; null resolves the guest
+    /// arch's `qemu-system-*` under the WANT_QEMU directory, then on PATH. An
     /// explicit binary also skips the /dev/kvm pre-check: the caller chose it,
     /// so it owns the host's suitability (tests use this hook for the path
     /// that cannot be run at all).
