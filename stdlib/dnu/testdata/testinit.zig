@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const boot = @import("dnu/boot");
+const launch = @import("dnu/launch");
 const svc = @import("dnu/svc");
 const cap = svc.cap;
 const ecall = svc.ecall;
@@ -39,7 +39,7 @@ const max_envs: usize = 7;
 const max_cores: usize = 8;
 /// scenario_va is where the boot maps the host's scenario blob. It is test
 /// information, so it lives here in the testinit ELF rather than in the
-/// `boot.InitConfig` the boot hands over.
+/// `launch.InitConfig` the boot hands over.
 const scenario_va: u64 = 0x6_0000_0000;
 /// mem_va is where testinit maps the `memory` capability the boot granted; the
 /// child stacks, service pipes, and heaps are carved from this window.
@@ -328,7 +328,7 @@ fn main(init: user.Init) !void {
     // Map the memory capability the boot granted. The child stacks, service
     // pipes, and heaps are carved from this window.
     const me = caps.whoami(init.io) catch user.exit(0xa1);
-    const scratch_len = boot.mountMemory(caps, init.io, me.cap, boot_cfg.memory, mem_va) catch user.exit(0xa1);
+    const scratch_len = launch.mountMemory(caps, init.io, me.cap, boot_cfg.memory, mem_va) catch user.exit(0xa1);
     const scratch_va = mem_va;
 
     const p: *const plan_mod.Plan = @ptrFromInt(scenario_va);

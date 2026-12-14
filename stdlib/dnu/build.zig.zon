@@ -10,6 +10,8 @@
         "boot",
         "dev",
         "kernel",
+        "launch",
+        "linuxemu",
         "svc",
         "user",
         "test.zig",
@@ -21,6 +23,7 @@
     .dependencies = .{
         .mach = .{ .path = "../mach" },
         .faayn = .{ .path = "../faayn" },
+        .linux = .{ .path = "../linux" },
         .ordered = .{
             .url = "git+https://github.com/CogitatorTech/ordered#v0.3.1",
             .hash = "ordered-0.3.1-Gy41sLuaAgAXViYYrL307WTMx5Jg3iukiVAOlQvATkZe",

@@ -105,7 +105,7 @@ pub const action_write: u32 = 1;
 /// blob is caught before the first process runs.
 pub const boot_magic: u32 = 0x31425044; // "DPB1"
 
-/// MountKind tags a `BootMount`'s source: the on-image form of `boot.Mount.Source`.
+/// MountKind tags a `BootMount`'s source: the on-image form of `launch.Mount.Source`.
 pub const MountKind = enum(u32) {
     /// mem: `len` hardware bytes at `arg` (a physical address) appear at dst.
     mem = 0,

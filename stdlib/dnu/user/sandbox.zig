@@ -16,7 +16,7 @@
 //! its services, so it reads them from the boot scenario instead.
 
 const std = @import("std");
-const boot = @import("dnu/boot");
+const launch = @import("dnu/launch");
 const dev = @import("dnu/dev");
 const svc = @import("dnu/svc");
 const virtiofs = svc.virtiofs;
@@ -65,7 +65,7 @@ pub const Sandbox = struct {
 
     /// init wires the services the scenario config names. `caps` and
     /// `boot_cfg` are what the boot handed ID 1; both come from `user.Init`.
-    pub fn init(self: *Sandbox, caps: *svc.caps.Client, io: std.Io, boot_cfg: *const boot.InitConfig) !void {
+    pub fn init(self: *Sandbox, caps: *svc.caps.Client, io: std.Io, boot_cfg: *const launch.InitConfig) !void {
         const cfg: *const Config = @ptrFromInt(scenario_va);
         if (cfg.magic != magic) return error.BadConfig;
         self.io = io;
@@ -73,14 +73,14 @@ pub const Sandbox = struct {
         // The boot's memory capability is the guest's whole heap: map it, then
         // hand out pages from the free-list allocator over it.
         const me = try caps.whoami(io);
-        const scratch_len = try boot.mountMemory(caps, io, me.cap, boot_cfg.memory, mem_va);
+        const scratch_len = try launch.mountMemory(caps, io, me.cap, boot_cfg.memory, mem_va);
         self.pool = Pool.init((@as([*]u8, @ptrFromInt(mem_va)))[0..@intCast(scratch_len)]);
 
         self.has_fs = cfg.fs_len != 0;
         if (self.has_fs) {
             const region = (@as([*]u8, @ptrFromInt(scenario_va + cfg.fs_off)))[0..@intCast(cfg.fs_len)];
             const queue = try dev.virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num);
-            const phys = boot.regionPhys(boot_cfg, scenario_va + cfg.fs_off) orelse return error.MissingRegion;
+            const phys = launch.regionPhys(boot_cfg, scenario_va + cfg.fs_off) orelse return error.MissingRegion;
             self.vfs = virtiofs.Client.init(
                 queue,
                 virtiofs.Layout.req(region),

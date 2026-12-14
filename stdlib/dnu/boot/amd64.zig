@@ -17,7 +17,7 @@ const kernel_mod = @import("dnu/kernel");
 extern var amd64_boot_pml4: mach.amd64.Table;
 
 const launch = @import("launch.zig").launch;
-const Config = @import("launch.zig").Config;
+const Config = @import("dnu/launch").Config;
 
 /// com1 is the QEMU `pc` machine's first serial port.
 const com1: u16 = 0x3f8;

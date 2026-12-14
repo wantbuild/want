@@ -1,6 +1,6 @@
 //! handoff is the boot-to-userspace ABI: the `InitConfig` the boot hands ID 1,
-//! and the `Slice` helper its fields use. `boot/root.zig` re-exports them, so
-//! the boot and the `user` library share one definition by importing `boot`.
+//! and the `Slice` helper its fields use. The launcher and `boot/root.zig`
+//! re-export them, so the boot and the `user` library share one definition.
 
 const std = @import("std");
 const svc = @import("dnu/svc");

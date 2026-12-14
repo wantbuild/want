@@ -14,7 +14,7 @@
 //! into this image: the sandbox decides it.
 
 const std = @import("std");
-const boot = @import("dnu/boot");
+const launch = @import("dnu/launch");
 const user = @import("dnu/user");
 const svc = @import("dnu/svc");
 const virtiofs = svc.virtiofs;
@@ -81,7 +81,7 @@ fn main(init: user.Init) !void {
     if (cfg.fs_queue_len == 0) user.exit(0xee);
     const region = (@as([*]u8, @ptrFromInt(scenario_va + cfg.fs_queue_off)))[0..@intCast(cfg.fs_queue_len)];
     const queue = virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch user.exit(0xee);
-    const phys = boot.regionPhys(boot_cfg, scenario_va + cfg.fs_queue_off) orelse user.exit(0xee);
+    const phys = launch.regionPhys(boot_cfg, scenario_va + cfg.fs_queue_off) orelse user.exit(0xee);
     var vfs = virtiofs.Client.init(
         queue,
         virtiofs.Layout.req(region),

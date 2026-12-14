@@ -3,7 +3,7 @@
 //! result types (and the op names and environment) live in `mtasks.zig`; the
 //! usermode task shapes live in `utasks.zig`. A usermode task is booted
 //! directly as the dnu environment's first process: the executor folds its
-//! `utasks.Mount`s and `UThread` into a `boot.Image`, and the boot's shutdown
+//! `utasks.Mount`s and `UThread` into a `launch.Image`, and the boot's shutdown
 //! hook frames the final thread on the serial console.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -21,6 +21,7 @@ const vhost_user = @import("vhost_user.zig");
 const proc = @import("proc.zig");
 const elf = @import("elf");
 const boot = @import("dnu/boot");
+const launch = @import("dnu/launch");
 const svc = @import("dnu/svc");
 const virtiofs = svc.virtiofs;
 const http = svc.http;
@@ -129,7 +130,7 @@ pub const Executor = struct {
         };
     }
 
-    /// runUser is the body of `vm.<arch>_u`: fold the task into a `boot.Image`,
+    /// runUser is the body of `vm.<arch>_u`: fold the task into a `launch.Image`,
     /// boot it, run it, and return the final `utasks.UOutcome`. The outcome is
     /// the ok branch when the task's `check` passes and the error branch
     /// otherwise.
@@ -160,7 +161,7 @@ pub const Executor = struct {
         return .{ .ok = .{ .value = value } };
     }
 
-    /// runUserInner folds `task` into a `boot.Image`, boots it as the dnu
+    /// runUserInner folds `task` into a `launch.Image`, boots it as the dnu
     /// environment's first process under QEMU, serves the task's devices from
     /// shared RAM, and reads the final thread (framed on the serial by the
     /// boot's shutdown hook) and captured filesystems back out.
@@ -211,7 +212,7 @@ pub const Executor = struct {
         // QEMU at the top of RAM. Each memory mount names its slice of it.
         var image_blob: std.ArrayListUnmanaged(u8) = .empty;
         defer image_blob.deinit(alloc);
-        var mounts: std.ArrayListUnmanaged(boot.Mount) = .empty;
+        var mounts: std.ArrayListUnmanaged(launch.Mount) = .empty;
         defer mounts.deinit(alloc);
         const Patch = struct { slot: usize, off: u64 };
         var patches: std.ArrayListUnmanaged(Patch) = .empty;
@@ -290,16 +291,16 @@ pub const Executor = struct {
         const image_addr = ram_top - reserve - image_bytes;
         for (patches.items) |p| mounts.items[p.slot].src.mem.phys = image_addr + p.off;
 
-        const loaders_buf = try alloc.alloc(boot.Image.Loader, 1);
+        const loaders_buf = try alloc.alloc(launch.Image.Loader, 1);
         var loader_n: usize = 0;
         if (image_blob.items.len != 0) {
             loaders_buf[0] = .{ .bytes = image_blob.items, .addr = image_addr };
             loader_n = 1;
         }
         // Fold in the boot handoff: a usermode program reaches the resources
-        // the boot owns through `boot.InitConfig`, and never names its
+        // the boot owns through `launch.InitConfig`, and never names its
         // address.
-        const base = boot.Image{
+        const base = launch.Image{
             .thread = std.mem.asBytes(&task.thread),
             .mounts = mounts.items,
             .loaders = loaders_buf[0..loader_n],
@@ -750,7 +751,7 @@ fn findResult(comptime T: type, wire: []const u8, out: *T) bool {
     if (wire.len < 8) return false;
     var i: usize = 0;
     while (i + 8 <= wire.len) : (i += 1) {
-        if (std.mem.readInt(u32, wire[i..][0..4], .little) != boot.result_magic) continue;
+        if (std.mem.readInt(u32, wire[i..][0..4], .little) != launch.result_magic) continue;
         const len = std.mem.readInt(u32, wire[i + 4 ..][0..4], .little);
         if (len != @sizeOf(T)) return false;
         if (i + 8 + len > wire.len) return false;

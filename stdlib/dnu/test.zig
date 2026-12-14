@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const boot_mod = @import("dnu/boot");
+const launch_mod = @import("dnu/launch");
 const boot_image = @import("boot_image");
 const boot_image_amd64 = @import("boot_image_amd64");
 const testinit_image = @import("testinit_image");
@@ -123,21 +124,21 @@ fn padTo(blob: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, align_to: u64)
 }
 
 /// imageFromProgram folds a program ELF and an optional scenario blob into the
-/// `boot.Image` the boot maps. It is the host-side counterpart of the old
+/// `launch.Image` the boot maps. It is the host-side counterpart of the old
 /// boot's guest-side ELF loading: each PT_LOAD segment becomes a `mem` mount at
 /// its virtual address, the stack and the `InitConfig` are boot-provided, and
 /// the initial thread is `mach.setEntry` for the guest architecture. Nothing
 /// about the program is compiled into the boot; only this descriptor changes.
 ///
 /// Every allocation comes from `a`, which must outlive `qemuArgs`.
-fn imageFromProgram(a: std.mem.Allocator, arch: Arch, elf_bytes: []const u8, scenario: ?[]const u8, ram_bytes: u64) !boot_mod.Image {
+fn imageFromProgram(a: std.mem.Allocator, arch: Arch, elf_bytes: []const u8, scenario: ?[]const u8, ram_bytes: u64) !launch_mod.Image {
     const parsed = try elf_mod.parse(a, elf_bytes);
     const boot_arch = bootArchOf(arch);
     const cfg = boot_mod.archConfig(boot_arch);
     const reserve: u64 = if (boot_arch == .amd64) 4 << 20 else 0;
 
     var blob: std.ArrayListUnmanaged(u8) = .empty;
-    var mounts: std.ArrayListUnmanaged(boot_mod.Mount) = .empty;
+    var mounts: std.ArrayListUnmanaged(launch_mod.Mount) = .empty;
     const Patch = struct { slot: usize, off: u64 };
     var patches: std.ArrayListUnmanaged(Patch) = .empty;
 
@@ -195,7 +196,7 @@ fn imageFromProgram(a: std.mem.Allocator, arch: Arch, elf_bytes: []const u8, sce
         },
     };
 
-    const loaders = try a.alloc(boot_mod.Image.Loader, 2);
+    const loaders = try a.alloc(launch_mod.Image.Loader, 2);
     var loader_n: usize = 0;
     if (blob.items.len != 0) {
         loaders[loader_n] = .{ .bytes = blob.items, .addr = image_addr };
@@ -657,7 +658,7 @@ test "prog16: std.Io random draws from the seeded entropy service" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
-    // The first process seeds the entropy pool from `boot.InitConfig.entropy`
+    // The first process seeds the entropy pool from `launch.InitConfig.entropy`
     // and serves this pipe; a zero draw would mean the service never ran.
     const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_random, .wait_mask = 1 };
     try checkBoth(a, io, "prog16", plan, null, &.{"env status = 0x99"});

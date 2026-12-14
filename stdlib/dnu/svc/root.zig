@@ -13,6 +13,8 @@ pub const cap = @import("cap.zig");
 /// client `svc.caps.Client` and the type `svc.caps.Cap`.
 pub const caps = cap;
 pub const Cap = cap.Cap;
+/// CapClient is the guest side of the capability service.
+pub const CapClient = cap.Client;
 
 /// random is the entropy service: an Ascon pool behind a two-lane pipe.
 pub const random = @import("random.zig");

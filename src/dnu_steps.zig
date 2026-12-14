@@ -41,6 +41,7 @@ pub fn add(
     const user = dep.module("dnu/user");
     const kernel = dep.module("dnu/kernel");
     const init_mod = dep.module("init");
+    const launch_mod = dep.module("dnu/launch");
 
     // The bare-metal riscv64 guest programs the user-space tests embed. Each
     // `stdlib/dnu/testdata/prog*.zig` becomes an executable and an entry in
@@ -75,7 +76,7 @@ pub fn add(
     const linux_guest_exe = b.addExecutable(.{
         .name = "linux-guest",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/linux/linuxemu/testdata/guest.zig"),
+            .root_source_file = b.path("stdlib/dnu/linuxemu/testdata/guest.zig"),
             .target = linux_guest_target,
             .optimize = .ReleaseSmall,
         }),
@@ -94,7 +95,7 @@ pub fn add(
     });
     // `linuxemu` is the emulator itself, as a module a guest can import.
     const linuxemu = b.addModule("linuxemu", .{
-        .root_source_file = b.path("stdlib/linux/linuxemu/linuxemu.zig"),
+        .root_source_file = b.path("stdlib/dnu/linuxemu/linuxemu.zig"),
         .target = faayn_user_target,
         .imports = &.{
             .{ .name = "dnu/user", .module = user },
@@ -143,6 +144,7 @@ pub fn add(
                     .{ .name = "dnu/user", .module = user },
                     .{ .name = "dnu/svc", .module = svc },
                     .{ .name = "dnu/boot", .module = boot_mod },
+                    .{ .name = "dnu/launch", .module = launch_mod },
                     .{ .name = "linuxemu", .module = linuxemu },
                     .{ .name = "linux_guest", .module = linux_guest },
                 },
@@ -166,7 +168,7 @@ pub fn add(
     const linuxemu_exe = b.addExecutable(.{
         .name = "faayn-riscv-linuxemu",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/linux/linuxemu/main.zig"),
+            .root_source_file = b.path("stdlib/dnu/linuxemu/main.zig"),
             .target = faayn_user_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
@@ -174,6 +176,7 @@ pub fn add(
                 .{ .name = "dnu/svc", .module = svc },
                 .{ .name = "dnu/dev", .module = dev },
                 .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
                 .{ .name = "linuxemu", .module = linuxemu },
                 .{ .name = "linux_guest", .module = linux_guest },
             },
@@ -196,6 +199,7 @@ pub fn add(
                 .{ .name = "dnu/svc", .module = svc },
                 .{ .name = "dnu/plan", .module = plan_mod },
                 .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
             },
         }),
     });
@@ -220,6 +224,7 @@ pub fn add(
                 .{ .name = "dnu/mach", .module = mach },
                 .{ .name = "dnu/svc", .module = svc },
                 .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
                 .{ .name = "dnu/kernel", .module = kernel },
                 .{ .name = "init", .module = init_mod },
                 .{ .name = "dnu/plan", .module = plan_mod },
@@ -253,6 +258,7 @@ pub fn add(
                 .{ .name = "dnu/mach", .module = mach },
                 .{ .name = "dnu/svc", .module = svc },
                 .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
                 .{ .name = "dnu/kernel", .module = kernel },
                 .{ .name = "init", .module = init_mod },
                 .{ .name = "dnu/plan", .module = plan_mod },
@@ -289,6 +295,7 @@ pub fn add(
                 .{ .name = "dnu/mach", .module = mach },
                 .{ .name = "dnu/svc", .module = svc },
                 .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
                 .{ .name = "dnu/kernel", .module = kernel },
                 .{ .name = "init", .module = init_mod },
                 .{ .name = "dnu/plan", .module = plan_mod },
@@ -316,7 +323,7 @@ pub fn add(
     const linux_guest_exe_amd64 = b.addExecutable(.{
         .name = "linux-guest-amd64",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/linux/linuxemu/testdata/guest.zig"),
+            .root_source_file = b.path("stdlib/dnu/linuxemu/testdata/guest.zig"),
             .target = linux_guest_target_amd64,
             .optimize = .ReleaseSmall,
         }),
@@ -329,7 +336,7 @@ pub fn add(
     });
 
     const linuxemu_amd64 = b.addModule("linuxemu_amd64", .{
-        .root_source_file = b.path("stdlib/linux/linuxemu/linuxemu.zig"),
+        .root_source_file = b.path("stdlib/dnu/linuxemu/linuxemu.zig"),
         .target = amd64_user_target,
         .imports = &.{
             .{ .name = "dnu/user", .module = user },
@@ -343,7 +350,7 @@ pub fn add(
     const linuxemu_amd64_exe = b.addExecutable(.{
         .name = "faayn-amd64-linuxemu",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/linux/linuxemu/main.zig"),
+            .root_source_file = b.path("stdlib/dnu/linuxemu/main.zig"),
             .target = amd64_user_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
@@ -351,6 +358,7 @@ pub fn add(
                 .{ .name = "dnu/svc", .module = svc },
                 .{ .name = "dnu/dev", .module = dev },
                 .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
                 .{ .name = "linuxemu", .module = linuxemu_amd64 },
                 .{ .name = "linux_guest", .module = linux_guest_amd64 },
             },
@@ -446,6 +454,7 @@ pub fn add(
                     .{ .name = "dnu/user", .module = user },
                     .{ .name = "dnu/svc", .module = svc },
                     .{ .name = "dnu/boot", .module = boot_mod },
+                    .{ .name = "dnu/launch", .module = launch_mod },
                     .{ .name = "linuxemu", .module = linuxemu_amd64 },
                     .{ .name = "linux_guest", .module = linux_guest_amd64 },
                 },
@@ -471,6 +480,7 @@ pub fn add(
                 .{ .name = "dnu/svc", .module = svc },
                 .{ .name = "dnu/plan", .module = plan_mod },
                 .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
             },
         }),
     });
@@ -502,6 +512,7 @@ pub fn add(
                     .{ .name = "dnu/user", .module = user },
                     .{ .name = "dnu/svc", .module = svc },
                     .{ .name = "dnu/boot", .module = boot_mod },
+                    .{ .name = "dnu/launch", .module = launch_mod },
                 },
             }),
         });
@@ -525,6 +536,7 @@ pub fn add(
                 .{ .name = "dnu/svc", .module = svc },
                 .{ .name = "dnu/plan", .module = plan_mod },
                 .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
             },
         }),
     });
@@ -666,6 +678,7 @@ pub fn add(
                 .{ .name = "dnu/plan", .module = plan_mod },
                 .{ .name = "dnu/dev", .module = dev },
                 .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
                 .{ .name = "dnu/mach", .module = mach },
                 .{ .name = "elf", .module = elf_mod },
             },

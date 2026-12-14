@@ -16,7 +16,7 @@ const virtio = @import("dnu/dev").virtio;
 const time = svc.time;
 const socket = svc.socket;
 const bytestream = svc.bytestream;
-const boot = @import("dnu/boot");
+const launch = @import("dnu/launch");
 
 /// ECall and the watch types are the ABI: they live in the faayn module, so
 /// the guest wrappers and the host decoder share one definition.
@@ -56,9 +56,9 @@ pub const page_size = PageAllocator.page_size;
 pub const dev = @import("dnu/dev");
 
 /// mountMemory mounts a boot handoff's memory capability list at a window; see
-/// `dnu/boot/handoff.zig`. It is re-exported so a guest that only imports
+/// `dnu/launch/handoff.zig`. It is re-exported so a guest that only imports
 /// `dnu/user` can still mount its memory.
-pub const mountMemory = boot.mountMemory;
+pub const mountMemory = launch.mountMemory;
 
 /// Init is what the host passes to a guest's `main`.
 pub const Init = struct {
@@ -92,10 +92,10 @@ pub const Init = struct {
     /// config is the `Config` a dnu parent pointed the last register at. It is
     /// null for the first process, whose handoff is `boot` instead.
     config: ?*const Config = null,
-    /// boot is the `boot.InitConfig` the first process's parent pointed the last
+    /// boot is the `launch.InitConfig` the first process's parent pointed the last
     /// register at. It carries the raw resources (`memory`, `cores`, `uarts`,
     /// `timers`) ID 1 sets userspace up from; null for a scenario.
-    boot: ?*const boot.InitConfig = null,
+    boot: ?*const launch.InitConfig = null,
 };
 
 /// Main is a guest program's entry point. Returning normally is a clean exit;
@@ -140,7 +140,7 @@ pub fn entrypoint(comptime main: *const Main) void {
 }
 
 /// entrypointBoot is `entrypoint` for ID 1: the last register points at a
-/// `boot.InitConfig` (raw resources) instead of a `Config`. The entry builds
+/// `launch.InitConfig` (raw resources) instead of a `Config`. The entry builds
 /// the capability client and leaves the resources reachable through `Init.boot`
 /// for testinit to set userspace up from.
 ///
@@ -254,10 +254,10 @@ const Services = struct {
     }
 
     /// wireBoot builds the capability client ID 1 gets from the queue
-    /// `boot.InitConfig` names, and the bare interface it runs on. The raw
+    /// `launch.InitConfig` names, and the bare interface it runs on. The raw
     /// resources (`memory`, `cores`, `uarts`, `timers`) stay reachable through
     /// `Init.boot` for testinit to set userspace up from.
-    fn wireBoot(self: *Services, config: boot.InitConfig) void {
+    fn wireBoot(self: *Services, config: launch.InitConfig) void {
         self.alloc = std.mem.Allocator.failing;
         self.sock = null;
         const pipe = dev.Pipe.init(config.cap_queue.slice(), &caps.client_lanes) catch unreachable;
@@ -297,9 +297,9 @@ fn entryFor(comptime main: *const Main, comptime is_boot: bool) type {
             // may never use would be the first thing every guest did.
             var services: Services = undefined;
             if (is_boot) {
-                // ID 1: the last register points at a `boot.InitConfig`, the
+                // ID 1: the last register points at a `launch.InitConfig`, the
                 // raw resources testinit sets userspace up from.
-                const config: *const boot.InitConfig = @ptrFromInt(regs[31]);
+                const config: *const launch.InitConfig = @ptrFromInt(regs[31]);
                 services.wireBoot(config.*);
                 main(.{
                     .regs = regs,

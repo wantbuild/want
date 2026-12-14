@@ -1,5 +1,5 @@
 //! root is the host side of the boot image. `createBootImage` takes the boot
-//! ELF and a `boot.Image` (the initial `mach.Thread`, the mounts, and the
+//! ELF and a `launch.Image` (the initial `mach.Thread`, the mounts, and the
 //! blobs QEMU copies to fixed addresses) and returns a `BootImage`: the files
 //! to hand QEMU, the addresses to load them at, and the descriptor the boot
 //! reads.
@@ -17,24 +17,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const mach = @import("dnu/mach");
 const plan = @import("dnu/plan");
-const handoff = @import("handoff.zig");
+const launch = @import("dnu/launch");
 
-/// Slice, TokenSlice, and InitConfig are the boot-to-userspace handoff; see
-/// `handoff.zig`. They live there so the `user` library can share the exact
-/// same type by importing `boot`.
-pub const Slice = handoff.Slice;
-pub const TokenSlice = handoff.TokenSlice;
-pub const InitConfig = handoff.InitConfig;
-pub const MapEntry = handoff.MapEntry;
-pub const regionPhys = handoff.regionPhys;
-pub const mountMemory = handoff.mountMemory;
-pub const max_memory_pieces = handoff.max_memory_pieces;
-
-/// result_magic frames the final machine state a boot writes to its shutdown
-/// sink, so a host reading a serial log can find it. The frame is
-/// `result_magic`, a u32 length, then the `mach.Thread` bytes (see
-/// `launch.zig`).
-pub const result_magic: u32 = 0x53544d54; // "TMTS"
+const Mount = launch.Mount;
+const Image = launch.Image;
 
 /// handoff_va is where a usermode task's `InitConfig` appears. It sits above
 /// the task image, stack, and device regions and clear of the cap service's
@@ -83,43 +69,6 @@ pub fn archConfig(arch: Arch) ArchConfig {
         },
     };
 }
-
-/// Mount is one thing the boot makes appear at `dst` in the new environment.
-/// Everything is carried in the data; the boot assumes no userspace address.
-pub const Mount = struct {
-    dst: u64,
-    src: Source,
-
-    pub const Source = union(enum) {
-        /// Host-provided bytes: `len` hardware bytes at `phys` appear at dst.
-        mem: struct { phys: u64, len: u64 },
-        /// Kernel-provided zeroed pages.
-        zero: u64,
-        /// Kernel-provided pages filled with `byte`.
-        fill: struct { byte: u8, len: u64 },
-        /// The kernel builds an `InitConfig` at dst over the resources it
-        /// owns: the free arena tail, compute slices, the console, and IRQs.
-        handoff: void,
-    };
-};
-
-/// Image is the whole description of the new environment.
-pub const Image = struct {
-    /// thread is its exact initial `mach.Thread`, as raw bytes.
-    thread: []const u8,
-    /// mounts are applied in order. A `mem` mount's `phys` names bytes in one
-    /// of `loaders`.
-    mounts: []const Mount,
-    /// loaders are host blobs QEMU copies to fixed hardware addresses before
-    /// the machine starts. A program is loaded at the top of RAM; a fixed
-    /// region (a scenario, say) is loaded at its own address.
-    loaders: []const Loader = &.{},
-
-    pub const Loader = struct {
-        bytes: []const u8,
-        addr: u64,
-    };
-};
 
 /// Options configures `createBootImage`.
 pub const Options = struct {

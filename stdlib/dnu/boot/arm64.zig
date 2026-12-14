@@ -14,7 +14,7 @@ const plan = @import("dnu/plan");
 const kernel_mod = @import("dnu/kernel");
 
 const launch = @import("launch.zig").launch;
-const Config = @import("launch.zig").Config;
+const Config = @import("dnu/launch").Config;
 
 /// panic prints the message and halts, so a safety check is not a silent hang.
 pub const panic = std.debug.FullPanic(panicFn);

@@ -12,7 +12,7 @@ const plan = @import("dnu/plan");
 const kernel_mod = @import("dnu/kernel");
 
 const launch = @import("launch.zig").launch;
-const Config = @import("launch.zig").Config;
+const Config = @import("dnu/launch").Config;
 
 /// uart0 is where the `virt` machine maps the SiFive UART.
 const uart0 = 0x1000_0000;

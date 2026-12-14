@@ -1,5 +1,5 @@
 //! prog14 is a memory-hungry PID 1. Unlike a scenario program, the boot hands
-//! it raw resources in its `boot.InitConfig`, so it proves the boot gave it a
+//! it raw resources in its `launch.InitConfig`, so it proves the boot gave it a
 //! memory window sized by the image rather than by a constant: it mounts the
 //! `memory` capability, checks the window is at least 32 MiB, writes a page
 //! pattern across it, verifies it, prints `ok`, and exits 0x77.
@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const boot = @import("dnu/boot");
+const launch = @import("dnu/launch");
 const user = @import("dnu/user");
 
 pub const std_options: std.Options = .{
@@ -36,7 +36,7 @@ fn main(init: user.Init) !void {
     const boot_cfg = init.boot orelse user.exit(0xee);
     const caps = init.caps orelse user.exit(0xee);
     const me = caps.whoami(init.io) catch user.exit(0xee);
-    const scratch_len = boot.mountMemory(caps, init.io, me.cap, boot_cfg.memory, window_va) catch user.exit(0xee);
+    const scratch_len = launch.mountMemory(caps, init.io, me.cap, boot_cfg.memory, window_va) catch user.exit(0xee);
     if (scratch_len < want) {
         uart.write("small\n");
         user.exit(0x41);

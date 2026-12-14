@@ -355,6 +355,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "usnet", .module = usnet_mod },
             .{ .name = "dnu/svc", .module = b.dependency("dnu", .{}).module("dnu/svc") },
             .{ .name = "dnu/boot", .module = b.dependency("dnu", .{}).module("dnu/boot") },
+            .{ .name = "dnu/launch", .module = b.dependency("dnu", .{}).module("dnu/launch") },
             .{ .name = "dnu/mach", .module = b.dependency("dnu", .{}).module("dnu/mach") },
         },
         .error_tracing = is_native,
