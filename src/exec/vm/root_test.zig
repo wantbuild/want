@@ -1313,7 +1313,7 @@ fn runDnuGuest(
     const spawned = try system.spawnWithBudget(ro, task, .{
         .memory = 512 << 20,
         .cpu = sys.cpu_per_core,
-        .timeout = 120,
+        .timeout = 30,
     });
     const res = spawned[1].await() catch |err| switch (err) {
         error.Canceled => return null,
@@ -1411,8 +1411,8 @@ fn runUsermodeGuest(system: *System, io: std.Io, alloc: std.mem.Allocator, ro: s
 test "vm.amd64_u boots the linuxemu sandbox" {
     // SKIP: with the linuxemu payload installed this boots but the run does
     // not report a clean result: QEMU exits non-zero and the child wait
-    // reports the guest as not found (see the github/cloudflare skips). Re-enable
-    // once that guest-exit path is fixed.
+    // reports the guest as not found. Re-enable once that guest-exit path is
+    // fixed.
     if (true) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -1523,13 +1523,6 @@ test "vm.amd64_u runs a dnu guest over the fs and http devices" {
 }
 
 test "vm.amd64_u runs the github upload guest over the http device" {
-    // SKIP: this guest (like the cloudflare deploy guest) stalls in its
-    // entrypointBoot prologue. `wireBoot` completes its capability setup, but
-    // the call into `initIO` never runs, so the guest never reaches `main` and
-    // QEMU never exits. `httpguest` (the same sandbox and task shape, a smaller
-    // ELF) works, so this is specific to these two programs, not the boot
-    // handoff. Re-enable once that guest-side fault is fixed.
-    if (true) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const github_mock = @import("github_mock.zig");
     const alloc = std.testing.allocator;
@@ -1587,10 +1580,6 @@ test "vm.amd64_u runs the github upload guest over the http device" {
 }
 
 test "vm.amd64_u runs the cloudflare deploy guest over the http device" {
-    // SKIP: see the github upload guest above. This guest stalls in its
-    // entrypointBoot prologue (the `initIO` call never runs) for the same
-    // guest-side reason, so it would hang until the job's timeout.
-    if (true) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const cf_mock = @import("cloudflare_mock.zig");
     const alloc = std.testing.allocator;

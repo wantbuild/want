@@ -802,27 +802,87 @@ fn readFlat(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: wantfs.Seg
 const page_bytes: u64 = 4096;
 
 /// loadElfImage parses a static ELF for any architecture and returns the entry
-/// point plus one `utasks.Mount` per PT_LOAD span. Each span is zero-filled
-/// first, so a segment's page head and its BSS are correct; the file bytes are
-/// copied in at the segment's head offset.
+/// point plus the `utasks.Mount`s that place its PT_LOAD spans. Each span is
+/// zero-filled first, so a segment's page head and its BSS are correct; the file
+/// bytes are copied in at the segment's virtual address.
+///
+/// A `MemPrefix` names a power-of-two region at an address aligned to that size,
+/// while segments are only page-aligned. Rounding each segment up to its own
+/// power of two can therefore make neighbouring segments overlap (a segment
+/// ending mid-page rounds into the page the next segment starts in), which the
+/// boot rejects with `PageAlreadyMapped`. The covered pages are merged into
+/// runs, and each run is tiled with aligned power-of-two blocks, so the mounts
+/// never overlap and still need only O(log n) mounts per run.
 pub fn loadElfImage(alloc: std.mem.Allocator, bytes: []const u8) !LoadElfResult {
     const image = try elf.parse(alloc, bytes);
     defer alloc.free(image.segments);
-    var mounts: std.ArrayListUnmanaged(utasks.Mount) = .empty;
-    errdefer mounts.deinit(alloc);
-    for (image.segments) |seg| {
-        const head = seg.vaddr & (page_bytes - 1);
-        const span_len = std.mem.alignForward(u64, head + seg.memsz, page_bytes);
-        const buf = try alloc.alloc(u8, @intCast(span_len));
-        @memset(buf, 0);
-        @memcpy(buf[@intCast(head)..][0..@intCast(seg.filesz)], seg.bytes(bytes));
-        var log_size: u6 = 0;
-        while ((@as(u64, 1) << log_size) < span_len) : (log_size += 1) {}
-        try mounts.append(alloc, .{
-            .dst = .{ .addr = @intCast((seg.vaddr - head) >> 6), .log_size = log_size },
-            .src = .{ .bytes_ro = buf },
-        });
+
+    const Range = struct { start: u64, end: u64 };
+    var ranges: [elf.maxSegments]Range = undefined;
+    for (image.segments, 0..) |seg, i| {
+        ranges[i] = .{
+            .start = std.mem.alignBackward(u64, seg.vaddr, page_bytes),
+            .end = std.mem.alignForward(u64, seg.vaddr + seg.memsz, page_bytes),
+        };
     }
+    std.mem.sort(Range, ranges[0..image.segments.len], {}, struct {
+        fn lessThan(_: void, a: Range, b: Range) bool {
+            return a.start < b.start;
+        }
+    }.lessThan);
+
+    var mounts: std.ArrayListUnmanaged(utasks.Mount) = .empty;
+    errdefer {
+        for (mounts.items) |m| alloc.free(m.src.bytes_ro);
+        mounts.deinit(alloc);
+    }
+
+    var range_i: usize = 0;
+    while (range_i < image.segments.len) {
+        const run_start = ranges[range_i].start;
+        var run_end = ranges[range_i].end;
+        range_i += 1;
+        while (range_i < image.segments.len and ranges[range_i].start <= run_end) : (range_i += 1) {
+            run_end = @max(run_end, ranges[range_i].end);
+        }
+
+        // One zero-filled buffer per run holds every segment byte that lands in
+        // it. Segments may share a page (and even overlap), so they are copied
+        // in program-header order, as a loader would.
+        const run_buf = try alloc.alloc(u8, @intCast(run_end - run_start));
+        defer alloc.free(run_buf);
+        @memset(run_buf, 0);
+        for (image.segments) |seg| {
+            const seg_start = std.mem.alignBackward(u64, seg.vaddr, page_bytes);
+            if (seg_start < run_start or seg_start >= run_end) continue;
+            const at: usize = @intCast(seg.vaddr - run_start);
+            @memcpy(run_buf[at..][0..@intCast(seg.filesz)], seg.bytes(bytes));
+        }
+
+        // Tile the run with blocks that are each a power of two in size and
+        // aligned to it, taking the largest such block at every step.
+        var at = run_start;
+        while (at < run_end) {
+            const remaining = run_end - at;
+            const align_limit: u64 = if (at == 0) remaining else at & (~at + 1);
+            var size: u64 = page_bytes;
+            while (size <= remaining / 2 and size <= align_limit / 2) size *= 2;
+
+            var log_size: u6 = 0;
+            while ((@as(u64, 1) << log_size) < size) : (log_size += 1) {}
+            const off: usize = @intCast(at - run_start);
+            const block = try alloc.dupe(u8, run_buf[off..][0..@intCast(size)]);
+            mounts.append(alloc, .{
+                .dst = utasks.MemPrefix.init(at, log_size),
+                .src = .{ .bytes_ro = block },
+            }) catch |err| {
+                alloc.free(block);
+                return err;
+            };
+            at += size;
+        }
+    }
+
     // Return an owned slice: the caller frees `mounts` and its segment buffers,
     // and freeing a slice whose len is less than the list's capacity would be
     // an invalid free.
