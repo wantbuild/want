@@ -9,6 +9,9 @@ const cap = svc.cap;
 /// cap_token_bytes is the size of one capability token slot.
 pub const cap_token_bytes = @sizeOf(cap.Cap.Token);
 
+/// page_bytes is the page size the handoff's memory helpers map at.
+const page_bytes: u64 = 4096;
+
 const image = @import("image.zig");
 const Slice = image.Slice;
 
@@ -20,6 +23,15 @@ pub const max_memory_pieces = 64;
 /// memory_slots is the slot count a boot image declares for the memory
 /// capability region: one slot per token the `memory` run may hold.
 pub const memory_slots: u32 = max_memory_pieces;
+
+/// ptt_slots is the slot count a boot image declares for the bootstrap
+/// page-table pool run: one slot per level (0, 1, 2).
+pub const ptt_slots: u32 = 3;
+
+/// ptt_pages is how many page-table nodes each bootstrap pool holds (levels 0,
+/// 1, 2). The launcher mints them into the handoff so the first process can map
+/// its own scratch with the ptnode primitives.
+pub const ptt_pages: [3]u16 = .{ 64, 16, 16 };
 
 /// run_header_bytes is the head of a capability run: a u32 live-token count
 /// followed by the tokens. The launcher writes runs into the regions the
@@ -50,21 +62,35 @@ pub fn runTokens(region: []const u8) []const cap.Cap.Token {
 /// power-of-two prefixes (a capability names nothing else), but taken together
 /// they cover the whole region the boot granted, not just the largest prefix
 /// that fits.
-pub fn mountMemory(caps: *svc.cap.Client, io: std.Io, id: cap.Cap.Token, tokens: []const cap.Cap.Token, base: u64) !u64 {
-    var total: u64 = 0;
-    for (tokens) |tok| {
-        total += try caps.mount(io, id, .{ .start = @intCast(base + total), .log_size = 0 }, tok, std.math.maxInt(u64));
-    }
-    return total;
+pub fn mountMemory(caps: *svc.cap.Client, io: std.Io, id: cap.Cap.Token, tokens: []const cap.Cap.Token, ptt: []const cap.Cap.Token, base: u64) !u64 {
+    return (try mountMemoryTable(caps, io, id, tokens, ptt, base)).end;
 }
 
-/// physOf returns the guest physical address backing the caller's own page at
-/// `addr`, via the capability service's `resolve`. The handoff hides hardware
-/// addresses, so a guest that must name a device-visible physical address (a
-/// virtio queue, say) recovers it this way.
-pub fn physOf(caps: *svc.cap.Client, io: std.Io, addr: u64) !u64 {
-    return caps.resolve(io, addr);
+/// MountedMemory is what `mountMemoryTable` returns: the byte length mapped and
+/// the page table that did it, so the caller can keep editing it (for example
+/// to drop a mapping before handing a page to the kernel).
+pub const MountedMemory = struct { end: u64, table: cap.PageTable };
+
+/// mountMemoryTable is `mountMemory` but hands back the table it built. `ptt`
+/// are the bootstrap page-table node pools (levels 0, 1, 2) the launcher minted
+/// for `id`; the table draws its interior nodes from them.
+pub fn mountMemoryTable(caps: *svc.cap.Client, io: std.Io, id: cap.Cap.Token, tokens: []const cap.Cap.Token, ptt: []const cap.Cap.Token, base: u64) !MountedMemory {
+    const root = try caps.getRoot(io, id);
+    var table = cap.PageTable.init(caps, io, root, 4);
+    if (ptt.len >= 3) {
+        table.setPool(0, ptt[0], ptt_pages[0]);
+        table.setPool(1, ptt[1], ptt_pages[1]);
+        table.setPool(2, ptt[2], ptt_pages[2]);
+    }
+    var total: u64 = 0;
+    for (tokens) |tok| {
+        const size = try caps.memSize(io, tok);
+        try table.mapLeaves(base + total, tok, 0, size / page_bytes, .{ .read = true, .write = true, .execute = true });
+        total += size;
+    }
+    return .{ .end = total, .table = table };
 }
+
 
 /// Handoff is the environment a child process sets itself up from: the mounts
 /// the launcher installed, tagged with the services on them, and the entropy
@@ -96,6 +122,7 @@ pub const Handoff = extern struct {
             fill: u8,
             dev_pipe: Pipe,
             dev_dynpipe: Pipe,
+            dev_virtio: image.Mount.Virtio,
             dev_uart: image.Device.UART,
 
             pub const Pipe = extern struct {
@@ -197,9 +224,10 @@ pub const Handoff = extern struct {
             .source_tag = std.meta.activeTag(m.src),
         };
         switch (m.src) {
-            .mem, .cap_mem, .cap_compute, .handoff => {},
+            .mem, .cap_mem, .cap_compute, .cap_ptt, .handoff => {},
             .seeded => out.source = .{ .seeded = .{} },
             .fill => |f| out.source = .{ .fill = f.byte },
+            .dev_virtio => |v| out.source = .{ .dev_virtio = v },
             .dev_pipe => |p| {
                 var pipe = pipeOf(try a.dupe(dev.LaneSpec, p.config.slice()), p.side);
                 if (pipe.lanes.ptr) |q| pipe.lanes.ptr = offsetPtr(base, q);

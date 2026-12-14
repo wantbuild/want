@@ -59,6 +59,8 @@ pub const dev = @import("dnu/dev");
 /// `dnu/launch/handoff.zig`. It is re-exported so a guest that only imports
 /// `dnu/user` can still mount its memory.
 pub const mountMemory = launch.mountMemory;
+pub const mountMemoryTable = launch.mountMemoryTable;
+pub const MountedMemory = launch.MountedMemory;
 
 /// Init is what the host passes to a guest's `main`.
 pub const Init = struct {
@@ -402,9 +404,9 @@ fn entryFor(comptime main: *const Main, comptime is_boot: bool) type {
     };
 }
 
-/// spawn runs a program as a new identity and returns a capability to the identity.
-pub fn spawn(io: std.Io, cc: *caps.Client, img: launch.Image) !caps.Cap {
-    const kapi = launch.KernelClient.init(cc, io);
-    const config = launch.Config{};
-    launch.launch(kapi, config, img);
+/// spawn launches `img` under a new identity through the capability service,
+/// using the userspace `KernelClient` adapter. It returns the child's status.
+pub fn spawn(io: std.Io, cc: *caps.Client, config: launch.Config, img: launch.Image) !u64 {
+    var client = try launch.KernelClient.fromClient(cc, io);
+    return launch.launch(client.api(), config, img);
 }

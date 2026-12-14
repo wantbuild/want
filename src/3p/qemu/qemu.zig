@@ -380,8 +380,17 @@ fn checkKvm(io: std.Io) !void {
     const f = std.Io.Dir.openFileAbsolute(io, "/dev/kvm", .{ .mode = .read_write }) catch {
         return error.KvmUnavailable;
     };
-    f.close(io);
+    defer f.close(io);
+    // Opening the device is not enough: a host without nested virtualization
+    // exposes it but rejects KVM_CREATE_VM, so QEMU would start and then fail.
+    // KVM_CREATE_VM is the check that actually proves a VM can be made.
+    const vm_fd = std.os.linux.ioctl(f.handle, kvm_create_vm, 0);
+    if (std.posix.errno(vm_fd) != .SUCCESS) return error.KvmUnavailable;
+    _ = std.os.linux.close(@intCast(vm_fd));
 }
+
+/// kvm_create_vm is the KVM_CREATE_VM ioctl number (_IO(KVMIO, 0x01)).
+const kvm_create_vm: u32 = 0xAE01;
 
 /// resolveQemu resolves the QEMU binary to run: a path with a directory
 /// component (an explicit override, or an arch binary under the WANT_QEMU

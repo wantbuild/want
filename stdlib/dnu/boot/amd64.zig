@@ -300,7 +300,7 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
     var id: u32 = 2;
     while (kernel.getState(id)) |st| : (id += 1) {
         serialWrite("env status = ");
-        putHex(st.ret());
+        putHex(kernel.exitStatus(id) orelse st.ret());
         serialPutc('\n');
     } else |_| {}
     poweroff();

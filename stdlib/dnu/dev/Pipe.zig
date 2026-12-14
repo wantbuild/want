@@ -377,6 +377,23 @@ pub const Lane = struct {
         return true;
     }
 
+    /// hasRoom reports whether one element of `len` bytes can be produced
+    /// without blocking.
+    pub fn hasRoom(self: Lane, len: usize) bool {
+        const head = self.loadHead();
+        const tail = self.loadTail();
+        if (self.spec.element >= 1) {
+            const e: usize = @intCast(self.spec.element);
+            if (len != e) return false;
+            const cap = self.buf.len / e;
+            return head -% tail < cap;
+        }
+        const len_bytes: usize = @intCast(-self.spec.element);
+        if (len_bytes > max_len_bytes) return false;
+        const need = len_bytes + len;
+        return head -% tail + need <= self.buf.len;
+    }
+
     /// peek returns the length of the next element, or null when empty.
     pub fn peek(self: Lane) ?usize {
         const head = self.loadHead();

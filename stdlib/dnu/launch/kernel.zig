@@ -22,7 +22,22 @@ pub const API = struct {
         /// the address of the page set aside for its state: a hardware address
         /// for the machine kernel, a virtual address for a userspace caller.
         /// The implementation owns reserving or minting that page.
-        create: *const fn (userdata: ?*anyopaque, parent: ID, control_block: u64, config: ?cap.ECallConfig) anyerror!ID,
+        create: *const fn (userdata: ?*anyopaque, parent: ID, control_block: u64, root: ?cap.Cap.Token, config: ?cap.ECallConfig) anyerror!ID,
+        /// ptnodeCreate reinterprets `pages` at `mem` as page-table nodes at `level`.
+        ptnodeCreate: *const fn (userdata: ?*anyopaque, caller: ID, mem: u64, pages: u16, level: u8) anyerror!cap.Cap.Token,
+        /// mintLocal returns a capability to the frames (or devices) backing
+        /// `addr` in the caller's own address space. It is how the launcher
+        /// turns a resource it can name into one it can pass on.
+        mintLocal: *const fn (userdata: ?*anyopaque, addr: u64) anyerror!cap.Cap.Token,
+        /// pass re-seals `token` (held by the launcher) for `id`, so the child
+        /// can hold it too.
+        pass: *const fn (userdata: ?*anyopaque, token: cap.Cap.Token, id: ID) anyerror!cap.Cap.Token,
+        /// ptnodeGet reads the capability at `slot` in `node`, or NotMounted.
+        ptnodeGet: *const fn (userdata: ?*anyopaque, node: cap.Cap.Token, index: u16, slot: u16) anyerror!cap.Cap.Token,
+        /// ptnodePutIndex links `child` into `node`'s `slot`.
+        ptnodePutIndex: *const fn (userdata: ?*anyopaque, node: cap.Cap.Token, index: u16, slot: u16, child: cap.Cap.Token, child_index: u16) anyerror!void,
+        /// ptnodePutEntry installs `frame` as a leaf at `node`'s `slot`.
+        ptnodePutEntry: *const fn (userdata: ?*anyopaque, node: cap.Cap.Token, index: u16, slot: u16, frame: cap.Cap.Token, frame_off: u32, prot: cap.Prot) anyerror!void,
         /// mount maps `bytes` starting at `hw` at `at` in `id`'s space.
         mount: *const fn (userdata: ?*anyopaque, id: ID, at: u64, hw: u64, bytes: u64) anyerror!void,
         /// attachCapServer gives `id` its capability service at `addr`.
@@ -42,8 +57,32 @@ pub const API = struct {
         random: *const fn (userdata: ?*anyopaque, buf: []u8) anyerror!void,
     };
 
-    pub fn create(self: API, parent: ID, control_block: u64, config: ?cap.ECallConfig) anyerror!ID {
-        return self.vtable.create(self.userdata, parent, control_block, config);
+    pub fn create(self: API, parent: ID, control_block: u64, root: ?cap.Cap.Token, config: ?cap.ECallConfig) anyerror!ID {
+        return self.vtable.create(self.userdata, parent, control_block, root, config);
+    }
+
+    pub fn ptnodeCreate(self: API, caller: ID, mem: u64, pages: u16, level: u8) anyerror!cap.Cap.Token {
+        return self.vtable.ptnodeCreate(self.userdata, caller, mem, pages, level);
+    }
+
+    pub fn pass(self: API, token: cap.Cap.Token, id: ID) anyerror!cap.Cap.Token {
+        return self.vtable.pass(self.userdata, token, id);
+    }
+
+    pub fn ptnodeGet(self: API, node: cap.Cap.Token, index: u16, slot: u16) anyerror!cap.Cap.Token {
+        return self.vtable.ptnodeGet(self.userdata, node, index, slot);
+    }
+
+    pub fn ptnodePutIndex(self: API, node: cap.Cap.Token, index: u16, slot: u16, child: cap.Cap.Token, child_index: u16) anyerror!void {
+        return self.vtable.ptnodePutIndex(self.userdata, node, index, slot, child, child_index);
+    }
+
+    pub fn ptnodePutEntry(self: API, node: cap.Cap.Token, index: u16, slot: u16, frame: cap.Cap.Token, frame_off: u32, prot: cap.Prot) anyerror!void {
+        return self.vtable.ptnodePutEntry(self.userdata, node, index, slot, frame, frame_off, prot);
+    }
+
+    pub fn mintLocal(self: API, addr: u64) anyerror!cap.Cap.Token {
+        return self.vtable.mintLocal(self.userdata, addr);
     }
 
     pub fn mount(self: API, id: ID, at: u64, hw: u64, bytes: u64) anyerror!void {
@@ -86,21 +125,35 @@ pub fn prefix(start: u64, bytes: u64) cap.MemPrefix {
     return .{ .start = @intCast(start), .log_size = log_size };
 }
 
-/// Client is a `KernelAPI` over the capability service. The launcher's
-/// arena is in the caller's own address space, so the control block and
-/// mapping addresses are virtual: a caller must leave `Config.phys_offset`
-/// zero. `root` is the child the launcher creates; subsequent operations name
-/// it with the capability `create` returned.
+/// Client implements the launcher's `API` over the capability service, for a
+/// userspace parent that launches a child. The launcher's own arena is in the
+/// caller's address space, so `Config.resolve` must be identity and
+/// `phys_offset` semantics do not apply. It names resources by capability: a
+/// local address becomes a capability with `mintLocal`, and capabilities are
+/// mapped into the child's page table with the ptnode primitives.
 pub const Client = struct {
-    client: *svc.CapClient,
+    client: *svc.cap.Client,
     io: std.Io,
     me: cap.IdentityCap,
-    root: ?cap.IdentityCap = null,
+    /// child is the identity the launcher created, once `create` runs.
+    child: ?cap.IdentityCap = null,
+    /// table is the child's page table, built in `create` from the root and
+    /// pools `ptnodeCreate` handed out.
+    table: ?cap.PageTable = null,
+    /// pools[level] records the node run `ptnodeCreate` returned at `level`.
+    pools: [4]?Pool = @splat(null),
 
+    const Pool = struct { tok: cap.Cap.Token, count: u16 };
     const Error = error{ UnknownIdentity, Unsupported };
 
     const vtable: API.VTable = .{
         .create = create,
+        .ptnodeCreate = ptnodeCreate,
+        .mintLocal = mintLocal,
+        .pass = pass,
+        .ptnodeGet = ptnodeGet,
+        .ptnodePutIndex = ptnodePutIndex,
+        .ptnodePutEntry = ptnodePutEntry,
         .mount = mount,
         .attachCapServer = attachCapServer,
         .getState = getState,
@@ -112,12 +165,12 @@ pub const Client = struct {
     };
 
     /// init wraps a capability client and the identity it was issued.
-    pub fn init(client: *svc.CapClient, io: std.Io, me: cap.IdentityCap) Client {
+    pub fn init(client: *svc.cap.Client, io: std.Io, me: cap.IdentityCap) Client {
         return .{ .client = client, .io = io, .me = me };
     }
 
     /// fromClient asks the service who the caller is, then wraps it.
-    pub fn fromClient(client: *svc.CapClient, io: std.Io) !Client {
+    pub fn fromClient(client: *svc.cap.Client, io: std.Io) !Client {
         return init(client, io, try client.whoami(io));
     }
 
@@ -135,77 +188,118 @@ pub const Client = struct {
         return @ptrCast(@alignCast(ctx.?));
     }
 
-    fn rootOf(self: *Client) !cap.IdentityCap {
-        return self.root orelse error.UnknownIdentity;
+    fn childOf(self: *Client) !cap.IdentityCap {
+        return self.child orelse error.UnknownIdentity;
     }
 
-    fn create(ctx: ?*anyopaque, _: ID, control_block: u64, config: ?cap.ECallConfig) anyerror!ID {
+    fn ownTable(self: *Client) !cap.PageTable {
+        return cap.PageTable.init(self.client, self.io, try self.client.getRoot(self.io, self.me.cap), 4);
+    }
+
+    fn create(ctx: ?*anyopaque, _: ID, control_block: u64, root_tok: ?cap.Cap.Token, config: ?cap.ECallConfig) anyerror!ID {
         const self = selfOf(ctx);
         const block = try self.client.mint_space(self.io, control_block, mach.Space.PAGE_BYTES);
-        // The kernel owns the control block after create, so the caller must
-        // not keep it mapped in its own space.
-        const block_prefix: cap.MemPrefix = .{ .start = @intCast(control_block), .log_size = 12 };
-        self.client.unmount(self.io, self.me.cap, block_prefix) catch {};
-        const child = try self.client.create(self.io, block, config);
-        self.root = child;
+        // The kernel owns the control block after create, so drop our mapping.
+        var own = try self.ownTable();
+        own.unmapRange(control_block, mach.Space.PAGE_BYTES) catch {};
+        const child = try self.client.create(self.io, block, root_tok orelse return error.UnknownIdentity, config);
+        self.child = child;
+        var t = cap.PageTable.init(self.client, self.io, root_tok.?, 4);
+        for (self.pools, 0..) |pool, lvl| {
+            if (pool) |pool_| t.setPool(@intCast(lvl), pool_.tok, pool_.count);
+        }
+        self.table = t;
         return child.id;
+    }
+
+    fn ptnodeCreate(ctx: ?*anyopaque, _: ID, mem: u64, pages: u16, level: u8) anyerror!cap.Cap.Token {
+        const self = selfOf(ctx);
+        const bytes = @as(u64, pages) * mach.Space.PAGE_BYTES;
+        const mem_cap = try self.client.mint_space(self.io, mem, bytes);
+        var own = try self.ownTable();
+        own.unmapRange(mem, bytes) catch {};
+        const tok = try self.client.ptnodeCreate(self.io, mem_cap, pages, level);
+        if (level < self.pools.len) self.pools[level] = .{ .tok = tok, .count = pages };
+        return tok;
+    }
+
+    fn ptnodeGet(ctx: ?*anyopaque, node: cap.Cap.Token, index: u16, slot: u16) anyerror!cap.Cap.Token {
+        const self = selfOf(ctx);
+        return self.client.ptnodeGet(self.io, node, index, slot);
+    }
+
+    fn ptnodePutIndex(ctx: ?*anyopaque, node: cap.Cap.Token, index: u16, slot: u16, child: cap.Cap.Token, child_index: u16) anyerror!void {
+        const self = selfOf(ctx);
+        try self.client.ptnodePutIndex(self.io, node, index, slot, child, child_index);
+    }
+
+    fn ptnodePutEntry(ctx: ?*anyopaque, node: cap.Cap.Token, index: u16, slot: u16, frame: cap.Cap.Token, frame_off: u32, prot: cap.Prot) anyerror!void {
+        const self = selfOf(ctx);
+        try self.client.ptnodePutEntry(self.io, node, index, slot, frame, frame_off, prot);
+    }
+
+    fn mintLocal(ctx: ?*anyopaque, addr: u64) anyerror!cap.Cap.Token {
+        const self = selfOf(ctx);
+        return self.client.mint_space(self.io, addr, mach.Space.PAGE_BYTES);
+    }
+
+    fn pass(ctx: ?*anyopaque, token: cap.Cap.Token, id: ID) anyerror!cap.Cap.Token {
+        const self = selfOf(ctx);
+        return self.client.transfer(self.io, token, id);
     }
 
     fn mount(ctx: ?*anyopaque, id: ID, at: u64, hw: u64, bytes: u64) anyerror!void {
         const self = selfOf(ctx);
-        const root = try self.rootOf();
-        if (id != root.id) return error.UnknownIdentity;
-        const contents = try self.client.mint_space(self.io, hw, bytes);
-        const dst = prefix(at, bytes);
-        _ = try self.client.mount(self.io, root.cap, dst, contents, bytes);
+        const child = try self.childOf();
+        if (id != child.id) return error.UnknownIdentity;
+        const frame = try self.client.mint_space(self.io, hw, bytes);
+        const t = self.table orelse return error.Unsupported;
+        var t_mut = t;
+        try t_mut.mapLeaves(at, frame, 0, bytes / mach.Space.PAGE_BYTES, .{ .read = true, .write = true, .execute = true });
+        self.table = t_mut;
     }
 
-    fn attachCapServer(ctx: ?*anyopaque, _: ID, _: u64) anyerror!void {
-        // The capability server attaches the child's service at create time.
-        _ = ctx;
-    }
+    fn attachCapServer(_: ?*anyopaque, _: ID, _: u64) anyerror!void {}
 
     fn getState(ctx: ?*anyopaque, id: ID) anyerror!mach.Thread {
         const self = selfOf(ctx);
-        const root = try self.rootOf();
-        if (id != root.id) return error.UnknownIdentity;
-        return self.client.getState(self.io, root.cap);
+        const child = try self.childOf();
+        if (id != child.id) return error.UnknownIdentity;
+        return self.client.getState(self.io, child.cap);
     }
 
     fn setState(ctx: ?*anyopaque, id: ID, state: mach.Thread) anyerror!void {
         const self = selfOf(ctx);
-        const root = try self.rootOf();
-        if (id != root.id) return error.UnknownIdentity;
-        try self.client.setState(self.io, root.cap, state);
+        const child = try self.childOf();
+        if (id != child.id) return error.UnknownIdentity;
+        try self.client.setState(self.io, child.cap, state);
     }
 
-    fn schedSet(ctx: ?*anyopaque, slice: cap.ComputeSlice, id: ID) anyerror!void {
+    fn schedSet(ctx: ?*anyopaque, _: cap.ComputeSlice, id: ID) anyerror!void {
         const self = selfOf(ctx);
-        const root = try self.rootOf();
-        if (id != root.id) return error.UnknownIdentity;
-        _ = slice;
+        const child = try self.childOf();
+        if (id != child.id) return error.UnknownIdentity;
         const compute = try self.client.mint_compute(self.io);
-        try self.client.schedSet(self.io, compute, root.cap);
+        try self.client.schedSet(self.io, compute, child.cap);
     }
 
     fn run(ctx: ?*anyopaque, id: ID) anyerror!void {
         const self = selfOf(ctx);
-        const root = try self.rootOf();
-        if (id != root.id) return error.UnknownIdentity;
-        _ = try self.client.waitFor(self.io, root.cap);
+        const child = try self.childOf();
+        if (id != child.id) return error.UnknownIdentity;
+        _ = try self.client.waitFor(self.io, child.cap);
     }
 
     fn mint(ctx: ?*anyopaque, c: cap.Cap, _: ID) anyerror!cap.Cap.Token {
         const self = selfOf(ctx);
         return switch (c.tag) {
-            .mem => try self.client.mint_space(self.io, c.target.shared.prefix.start, c.target.shared.prefix.bytes()),
-            .time => try self.client.mint_compute(self.io),
+            .mem => self.client.mint_space(self.io, c.target.shared.prefix.start, c.target.shared.prefix.bytes()),
+            .time => self.client.mint_compute(self.io),
             else => error.Unsupported,
         };
     }
 
-    fn random(ctx: ?*anyopaque, _: []u8) anyerror!void {
-        _ = ctx;
+    fn random(_: ?*anyopaque, _: []u8) anyerror!void {
         return error.Unsupported;
     }
 };

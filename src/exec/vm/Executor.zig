@@ -264,7 +264,7 @@ pub const Executor = struct {
                     try overlays.append(alloc, try overlay_mod.Overlay.init(alloc, io, ro, lower, dir));
                     const len = virtiofs.Layout.total;
                     dev_phys = std.mem.alignForward(u64, dev_phys, boot.page_bytes);
-                    try mounts.append(alloc, .{ .dst = dst, .len = @intCast(len / boot.page_bytes), .src = .{ .mem = .{ .phys = dev_phys } } });
+                    try mounts.append(alloc, .{ .dst = dst, .len = @intCast(len / boot.page_bytes), .src = .{ .dev_virtio = .{ .phys = @intCast(dev_phys), .pages = @intCast(len / boot.page_bytes) } } });
                     try vfs_phys.append(alloc, .{ .phys = dev_phys });
                     dev_phys += std.mem.alignForward(u64, len, boot.page_bytes);
                 },

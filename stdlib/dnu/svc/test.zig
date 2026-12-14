@@ -21,11 +21,11 @@ const testing = std.testing;
 /// mint_space/mount/unmount and a trivial `create` without an environment.
 /// waitForStub stubs the blocking capability operation: the tests report an
 /// immediate halt, so nothing blocks on it.
-fn waitForStub(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!?u64 {
+fn waitForStub(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!?cap.Stop {
     _ = ctx;
     _ = caller_id;
     _ = target;
-    return 0;
+    return .{ .kind = .exited, .code = 0 };
 }
 
 /// irqBindStub stubs the kernel's interrupt routing in the service-layer tests;
@@ -35,6 +35,146 @@ fn irqBindStub(ctx: ?*anyopaque, caller_id: cap.Identity, irq: u32, word: u64) c
     _ = caller_id;
     _ = irq;
     _ = word;
+}
+
+/// TNode is one page-table node in TestSpace: the virtual base it covers and
+/// its radix level. Node 0 is the root at level 3.
+const TNode = struct { va: u64 = 0, level: u8 = 0 };
+/// TLink records that `parent`'s `slot` holds `child`.
+const TLink = struct { parent: u32 = 0, slot: u16 = 0, child: u32 = 0 };
+
+fn ts(ctx: ?*anyopaque) *TestSpace {
+    return @ptrCast(@alignCast(ctx.?));
+}
+fn tsNewNode(self: *TestSpace, va: u64, level: u8) u32 {
+    const id: u32 = @intCast(self.node_count);
+    self.nodes[self.node_count] = .{ .va = va, .level = level };
+    self.node_count += 1;
+    return id;
+}
+fn tsChild(self: *TestSpace, parent: u32, slot: u16) ?u32 {
+    var i: usize = 0;
+    while (i < self.link_count) : (i += 1) {
+        const l = self.links[i];
+        if (l.parent == parent and l.slot == slot) return l.child;
+    }
+    return null;
+}
+fn tsLink(self: *TestSpace, parent: u32, slot: u16, child: u32) void {
+    self.links[self.link_count] = .{ .parent = parent, .slot = slot, .child = child };
+    self.link_count += 1;
+}
+fn tsNodeId(node: cap.PttNode, index: u16) u32 {
+    return @as(u32, @intCast(node.base)) + index;
+}
+
+fn getRootStub(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!cap.NodeInfo {
+    _ = caller_id;
+    _ = target;
+    const self = ts(ctx);
+    if (self.node_count == 0) _ = tsNewNode(self, 0, 3);
+    return .{ .base = 0, .count = 1, .level = 3 };
+}
+fn setRootStub(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, root: cap.PttNode) cap.Error!void {
+    _ = ctx;
+    _ = caller_id;
+    _ = target;
+    _ = root;
+    return error.NotMapped;
+}
+fn ptnodeCreateStub(ctx: ?*anyopaque, caller_id: cap.Identity, memory: cap.MemPrefix, count: u16, level: u8) cap.Error!cap.NodeInfo {
+    _ = caller_id;
+    _ = memory;
+    const self = ts(ctx);
+    const first: u32 = @intCast(self.node_count);
+    var i: u16 = 0;
+    while (i < count) : (i += 1) _ = tsNewNode(self, 0, level);
+    return .{ .base = first, .count = count, .level = level };
+}
+fn ptnodeDestroyStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode) cap.Error!cap.MemPrefix {
+    _ = ctx;
+    _ = caller_id;
+    _ = node;
+    return error.NotMapped;
+}
+fn ptnodePutEntryStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, prot: cap.Prot) cap.Error!void {
+    const self = ts(ctx);
+    _ = caller_id;
+    _ = prot;
+    const p = self.nodes[tsNodeId(node, index)];
+    const va = p.va + @as(u64, slot) * Space.PAGE_BYTES;
+    const phys = frame.start + @as(u64, frame_off) * Space.PAGE_BYTES;
+    if (self.host_map) |fd| {
+        _ = std.posix.mmap(@ptrFromInt(va), Space.PAGE_BYTES, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .FIXED = true }, fd, @as(u64, frame_off) * Space.PAGE_BYTES) catch return error.NotMapped;
+        return;
+    }
+    self.space.mount(va, phys, Space.PAGE_BYTES) catch |e| return cap.initSpace(e);
+}
+fn ptnodePutRangeStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, count: u16, prot: cap.Prot) cap.Error!void {
+    const self = ts(ctx);
+    _ = caller_id;
+    _ = prot;
+    const p = self.nodes[tsNodeId(node, index)];
+    const va = p.va + @as(u64, slot) * Space.PAGE_BYTES;
+    const phys = frame.start + @as(u64, frame_off) * Space.PAGE_BYTES;
+    if (self.host_map) |fd| {
+        _ = std.posix.mmap(@ptrFromInt(va), @as(u64, count) * Space.PAGE_BYTES, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .FIXED = true }, fd, @as(u64, frame_off) * Space.PAGE_BYTES) catch return error.NotMapped;
+        return;
+    }
+    self.space.mount(va, phys, @as(u64, count) * Space.PAGE_BYTES) catch |e| return cap.initSpace(e);
+}
+fn ptnodePutBlockStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, level: u8, prot: cap.Prot) cap.Error!void {
+    const self = ts(ctx);
+    _ = caller_id;
+    _ = prot;
+    const p = self.nodes[tsNodeId(node, index)];
+    const sh: u6 = @intCast(9 * @as(u32, level));
+    const pages: u64 = @as(u64, 1) << sh;
+    const va = p.va + (@as(u64, slot) << sh);
+    const phys = frame.start + @as(u64, frame_off) * Space.PAGE_BYTES;
+    if (self.host_map) |fd| {
+        _ = std.posix.mmap(@ptrFromInt(va), pages * Space.PAGE_BYTES, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .FIXED = true }, fd, @as(u64, frame_off) * Space.PAGE_BYTES) catch return error.NotMapped;
+        return;
+    }
+    self.space.mount(va, phys, pages * Space.PAGE_BYTES) catch |e| return cap.initSpace(e);
+}
+fn ptnodePutIndexStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16, child: cap.PttNode, child_index: u16) cap.Error!void {
+    _ = caller_id;
+    const self = ts(ctx);
+    const pid = tsNodeId(node, index);
+    const cid = tsNodeId(child, child_index);
+    const p = self.nodes[pid];
+    const sh: u6 = @intCast(12 + 9 * @as(u32, p.level));
+    self.nodes[cid] = .{ .va = p.va + (@as(u64, slot) << sh), .level = if (p.level > 0) p.level - 1 else 0 };
+    tsLink(self, pid, slot, cid);
+}
+fn ptnodeGetStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16) cap.Error!cap.EntryInfo {
+    _ = caller_id;
+    const self = ts(ctx);
+    const pid = tsNodeId(node, index);
+    const cid = tsChild(self, pid, slot) orelse return error.NotMounted;
+    return .{ .kind = .node, .phys = cid, .count = 1, .level = self.nodes[cid].level, .read = true, .write = true, .execute = true };
+}
+fn ptnodeListStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, offset: u16, count: u16) cap.Error!cap.ListResult {
+    _ = ctx;
+    _ = caller_id;
+    _ = node;
+    _ = index;
+    _ = offset;
+    _ = count;
+    return error.NotMapped;
+}
+fn ptnodeDeleteStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16) cap.Error!void {
+    _ = caller_id;
+    const self = ts(ctx);
+    const p = self.nodes[tsNodeId(node, index)];
+    const va = p.va + @as(u64, slot) * Space.PAGE_BYTES;
+    if (self.host_map != null) {
+        const pg: [*]align(std.heap.page_size_min) const u8 = @ptrFromInt(va);
+        std.posix.munmap(pg[0..Space.PAGE_BYTES]);
+        return;
+    }
+    self.space.unmount(va, Space.PAGE_BYTES) catch |e| return cap.initSpace(e);
 }
 
 /// blockToken seals a one-page memory capability for `iden`, the shape the
@@ -76,24 +216,37 @@ const TestSpace = struct {
     /// It is how a host test drives a usermode-style server, which reaches its
     /// mounts through ordinary pointers rather than through a `Space`.
     host_map: ?std.posix.fd_t = null,
+    /// nodes and links are the mock page table: node 0 is the root at level 3.
+    nodes: [64]TNode = undefined,
+    node_count: usize = 0,
+    links: [256]TLink = undefined,
+    link_count: usize = 0,
 
     const vtable: cap.Service(mach.Thread).VTable = .{
         .mint_space = mint_space,
-        .mount = mount,
-        .unmount = unmount,
         .create = create,
         .getState = getState,
         .waitFor = waitForStub,
         .setState = setState,
         .destroy = destroy,
         .space_refcount = space_refcount,
-        .resolve = resolveStub,
         .schedSet = schedSet,
         .schedGet = schedGet,
         .schedUnset = schedUnset,
         .notify = notify,
         .currentSlice = currentSlice,
         .irq_bind = irqBindStub,
+        .get_root = getRootStub,
+        .set_root = setRootStub,
+        .ptnode_create = ptnodeCreateStub,
+        .ptnode_destroy = ptnodeDestroyStub,
+        .ptnode_put_entry = ptnodePutEntryStub,
+        .ptnode_put_range = ptnodePutRangeStub,
+        .ptnode_put_block = ptnodePutBlockStub,
+        .ptnode_put_index = ptnodePutIndexStub,
+        .ptnode_get = ptnodeGetStub,
+        .ptnode_list = ptnodeListStub,
+        .ptnode_delete = ptnodeDeleteStub,
     };
 
     fn handler(self: *TestSpace) cap.Service(mach.Thread) {
@@ -105,40 +258,8 @@ const TestSpace = struct {
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         return cap.span(self.space, addr, len);
     }
-    fn resolveStub(ctx: ?*anyopaque, _: cap.Identity, addr: u64) cap.Error!u64 {
-        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
-        return self.space.resolve(addr) catch |err| cap.initSpace(err);
-    }
-    fn mount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, prefix: cap.MemPrefix, dst: cap.MemPrefix, len: u64) cap.Error!u64 {
-        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
-        if (target != caller_id) return error.NotMapped;
-        if (self.host_map) |fd| {
-            const bytes = prefix.bytes();
-            _ = std.posix.mmap(
-                @ptrFromInt(dst.start),
-                @intCast(bytes),
-                .{ .READ = true, .WRITE = true },
-                .{ .TYPE = .SHARED, .FIXED = true },
-                fd,
-                0,
-            ) catch return error.NotMapped;
-            return bytes;
-        }
-        const n = @min(len, prefix.bytes());
-        self.space.mount(dst.start, @as(u64, prefix.start), n) catch |err| return cap.initSpace(err);
-        return n;
-    }
-    fn unmount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, dst: cap.MemPrefix) cap.Error!void {
-        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
-        if (target != caller_id) return error.NotMounted;
-        if (self.host_map != null) {
-            const p: [*]align(std.heap.page_size_min) const u8 = @ptrFromInt(dst.start);
-            std.posix.munmap(p[0..@intCast(dst.bytes())]);
-            return;
-        }
-        self.space.unmount(dst.start, dst.bytes()) catch |err| return cap.initSpace(err);
-    }
-    fn create(ctx: ?*anyopaque, caller_id: cap.Identity, control_block: cap.MemPrefix, config: ?cap.ECallConfig) cap.Error!cap.Identity {
+    fn create(ctx: ?*anyopaque, caller_id: cap.Identity, control_block: cap.MemPrefix, root: ?cap.PttNode, config: ?cap.ECallConfig) cap.Error!cap.Identity {
+        _ = root;
         _ = caller_id;
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         self.block = control_block;
@@ -165,7 +286,7 @@ const TestSpace = struct {
         self.destroyed = true;
         return self.block;
     }
-    fn space_refcount(ctx: ?*anyopaque, caller_id: cap.Identity, frame: cap.MemPrefix) cap.Error!u32 {
+    fn space_refcount(ctx: ?*anyopaque, caller_id: cap.Identity, frame: cap.MemPrefix) cap.Error!i64 {
         _ = caller_id;
         _ = frame;
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
@@ -287,7 +408,9 @@ test "http header codec round-trips" {
 
 test "http device round-trips a request and response" {
     const a = testing.allocator;
-    var threaded = std.Io.Threaded.init(a, .{});
+    // Zig defaults async_limit to cpu_count - 1, which is zero on a
+    // single-CPU host: io.async would never run and the test would deadlock.
+    var threaded = std.Io.Threaded.init(a, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
 
@@ -570,7 +693,7 @@ const CapThread = struct {
     fn run(cs: *cap.Server(mach.Thread), pipe: *const dev.Pipe, stop: *std.atomic.Value(bool), io: std.Io) void {
         while (!stop.load(.acquire)) {
             if (pipe.lane(cap.ask_base).peek() != null) cs.serveOne(io) catch {};
-            std.atomic.spinLoopHint();
+            std.Thread.yield() catch {};
         }
     }
 
@@ -644,11 +767,16 @@ test "socket server works through capabilities, not addresses" {
     var socket_ask = try cap.proto.Client.initOn(a, socket_pipe, cap.ask_base);
     defer socket_ask.deinit();
     var socket_caps = cap.Client.init(socket_ask.service(), socket_pipe.lane(cap.notify_lane));
+    var socket_pt = cap.PageTable.init(&socket_caps, io, try socket_caps.getRoot(io, (try socket_caps.whoami(io)).cap), 4);
+    const socket_pool_mem = blockToken(&secret, socket_id, .{ .start = @intCast(@intFromPtr(buf.ptr)), .log_size = 12 });
+    socket_pt.setPool(2, try socket_caps.ptnodeCreate(io, socket_pool_mem, 4, 2), 4);
+    socket_pt.setPool(1, try socket_caps.ptnodeCreate(io, socket_pool_mem, 8, 1), 8);
+    socket_pt.setPool(0, try socket_caps.ptnodeCreate(io, socket_pool_mem, 16, 0), 16);
 
     var queue: [socket.proto.pipe_size]u8 align(4096) = @splat(0);
     var network = socket.Network.init(a);
     defer network.deinit(io);
-    var server = try socket.Server.init(a, network.service(), &socket_caps, .{}, &queue);
+    var server = try socket.Server.init(a, network.service(), &socket_caps, &socket_pt, .{}, &queue);
     defer server.deinit(io);
     try network.conns.put(1, stream);
     network.next_handle = 2;
@@ -899,12 +1027,17 @@ test "blobcache stores and fetches blobs through capabilities" {
     var blob_ask = try cap.proto.Client.initOn(a, blob_pipe, cap.ask_base);
     defer blob_ask.deinit();
     var blob_caps = cap.Client.init(blob_ask.service(), blob_pipe.lane(cap.notify_lane));
+    var blob_pt = cap.PageTable.init(&blob_caps, io, try blob_caps.getRoot(io, (try blob_caps.whoami(io)).cap), 4);
+    const blob_pool_mem = blockToken(&secret, blob_id, .{ .start = @intCast(@intFromPtr(buf.ptr)), .log_size = 12 });
+    blob_pt.setPool(2, try blob_caps.ptnodeCreate(io, blob_pool_mem, 4, 2), 4);
+    blob_pt.setPool(1, try blob_caps.ptnodeCreate(io, blob_pool_mem, 8, 1), 8);
+    blob_pt.setPool(0, try blob_caps.ptnodeCreate(io, blob_pool_mem, 16, 0), 16);
 
     // The store and the blobcache server over it.
     var store = BlobStore.init(a);
     defer store.deinit();
     var queue: [blobcache.pipe_size]u8 align(4096) = @splat(0);
-    var server = try blobcache.Server.init(a, store.service(), &blob_caps, .{}, &queue);
+    var server = try blobcache.Server.init(a, store.service(), &blob_caps, &blob_pt, .{}, &queue);
     defer server.deinit(io);
 
     // One capability over all four pages, sealed for the blob service.
@@ -1063,6 +1196,13 @@ test "cache keeps the least recently used mounts and drops the rest" {
     var ask = try cap.proto.Client.initOn(a, ask_pipe, cap.ask_base);
     defer ask.deinit();
     var client = cap.Client.init(ask.service(), ask_pipe.lane(cap.notify_lane));
+    // The mounter's page table: a root and node pools, which the test server
+    // hands out through the ptnode messages.
+    var pt = cap.PageTable.init(&client, io, try client.getRoot(io, (try client.whoami(io)).cap), 4);
+    const pool_mem = blockToken(&secret, 7, .{ .start = @intCast(@intFromPtr(buf.ptr)), .log_size = 12 });
+    pt.setPool(2, try client.ptnodeCreate(io, pool_mem, 4, 2), 4);
+    pt.setPool(1, try client.ptnodeCreate(io, pool_mem, 8, 1), 8);
+    pt.setPool(0, try client.ptnodeCreate(io, pool_mem, 16, 0), 16);
 
     // Three capabilities, each naming one page of the caller's buffer and
     // sealed for the mounter (identity 7). The test plays the granter here: it
@@ -1078,7 +1218,7 @@ test "cache keeps the least recently used mounts and drops the rest" {
         tok.* = plain.encrypt(&cap.deriveKey(server.secret, 7));
     }
 
-    var c = try svc.cache.Cache.init(a, &client, 0x8000_0000_0000, .{ .entries = 2 });
+    var c = try svc.cache.Cache.init(a, &pt, 0x8000_0000_0000, .{ .entries = 2 });
     defer c.deinit(io);
 
     // Two entries fit.
@@ -1393,7 +1533,7 @@ test "cap server reports a frame refcount and gates it on permission" {
     try server.serveOne(io);
     _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
     try testing.expectEqual(cap.WireError.OK, resp.body.space_refcount.err);
-    try testing.expectEqual(@as(u32, 3), resp.body.space_refcount.payload);
+    try testing.expectEqual(@as(i64, 3), resp.body.space_refcount.payload);
 
     // Without the permission bit the same frame is refused.
     var no_perm: cap.Cap = frame;
@@ -1448,9 +1588,6 @@ test "cap server mints hardware spans and mounts them as one mount" {
     var resp: cap.Response = undefined;
     _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
     try testing.expectEqual(@as(cap.Identity, 5), resp.body.whoami.id);
-    // The same reply carries a capability for that identity, which is how a
-    // caller mounts into its own space.
-    const local = resp.body.whoami.cap;
 
     // The client's memory is real host memory mapped into its space. mint_space takes
     // the address the client can name and puts the *hardware* pages in the
@@ -1514,77 +1651,12 @@ test "cap server mints hardware spans and mounts them as one mount" {
     _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
     try testing.expectEqual(cap.WireError.NotContiguous, resp.body.mint_space.err);
 
-    // Mounting maps the same hardware pages here, so the memory is shared, and
-    // the reply says how far the mount reaches.
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 3,
-        .body = .{
-            .tag = .mount,
-            .data = .{ .mount = .{
-                .iden = local,
-                .dst = .{ .start = @intCast(0x2_0000_0000), .log_size = 13 },
-                .contents = tok,
-                .len = std.math.maxInt(u64),
-            } },
-        },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.mount.err);
-    try testing.expectEqual(@as(u64, 2 * Space.PAGE_BYTES), resp.body.mount.payload);
-    try space.storeB(0x2_0000_0000, 0x5a);
-    try testing.expectEqual(@as(u8, 0x5a), host_buf[0]);
-    try space.storeB(0x2_0000_1000 + 7, 0xa5);
-    try testing.expectEqual(@as(u8, 0xa5), host_buf[Space.PAGE_BYTES + 7]);
-
     // A tampered token fails authentication.
     var bad = tok;
     bad[0] ^= 1;
     try testing.expectError(error.AuthenticationFailed, cap.Cap.decrypt(&cap.deriveKey(server.secret, 5), bad));
 
-    // A mount does not replace anything: mounting over a page that is already
-    // mapped is refused, and the page stays as it was.
-    const shared_page = try a.alignedAlloc(u8, .fromByteUnits(Space.PAGE_BYTES), Space.PAGE_BYTES);
-    defer a.free(shared_page);
-    @memset(shared_page, 0);
-    try space.mapPageAt(0x3_0000_0000, @ptrCast(shared_page.ptr));
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 4,
-        .body = .{
-            .tag = .mount,
-            .data = .{ .mount = .{
-                .iden = local,
-                .dst = .{ .start = @intCast(0x3_0000_0000), .log_size = 13 },
-                .contents = tok,
-                .len = std.math.maxInt(u64),
-            } },
-        },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.AlreadyMapped, resp.body.mount.err);
-    try testing.expectEqual(@as(u64, @intFromPtr(shared_page.ptr)), @as(u64, @intFromPtr(try space.loadPage(0x3_0000_0000))));
 
-    // One address identifies the whole mount, so unmounting is one request and
-    // it drops every page the mount covered.
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 7,
-        .body = .{ .tag = .unmount, .data = .{ .unmount = .{ .iden = local, .dst = .{ .start = @intCast(0x2_0000_0000), .log_size = 13 } } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try std.testing.expectEqual(cap.WireError.OK, resp.body.unmount.err);
-    try testing.expectError(error.PageNotMapped, space.loadPage(0x2_0000_0000));
-    try testing.expectError(error.PageNotMapped, space.loadPage(0x2_0000_1000));
-
-    // Unmounting it again reports that there is nothing there.
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 8,
-        .body = .{ .tag = .unmount, .data = .{ .unmount = .{ .iden = local, .dst = .{ .start = @intCast(0x2_0000_0000), .log_size = 13 } } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.NotMounted, resp.body.unmount.err);
 }
 
 test "cap server create names a new identity with every identity permission" {
@@ -1644,243 +1716,6 @@ test "cap server create names a new identity with every identity permission" {
     try testing.expectEqual(cap.WireError.OK, resp.body.create.err);
     try testing.expectEqual(@as(cap.Identity, 2), resp.body.create.payload.id);
     try testing.expectEqual(config, h.ecall_config.?);
-}
-
-test "cap server mounts memory into a newly created identity" {
-    const a = std.testing.allocator;
-
-    // The memory to move: real host pages, mapped into the minter's space.
-    const host_buf = try a.alignedAlloc(u8, .of(Space.Page), 2 * Space.PAGE_BYTES);
-    defer a.free(host_buf);
-    @memset(host_buf, 0);
-    host_buf[0] = 0x5a;
-    host_buf[Space.PAGE_BYTES] = 0xa5;
-
-    var src = Space.init(a);
-    defer src.deinit();
-    const src_at: u64 = 0x1_0000_0000;
-    try src.mapPagesAt(src_at, std.mem.bytesAsSlice(Space.Page, host_buf));
-
-    // The new identity's space: it starts empty, and the general mount fills it.
-    var child = Space.init(a);
-    defer child.deinit();
-
-    // The handler mints from `src`; its general `mount` puts the contents into
-    // `child` when the capability names the identity `create` made. One server
-    // does it all: no second server, no transfer.
-    const Mounter = struct {
-        src: *Space,
-        child: *Space,
-        child_id: cap.Identity = 0,
-        block: cap.MemPrefix = .{ .start = 0, .log_size = Space.PAGE_LOG_BYTES },
-        next: cap.Identity = 100,
-        state: mach.Thread = .{},
-        scheduled: bool = false,
-        scheduled_slice: cap.ComputeSlice = .{},
-        notified: u64 = 0,
-        notified_waiter: u32 = 0,
-        destroyed: bool = false,
-        /// frame_refcount is the value `space_refcount` reports.
-        frame_refcount: u32 = 1,
-
-        const vtable: cap.Service(mach.Thread).VTable = .{
-            .mint_space = mint_space,
-            .mount = mount,
-            .unmount = unmount,
-            .create = create,
-            .getState = getState,
-            .waitFor = waitForStub,
-            .setState = setState,
-            .destroy = destroy,
-            .space_refcount = space_refcount,
-            .resolve = mounterResolve,
-            .schedSet = schedSet,
-            .schedGet = schedGet,
-            .schedUnset = schedUnset,
-            .notify = notify,
-            .currentSlice = currentSlice,
-            .irq_bind = irqBindStub,
-        };
-
-        fn handler(self: *@This()) cap.Service(mach.Thread) {
-            return .{ .ctx = self, .vtable = &vtable };
-        }
-        fn mounterResolve(ctx: ?*anyopaque, _: cap.Identity, addr: u64) cap.Error!u64 {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            return self.src.resolve(addr) catch |err| cap.initSpace(err);
-        }
-        fn mint_space(ctx: ?*anyopaque, caller_id: cap.Identity, addr: u64, len: u64) cap.Error!cap.MemPrefix {
-            _ = caller_id;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            return cap.span(self.src, addr, len);
-        }
-        fn mount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, prefix: cap.MemPrefix, dst: cap.MemPrefix, len: u64) cap.Error!u64 {
-            _ = caller_id;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (target != self.child_id) return error.NotMapped;
-            const n = @min(len, prefix.bytes());
-            self.child.mount(dst.start, @as(u64, prefix.start), n) catch |err| return cap.initSpace(err);
-            return n;
-        }
-        fn unmount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, dst: cap.MemPrefix) cap.Error!void {
-            _ = caller_id;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (target != self.child_id) return error.NotMounted;
-            self.child.unmount(dst.start, dst.bytes()) catch |err| return cap.initSpace(err);
-        }
-        fn create(ctx: ?*anyopaque, caller_id: cap.Identity, control_block: cap.MemPrefix, config: ?cap.ECallConfig) cap.Error!cap.Identity {
-            _ = caller_id;
-            _ = config;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            self.block = control_block;
-            self.child_id = self.next;
-            self.next +%= 1;
-            return self.child_id;
-        }
-        fn getState(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!mach.Thread {
-            _ = caller_id;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (target != self.child_id) return error.NotMapped;
-            return self.state;
-        }
-        fn setState(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, state: mach.Thread) cap.Error!void {
-            _ = caller_id;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (target != self.child_id) return error.NotMapped;
-            self.state = state;
-        }
-        fn destroy(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!cap.MemPrefix {
-            _ = caller_id;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (target != self.child_id) return error.NotMapped;
-            self.scheduled = false;
-            self.child.unmapAll();
-            self.destroyed = true;
-            return self.block;
-        }
-        fn space_refcount(ctx: ?*anyopaque, caller_id: cap.Identity, frame: cap.MemPrefix) cap.Error!u32 {
-            _ = caller_id;
-            _ = frame;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            return self.frame_refcount;
-        }
-        fn schedSet(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, slice: cap.ComputeSlice) cap.Error!void {
-            _ = caller_id;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (target != self.child_id) return error.NotMapped;
-            self.scheduled = true;
-            self.scheduled_slice = slice;
-        }
-        fn schedGet(ctx: ?*anyopaque, caller_id: cap.Identity, slice: cap.ComputeSlice) cap.Error!?cap.Identity {
-            _ = caller_id;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (!self.scheduled) return null;
-            if (@as(u96, @bitCast(self.scheduled_slice)) != @as(u96, @bitCast(slice))) return null;
-            return self.child_id;
-        }
-        fn schedUnset(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, slice: cap.ComputeSlice) cap.Error!void {
-            _ = caller_id;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (target != self.child_id or !self.scheduled or
-                @as(u96, @bitCast(self.scheduled_slice)) != @as(u96, @bitCast(slice)))
-                return error.NotScheduled;
-            self.scheduled = false;
-        }
-        fn currentSlice(ctx: ?*anyopaque, caller_id: cap.Identity) cap.Error!cap.ComputeSlice {
-            _ = caller_id;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (!self.scheduled) return error.NotScheduled;
-            return self.scheduled_slice;
-        }
-        fn notify(ctx: ?*anyopaque, caller_id: cap.Identity, addr: u64, num_waiter: u32) cap.Error!void {
-            _ = caller_id;
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            self.notified = addr;
-            self.notified_waiter = num_waiter;
-        }
-    };
-    var impl = Mounter{ .src = &src, .child = &child };
-    var secret: [32]u8 = @splat(3);
-    const io = std.Io.failing;
-    var resp: cap.Response = undefined;
-
-    // One server. Its identity is 5; `create` names 100, and the general
-    // `mount` moves memory from 5's space into 100's.
-    var buf: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var server = try cap.Server(mach.Thread).init(&secret, 5, &buf, impl.handler());
-    const q = try cap.serverPipe(&buf);
-
-    // 1. Create the new identity, and get a capability that names it.
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 1,
-        .body = .{ .tag = .create, .data = .{ .create = .{
-            .control_block = blockToken(&secret, 5, .{ .start = 0x5_0000_0000, .log_size = Space.PAGE_LOG_BYTES }),
-            .ecall = .{},
-        } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.create.err);
-    const iden = resp.body.create.payload;
-    try testing.expectEqual(@as(cap.Identity, 100), iden.id);
-
-    // 2. MintSpace the source span.
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 2,
-        .body = .{ .tag = .mint_space, .data = .{ .mint_space = .{ .addr = src_at, .len = 2 * Space.PAGE_BYTES } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.mint_space.err);
-    const contents = resp.body.mint_space.payload;
-
-    // 3. The general mount: the identity capability names the destination
-    // space, and the destination prefix says where in it.
-    const child_at: u64 = 0x2_0000_0000;
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 3,
-        .body = .{ .tag = .mount, .data = .{ .mount = .{
-            .iden = iden.cap,
-            .dst = .{ .start = @intCast(child_at), .log_size = 13 },
-            .contents = contents,
-            .len = std.math.maxInt(u64),
-        } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.mount.err);
-    try testing.expectEqual(@as(u64, 2 * Space.PAGE_BYTES), resp.body.mount.payload);
-
-    // The new identity's space names the same hardware pages.
-    try testing.expectEqual(@as(u8, 0x5a), try child.loadB(child_at));
-    try testing.expectEqual(@as(u8, 0xa5), try child.loadB(child_at + Space.PAGE_BYTES));
-    try testing.expectEqual(try src.loadPage(src_at), try child.loadPage(child_at));
-
-    // 4. The general unmount drops it again, through the same identity cap.
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 4,
-        .body = .{ .tag = .unmount, .data = .{ .unmount = .{
-            .iden = iden.cap,
-            .dst = .{ .start = @intCast(child_at), .log_size = 13 },
-        } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.unmount.err);
-    try testing.expectError(error.PageNotMapped, child.loadPage(child_at));
-
-    // 5. setState installs the new identity's hart state, named by the same
-    // identity capability.
-    var thread: mach.Thread = .{};
-    thread.regs[0] = 0x1234;
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 5,
-        .body = .{ .tag = .setState, .data = .{ .setState = .{ .iden = iden.cap, .state = thread } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.setState.err);
-    try testing.expectEqual(@as(u64, 0x1234), impl.state.regs[0]);
 }
 
 test "cap server reads and destroys an identity only with permission" {

@@ -145,7 +145,9 @@ test "the http device serves a request through a sys.http client" {
 
     var dev_server = try http.Server.initInRam(service.service(), region);
 
-    var threaded = std.Io.Threaded.init(alloc, .{});
+    // Zig defaults async_limit to cpu_count - 1, which is zero on a
+    // single-CPU host: io.async would never run and the test would deadlock.
+    var threaded = std.Io.Threaded.init(alloc, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const thread_io = threaded.io();
     var future = thread_io.async(http.Server.serve, .{ &dev_server, thread_io });

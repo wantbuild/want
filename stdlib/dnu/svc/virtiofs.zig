@@ -1883,7 +1883,7 @@ test "client and server exchange FUSE requests over one ring" {
 
 test "blocking client and server over the ring" {
     const a = std.testing.allocator;
-    var threaded = std.Io.Threaded.init(a, .{});
+    var threaded = std.Io.Threaded.init(a, .{ .async_limit = .unlimited });
     defer threaded.deinit();
     const io = threaded.io();
 

@@ -74,7 +74,9 @@ fn main(init: user.Init) !void {
     const me = caps.whoami(init.io) catch user.exit(0xa1);
     const mem_mount = launch.findSource(boot_cfg, .cap_mem) orelse user.exit(0xef);
     const mem_region = @as([*]const u8, @ptrFromInt(mem_mount.dst))[0 .. @as(usize, mem_mount.len) * 4096];
-    const scratch_len = user.mountMemory(caps, init.io, me.cap, launch.runTokens(mem_region), mem_va) catch user.exit(0xa1);
+    const ptt_mount = launch.findSource(boot_cfg, .cap_ptt) orelse user.exit(0xef);
+    const ptt_region = @as([*]const u8, @ptrFromInt(ptt_mount.dst))[0 .. @as(usize, ptt_mount.len) * 4096];
+    const scratch_len = user.mountMemory(caps, init.io, me.cap, launch.runTokens(mem_region), launch.runTokens(ptt_region), mem_va) catch user.exit(0xa1);
     var pool = Pool.init((@as([*]u8, @ptrFromInt(mem_va)))[0..@intCast(scratch_len)]);
 
     // The filesystem is a virtio-fs device the sandbox host serves over this
@@ -83,7 +85,7 @@ fn main(init: user.Init) !void {
     if (cfg.fs_queue_len == 0) user.exit(0xee);
     const region = (@as([*]u8, @ptrFromInt(scenario_va + cfg.fs_queue_off)))[0..@intCast(cfg.fs_queue_len)];
     const queue = virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch user.exit(0xee);
-    const phys = launch.physOf(caps, init.io, scenario_va + cfg.fs_queue_off) catch user.exit(0xee);
+    const phys = scenario_va + cfg.fs_queue_off;
     var vfs = virtiofs.Client.init(
         queue,
         virtiofs.Layout.req(region),

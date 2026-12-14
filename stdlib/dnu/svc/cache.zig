@@ -43,12 +43,9 @@ pub const Config = struct {
 };
 
 a: std.mem.Allocator,
-/// client is the capability client the mounts go through. Its server must own
-/// the space the mounts land in.
-client: *cap.Client,
-/// local is the identity capability `whoami` handed out, cached so a local
-/// mount can name the server's own identity.
-local: ?cap.Cap.Token = null,
+/// pt is the page table of the space the mounts land in. The owner of that
+/// space built it (root plus per-level node pools) and handed it here.
+pt: *cap.PageTable,
 entries: []Entry,
 /// next is the address the next mount lands at. A cached mount is not thrown
 /// away, so a new one needs an address nothing else uses; addresses only ever
@@ -61,10 +58,10 @@ mounts: usize = 0,
 
 /// init returns an empty cache that mounts at `base`. The entries are allocated
 /// up front, so serving a request never allocates.
-pub fn init(a: std.mem.Allocator, cap_client: *cap.Client, base: u64, config: Config) !Cache {
+pub fn init(a: std.mem.Allocator, pt: *cap.PageTable, base: u64, config: Config) !Cache {
     const entries = try a.alloc(Entry, @max(config.entries, 1));
     @memset(entries, .{});
-    return .{ .a = a, .client = cap_client, .local = null, .entries = entries, .next = base };
+    return .{ .a = a, .pt = pt, .entries = entries, .next = base };
 }
 
 /// deinit unmounts everything still cached and releases the entry table.
@@ -92,8 +89,11 @@ pub fn get(self: *Cache, io: std.Io, tok: cap.Cap.Token) !Region {
     // The mount is asked for at a fresh address, and it says how far it
     // reaches: a token the cache cannot read is still one it can place.
     const at = self.next;
-    const local = try self.localIdentity(io);
-    const len = try self.client.mount(io, local, .{ .start = @intCast(at), .log_size = 0 }, tok, std.math.maxInt(u64));
+    const page_bytes: u64 = 4096;
+    const bytes = try self.pt.client.memSize(io, tok);
+    const count = bytes / page_bytes;
+    try self.pt.mapLeaves(at, tok, 0, count, .{ .read = true, .write = true, .execute = true });
+    const len = count * page_bytes;
     self.mounts += 1;
     self.next += len;
 
@@ -144,24 +144,7 @@ fn victim(self: *Cache) usize {
 /// already gone, so the error is not interesting: the pages belong to whoever
 /// granted them, and unmounting only drops this side of the mapping.
 fn drop(self: *Cache, io: std.Io, e: *Entry) void {
-    // The mount reply gave the byte length, so the entry can rebuild the
-    // region the server needs to drop it.
-    const local = self.localIdentity(io) catch {
-        e.used = false;
-        return;
-    };
-    const dst: cap.MemPrefix = .{
-        .start = @intCast(e.at),
-        .log_size = @intCast(std.math.log2_int(u64, e.len)),
-    };
-    self.client.unmount(io, local, dst) catch {};
+    _ = io;
+    self.pt.unmapRange(e.at, e.len) catch {};
     e.used = false;
-}
-
-/// localIdentity returns the cached identity capability, asking `whoami` once.
-fn localIdentity(self: *Cache, io: std.Io) !cap.Cap.Token {
-    if (self.local) |t| return t;
-    const who = try self.client.whoami(io);
-    self.local = who.cap;
-    return self.local.?;
 }

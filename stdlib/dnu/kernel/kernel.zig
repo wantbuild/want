@@ -229,13 +229,16 @@ pub const Kernel = struct {
             // the reply lane: `tryProduce` advances the cursor but does not
             // itself wake a guest parked on it.
             if (self.capServer(ent.iden)) |server| {
-                // `serveOneNB` also returns true when it takes a request but
-                // holds it (a `waitFor` whose target is still running). Only
-                // wake the reply lane if a reply actually advanced it, or a
-                // parked client would resume with no changed watch.
+                // Drain the request lane for this slot, not just one request.
+                // `serveOneNB` stops when the lane is empty or the reply lane is
+                // full, so the loop is bounded by the client's in-flight depth.
+                // It also returns true when it takes a request but holds it (a
+                // `waitFor` whose target is still running); only wake the reply
+                // lane when a reply actually advanced it.
                 const reply_head = server.pipe.lane(cap.ask_base + 1).head;
-                const before = reply_head.*;
-                if (server.serveOneNB()) {
+                while (true) {
+                    const before = reply_head.*;
+                    if (!server.serveOneNB()) break;
                     if (reply_head.* != before) {
                         self.wake(self.resolveKernel(@intFromPtr(reply_head)), std.math.maxInt(u32));
                     }
@@ -284,13 +287,13 @@ pub const Kernel = struct {
     /// environment's ecalls are forwarded to the caller over the queue the
     /// config names in the caller's space; the config is rejected unless that
     /// whole region is mapped there.
-    pub fn create(self: *Kernel, caller: ID, block: HWAddr, config: ?ECallConfig) !ID {
+    pub fn create(self: *Kernel, caller: ID, block: HWAddr, root: ?cap.PttNode, config: ?ECallConfig) !ID {
         if ((block & (Space.PAGE_BYTES - 1)) != 0) return error.NotMapped;
-        try self.refcounts.takeControl(block);
-        errdefer self.refcounts.cancelControl(block);
+        try self.refcounts.takeKernel(block);
+        errdefer self.refcounts.cancelKernel(block);
         const kva = try self.env.mount(null, block, Space.PAGE_BYTES);
         const env: *align(Space.PAGE_BYTES) VMEnv = @ptrFromInt(kva);
-        return self.initEnv(caller, env, config);
+        return self.initEnv(caller, env, root, config);
     }
 
     /// reserve takes the single mount reference `create` requires on a page the
@@ -298,19 +301,31 @@ pub const Kernel = struct {
     /// block page exists before any environment does and so is never mounted.
     pub fn reserve(self: *Kernel, block: HWAddr) !void {
         if ((block & (Space.PAGE_BYTES - 1)) != 0) return error.NotMapped;
-        try self.refcounts.acquire(block);
+        try self.refcounts.takeKernel(block);
     }
 
     /// initEnv fills in `env` in place and records it under a fresh identity.
-    fn initEnv(self: *Kernel, caller: ID, env: *align(Space.PAGE_BYTES) VMEnv, config: ?ECallConfig) !ID {
+    fn initEnv(self: *Kernel, caller: ID, env: *align(Space.PAGE_BYTES) VMEnv, root: ?cap.PttNode, config: ?ECallConfig) !ID {
         const id = self.nextID();
-        env.* = .{
-            .parent = caller,
-            .vm = .{
-                .thread = .{},
-                .space = Space.init(self.a),
-            },
-        };
+        if (root) |r| {
+            // Caller-built tree: take a reference on the root and never
+            // allocate a table for this environment.
+            self.refcounts.refKernel(r.base) catch return error.NotMapped;
+            const root_kva = self.env.mount(null, r.base, Space.PAGE_BYTES) catch {
+                self.refcounts.unrefKernel(r.base);
+                return error.NotMapped;
+            };
+            env.* = .{
+                .parent = caller,
+                .ptnode_root = r,
+                .vm = .{ .thread = .{}, .space = Space.initRoot(root_kva, self.a) },
+            };
+        } else {
+            env.* = .{
+                .parent = caller,
+                .vm = .{ .thread = .{}, .space = Space.init(self.a) },
+            };
+        }
         errdefer env.vm.space.deinit();
         if (config) |cfg| env.ecall = try self.attachEcall(caller, cfg);
         self.envs_mu.lock();
@@ -375,16 +390,6 @@ pub const Kernel = struct {
         try env.unmount(&self.refcounts, at, len);
     }
 
-    /// resolveAddr returns the hardware address backing `addr` in the
-    /// caller's own space, so it can name a device-visible physical address
-    /// for the pages a device serves.
-    pub fn resolveAddr(self: *Kernel, caller_id: ID, addr: u64) !HWAddr {
-        const env = self.lookup(caller_id) orelse return error.NotMapped;
-        if (!env.mu.tryLock()) return error.NotMapped;
-        defer env.mu.unlock();
-        return env.vm.space.resolve(addr);
-    }
-
     /// mintSpace resolves `[addr, addr + len)` in `caller_id`'s own space to
     /// the hardware pages behind it. `svc.cap.span` is still typed against the
     /// emulator's `Space`, so the kernel cannot call it yet; nothing relies on
@@ -423,6 +428,13 @@ pub const Kernel = struct {
         };
     }
 
+    /// exitStatus reports what an environment left behind: its exit status, or
+    /// the trap cause if it is parked on a fault. A missing environment is null.
+    pub fn exitStatus(self: *Kernel, target: ID) ?u64 {
+        const env = self.lookup(target) orelse return null;
+        return env.exitStatus();
+    }
+
     /// getState reads `target`'s hart state.
     pub fn getState(self: *Kernel, target: ID) cap.Error!Thread {
         const env = self.lookup(target) orelse return error.NotMapped;
@@ -435,11 +447,11 @@ pub const Kernel = struct {
         env.setState(state);
     }
 
-    /// waitFor reports `target`'s status if it has already halted, or null so
-    /// the capability server holds the request until `target` exits. A target
-    /// that is already gone is `Destroyed`: the creator must wait before it
-    /// destroys, and a destroyed identity has no status left to report.
-    pub fn waitFor(self: *Kernel, caller: ID, target: ID) cap.Error!?u64 {
+    /// waitFor reports `target`'s stop event if it has already stopped, or null
+    /// so the capability server holds the request until `target` stops. A
+    /// target that is already gone is `Destroyed`: the creator must wait before
+    /// it destroys, and a destroyed identity has no status left to report.
+    pub fn waitFor(self: *Kernel, caller: ID, target: ID) cap.Error!?cap.Stop {
         _ = caller;
         const env = self.lookup(target) orelse return error.Destroyed;
         return env.waitFor();
@@ -453,7 +465,12 @@ pub const Kernel = struct {
     /// is done with the identity after this returns.
     pub fn destroy(self: *Kernel, target: ID) cap.Error!cap.MemPrefix {
         const env = self.lookup(target) orelse return error.NotMapped;
-        env.unmapAll(&self.refcounts) catch return error.NotMapped;
+        // A kernel-owned space releases its mounts by walking; a caller-built
+        // space is the caller's to unwind, and walking it is not the kernel's
+        // job. Leaked references are safe: a referenced page is never reused.
+        if (!env.vm.space.external) {
+            env.unmapAll(&self.refcounts) catch return error.NotMapped;
+        }
         self.unschedule(target);
         if (env.cap_buf) |buf| self.a.free(buf);
         env.vm.space.deinit();
@@ -462,8 +479,13 @@ pub const Kernel = struct {
         self.envs_mu.unlock();
         // The environment lives in its control block; translate its kernel
         // address back to the hardware page the capability names.
+        if (env.ptnode_root) |r| self.refcounts.unrefKernel(r.base);
         const hw = self.env.resolve(null, @intFromPtr(env)) catch @intFromPtr(env);
-        self.refcounts.releaseControl(hw);
+        self.refcounts.releaseKernel(hw) catch {};
+        // Zero the control page before handing it back.
+        const kva = self.env.mount(null, hw, Space.PAGE_BYTES) catch @intFromPtr(env);
+        const page: [*]u8 = @ptrFromInt(kva);
+        @memset(page[0..@intCast(Space.PAGE_BYTES)], 0);
         return pagePrefix(hw);
     }
 
@@ -471,9 +493,192 @@ pub const Kernel = struct {
     /// `frame` carries. `control` (MaxU32) means the kernel holds the page as
     /// an environment's control block, so it cannot be mounted; a free page is
     /// zero. The frame is a page-sized prefix, so all of it shares one count.
-    pub fn spaceRefcount(self: *Kernel, frame: cap.MemPrefix) cap.Error!u32 {
+    pub fn spaceRefcount(self: *Kernel, frame: cap.MemPrefix) cap.Error!i64 {
         if (frame.log_size != Space.PAGE_LOG_BYTES) return error.NotMapped;
         return self.refcounts.countOf(@intCast(frame.start));
+    }
+
+    /// getRoot reads `target`'s caller-provided page-table root, or
+    /// `NotMounted` when the kernel owns its tables.
+    pub fn getRoot(self: *Kernel, target: ID) cap.Error!cap.NodeInfo {
+        const env = self.lookup(target) orelse return error.NotMapped;
+        const r = env.ptnode_root orelse return error.NotMounted;
+        return .{ .base = r.base, .count = r.count, .level = r.level };
+    }
+
+    /// setRoot installs `root` as `target`'s caller-provided page-table root.
+    pub fn setRoot(self: *Kernel, target: ID, root: cap.PttNode) cap.Error!void {
+        const env = self.lookup(target) orelse return error.NotMapped;
+        env.lock();
+        defer env.unlock();
+        if (env.isRunningLocked()) return error.NotMapped;
+        const root_kva = self.env.mount(null, root.base, Space.PAGE_BYTES) catch return error.NotMapped;
+        self.refcounts.refKernel(root.base) catch return error.NotMapped;
+        if (env.ptnode_root) |old| self.refcounts.unrefKernel(old.base);
+        if (!env.vm.space.external) env.vm.space.deinit();
+        env.ptnode_root = root;
+        env.vm.space = Space.initRoot(root_kva, self.a);
+    }
+
+    /// ptnodeCreate turns a run of frames named by `mem` into page-table nodes
+    /// at `level`, refusing any page that is still referenced.
+    pub fn ptnodeCreate(self: *Kernel, caller: ID, mem: cap.MemPrefix, count: u16, level: u8) cap.Error!cap.NodeInfo {
+        _ = caller;
+        if (level > 3) return error.BadIndex;
+        if (count == 0) return error.BadIndex;
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        if (mem.bytes() != @as(u64, count) * page_bytes) return error.BadIndex;
+        const hw: u64 = mem.start;
+        var i: u64 = 0;
+        while (i < count) : (i += 1) {
+            self.refcounts.takeKernel(hw + i * page_bytes) catch return error.NotEmpty;
+        }
+        i = 0;
+        while (i < count) : (i += 1) {
+            const kva = self.env.mount(null, hw + i * page_bytes, page_bytes) catch return error.NotMapped;
+            const t: [*]Space.Entry = @ptrFromInt(kva);
+            @memset(t[0..512], 0);
+        }
+        return .{ .base = hw, .count = count, .level = level };
+    }
+
+    /// ptnodeDestroy turns a node run back into the frame prefix it was made
+    /// from, failing while any node is still referenced.
+    pub fn ptnodeDestroy(self: *Kernel, caller: ID, node: cap.PttNode) cap.Error!cap.MemPrefix {
+        _ = caller;
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        const hw: u64 = node.base;
+        var i: u64 = 0;
+        while (i < node.count) : (i += 1) {
+            const page = hw + i * page_bytes;
+            self.refcounts.releaseKernel(page) catch return error.NotEmpty;
+        }
+        return .{ .start = @intCast(hw), .log_size = @intCast(std.math.log2_int(u64, @as(u64, node.count) * page_bytes)) };
+    }
+
+    /// ptnodePutEntry installs a leaf mapping in `node`, entry `slot`, backed
+    /// by `frame`.
+    pub fn ptnodePutEntry(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, prot: cap.Prot) cap.Error!void {
+        _ = caller;
+        if (slot >= 512) return error.BadIndex;
+        if (index >= node.count) return error.BadIndex;
+        if (node.level != 0) return error.BadIndex;
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
+        const t: [*]Space.Entry = @ptrFromInt(kva);
+        const frame_hw = @as(u64, frame.start) + @as(u64, frame_off) * page_bytes;
+        self.refcounts.acquire(frame_hw) catch return error.NotEmpty;
+        t[slot] = Space.encodeLeaf(frame_hw, .{ .read = prot.read, .write = prot.write, .execute = prot.execute });
+    }
+
+    /// ptnodePutRange installs `count` consecutive leaf mappings in `node`,
+    /// starting at `slot`, backed by `count` pages of `frame` from page
+    /// `frame_off`. The kernel loops, but `count` is bounded by one table.
+    pub fn ptnodePutRange(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, count: u16, prot: cap.Prot) cap.Error!void {
+        _ = caller;
+        if (count == 0) return;
+        if (@as(u32, slot) + @as(u32, count) > 512) return error.BadIndex;
+        if (index >= node.count) return error.BadIndex;
+        if (node.level != 0) return error.BadIndex;
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
+        const t: [*]Space.Entry = @ptrFromInt(kva);
+        var i: u64 = 0;
+        while (i < count) : (i += 1) {
+            const frame_hw = @as(u64, frame.start) + (@as(u64, frame_off) + i) * page_bytes;
+            self.refcounts.acquire(frame_hw) catch return error.NotEmpty;
+            t[@as(usize, slot) + @as(usize, @intCast(i))] = Space.encodeLeaf(frame_hw, .{ .read = prot.read, .write = prot.write, .execute = prot.execute });
+        }
+    }
+
+    /// ptnodePutBlock installs a block mapping at `node`'s entry `slot`,
+    /// spanning `2^(9*level)` pages of `frame` from page `frame_off`. The frame
+    /// must be aligned to the block's size.
+    pub fn ptnodePutBlock(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, level: u4, prot: cap.Prot) cap.Error!void {
+        _ = caller;
+        if (level == 0 or level > Space.max_block_level) return error.BadIndex;
+        if (slot >= 512) return error.BadIndex;
+        if (index >= node.count) return error.BadIndex;
+        if (node.level != level) return error.BadIndex;
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        const size = @as(u64, 1) << @intCast(12 + 9 * @as(u6, level));
+        const frame_hw = @as(u64, frame.start) + @as(u64, frame_off) * page_bytes;
+        if (frame_hw & (size - 1) != 0) return error.BadIndex;
+        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
+        const t: [*]Space.Entry = @ptrFromInt(kva);
+        self.refcounts.acquireBlock(frame_hw, level) catch return error.NotEmpty;
+        t[slot] = Space.encodeBlock(frame_hw, level, .{ .read = prot.read, .write = prot.write, .execute = prot.execute });
+    }
+
+    /// ptnodePutIndex installs an index entry in `node`, entry `slot`, pointing
+    /// at `child`.
+    pub fn ptnodePutIndex(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, child: cap.PttNode, child_index: u16) cap.Error!void {
+        _ = caller;
+        if (slot >= 512) return error.BadIndex;
+        if (index >= node.count or child_index >= child.count) return error.BadIndex;
+        if (node.level == 0 or @as(u8, node.level) != @as(u8, child.level) + 1) return error.BadIndex;
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
+        const t: [*]Space.Entry = @ptrFromInt(kva);
+        const child_page = @as(u64, child.base) + @as(u64, child_index) * page_bytes;
+        self.refcounts.refKernel(child_page) catch return error.NotMapped;
+        t[slot] = Space.encodeIndex(child_page);
+    }
+
+    /// ptnodeGet reads `node`, entry `slot` and describes the capability it
+    /// names.
+    pub fn ptnodeGet(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16) cap.Error!cap.EntryInfo {
+        _ = caller;
+        if (slot >= 512) return error.BadIndex;
+        if (index >= node.count) return error.BadIndex;
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
+        const t: [*]Space.Entry = @ptrFromInt(kva);
+        const e: Space.Entry = t[slot];
+        if (!Space.entryPresent(e)) return error.NotMounted;
+        const phys = Space.entryPaddr(e);
+        if (node.level == 0 or Space.entryIsBlock(e, node.level)) {
+            const prot = Space.entryProt(e);
+            return .{ .kind = .frame, .phys = phys, .read = prot.read, .write = prot.write, .execute = prot.execute };
+        }
+        return .{ .kind = .node, .phys = phys, .count = 1, .level = @intCast(node.level - 1) };
+    }
+
+    /// ptnodeList reads `count` raw entries from `node`, starting at `offset`.
+    pub fn ptnodeList(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, offset: u16, count: u16) cap.Error!cap.ListResult {
+        _ = caller;
+        if (index >= node.count) return error.BadIndex;
+        if (count > cap.list_count) return error.BadIndex;
+        if (@as(u32, offset) + @as(u32, count) > 512) return error.BadIndex;
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
+        const t: [*]Space.Entry = @ptrFromInt(kva);
+        var result: cap.ListResult = .{ .len = count };
+        var i: u16 = 0;
+        while (i < count) : (i += 1) result.entries[i] = t[offset + i];
+        return result;
+    }
+
+    /// ptnodeDelete clears `node`, entry `slot`.
+    pub fn ptnodeDelete(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16) cap.Error!void {
+        _ = caller;
+        if (slot >= 512) return error.BadIndex;
+        if (index >= node.count) return error.BadIndex;
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
+        const t: [*]Space.Entry = @ptrFromInt(kva);
+        const e: Space.Entry = t[slot];
+        if (Space.entryPresent(e)) {
+            const phys = Space.entryPaddr(e);
+            if (node.level == 0) {
+                self.refcounts.release(phys);
+            } else if (Space.entryIsBlock(e, node.level)) {
+                self.refcounts.releaseBlock(phys, node.level);
+            } else {
+                self.refcounts.unrefKernel(phys);
+            }
+        }
+        t[slot] = 0;
     }
 
     /// unschedule removes `id` from every core's schedule, so a removed
@@ -557,19 +762,41 @@ pub const Kernel = struct {
     pub fn exit(self: *Kernel, caller: ID, status: u64) void {
         const env = self.lookup(caller) orelse return;
         env.finish(status);
+        const ev_end: cap.Stop = .{ .kind = .exited, .code = status };
         // The creator is the one that calls `waitFor`, and its server holds the
         // pending request. Answer it directly. A waiter that is not the parent
         // is not supported; it sees `Destroyed` if the identity is gone and
         // must wait before destroying.
         if (self.lookup(env.parent)) |parent| {
             if (parent.cap) |*server| {
-                if (server.halted(caller, status)) {
+                if (server.halted(caller, ev_end)) {
                     self.wake(self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32));
                 }
             }
         }
         // The root environment (parent 0) exiting ends the run.
         if (env.parent == 0) self.requestShutdown(caller);
+    }
+
+    /// stop parks `caller` on a fault and answers any `waitFor` the parent is
+    /// holding for it.
+    pub fn stop(self: *Kernel, caller: ID, s: cap.Stop) void {
+        const env = self.lookup(caller) orelse return;
+        // A fault is resumable only when a parent can handle it. With no parent
+        // (the root), or a parent without a capability server, end the
+        // environment with the trap cause as its status, as before.
+        const parent = self.lookup(env.parent) orelse {
+            self.exit(caller, s.code);
+            return;
+        };
+        const server = if (parent.cap) |*c| c else {
+            self.exit(caller, s.code);
+            return;
+        };
+        env.stop(s);
+        if (server.halted(caller, s)) {
+            self.wake(self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32));
+        }
     }
 
     /// notify wakes at most `num_waiter` waiters at the guest address `addr`.
@@ -705,7 +932,7 @@ pub const Kernel = struct {
         const caller = self.currentOf(core_id);
         if (cause != mach.ecall_cause) {
             if (cause == mach.counter_cause and mach.emulateCounter(thread, tval)) return;
-            self.exit(caller, cause);
+            self.stop(caller, .{ .kind = .faulted, .code = cause, .addr = tval, .pc = thread.getPC() });
             return;
         }
         if (self.hasEcallHandler(caller)) {
@@ -836,7 +1063,17 @@ pub const Kernel = struct {
         // The refcount keys are hardware pages, so hand `env.mount` the pool
         // page's physical address rather than its kernel pointer.
         const buf_hw = self.env.resolve(null, @intFromPtr(buf.ptr)) catch @intFromPtr(buf.ptr);
-        try env.mount(&self.refcounts, addr, buf_hw, buf.len);
+        env.mount(&self.refcounts, addr, buf_hw, buf.len) catch |e| {
+            // An external-root space names its own tables and the kernel will
+            // not build a path into it. When the child has no path for the pipe
+            // it runs without a cap server; its syscalls still arrive over the
+            // ecall queue. A kernel-managed space always gets one.
+            if (env.vm.space.external) {
+                self.a.free(buf);
+                return;
+            }
+            return e;
+        };
         const server = try CapServer.init(self.secret, id, buf[0..size], CapHandler.service(self));
         env.cap = server;
         env.cap_buf = buf;
@@ -969,6 +1206,10 @@ const VMEnv = struct {
     parent: ID,
     mu: Spin = .{},
     vm: VM,
+    /// ptnode_root is the caller-provided root the environment was created
+    /// over, or null for a kernel-owned space. Its reference is released on
+    /// destroy.
+    ptnode_root: ?cap.PttNode = null,
     /// cycles is how much compute the environment has used.
     cycles: u64 = 0,
     status: Status = .{ .preempted = .{} },
@@ -1026,7 +1267,7 @@ const VMEnv = struct {
         /// and was preempted, or has not yet started.
         preempted: struct {},
         done: struct {},
-        fault: u64,
+        stopped: cap.Stop,
 
         /// waiting is kernel visible memory that the guest has blocked on.
         /// this memory is mounted in the guest.
@@ -1097,7 +1338,7 @@ const VMEnv = struct {
         self.lock();
         defer self.unlock();
         return switch (self.status) {
-            .waiting, .done, .fault, .running, .ecall_request, .ecall_resp => false,
+            .waiting, .done, .stopped, .running, .ecall_request, .ecall_resp => false,
             .preempted, .waiting_notified => true,
         };
     }
@@ -1112,7 +1353,7 @@ const VMEnv = struct {
     /// hold the environment lock.
     fn isDoneLocked(self: *VMEnv) bool {
         return switch (self.status) {
-            .done, .fault => true,
+            .done => true,
             else => false,
         };
     }
@@ -1126,15 +1367,39 @@ const VMEnv = struct {
         self.vm.thread.setRet(status);
     }
 
-    /// waitFor reports the exit status if the environment has halted, or null
+    /// waitFor reports the stop event if the environment has stopped, or null
     /// while it is still running. The creator is the one that waits, so its
-    /// server is answered directly by `exit`; a missing environment is the
-    /// caller's `Destroyed`.
-    pub fn waitFor(self: *VMEnv) ?u64 {
+    /// server is answered directly by `exit` or `stop`; a missing environment
+    /// is the caller's `Destroyed`.
+    pub fn waitFor(self: *VMEnv) ?cap.Stop {
         self.lock();
         defer self.unlock();
-        if (self.isDoneLocked()) return self.vm.thread.ret();
-        return null;
+        return switch (self.status) {
+            .done => .{ .kind = .exited, .code = self.vm.thread.ret() },
+            .stopped => |s| s,
+            else => null,
+        };
+    }
+
+    /// exitStatus is what the boot reports for an environment: its exit status
+    /// once done, or the trap cause while parked on a fault. The thread state
+    /// is left intact, so a fault can still be resumed.
+    pub fn exitStatus(self: *VMEnv) u64 {
+        self.lock();
+        defer self.unlock();
+        return switch (self.status) {
+            .done => self.vm.thread.ret(),
+            .stopped => |s| s.code,
+            else => self.vm.thread.ret(),
+        };
+    }
+
+    /// stop parks the environment on a fault. The waiter decides whether to fix
+    /// the mapping and resume it, or to destroy it.
+    pub fn stop(self: *VMEnv, s: cap.Stop) void {
+        self.lock();
+        defer self.unlock();
+        self.status = .{ .stopped = s };
     }
 
     /// hasEcall reports whether this environment forwards its ecalls.
@@ -1258,11 +1523,16 @@ const VMEnv = struct {
         }
     }
 
-    /// setState installs the hart's register file.
+    /// setState installs the hart's register file, resuming an environment that
+    /// was parked on a fault.
     pub fn setState(self: *VMEnv, state: Thread) void {
         self.lock();
         defer self.unlock();
         self.vm.thread = state;
+        switch (self.status) {
+            .stopped => self.status = .{ .preempted = .{} },
+            else => {},
+        }
     }
 
     /// getState returns the hart's register file.
@@ -1337,24 +1607,24 @@ const VMEnv = struct {
 
 pub const VM = struct { thread: Thread, space: Space };
 
-/// Refcounts counts the live mounts of each hardware page. The key is the
+/// Refcounts counts the references to each hardware page. The key is the
 /// page's `MemPrefix`: a start address and a page-sized span, so any two
-/// mounts of the same page share an entry no matter which capability named it.
-/// An entry of `control` (MaxU32) means the kernel holds the page as an
-/// environment's control block: it is the page's only user and it can never be
-/// mounted again. Any other value is the number of live mounts, and a page with
-/// no entry is free.
+/// references to the same page share an entry no matter which capability or
+/// index named it.
+///
+/// The sign says which side owns the page. A positive count is the number of
+/// userspace mappings (a data frame); a negative count is the number of kernel
+/// references (a page-table node pointed at by index entries, or a VMEnv
+/// control page). A page is never both: the move operations refuse a page whose
+/// count is non-zero, so a page cannot cross between userspace and the kernel
+/// while it is still in use. An absent page is free.
 const Refcounts = struct {
     /// mu guards the whole count table.
     mu: Spin = .{},
-    /// counts maps each mounted hardware page to its reference count.
+    /// counts maps each referenced hardware page to its signed reference count.
     counts: Tree,
 
-    /// control marks a page the kernel owns as a control block. It is a mount
-    /// count a real mount can never reach, so it doubles as "not mountable".
-    pub const control: u32 = std.math.maxInt(u32);
-
-    const Tree = ordered.BTreeMap(cap.MemPrefix, u32, prefixLess, 8);
+    const Tree = ordered.BTreeMap(cap.MemPrefix, i64, prefixLess, 8);
 
     /// init returns an empty count table backed by `a`.
     pub fn init(a: std.mem.Allocator) Refcounts {
@@ -1367,29 +1637,37 @@ const Refcounts = struct {
         return std.math.order(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
     }
 
-    /// acquire takes one mount reference on `hw`. A control block page is the
-    /// kernel's alone, so mounting it is refused.
-    pub fn acquire(self: *Refcounts, hw: HWAddr) !void {
+    /// blockBytes is the size a block entry at `level` maps.
+    fn blockBytes(level: u4) u64 {
+        return @as(u64, 1) << @intCast(12 + 9 * @as(u6, level));
+    }
+
+    /// runPrefix names the `level`-sized run whose base is `hw`.
+    fn runPrefix(hw: HWAddr, level: u4) cap.MemPrefix {
+        return .{ .start = @intCast(hw), .log_size = @intCast(12 + 9 * @as(u6, level)) };
+    }
+
+    /// acquireBlock takes one userspace reference on the block at `level` whose
+    /// base is `hw`, which must be aligned to the block's size.
+    pub fn acquireBlock(self: *Refcounts, hw: HWAddr, level: u4) !void {
         self.mu.lock();
         defer self.mu.unlock();
-        const key = pagePrefix(hw);
+        const key = runPrefix(hw, level);
         if (self.counts.getPtr(key)) |count| {
-            if (count.* == control) return error.NotMapped;
+            if (count.* < 0) return error.NotMapped;
             count.* +%= 1;
             return;
         }
         try self.counts.put(key, 1);
     }
 
-    /// release drops one mount reference on the hardware page at `hw`,
-    /// forgetting the page once no reference is left. A control block reference
-    /// belongs to the kernel, not to an unmount, so it is left in place.
-    pub fn release(self: *Refcounts, hw: HWAddr) void {
+    /// releaseBlock drops one userspace reference on a block at `level`.
+    pub fn releaseBlock(self: *Refcounts, hw: HWAddr, level: u4) void {
         self.mu.lock();
         defer self.mu.unlock();
-        const key = pagePrefix(hw);
+        const key = runPrefix(hw, level);
         const count = self.counts.getPtr(key) orelse return;
-        if (count.* == control) return;
+        if (count.* <= 0) return;
         if (count.* > 1) {
             count.* -= 1;
         } else {
@@ -1397,43 +1675,120 @@ const Refcounts = struct {
         }
     }
 
-    /// takeControl claims `hw` as a control block. The page must be mounted
-    /// exactly once, so the kernel knows the creator is its only other user; a
-    /// shared page would have to be unmapped from every environment first.
-    pub fn takeControl(self: *Refcounts, hw: HWAddr) !void {
+    /// coveringLocked sums the references covering the page at `hw`: the
+    /// per-page entry plus any aligned block entry that spans it. The caller
+    /// must hold the lock.
+    fn coveringLocked(self: *Refcounts, hw: HWAddr) i64 {
+        var total: i64 = 0;
+        var level: u4 = 0;
+        while (level <= 3) : (level += 1) {
+            const key = runPrefix(std.mem.alignBackward(u64, hw, blockBytes(level)), level);
+            if (self.counts.get(key)) |count| total += count.*;
+        }
+        return total;
+    }
+
+    /// coveringCount reports every reference covering the page at `hw`, block
+    /// entries included.
+    pub fn coveringCount(self: *Refcounts, hw: HWAddr) i64 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.coveringLocked(hw);
+    }
+
+    /// acquire takes one userspace reference on `hw`. A page the kernel owns
+    /// cannot also be a data frame, so it is refused.
+    pub fn acquire(self: *Refcounts, hw: HWAddr) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = pagePrefix(hw);
+        if (self.counts.getPtr(key)) |count| {
+            if (count.* < 0) return error.NotMapped;
+            count.* +%= 1;
+            return;
+        }
+        try self.counts.put(key, 1);
+    }
+
+    /// release drops one userspace reference on `hw`, forgetting the page once
+    /// no userspace reference is left. A kernel-owned page is left alone.
+    pub fn release(self: *Refcounts, hw: HWAddr) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = pagePrefix(hw);
+        const count = self.counts.getPtr(key) orelse return;
+        if (count.* <= 0) return;
+        if (count.* > 1) {
+            count.* -= 1;
+        } else {
+            _ = self.counts.remove(key);
+        }
+    }
+
+    /// takeKernel claims a free page for the kernel. The page must be
+    /// unreferenced (count 0). A page already the kernel's is left as it is, so
+    /// a caller that reserved it first still succeeds.
+    pub fn takeKernel(self: *Refcounts, hw: HWAddr) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = pagePrefix(hw);
+        const covered = self.coveringLocked(hw);
+        if (covered == 0) {
+            try self.counts.put(key, -1);
+            return;
+        }
+        // Already the kernel's: a caller that reserved it first still succeeds.
+        if (covered == -1 and self.counts.getPtr(key) != null) return;
+        return error.NotEmpty;
+    }
+
+    /// cancelKernel undoes a failed `takeKernel`, returning the page to free.
+    pub fn cancelKernel(self: *Refcounts, hw: HWAddr) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = pagePrefix(hw);
+        const count = self.counts.getPtr(key) orelse return;
+        if (count.* == -1) _ = self.counts.remove(key);
+    }
+
+    /// releaseKernel returns a kernel page with no extra references to free,
+    /// failing while any index entry still points at it.
+    pub fn releaseKernel(self: *Refcounts, hw: HWAddr) !void {
         self.mu.lock();
         defer self.mu.unlock();
         const key = pagePrefix(hw);
         const count = self.counts.getPtr(key) orelse return error.NotMapped;
-        if (count.* != 1) return error.NotMapped;
-        count.* = control;
+        if (count.* != -1) return error.NotEmpty;
+        _ = self.counts.remove(key);
     }
 
-    /// cancelControl restores the single creator mount after a `create` failed,
-    /// so the creator can unmount the page normally.
-    pub fn cancelControl(self: *Refcounts, hw: HWAddr) void {
+    /// refKernel adds one kernel reference to `hw` (an index entry points at
+    /// it).
+    pub fn refKernel(self: *Refcounts, hw: HWAddr) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = pagePrefix(hw);
+        const count = self.counts.getPtr(key) orelse return error.NotMapped;
+        if (count.* >= 0) return error.NotMapped;
+        count.* -= 1;
+    }
+
+    /// unrefKernel drops one kernel reference from `hw`.
+    pub fn unrefKernel(self: *Refcounts, hw: HWAddr) void {
         self.mu.lock();
         defer self.mu.unlock();
         const key = pagePrefix(hw);
         const count = self.counts.getPtr(key) orelse return;
-        if (count.* == control) count.* = 1;
+        if (count.* < -1) count.* += 1;
     }
 
-    /// releaseControl returns a control block page to the free state once the
-    /// kernel is done with it.
-    pub fn releaseControl(self: *Refcounts, hw: HWAddr) void {
+    /// countOf reports the raw signed count of the hardware page at `hw`. A
+    /// positive value is userspace mappings, a negative value kernel
+    /// references, and 0 a free page.
+    pub fn countOf(self: *Refcounts, hw: HWAddr) i64 {
         self.mu.lock();
         defer self.mu.unlock();
-        const key = pagePrefix(hw);
-        const count = self.counts.getPtr(key) orelse return;
-        if (count.* == control) _ = self.counts.remove(key);
-    }
-
-    /// countOf reports how many references the hardware page at `hw` holds.
-    pub fn countOf(self: *Refcounts, hw: HWAddr) u32 {
-        self.mu.lock();
-        defer self.mu.unlock();
-        return if (self.counts.get(pagePrefix(hw))) |count| count.* else 0;
+        return self.coveringLocked(hw);
     }
 
     pub fn deinit(self: *Refcounts) void {

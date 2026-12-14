@@ -323,7 +323,7 @@ export fn bootMain(hartid: u64) callconv(.c) noreturn {
     var id: u32 = 2;
     while (kernel.getState(id)) |st| : (id += 1) {
         uart.write("env status = ");
-        putHex(st.ret());
+        putHex(kernel.exitStatus(id) orelse st.ret());
         uart.putc('\n');
     } else |_| {}
     test_finisher.* = finisher_pass;

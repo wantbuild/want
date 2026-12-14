@@ -245,7 +245,7 @@ export fn bootMain() callconv(.c) noreturn {
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
         .cores = ncores,
-        .phys_offset = mach.arm64.kernel_link_vma,
+        .resolve = resolveAddr,
         .shutdown_sink = serialWrite,
     };
 
@@ -295,7 +295,7 @@ export fn bootMain() callconv(.c) noreturn {
     var id: u32 = 2;
     while (kernel.getState(id)) |st| : (id += 1) {
         serialWrite("env status = ");
-        putHex(st.ret());
+        putHex(kernel.exitStatus(id) orelse st.ret());
         serialPutc('\n');
     } else |_| {}
     poweroff();
@@ -362,4 +362,10 @@ fn putHex(value: u64) void {
             serialPutc("0123456789abcdef"[nibble]);
         }
     }
+}
+
+/// resolveAddr maps a kernel pointer to the physical address it backs: the
+/// kernel links at `kernel_link_vma`, so subtracting it yields hardware.
+fn resolveAddr(_: ?*anyopaque, addr: u64) u64 {
+    return addr - mach.arm64.kernel_link_vma;
 }

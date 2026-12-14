@@ -254,6 +254,79 @@ pub const Space = struct {
     /// uses.
     pub const va_bits_value = va_bits;
 
+    /// Entry is one raw 64-bit page-table word.
+    pub const Entry = u64;
+    /// EntryProt is the access a leaf entry grants.
+    pub const EntryProt = struct { read: bool = false, write: bool = false, execute: bool = false };
+
+    /// encodeLeaf builds a leaf entry naming physical page `phys`.
+    pub fn encodeLeaf(phys: u64, prot: EntryProt) Entry {
+        const pte: Pte = .{
+            .valid = 1,
+            // A 4 KiB level-3 page sets the table bit; the hardware tells a
+            // page from a table by the level, not that bit, and bit[1]=0 at
+            // level 3 is a reserved encoding.
+            .table = 1,
+            .attr_indx = normal_attr,
+            .sh = 0b11,
+            .ap = if (prot.write) ap_user_rw else 0b10,
+            .af = 1,
+            .ng = 1,
+            .phys = @intCast(phys >> page_log_bytes),
+            .pxn = 1,
+            .uxn = @intFromBool(!prot.execute),
+        };
+        return @bitCast(pte);
+    }
+    /// encodeIndex builds an index entry naming the child table at `phys`.
+    pub fn encodeIndex(phys: u64) Entry {
+        const pte: Pte = .{ .valid = 1, .table = 1, .phys = @intCast(phys >> page_log_bytes) };
+        return @bitCast(pte);
+    }
+    /// max_block_level is the highest level that may hold a block entry. The
+    /// 4 KiB granule has 2 MiB (level 1) and 1 GiB (level 2) blocks.
+    pub const max_block_level = 2;
+
+    /// encodeBlock builds a block entry at `level` naming physical page `phys`,
+    /// which must be aligned to the block's size.
+    pub fn encodeBlock(phys: u64, level: u4, prot: EntryProt) Entry {
+        _ = level;
+        const pte: Pte = .{
+            .valid = 1,
+            .table = 0,
+            .attr_indx = normal_attr,
+            .sh = 0b11,
+            .ap = if (prot.write) ap_user_rw else 0b10,
+            .af = 1,
+            .ng = 1,
+            .phys = @intCast(phys >> page_log_bytes),
+            .pxn = 1,
+            .uxn = @intFromBool(!prot.execute),
+        };
+        return @bitCast(pte);
+    }
+
+    /// entryIsBlock reports whether a present entry at `level` is a block
+    /// (level > 0) rather than a pointer to a lower table.
+    pub fn entryIsBlock(e: Entry, level: u4) bool {
+        if (level == 0) return true;
+        return @as(Pte, @bitCast(e)).table == 0;
+    }
+
+    /// entryPresent reports whether `e` names anything.
+    pub fn entryPresent(e: Entry) bool {
+        return @as(Pte, @bitCast(e)).valid == 1;
+    }
+    /// entryPaddr is the physical page `e` names.
+    pub fn entryPaddr(e: Entry) u64 {
+        return @as(Pte, @bitCast(e)).paddr();
+    }
+    /// entryProt is the access a leaf entry grants.
+    pub fn entryProt(e: Entry) EntryProt {
+        const pte: Pte = @bitCast(e);
+        return .{ .read = true, .write = pte.ap == 0b00, .execute = pte.uxn == 0 };
+    }
+
     /// Region names a page-aligned span of the virtual address space: a base
     /// page number and a page count. It is a single 64-bit word, so `mount`
     /// and `unmount` pass one around without the Space keeping a registry of
@@ -296,7 +369,10 @@ pub const Space = struct {
     root: ?*Table = null,
     /// alloc backs the page tables. It is an arena because unmapping never
     /// frees a table a later mapping could need again.
-    alloc: std.heap.ArenaAllocator,
+    alloc: ?std.heap.ArenaAllocator = null,
+    /// external marks a space whose page tables are caller-provided; the
+    /// kernel never allocates tables for it.
+    external: bool = false,
 
     const Self = @This();
 
@@ -314,10 +390,48 @@ pub const Space = struct {
         return .{ .alloc = std.heap.ArenaAllocator.init(a) };
     }
 
+    /// initRoot returns a space rooted at the caller-provided table at
+    /// `root_kva`. The kernel never allocates tables for it.
+    pub fn initRoot(root_kva: u64, a: std.mem.Allocator) Self {
+        const t: *Table = @ptrFromInt(root_kva);
+        // Some kernel paths dereference a resolved physical at its own low
+        // address while a guest root is active, so the external tree needs the
+        // kernel RAM identity block. It must not clobber the caller's tree: if
+        // the caller already built the level-2 table at index 0, add the
+        // identity block into it rather than replacing it.
+        const l0i = vpn(identity_base, levels - 1);
+        const l1i = vpn(identity_base, levels - 2);
+        var l1: *Table = undefined;
+        if (t[l0i].valid == 1 and t[l0i].table == 1) {
+            l1 = @ptrFromInt(t[l0i].paddr() + kernel_vma);
+        } else {
+            const bytes = a.alignedAlloc(u8, .fromByteUnits(PAGE_BYTES), PAGE_BYTES) catch
+                return .{ .root = t, .external = true };
+            l1 = @ptrCast(@alignCast(bytes.ptr));
+            l1.* = std.mem.zeroes(Table);
+            t[l0i] = .{
+                .valid = 1,
+                .table = 1,
+                .phys = @intCast((@intFromPtr(l1) - kernel_vma) >> page_log_bytes),
+            };
+        }
+        if (l1[l1i].valid == 0) {
+            l1[l1i] = .{
+                .valid = 1,
+                .table = 0,
+                .attr_indx = normal_attr,
+                .sh = 0b11,
+                .af = 1,
+                .phys = @intCast(identity_base >> page_log_bytes),
+            };
+        }
+        return .{ .root = t, .external = true, .alloc = std.heap.ArenaAllocator.init(a) };
+    }
+
     /// deinit drops every page table. The mapped pages are caller-owned and
     /// are not freed.
     pub fn deinit(self: *Self) void {
-        self.alloc.deinit();
+        if (self.alloc) |*arena| arena.deinit();
         self.root = null;
     }
 
@@ -583,7 +697,7 @@ pub const Space = struct {
 
     /// newTable allocates a zeroed, page-aligned page table from the arena.
     fn newTable(self: *Self) !*Table {
-        const bytes = try self.alloc.allocator().alignedAlloc(u8, .fromByteUnits(PAGE_BYTES), PAGE_BYTES);
+        const bytes = try (self.alloc orelse return error.OutOfMemory).allocator().alignedAlloc(u8, .fromByteUnits(PAGE_BYTES), PAGE_BYTES);
         const t: *Table = @ptrCast(@alignCast(bytes.ptr));
         t.* = std.mem.zeroes(Table);
         return t;

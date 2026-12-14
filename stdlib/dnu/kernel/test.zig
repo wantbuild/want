@@ -62,7 +62,7 @@ fn testBlock() !u64 {
 fn testCreate(k: *Kernel, parent: kernel.ID, config: ?svc.cap.ECallConfig) !kernel.ID {
     const block = try testBlock();
     try k.reserve(block);
-    return k.create(parent, block, config);
+    return k.create(parent, block, null, config);
 }
 
 /// testKernelN is `testKernel` with a chosen core count, for the concurrency
@@ -161,7 +161,7 @@ test "destroy removes an identity and releases its page references" {
     var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
     const va: u64 = 0x1_0000_0000;
     try k.mount(id, va, @intFromPtr(&page), Space.PAGE_BYTES);
-    try testing.expectEqual(@as(u32, 1), k.refcounts.countOf(@intFromPtr(&page)));
+    try testing.expectEqual(@as(i64, 1), k.refcounts.countOf(@intFromPtr(&page)));
 
     k.exit(id, 0x77);
     const block = try k.destroy(id);
@@ -171,7 +171,7 @@ test "destroy removes an identity and releases its page references" {
     try testing.expectError(error.NotMapped, k.getState(id));
     try testing.expectError(error.EnvNotFound, k.mount(id, va, @intFromPtr(&page), Space.PAGE_BYTES));
     // Destroy released the mount's reference.
-    try testing.expectEqual(@as(u32, 0), k.refcounts.countOf(@intFromPtr(&page)));
+    try testing.expectEqual(@as(i64, 0), k.refcounts.countOf(@intFromPtr(&page)));
 }
 
 test "a control block page is kernel-owned and cannot be mounted" {
@@ -179,27 +179,23 @@ test "a control block page is kernel-owned and cannot be mounted" {
     defer k.deinit();
     const parent = try testCreate(&k, ctx(), null);
 
-    // A page mounted twice is shared, so `create` refuses it: taking it would
-    // mean unmapping it from every environment first.
+    // A page still referenced by userspace cannot be taken as a control block.
     var shared: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
     const shared_va: u64 = 0x1_0000_0000;
     try k.mount(parent, shared_va, @intFromPtr(&shared), Space.PAGE_BYTES);
-    try k.mount(parent, shared_va + Space.PAGE_BYTES, @intFromPtr(&shared), Space.PAGE_BYTES);
-    try testing.expectError(error.NotMapped, k.create(parent, @intFromPtr(&shared), null));
-    try testing.expectEqual(@as(u32, 2), k.refcounts.countOf(@intFromPtr(&shared)));
+    try testing.expectError(error.NotEmpty, k.create(parent, @intFromPtr(&shared), null, null));
+    try testing.expectEqual(@as(i64, 1), k.refcounts.countOf(@intFromPtr(&shared)));
 
-    // A page referenced exactly once can become a control block.
+    // A free page can become a kernel-owned control block.
     var block: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
-    const block_va: u64 = 0x2_0000_0000;
-    try k.mount(parent, block_va, @intFromPtr(&block), Space.PAGE_BYTES);
-    const child = try k.create(parent, @intFromPtr(&block), null);
+    const child = try k.create(parent, @intFromPtr(&block), null, null);
     try testing.expect(child != 0);
-    try testing.expectEqual(std.math.maxInt(u32), k.refcounts.countOf(@intFromPtr(&block)));
-    // A capability naming the page is still valid, but it cannot be mounted.
+    try testing.expectEqual(@as(i64, -1), k.refcounts.countOf(@intFromPtr(&block)));
+    // A kernel page cannot be mounted into a guest.
     try testing.expectError(error.NotMapped, k.mount(parent, 0x3_0000_0000, @intFromPtr(&block), Space.PAGE_BYTES));
     // Destroying the child hands the page back as free.
     _ = try k.destroy(child);
-    try testing.expectEqual(@as(u32, 0), k.refcounts.countOf(@intFromPtr(&block)));
+    try testing.expectEqual(@as(i64, 0), k.refcounts.countOf(@intFromPtr(&block)));
 }
 
 test "spaceRefcount reports a frame's mounts" {
@@ -210,14 +206,14 @@ test "spaceRefcount reports a frame's mounts" {
     var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
     const hw = @intFromPtr(&page);
     const frame: svc.cap.MemPrefix = .{ .start = @intCast(hw), .log_size = Space.PAGE_LOG_BYTES };
-    try testing.expectEqual(@as(u32, 0), try k.spaceRefcount(frame));
+    try testing.expectEqual(@as(i64, 0), try k.spaceRefcount(frame));
 
     const va: u64 = 0x1_0000_0000;
     try k.mount(parent, va, hw, Space.PAGE_BYTES);
-    try testing.expectEqual(@as(u32, 1), try k.spaceRefcount(frame));
+    try testing.expectEqual(@as(i64, 1), try k.spaceRefcount(frame));
 
     try k.unmount(parent, va, Space.PAGE_BYTES);
-    try testing.expectEqual(@as(u32, 0), try k.spaceRefcount(frame));
+    try testing.expectEqual(@as(i64, 0), try k.spaceRefcount(frame));
 }
 
 test "exit halts the env and leaves its status in a0" {
@@ -238,14 +234,113 @@ test "waitFor reports a live status and Destroyed once the identity is gone" {
     const child = try testCreate(&k, parent, null);
 
     // Not halted yet: the server holds the request.
-    try testing.expectEqual(@as(?u64, null), try k.waitFor(parent, child));
+    try testing.expect((try k.waitFor(parent, child)) == null);
 
     k.exit(child, 0x11);
-    try testing.expectEqual(@as(u64, 0x11), (try k.waitFor(parent, child)).?);
+    const stop = (try k.waitFor(parent, child)).?;
+    try testing.expectEqual(svc.cap.StopKind.exited, stop.kind);
+    try testing.expectEqual(@as(u64, 0x11), stop.code);
 
     // Once destroyed there is no status left to report.
     _ = try k.destroy(child);
     try testing.expectError(error.Destroyed, k.waitFor(parent, child));
+}
+
+test "ptnode create, put, get, list, delete, destroy" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    var node_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    var frame_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    const node_hw = @intFromPtr(&node_buf);
+    const frame_hw = @intFromPtr(&frame_buf);
+
+    const node: svc.cap.PttNode = .{ .base = @intCast(node_hw), .count = 1, .level = 0 };
+    const mem: svc.cap.MemPrefix = .{ .start = @intCast(node_hw), .log_size = Space.PAGE_LOG_BYTES };
+    const info = try k.ptnodeCreate(ctx(), mem, 1, 0);
+    try testing.expectEqual(@as(u64, node_hw), info.base);
+
+    const frame: svc.cap.MemPrefix = .{ .start = @intCast(frame_hw), .log_size = Space.PAGE_LOG_BYTES };
+    try k.ptnodePutEntry(ctx(), node, 0, 3, frame, 0, .{ .read = true, .write = false, .execute = true });
+
+    const e = try k.ptnodeGet(ctx(), node, 0, 3);
+    try testing.expect(e.kind == .frame);
+    try testing.expectEqual(@as(u64, frame_hw), e.phys);
+    try testing.expect(e.read and !e.write and e.execute);
+
+    const list = try k.ptnodeList(ctx(), node, 0, 3, 1);
+    try testing.expectEqual(@as(u32, 1), list.len);
+    try testing.expect(Space.entryPresent(list.entries[0]));
+
+    try k.ptnodeDelete(ctx(), node, 0, 3);
+    try testing.expectError(error.NotMounted, k.ptnodeGet(ctx(), node, 0, 3));
+
+    const back = try k.ptnodeDestroy(ctx(), node);
+    try testing.expectEqual(@as(u64, node_hw), back.start);
+}
+
+test "ptnode index links a child and refuses a non-empty destroy" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    var parent_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    var child_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    const parent_hw = @intFromPtr(&parent_buf);
+    const child_hw = @intFromPtr(&child_buf);
+
+    const parent_mem: svc.cap.MemPrefix = .{ .start = @intCast(parent_hw), .log_size = Space.PAGE_LOG_BYTES };
+    const child_mem: svc.cap.MemPrefix = .{ .start = @intCast(child_hw), .log_size = Space.PAGE_LOG_BYTES };
+    const parent_info = try k.ptnodeCreate(ctx(), parent_mem, 1, 1);
+    const child_info = try k.ptnodeCreate(ctx(), child_mem, 1, 0);
+    const parent: svc.cap.PttNode = .{ .base = @intCast(parent_info.base), .count = 1, .level = 1 };
+    const child: svc.cap.PttNode = .{ .base = @intCast(child_info.base), .count = 1, .level = 0 };
+
+    try k.ptnodePutIndex(ctx(), parent, 0, 7, child, 0);
+    const e = try k.ptnodeGet(ctx(), parent, 0, 7);
+    try testing.expect(e.kind == .node);
+    try testing.expectEqual(@as(u64, child_hw), e.phys);
+
+    // The child is referenced by the parent's index entry, so it cannot be
+    // turned back into a frame.
+    try testing.expectError(error.NotEmpty, k.ptnodeDestroy(ctx(), child));
+
+    try k.ptnodeDelete(ctx(), parent, 0, 7);
+    _ = try k.ptnodeDestroy(ctx(), child);
+    _ = try k.ptnodeDestroy(ctx(), parent);
+}
+
+/// makeNode turns a page-aligned buffer into a page-table node at `level`.
+fn makeNode(k: *Kernel, buf: []align(Space.PAGE_BYTES) u8, level: u4) !svc.cap.PttNode {
+    const mem: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(buf.ptr)), .log_size = Space.PAGE_LOG_BYTES };
+    const info = try k.ptnodeCreate(ctx(), mem, 1, level);
+    return .{ .base = @intCast(info.base), .count = 1, .level = level };
+}
+
+test "create accepts a caller-built page-table root" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    var n3: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    var n2: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    var n1: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    var n0: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    var frame: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    const l3 = try makeNode(&k, &n3, 3);
+    const l2 = try makeNode(&k, &n2, 2);
+    const l1 = try makeNode(&k, &n1, 1);
+    const l0 = try makeNode(&k, &n0, 0);
+    try k.ptnodePutIndex(ctx(), l3, 0, 0, l2, 0);
+    try k.ptnodePutIndex(ctx(), l2, 0, 0, l1, 0);
+    try k.ptnodePutIndex(ctx(), l1, 0, 0, l0, 0);
+
+    const block = try testBlock();
+    try k.reserve(block);
+    const child = try k.create(ctx(), block, l3, null);
+
+    // The kernel walks the caller-built tree without allocating a table.
+    try k.mount(child, 0, @intFromPtr(&frame), Space.PAGE_BYTES);
+    const span = try k.mintSpace(child, 0, Space.PAGE_BYTES);
+    try testing.expectEqual(@as(u58, @intCast(@intFromPtr(&frame))), span.start);
 }
 
 test "await parks on a watched word and notify wakes it" {
@@ -533,4 +628,51 @@ test "many threads create and schedule environments" {
     } else |_| {}
     try testing.expectEqual(total, live);
     try testing.expectError(error.NotMapped, k.getState(total + 1));
+}
+
+test "getRoot and setRoot move an identity's page-table root" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+    const parent = try testCreate(&k, ctx(), null);
+    const child = try testCreate(&k, parent, null);
+
+    // The child was created kernel-managed, so it has no ptnode root.
+    try testing.expectError(error.NotMounted, k.getRoot(child));
+
+    var root_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    const root_mem: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&root_buf)), .log_size = Space.PAGE_LOG_BYTES };
+    const info = try k.ptnodeCreate(ctx(), root_mem, 1, 3);
+    const root_node: svc.cap.PttNode = .{ .base = @intCast(info.base), .count = 1, .level = 3 };
+    try k.setRoot(child, root_node);
+
+    const got = try k.getRoot(child);
+    try testing.expectEqual(@as(u64, info.base), got.base);
+    try testing.expectEqual(@as(u8, 3), got.level);
+}
+
+test "ptnode block mapping covers a run and refcounts it once" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    var node_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    var frame_buf: [2 * 1024 * 1024]u8 align(2 * 1024 * 1024) = undefined;
+    const node_hw = @intFromPtr(&node_buf);
+    const frame_hw = @intFromPtr(&frame_buf);
+    const node_mem: svc.cap.MemPrefix = .{ .start = @intCast(node_hw), .log_size = Space.PAGE_LOG_BYTES };
+    const info = try k.ptnodeCreate(ctx(), node_mem, 1, 1);
+    const node: svc.cap.PttNode = .{ .base = @intCast(info.base), .count = 1, .level = 1 };
+    const frame: svc.cap.MemPrefix = .{ .start = @intCast(frame_hw), .log_size = 21 };
+
+    // A 2 MiB block is one entry and one reference covering the whole run.
+    try k.ptnodePutBlock(ctx(), node, 0, 5, frame, 0, 1, .{ .read = true, .write = true, .execute = false });
+    try testing.expectEqual(@as(i64, 1), k.refcounts.coveringCount(frame_hw));
+    try testing.expectEqual(@as(i64, 1), k.refcounts.coveringCount(frame_hw + 4096));
+    try testing.expectEqual(@as(i64, 1), k.refcounts.coveringCount(frame_hw + 1024 * 1024));
+
+    // The covered pages cannot be claimed as control blocks.
+    try testing.expectError(error.NotEmpty, k.refcounts.takeKernel(frame_hw + 8192));
+
+    try k.ptnodeDelete(ctx(), node, 0, 5);
+    try testing.expectEqual(@as(i64, 0), k.refcounts.coveringCount(frame_hw));
+    _ = try k.ptnodeDestroy(ctx(), node);
 }

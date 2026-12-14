@@ -170,6 +170,7 @@ fn imageFromProgram(a: std.mem.Allocator, arch: Arch, elf_bytes: []const u8, sce
     try mounts.append(a, .{ .dst = stack_top - stack_len, .len = @intCast(stack_len / page_bytes), .src = .{ .fill = .{ .byte = 0 } } });
     try mounts.append(a, .{ .dst = boot_mod.memory_va, .len = boot_mod.memory_pages, .src = .{ .cap_mem = .{ .max_len = launch_mod.memory_slots } } });
     try mounts.append(a, .{ .dst = boot_mod.compute_va, .len = boot_mod.compute_pages, .src = .{ .cap_compute = .{ .max_len = boot_mod.compute_slots } } });
+    try mounts.append(a, .{ .dst = boot_mod.ptt_va, .len = boot_mod.ptt_run_pages, .src = .{ .cap_ptt = .{ .max_len = boot_mod.ptt_slots } } });
     try mounts.append(a, .{ .dst = cfg_va, .len = 0, .src = .handoff });
 
     const image_bytes = std.mem.alignForward(u64, blob.items.len, page_bytes);

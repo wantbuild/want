@@ -26,13 +26,18 @@ pub const Handoff = handoff.Handoff;
 pub const mountMemory = handoff.mountMemory;
 pub const runCount = handoff.runCount;
 pub const runTokens = handoff.runTokens;
-pub const physOf = handoff.physOf;
 pub const findTag = handoff.findTag;
 pub const findSource = handoff.findSource;
+pub const mountMemoryTable = handoff.mountMemoryTable;
+pub const MountedMemory = handoff.MountedMemory;
+pub const ptt_slots = handoff.ptt_slots;
+pub const ptt_pages = handoff.ptt_pages;
 pub const max_memory_pieces = handoff.max_memory_pieces;
 pub const memory_slots = handoff.memory_slots;
 pub const cap_token_bytes = handoff.cap_token_bytes;
 
+pub const LocalAddr = image_mod.LocalAddr;
+pub const HWAddr = image_mod.HWAddr;
 pub const Image = image_mod.Image;
 pub const Device = image_mod.Device;
 pub const Mount = image_mod.Mount;
@@ -50,9 +55,10 @@ pub const TAG_SVC_CAP = image_mod.TAG_SVC_CAP;
 pub const TAG_MEM = image_mod.TAG_MEM;
 pub const TAG_COMPUTE = image_mod.TAG_COMPUTE;
 pub const TAG_CAP_IRQ = image_mod.TAG_CAP_IRQ;
+pub const TAG_CAP_PTT = image_mod.TAG_CAP_PTT;
 
-/// ID, KernelAPI, and KernelClient are the launcher's view of an environment
-/// manager; they live in `kernel.zig` beside the launcher.
+/// ID and KernelAPI are the launcher's view of an environment manager; they
+/// live in `kernel.zig` beside the launcher.
 pub const ID = kernel_mod.ID;
 pub const KernelAPI = kernel_mod.API;
 pub const KernelClient = kernel_mod.Client;
@@ -88,6 +94,16 @@ fn writeResult(sink: Sink, state: mach.Thread) void {
     sink(&frame);
 }
 
+/// Resolve maps an address in the launcher's own address space to the one the
+/// `KernelAPI` names memory with.
+pub const Resolve = *const fn (ctx: ?*anyopaque, addr: u64) u64;
+
+/// identityResolve leaves an address unchanged: the launcher and the target
+/// share an address space, so a pointer is already the hardware address.
+fn identityResolve(_: ?*anyopaque, addr: u64) u64 {
+    return addr;
+}
+
 /// Config is the environment description `launch` actualizes against: the
 /// machine facts its mounts are resolved with. The userspace layout itself is
 /// a separate `Image` argument, so nothing here describes the program.
@@ -108,11 +124,14 @@ pub const Config = struct {
     slot_min_cycles: u32,
     /// cores is how many harts to bring up.
     cores: u32 = 1,
-    /// phys_offset is the offset from a kernel pointer to the physical address
-    /// of the same byte: 0 when the kernel addresses memory directly (or by an
-    /// identity map), or `kernel_vma` when the kernel runs at a high virtual
-    /// address.
-    phys_offset: u64 = 0,
+    /// resolve maps a pointer in the launcher's own address space to the
+    /// hardware address the `KernelAPI` names memory with. The default is the
+    /// identity, so a userspace launcher passes its own resources straight
+    /// through; a machine-mode boot supplies one that subtracts its kernel
+    /// offset.
+    resolve: Resolve = identityResolve,
+    /// resolve_ctx is the first argument `resolve` is called with.
+    resolve_ctx: ?*anyopaque = null,
     /// shutdown_sink captures the root environment's final state when the
     /// launcher stops, or null to capture nothing.
     shutdown_sink: ?Sink = null,
@@ -142,7 +161,11 @@ pub fn launch(api: KernelAPI, config: Config, image: Image) !u64 {
 
     // The environment's state lives in a page the boot sets aside for it.
     const block = try allocSpan(page_bytes);
-    const id = try api.create(0, @intFromPtr(block.ptr) - config.phys_offset, null);
+    // The first environment gets a caller-built page table: a root node minted
+    // from a page of the arena, so userspace owns its tables.
+    const root_span = try allocSpan(page_bytes);
+    const root_tok = try api.ptnodeCreate(0, config.resolve(config.resolve_ctx, @intFromPtr(root_span.ptr)), 1, 3);
+    const id = try api.create(0, config.resolve(config.resolve_ctx, @intFromPtr(block.ptr)), root_tok, null);
 
     // Memory first: the spanned regions must exist before a handoff can point
     // at them. The capability-service pipe is not mounted here: its server
@@ -154,9 +177,10 @@ pub fn launch(api: KernelAPI, config: Config, image: Image) !u64 {
             const bytes = @as(u64, m.len) * page_bytes;
             const span = try allocSpan(bytes);
             @memset(span, f.byte);
-            try api.mount(id, m.dst, @intFromPtr(span.ptr) - config.phys_offset, bytes);
+            try api.mount(id, m.dst, config.resolve(config.resolve_ctx, @intFromPtr(span.ptr)), bytes);
         },
         .dev_pipe => |p| if (!isCapPipe(m)) try api.mount(id, m.dst, p.phys, @as(u64, m.len) * page_bytes),
+        .dev_virtio => |v| try api.mount(id, m.dst, v.phys, @as(u64, v.pages) * page_bytes),
         .dev_dynpipe => |p| if (!isCapPipe(m)) try api.mount(id, m.dst, p.phys, @as(u64, m.len) * page_bytes),
         else => {},
     };
@@ -216,7 +240,7 @@ fn handOffBoot(api: KernelAPI, id: ID, config: Config, caps_addr: u64, dst: u64,
         if (map_len < run_header_bytes + @as(u64, slots) * @sizeOf(cap.Cap.Token)) return error.MountTooSmall;
         const span = try allocSpan(map_len);
         @memset(span, 0);
-        try api.mount(id, m.dst, @intFromPtr(span.ptr) - config.phys_offset, map_len);
+        try api.mount(id, m.dst, config.resolve(config.resolve_ctx, @intFromPtr(span.ptr)), map_len);
         const out: [*]cap.Cap.Token = @ptrFromInt(@intFromPtr(span.ptr) + run_header_bytes);
         var core_i: u32 = 0;
         while (core_i < core_n) : (core_i += 1) {
@@ -239,9 +263,29 @@ fn handOffBoot(api: KernelAPI, id: ID, config: Config, caps_addr: u64, dst: u64,
         if (map_len < run_header_bytes + @as(u64, slots) * @sizeOf(cap.Cap.Token)) return error.MountTooSmall;
         const span = try allocSpan(map_len);
         @memset(span, 0);
-        try api.mount(id, m.dst, @intFromPtr(span.ptr) - config.phys_offset, map_len);
+        try api.mount(id, m.dst, config.resolve(config.resolve_ctx, @intFromPtr(span.ptr)), map_len);
         memory_run_span = span;
         memory_cap = @min(slots, handoff.max_memory_pieces);
+    }
+
+    // Page-table pool run: the first process maps its own scratch from these
+    // bootstrap node capabilities, since a userspace caller cannot mount.
+    if (pttMount(image.mounts)) |m| {
+        const slots: usize = m.src.cap_ptt.max_len;
+        const map_len = @as(u64, m.len) * page_bytes;
+        if (map_len < run_header_bytes + @as(u64, slots) * @sizeOf(cap.Cap.Token)) return error.MountTooSmall;
+        const span = try allocSpan(map_len);
+        @memset(span, 0);
+        try api.mount(id, m.dst, config.resolve(config.resolve_ctx, @intFromPtr(span.ptr)), map_len);
+        const out: [*]cap.Cap.Token = @ptrFromInt(@intFromPtr(span.ptr) + run_header_bytes);
+        var lvl_i: u32 = 0;
+        while (lvl_i < handoff.ptt_pages.len) : (lvl_i += 1) {
+            const pages = handoff.ptt_pages[lvl_i];
+            const ptt_span = try allocSpan(@as(u64, pages) * page_bytes);
+            const tok = try api.ptnodeCreate(0, config.resolve(config.resolve_ctx, @intFromPtr(ptt_span.ptr)), pages, @intCast(lvl_i));
+            out[lvl_i] = try api.pass(tok, id);
+        }
+        std.mem.writeInt(u32, span[0..4], @intCast(handoff.ptt_pages.len), .little);
     }
 
     // Interrupt run: the virtio device's lines, at a fixed handoff address.
@@ -253,7 +297,7 @@ fn handOffBoot(api: KernelAPI, id: ID, config: Config, caps_addr: u64, dst: u64,
         const pages: u32 = @intCast((bytes + page_bytes - 1) / page_bytes);
         const span = try allocSpan(@as(u64, pages) * page_bytes);
         @memset(span, 0);
-        try api.mount(id, irqs_va, @intFromPtr(span.ptr) - config.phys_offset, span.len);
+        try api.mount(id, irqs_va, config.resolve(config.resolve_ctx, @intFromPtr(span.ptr)), span.len);
         irq_run_span = span;
         child_mounts[image.mounts.len + 1] = .{
             .dst = irqs_va,
@@ -301,7 +345,7 @@ fn handOffBoot(api: KernelAPI, id: ID, config: Config, caps_addr: u64, dst: u64,
     // needed. Mount the span at `dst` and the child reads it where the last
     // register points.
     @memcpy(span[0..@sizeOf(handoff.Handoff)], std.mem.asBytes(&built.?));
-    try api.mount(id, dst, @intFromPtr(span.ptr) - config.phys_offset, span.len);
+    try api.mount(id, dst, config.resolve(config.resolve_ctx, @intFromPtr(span.ptr)), span.len);
 
     if (memory_run_span) |mspan| {
         const out: [*]cap.Cap.Token = @ptrFromInt(@intFromPtr(mspan.ptr) + run_header_bytes);
@@ -324,7 +368,17 @@ fn handOffBoot(api: KernelAPI, id: ID, config: Config, caps_addr: u64, dst: u64,
 }
 
 /// run_header_bytes is the head of a capability run the launcher writes.
-const run_header_bytes = handoff.run_header_bytes;
+pub const run_header_bytes = handoff.run_header_bytes;
+
+/// pttMount finds the cap_ptt mount, whose region the launcher fills with the
+/// bootstrap page-table node capabilities.
+fn pttMount(mounts: []const Mount) ?Mount {
+    for (mounts) |m| switch (m.src) {
+        .cap_ptt => return m,
+        else => {},
+    };
+    return null;
+}
 
 /// memoryMount finds the cap_mem mount, whose region the launcher fills with
 /// the memory run.
@@ -362,7 +416,7 @@ fn mintArenaTail(api: KernelAPI, id: ID, config: Config, out: []cap.Cap.Token) !
         const bytes = @as(u64, 1) << log;
         const mem_cap: cap.Cap = .{
             .target = .{ .shared = .{
-                .prefix = .{ .start = @intCast(at - config.phys_offset), .log_size = log },
+                .prefix = .{ .start = @intCast(config.resolve(config.resolve_ctx, at)), .log_size = log },
                 .read = true,
                 .write = true,
                 .execute = false,

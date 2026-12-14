@@ -278,6 +278,73 @@ pub fn Space(comptime mode: Mode) type {
         /// Root is the page-table root a runner installs in `satp`.
         pub const Root = Table;
 
+        /// Entry is one raw 64-bit page-table word.
+        pub const Entry = u64;
+        /// EntryProt is the access a leaf entry grants.
+        pub const EntryProt = struct { read: bool = false, write: bool = false, execute: bool = false };
+
+        /// encodeLeaf builds a leaf entry naming physical page `phys`.
+        pub fn encodeLeaf(phys: u64, prot: EntryProt) Entry {
+            const pte: Pte = .{
+                .v = 1,
+                .r = @intFromBool(prot.read or prot.write),
+                .w = @intFromBool(prot.write),
+                .x = @intFromBool(prot.execute),
+                .u = 1,
+                .a = 1,
+                .d = 1,
+                .ppn = @intCast(phys >> page_log_bytes),
+            };
+            return @bitCast(pte);
+        }
+        /// encodeIndex builds an index entry naming the child table at `phys`.
+        pub fn encodeIndex(phys: u64) Entry {
+            const pte: Pte = .{ .v = 1, .ppn = @intCast(phys >> page_log_bytes) };
+            return @bitCast(pte);
+        }
+        /// max_block_level is the highest level that may hold a leaf. Sv48 has
+        /// megapages (level 1), gigapages (level 2), and terapages (level 3).
+        pub const max_block_level = 3;
+
+        /// encodeBlock builds a block entry at `level` naming physical page
+        /// `phys`, which must be aligned to the block's size.
+        pub fn encodeBlock(phys: u64, level: u4, prot: EntryProt) Entry {
+            _ = level;
+            const pte: Pte = .{
+                .v = 1,
+                .r = @intFromBool(prot.read or prot.write),
+                .w = @intFromBool(prot.write),
+                .x = @intFromBool(prot.execute),
+                .u = 1,
+                .a = 1,
+                .d = 1,
+                .ppn = @intCast(phys >> page_log_bytes),
+            };
+            return @bitCast(pte);
+        }
+
+        /// entryIsBlock reports whether a present entry at `level` is a leaf
+        /// (level > 0) rather than a pointer to a lower table.
+        pub fn entryIsBlock(e: Entry, level: u4) bool {
+            if (level == 0) return true;
+            const pte: Pte = @bitCast(e);
+            return pte.r == 1 or pte.w == 1 or pte.x == 1;
+        }
+
+        /// entryPresent reports whether `e` names anything.
+        pub fn entryPresent(e: Entry) bool {
+            return @as(Pte, @bitCast(e)).v == 1;
+        }
+        /// entryPaddr is the physical page `e` names.
+        pub fn entryPaddr(e: Entry) u64 {
+            return @as(Pte, @bitCast(e)).paddr();
+        }
+        /// entryProt is the access a leaf entry grants.
+        pub fn entryProt(e: Entry) EntryProt {
+            const pte: Pte = @bitCast(e);
+            return .{ .read = pte.r == 1, .write = pte.w == 1, .execute = pte.x == 1 };
+        }
+
         /// Region names a page-aligned span of the virtual address space: a
         /// base page number and a page count. It is a single 64-bit word, so
         /// `mount` and `unmount` pass one around without the Space keeping a
@@ -321,7 +388,10 @@ pub fn Space(comptime mode: Mode) type {
         root: ?*Table = null,
         /// alloc backs the page tables. It is an arena because unmapping never
         /// frees a table a later mapping could need again.
-        alloc: std.heap.ArenaAllocator,
+        alloc: ?std.heap.ArenaAllocator = null,
+    /// external marks a space whose page tables are caller-provided; the
+    /// kernel never allocates tables for it.
+    external: bool = false,
 
         const Self = @This();
         const table_levels = mode.levels();
@@ -331,10 +401,16 @@ pub fn Space(comptime mode: Mode) type {
             return .{ .alloc = std.heap.ArenaAllocator.init(a) };
         }
 
+        /// initRoot returns a space rooted at the caller-provided table at
+        /// `root_kva`. The kernel never allocates tables for it.
+        pub fn initRoot(root_kva: u64, a: std.mem.Allocator) Self {
+            return .{ .root = @ptrFromInt(root_kva), .external = true, .alloc = std.heap.ArenaAllocator.init(a) };
+        }
+
         /// deinit drops every page table. The mapped pages are caller-owned and
         /// are not freed.
         pub fn deinit(self: *Self) void {
-            self.alloc.deinit();
+            if (self.alloc) |*arena| arena.deinit();
             self.root = null;
         }
 
@@ -551,7 +627,7 @@ pub fn Space(comptime mode: Mode) type {
 
         /// newTable allocates a zeroed, page-aligned page table from the arena.
         fn newTable(self: *Self) !*Table {
-            const bytes = try self.alloc.allocator().alignedAlloc(u8, .fromByteUnits(PAGE_BYTES), PAGE_BYTES);
+            const bytes = try (self.alloc orelse return error.OutOfMemory).allocator().alignedAlloc(u8, .fromByteUnits(PAGE_BYTES), PAGE_BYTES);
             const t: *Table = @ptrCast(@alignCast(bytes.ptr));
             t.* = std.mem.zeroes(Table);
             return t;

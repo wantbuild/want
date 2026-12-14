@@ -12,21 +12,29 @@ const ID = root.ID;
 pub const Service = struct {
     const vtable: CapService.VTable = .{
         .mint_space = mint_space,
-        .mount = mount,
-        .unmount = unmount,
         .create = create,
         .getState = get_state,
         .waitFor = wait_for,
         .setState = set_state,
         .destroy = destroy,
         .space_refcount = space_refcount,
-        .resolve = resolve,
         .schedSet = sched_set,
         .schedGet = sched_get,
         .schedUnset = sched_unset,
         .notify = notify,
         .currentSlice = current_slice,
         .irq_bind = irq_bind,
+        .get_root = get_root,
+        .set_root = set_root,
+        .ptnode_create = ptnode_create,
+        .ptnode_destroy = ptnode_destroy,
+        .ptnode_put_entry = ptnode_put_entry,
+        .ptnode_put_range = ptnode_put_range,
+        .ptnode_put_block = ptnode_put_block,
+        .ptnode_put_index = ptnode_put_index,
+        .ptnode_get = ptnode_get,
+        .ptnode_list = ptnode_list,
+        .ptnode_delete = ptnode_delete,
     };
 
     /// service erases a `Kernel` and this vtable for the cap server.
@@ -45,23 +53,9 @@ pub const Service = struct {
         return kernelOf(ctx).mintSpace(caller_id, addr, len);
     }
 
-    fn resolve(ctx: ?*anyopaque, caller_id: ID, addr: u64) cap.Error!u64 {
-        return kernelOf(ctx).resolveAddr(caller_id, addr) catch |err| cap.initSpace(err);
-    }
-
-    fn mount(ctx: ?*anyopaque, _: ID, target: ID, prefix: cap.MemPrefix, dst: cap.MemPrefix, len: u64) cap.Error!u64 {
-        const n = @min(len, prefix.bytes());
-        kernelOf(ctx).mount(target, dst.start, @as(u64, prefix.start), n) catch |err| return cap.initSpace(err);
-        return n;
-    }
-
-    fn unmount(ctx: ?*anyopaque, _: ID, target: ID, dst: cap.MemPrefix) cap.Error!void {
-        kernelOf(ctx).unmount(target, dst.start, dst.bytes()) catch |err| return cap.initSpace(err);
-    }
-
-    fn create(ctx: ?*anyopaque, caller_id: ID, control_block: cap.MemPrefix, config: ?cap.ECallConfig) cap.Error!ID {
+    fn create(ctx: ?*anyopaque, caller_id: ID, control_block: cap.MemPrefix, ptnode_root: ?cap.PttNode, config: ?cap.ECallConfig) cap.Error!ID {
         const k = kernelOf(ctx);
-        const id = k.create(caller_id, @intCast(control_block.start), config) catch return error.NotMapped;
+        const id = k.create(caller_id, @intCast(control_block.start), ptnode_root, config) catch return error.NotMapped;
         // Every environment gets the capability service, at the address its
         // creator uses, so a child can manage its own memory and children.
         if (k.capAddr(caller_id)) |addr| {
@@ -77,7 +71,7 @@ pub const Service = struct {
     /// wait_for reports the status when `target` has already halted, or records
     /// the caller as a waiter and returns null to tell the capability server to
     /// hold the request until it does.
-    fn wait_for(ctx: ?*anyopaque, caller_id: ID, target: ID) cap.Error!?u64 {
+    fn wait_for(ctx: ?*anyopaque, caller_id: ID, target: ID) cap.Error!?cap.Stop {
         return kernelOf(ctx).waitFor(caller_id, target);
     }
 
@@ -89,7 +83,7 @@ pub const Service = struct {
         return kernelOf(ctx).destroy(target);
     }
 
-    fn space_refcount(ctx: ?*anyopaque, _: ID, frame: cap.MemPrefix) cap.Error!u32 {
+    fn space_refcount(ctx: ?*anyopaque, _: ID, frame: cap.MemPrefix) cap.Error!i64 {
         return kernelOf(ctx).spaceRefcount(frame);
     }
 
@@ -122,5 +116,51 @@ pub const Service = struct {
             error.EnvNotFound, error.NotMapped => return error.NotMapped,
             error.OutOfMemory => return error.OutOfMemory,
         };
+    }
+
+    fn get_root(ctx: ?*anyopaque, caller_id: ID, target: ID) cap.Error!cap.NodeInfo {
+        _ = caller_id;
+        return kernelOf(ctx).getRoot(target);
+    }
+
+    fn set_root(ctx: ?*anyopaque, caller_id: ID, target: ID, ptnode_root: cap.PttNode) cap.Error!void {
+        _ = caller_id;
+        return kernelOf(ctx).setRoot(target, ptnode_root);
+    }
+
+    fn ptnode_create(ctx: ?*anyopaque, caller_id: ID, memory: cap.MemPrefix, count: u16, level: u8) cap.Error!cap.NodeInfo {
+        return kernelOf(ctx).ptnodeCreate(caller_id, memory, count, level);
+    }
+
+    fn ptnode_destroy(ctx: ?*anyopaque, caller_id: ID, node: cap.PttNode) cap.Error!cap.MemPrefix {
+        return kernelOf(ctx).ptnodeDestroy(caller_id, node);
+    }
+
+    fn ptnode_put_entry(ctx: ?*anyopaque, caller_id: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, prot: cap.Prot) cap.Error!void {
+        return kernelOf(ctx).ptnodePutEntry(caller_id, node, index, slot, frame, frame_off, prot);
+    }
+
+    fn ptnode_put_range(ctx: ?*anyopaque, caller_id: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, count: u16, prot: cap.Prot) cap.Error!void {
+        return kernelOf(ctx).ptnodePutRange(caller_id, node, index, slot, frame, frame_off, count, prot);
+    }
+
+    fn ptnode_put_block(ctx: ?*anyopaque, caller_id: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, level: u8, prot: cap.Prot) cap.Error!void {
+        return kernelOf(ctx).ptnodePutBlock(caller_id, node, index, slot, frame, frame_off, @intCast(level), prot);
+    }
+
+    fn ptnode_put_index(ctx: ?*anyopaque, caller_id: ID, node: cap.PttNode, index: u16, slot: u16, child: cap.PttNode, child_index: u16) cap.Error!void {
+        return kernelOf(ctx).ptnodePutIndex(caller_id, node, index, slot, child, child_index);
+    }
+
+    fn ptnode_get(ctx: ?*anyopaque, caller_id: ID, node: cap.PttNode, index: u16, slot: u16) cap.Error!cap.EntryInfo {
+        return kernelOf(ctx).ptnodeGet(caller_id, node, index, slot);
+    }
+
+    fn ptnode_list(ctx: ?*anyopaque, caller_id: ID, node: cap.PttNode, index: u16, offset: u16, count: u16) cap.Error!cap.ListResult {
+        return kernelOf(ctx).ptnodeList(caller_id, node, index, offset, count);
+    }
+
+    fn ptnode_delete(ctx: ?*anyopaque, caller_id: ID, node: cap.PttNode, index: u16, slot: u16) cap.Error!void {
+        return kernelOf(ctx).ptnodeDelete(caller_id, node, index, slot);
     }
 };

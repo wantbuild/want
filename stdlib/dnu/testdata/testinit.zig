@@ -102,9 +102,9 @@ const MemService = struct {
     io: std.Io,
     /// child is the identity the minted capabilities are resealed for.
     child: cap.Identity,
-    /// parent_cap names `testinit`'s own space, so the service can drop its
-    /// mapping once the client owns the pages.
-    parent_cap: cap.Cap.Token,
+    /// table is `testinit`'s page table, so the service drops its own mapping
+    /// once the client owns the pages.
+    table: *cap.PageTable,
     /// next and limit bound the scratch run this service hands out.
     next: u64,
     limit: u64,
@@ -128,10 +128,7 @@ const MemService = struct {
         const tok = try self.caps.transfer(self.io, mine, self.child);
         // The client is the page's only user now. Drop the scratch mapping so
         // a page it later hands to `create` is exclusive to its environment.
-        self.caps.unmount(self.io, self.parent_cap, .{
-            .start = @intCast(at),
-            .log_size = @intCast(std.math.log2_int(u64, bytes)),
-        }) catch {};
+        self.table.unmapRange(at, bytes) catch {};
         return tok;
     }
 
@@ -330,7 +327,11 @@ fn main(init: user.Init) !void {
     const me = caps.whoami(init.io) catch user.exit(0xa1);
     const mem_mount = launch.findSource(boot_cfg, .cap_mem) orelse user.exit(0xef);
     const mem_region = @as([*]const u8, @ptrFromInt(mem_mount.dst))[0 .. @as(usize, mem_mount.len) * page_bytes];
-    const scratch_len = launch.mountMemory(caps, init.io, me.cap, launch.runTokens(mem_region), mem_va) catch user.exit(0xa1);
+    const ptt_mount = launch.findSource(boot_cfg, .cap_ptt) orelse user.exit(0xef);
+    const ptt_region = @as([*]const u8, @ptrFromInt(ptt_mount.dst))[0 .. @as(usize, ptt_mount.len) * page_bytes];
+    const mounted = launch.mountMemoryTable(caps, init.io, me.cap, launch.runTokens(mem_region), launch.runTokens(ptt_region), mem_va) catch user.exit(0xa1);
+    const scratch_len = mounted.end;
+    var init_table = mounted.table;
     const scratch_va = mem_va;
 
     const p: *const scenario_mod.Plan = @ptrFromInt(scenario_va);
@@ -377,6 +378,11 @@ fn main(init: user.Init) !void {
     // is the page's only user.
     const blocks_at = std.mem.alignForward(u64, at, page_bytes);
     at = blocks_at + n * page_bytes;
+    const ptt_pool_pages: u16 = 64;
+    const ptt_pool_bytes: u64 = @as(u64, ptt_pool_pages) * page_bytes;
+    const ptt_len: u64 = 1 << 20;
+    const ptt_at = std.mem.alignForward(u64, at, page_bytes);
+    at = ptt_at + n * ptt_len;
     const heaps_at = std.mem.alignForward(u64, at, page_bytes);
     const scratch_end = scratch_va + scratch_len;
     if (heaps_at >= scratch_end) user.exit(0xb2);
@@ -438,11 +444,27 @@ fn main(init: user.Init) !void {
         }
         const block_at = blocks_at + i * page_bytes;
         const block_tok = caps.mint_space(init.io, block_at, page_bytes) catch user.exit(0xa2);
-        const child = caps.create(init.io, block_tok, config) catch user.exit(0xa2);
-        // The kernel now owns the page as its control block; drop our own
-        // mapping so nothing here can reach the environment state. The
-        // kernel's reference is not the mount's, so this does not free it.
-        caps.unmount(init.io, me.cap, .{ .start = @intCast(block_at), .log_size = 12 }) catch {};
+        // Drop our own mapping before handing the page to the kernel: a page
+        // that still has a userspace reference cannot be claimed as a control
+        // block. The token keeps naming the hardware page after the unmount.
+        init_table.unmapRange(block_at, page_bytes) catch {};
+        const pt_base = ptt_at + i * ptt_len;
+        const root_tok = caps.mint_space(init.io, pt_base, page_bytes) catch user.exit(0xa3);
+        const p0_tok = caps.mint_space(init.io, pt_base + page_bytes, ptt_pool_bytes) catch user.exit(0xa3);
+        const p1_tok = caps.mint_space(init.io, pt_base + page_bytes + ptt_pool_bytes, ptt_pool_bytes) catch user.exit(0xa3);
+        const p2_tok = caps.mint_space(init.io, pt_base + page_bytes + 2 * ptt_pool_bytes, ptt_pool_bytes) catch user.exit(0xa3);
+        init_table.unmapRange(pt_base, 1 << 20) catch {};
+        const pt_root = caps.ptnodeCreate(init.io, root_tok, 1, 3) catch user.exit(0xa3);
+        const pt0 = caps.ptnodeCreate(init.io, p0_tok, ptt_pool_pages, 0) catch user.exit(0xa3);
+        const pt1 = caps.ptnodeCreate(init.io, p1_tok, ptt_pool_pages, 1) catch user.exit(0xa3);
+        const pt2 = caps.ptnodeCreate(init.io, p2_tok, ptt_pool_pages, 2) catch user.exit(0xa3);
+        var child_table = cap.PageTable.init(caps, init.io, pt_root, 4);
+        child_table.setPool(0, pt0, ptt_pool_pages);
+        child_table.setPool(1, pt1, ptt_pool_pages);
+        child_table.setPool(2, pt2, ptt_pool_pages);
+        child_table.ensureRange(@intFromPtr(caps_queue.ptr), cap.Client.pipe_config.size()) catch user.exit(0xa3);
+        if (mem_on) child_table.ensureRange(0x4_0000_0000, heap_len) catch user.exit(0xa3);
+        const child = caps.create(init.io, block_tok, pt_root, config) catch user.exit(0xa2);
         idens[i] = child.cap;
         if (ecall_on) {
             ecall_services[i].child = child.id;
@@ -466,22 +488,16 @@ fn main(init: user.Init) !void {
             // Map only the segment's own bytes, not the capability's rounded
             // width: a mount refuses to clobber, and the rounding would cover
             // the next segment's first page.
-            _ = caps.mount(init.io, child.cap, .{
-                .start = @intCast(std.mem.alignBackward(u64, ph.p_vaddr, page_bytes)),
-                .log_size = @intCast(std.math.log2_int(u64, len)),
-            }, tok, last - first) catch user.exit(0xa3);
+            child_table.mapLeaves(std.mem.alignBackward(u64, ph.p_vaddr, page_bytes), tok, 0, (last - first) / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
         }
 
         // A private stack at the same virtual address in every environment.
         const stack_tok = caps.mint_space(init.io, scratch_va + i * stack_len, stack_len) catch user.exit(0xa3);
-        _ = caps.mount(init.io, child.cap, .{
-            .start = @intCast(p.stack_top - stack_len),
-            .log_size = @intCast(std.math.log2_int(u64, stack_len)),
-        }, stack_tok, stack_len) catch user.exit(0xa3);
+        child_table.mapLeaves(p.stack_top - stack_len, stack_tok, 0, stack_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
 
         if (shared_on) {
             const shared_tok = caps.mint_space(init.io, shared_phys, shared_len) catch user.exit(0xa3);
-            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.shared_addr), .log_size = @intCast(std.math.log2_int(u64, shared_len)) }, shared_tok, shared_len) catch user.exit(0xa3);
+            child_table.mapLeaves(p.shared_addr, shared_tok, 0, shared_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
         }
 
         // The DynMem pipe is one buffer both ends write: mapped into the child
@@ -489,13 +505,13 @@ fn main(init: user.Init) !void {
         if (mem_on) {
             const pipe_at = mem_pipes_at + i * mem_pipe_len;
             const pipe_tok = caps.mint_space(init.io, pipe_at, mem_pipe_len) catch user.exit(0xa3);
-            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(mem_pipe_va), .log_size = 0 }, pipe_tok, mem_pipe_len) catch user.exit(0xa3);
+            child_table.mapLeaves(mem_pipe_va, pipe_tok, 0, mem_pipe_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
             const buf = @as([*]u8, @ptrFromInt(pipe_at))[0..mem_pipe_size];
             services[i] = .{
                 .caps = caps,
                 .io = init.io,
                 .child = child.id,
-                .parent_cap = me.cap,
+                .table = &init_table,
                 .next = heaps_at + i * heap_len,
                 .limit = heaps_at + (i + 1) * heap_len,
             };
@@ -507,7 +523,7 @@ fn main(init: user.Init) !void {
         if (time_on) {
             const pipe_at = time_pipes_at + i * time_pipe_len;
             const pipe_tok = caps.mint_space(init.io, pipe_at, time_pipe_len) catch user.exit(0xa3);
-            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.time_pipe), .log_size = 0 }, pipe_tok, time_pipe_len) catch user.exit(0xa3);
+            child_table.mapLeaves(p.time_pipe, pipe_tok, 0, time_pipe_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
             clock_services[i] = time.Clock.init(0);
             clocks[i] = time.Server.init(@as([*]u8, @ptrFromInt(pipe_at))[0..time_pipe_size], clock_services[i].service()) catch user.exit(0xa7);
         }
@@ -517,7 +533,7 @@ fn main(init: user.Init) !void {
         if (console_on) {
             const pipe_at = console_pipes_at + i * console_pipe_len;
             const pipe_tok = caps.mint_space(init.io, pipe_at, console_pipe_len) catch user.exit(0xa3);
-            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.console_pipe), .log_size = 0 }, pipe_tok, console_pipe_len) catch user.exit(0xa3);
+            child_table.mapLeaves(p.console_pipe, pipe_tok, 0, console_pipe_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
             consoles[i] = dev.Pipe.init(@as([*]u8, @ptrFromInt(pipe_at))[0..console_pipe_size], &bytestream.source_lanes) catch user.exit(0xa7);
         }
 
@@ -530,7 +546,7 @@ fn main(init: user.Init) !void {
         if (random_on) {
             const pipe_at = random_pipes_at + i * random_pipe_len;
             const pipe_tok = caps.mint_space(init.io, pipe_at, random_pipe_len) catch user.exit(0xa3);
-            _ = caps.mount(init.io, child.cap, .{ .start = @intCast(p.random_pipe), .log_size = 0 }, pipe_tok, random_pipe_len) catch user.exit(0xa3);
+            child_table.mapLeaves(p.random_pipe, pipe_tok, 0, random_pipe_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
             random_pipes[i] = dev.Pipe.init(@as([*]u8, @ptrFromInt(pipe_at))[0..random_pipe_size], &random.server_lanes) catch user.exit(0xa7);
             randoms[i] = .{};
             for (0..4) |k| {

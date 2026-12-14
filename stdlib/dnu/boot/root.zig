@@ -32,6 +32,12 @@ pub const handoff_va: u64 = 0x5_0000_0000;
 /// the task image, stack, and device regions.
 pub const memory_va: u64 = handoff_va - 0x10_0000;
 pub const compute_va: u64 = handoff_va - 0x20_0000;
+/// ptt_va is where the launcher places the bootstrap page-table pool run: the
+/// ptnode capabilities the first process maps its own scratch from.
+pub const ptt_va: u64 = handoff_va - 0x30_0000;
+/// ptt_slots is the pool run's slot count: one page-table node capability per
+/// level (0, 1, 2).
+pub const ptt_slots: u32 = launch.ptt_slots;
 
 /// default_ram is the RAM `createBootImage` asks QEMU for when none is given.
 /// It must hold the boot image, the descriptor, the program, and the arena.
@@ -58,6 +64,10 @@ pub const compute_slots: u32 = max_cores;
 /// occupy: enough pages for `launch.memory_slots` / `compute_slots` tokens.
 pub const memory_pages: u32 = @intCast((launch.memory_slots * launch.cap_token_bytes + page_bytes - 1) / page_bytes);
 pub const compute_pages: u32 = @intCast((compute_slots * launch.cap_token_bytes + page_bytes - 1) / page_bytes);
+
+/// ptt_run_pages is the page count the bootstrap page-table pool run occupies:
+/// enough for `ptt_slots` tokens plus the run header.
+pub const ptt_run_pages: u32 = @intCast((launch.run_header_bytes + @as(u64, ptt_slots) * launch.cap_token_bytes + page_bytes - 1) / page_bytes);
 
 /// Arch names the qemu machine a boot image targets. The boot and the host
 /// must agree on every fixed address, so both come from `ArchConfig`.
@@ -278,11 +288,12 @@ pub fn createBootImage(kernel: []const u8, image: Image, options: Options) !Boot
 /// the caller naming any address (see `launch.handOffBoot`). The thread's
 /// entry, stack, and other registers are preserved.
 pub fn userImage(a: std.mem.Allocator, arch: Arch, image: Image, cfg_va: u64) !Image {
-    const mounts = try a.alloc(Mount, image.mounts.len + 3);
+    const mounts = try a.alloc(Mount, image.mounts.len + 4);
     @memcpy(mounts[0..image.mounts.len], image.mounts);
     mounts[image.mounts.len] = .{ .dst = memory_va, .len = memory_pages, .src = .{ .cap_mem = .{ .max_len = launch.memory_slots } } };
     mounts[image.mounts.len + 1] = .{ .dst = compute_va, .len = compute_pages, .src = .{ .cap_compute = .{ .max_len = compute_slots } } };
-    mounts[image.mounts.len + 2] = .{ .dst = cfg_va, .len = 0, .src = .handoff };
+    mounts[image.mounts.len + 2] = .{ .dst = ptt_va, .len = ptt_run_pages, .src = .{ .cap_ptt = .{ .max_len = ptt_slots } } };
+    mounts[image.mounts.len + 3] = .{ .dst = cfg_va, .len = 0, .src = .handoff };
 
     const thread: []const u8 = switch (arch) {
         .riscv64 => blk: {

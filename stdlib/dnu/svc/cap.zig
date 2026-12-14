@@ -81,12 +81,100 @@ pub const ThreadSlice = packed struct(u64) {
     }
 };
 
+/// Prot is the access a leaf mapping grants. It carries only the bits a caller
+/// is allowed to set; hardware- and kernel-owned bits (present, accessed,
+/// dirty, global, ...) never appear here and are read back through
+/// `ptnode_list`.
+pub const Prot = packed struct(u8) {
+    read: bool = false,
+    write: bool = false,
+    execute: bool = false,
+    _pad: u5 = 0,
+};
+
+/// StopKind says why a thread stopped.
+pub const StopKind = enum(u8) {
+    /// exited with a status.
+    exited,
+    /// trapped: `code` is the machine trap cause and `addr` the fault address.
+    faulted,
+    _,
+};
+
+/// Stop is one stop event a `waitFor` reports: a thread exit or a synchronous
+/// fault. It is delivered by the kernel straight to the waiter, not through an
+/// ecall.
+pub const Stop = extern struct {
+    kind: StopKind = .exited,
+    /// code is the exit status (exited) or machine trap cause (faulted).
+    code: u64 = 0,
+    /// addr is the faulting address (faulted), 0 otherwise.
+    addr: u64 = 0,
+    /// pc is the pc at the trap (faulted), 0 otherwise.
+    pc: u64 = 0,
+};
+
+/// PttNode is the plaintext of a page-table-node capability: a run of
+/// contiguous page-table nodes starting at the hardware address `base`, all at
+/// the same radix `level` (0 is the leaf level).
+pub const PttNode = packed struct {
+    /// base is the hardware address of the first node page.
+    base: u58 = 0,
+    /// count is how many contiguous node pages the capability names.
+    count: u16 = 0,
+    /// level is the radix level every node in the run sits at.
+    level: u4 = 0,
+    /// read, write, and execute are the permission bits a `ptnode_get`
+    /// constructs a child capability with.
+    read: bool = true,
+    write: bool = true,
+    execute: bool = true,
+    _pad: u44 = 0,
+};
+
+/// NodeInfo is a page-table node as the service speaks it, before the server
+/// seals it into a capability.
+pub const NodeInfo = extern struct {
+    base: u64,
+    count: u16,
+    level: u8,
+};
+
+/// list_count is how many raw entries `ptnode_list` returns in one reply: one
+/// cache line. A request for more is rejected.
+pub const list_count = 8;
+
+/// ListResult is a window of raw page-table entries: `entries[0..len]`, with
+/// `len` at most `list_count`.
+pub const ListResult = extern struct {
+    entries: [list_count]u64 = @splat(0),
+    len: u32 = 0,
+    _pad: u32 = 0,
+};
+
+/// EntryInfo is what a `ptnode_get` finds: either a frame mapping or a child
+/// node. The server turns it into the matching sealed capability.
+pub const EntryInfo = struct {
+    kind: enum(u8) { frame, node, _ } = .frame,
+    /// phys is the hardware address the entry names: the frame page, or the
+    /// child node page.
+    phys: u64 = 0,
+    /// count and level are meaningful for a node.
+    count: u16 = 0,
+    level: u8 = 0,
+    /// read, write, and execute are the permission bits carried into the
+    /// minted capability.
+    read: bool = false,
+    write: bool = false,
+    execute: bool = false,
+};
+
 /// Cap is the plaintext of a capability
 pub const Cap = packed struct(u128) {
     target: Target,
     tag: Type,
 
-    pub const Target = packed union(u126) {
+    pub const Target = packed union(u125) {
         /// shared is a prefix of physical memory.
         shared: packed struct {
             prefix: MemPrefix,
@@ -95,7 +183,7 @@ pub const Cap = packed struct(u128) {
             execute: bool,
             /// refcount allows reading the frame's mount reference count.
             refcount: bool = false,
-            _pad: u58 = 0,
+            _pad: u57 = 0,
         },
         /// iden names a principal rather than a range. A packed union's fields
         /// all have to be the backing width, so the identity is padded out to
@@ -114,7 +202,9 @@ pub const Cap = packed struct(u128) {
             set_state: bool,
             /// allows this identity to be destroyed.
             destroy: bool,
-            _pad: u88 = 0,
+            /// allows reading and installing this identity's page-table root.
+            root: bool = false,
+            _pad: u86 = 0,
         },
         /// time names a fraction of a core's compute.
         time: packed struct {
@@ -124,17 +214,19 @@ pub const Cap = packed struct(u128) {
             read: bool,
             /// allows writing to the scheduler
             write: bool,
-            _pad: u28 = 0,
+            _pad: u27 = 0,
         },
         /// irq names a device interrupt line. A holder may bind it to a futex
         /// word, turning an interrupt on the line into a wake without ever
         /// handling the interrupt in userspace.
         irq: packed struct {
             irq: u32,
-            _pad: u94 = 0,
+            _pad: u93 = 0,
         },
+        /// ptnode names a run of page-table nodes.
+        ptnode: PttNode,
     };
-    pub const Type = enum(u2) {
+    pub const Type = enum(u3) {
         iden,
         /// span of memory
         mem,
@@ -142,6 +234,8 @@ pub const Cap = packed struct(u128) {
         time,
         /// a device interrupt line
         irq,
+        /// a run of page-table nodes
+        ptnode,
     };
 
     /// Token is the sealed form of a `Cap`: 16 bytes of ciphertext followed by
@@ -210,10 +304,6 @@ pub const Tag = enum(u32) {
     current_compute,
     /// split_compute splits a timeslice capability in two.
     split_compute,
-    /// mount maps a contents capability into the space of an identity.
-    mount,
-    /// unmount drops a mount from the space of an identity.
-    unmount,
     /// transfer hands a capability token to another identity.
     transfer,
     /// create makes a new identity and returns a capability to it.
@@ -233,13 +323,34 @@ pub const Tag = enum(u32) {
     waitFor,
     /// destroy removes an identity.
     destroy,
-    /// resolve reports the hardware address backing an address in the
-    /// caller's own space.
-    resolve,
     /// space_refcount reports how many mounts a frame carries.
     space_refcount,
     /// irq_bind routes a device interrupt capability to a futex word.
     irq_bind,
+    /// get_root reads an identity's page-table root as a ptnode capability.
+    get_root,
+    /// set_root installs an identity's page-table root from a ptnode capability.
+    set_root,
+    /// mem_size reports how many bytes a memory capability covers.
+    mem_size,
+    /// ptnode_create turns a frame capability into a page-table-node capability.
+    ptnode_create,
+    /// ptnode_destroy turns a page-table-node capability back into a frame one.
+    ptnode_destroy,
+    /// ptnode_put_entry writes a leaf mapping in one node.
+    ptnode_put_entry,
+    /// ptnode_put_range writes a run of leaf mappings in one node.
+    ptnode_put_range,
+    /// ptnode_put_block writes a block mapping in one node.
+    ptnode_put_block,
+    /// ptnode_put_index writes an index entry pointing at another node.
+    ptnode_put_index,
+    /// ptnode_get reads one entry and mints the capability it names.
+    ptnode_get,
+    /// ptnode_list reads a window of raw entries from one node.
+    ptnode_list,
+    /// ptnode_delete clears one entry in one node.
+    ptnode_delete,
     /// A tag the peer invented: the server rejects it rather than trapping.
     _,
 };
@@ -287,29 +398,6 @@ fn Protocol(comptime Thread: type) type {
                 /// offset is how many units from the slice's start the split is.
                 offset: u32,
             },
-            mount: extern struct {
-                /// iden names the identity whose space the contents go into.
-                iden: Cap.Token,
-                /// dst is where in that space they go.
-                dst: MemPrefix,
-                /// contents names the pages to map.
-                contents: Cap.Token,
-                /// len is how many of `contents`'s bytes to map. The capability
-                /// rounds its width to a power of two, so a caller that names
-                /// an exact segment passes the exact length here.
-                len: u64,
-            },
-            unmount: extern struct {
-                /// iden names the identity whose space the mount is dropped from.
-                iden: Cap.Token,
-                /// dst is the region to drop.
-                dst: MemPrefix,
-            },
-            /// resolve asks for the hardware address backing one page at
-            /// `addr` in the caller's own space.
-            resolve: extern struct {
-                addr: u64,
-            },
             transfer: extern struct {
                 tok: Cap.Token,
                 dest: Identity,
@@ -322,6 +410,10 @@ fn Protocol(comptime Thread: type) type {
                 /// The kernel will store all additional state associated with the VM environment
                 /// in this block.
                 control_block: Cap.Token,
+                /// root is the ptnode capability naming the new environment's
+                /// page-table root. An all-zero token means the kernel owns the
+                /// page tables, as it did before ptnodes existed.
+                root: Cap.Token = @splat(0),
                 ecall: ECallConfig,
             },
             setState: extern struct {
@@ -370,6 +462,93 @@ fn Protocol(comptime Thread: type) type {
                 token: Cap.Token,
                 word: u64,
             },
+            /// get_root names the identity whose page-table root is read.
+            get_root: extern struct {
+                iden: Cap.Token,
+            },
+            /// set_root names the identity and the ptnode to install as its root.
+            set_root: extern struct {
+                iden: Cap.Token,
+                root: Cap.Token,
+            },
+            /// mem_size names the memory capability whose width is asked for.
+            mem_size: extern struct {
+                frame: Cap.Token,
+            },
+            /// ptnode_create reinterprets the frames named by `mem` as
+            /// `count` page-table nodes at `level`.
+            ptnode_create: extern struct {
+                mem: Cap.Token,
+                count: u16,
+                level: u8,
+            },
+            /// ptnode_destroy turns a node capability back into a frame one.
+            ptnode_destroy: extern struct {
+                node: Cap.Token,
+            },
+            /// ptnode_put_entry installs a leaf mapping in node `index`, slot
+            /// `slot`, backed by `frame`.
+            ptnode_put_entry: extern struct {
+                node: Cap.Token,
+                index: u16,
+                slot: u16,
+                frame: Cap.Token,
+                /// frame_off is how many pages into the frame run the mapping
+                /// starts.
+                frame_off: u32,
+                prot: Prot,
+            },
+            /// ptnode_put_range installs `count` consecutive leaf mappings in
+            /// node `index`, starting at slot `slot` and frame page `frame_off`.
+            ptnode_put_range: extern struct {
+                node: Cap.Token,
+                index: u16,
+                slot: u16,
+                frame: Cap.Token,
+                frame_off: u32,
+                count: u16,
+                prot: Prot,
+            },
+            /// ptnode_put_block installs a block mapping at node `index`, slot
+            /// `slot`, spanning 2^(9*level) pages of `frame`.
+            ptnode_put_block: extern struct {
+                node: Cap.Token,
+                index: u16,
+                slot: u16,
+                frame: Cap.Token,
+                frame_off: u32,
+                level: u8,
+                prot: Prot,
+            },
+            /// ptnode_put_index installs an index entry in node `index`, slot
+            /// `slot`, pointing at another node.
+            ptnode_put_index: extern struct {
+                node: Cap.Token,
+                index: u16,
+                slot: u16,
+                child: Cap.Token,
+                child_index: u16,
+            },
+            /// ptnode_get reads node `index`, slot `slot` and mints the
+            /// capability it names.
+            ptnode_get: extern struct {
+                node: Cap.Token,
+                index: u16,
+                slot: u16,
+            },
+            /// ptnode_list reads a window of raw entries from node `index`.
+            ptnode_list: extern struct {
+                node: Cap.Token,
+                index: u16,
+                offset: u16,
+                count: u16,
+            },
+            /// ptnode_delete clears node `index`, slot `slot`.
+            ptnode_delete: extern struct {
+                node: Cap.Token,
+                index: u16,
+                slot: u16,
+            },
         }, Tag);
 
         pub const RespBody = extern union {
@@ -379,8 +558,6 @@ fn Protocol(comptime Thread: type) type {
             pub const SplitCompute = svc.Fallible([2]Cap.Token, WireError);
             /// Mount reports how many bytes it mapped, which is what a server
             /// that cannot read the token needs to bound a later access.
-            pub const Mount = svc.Fallible(u64, WireError);
-            pub const Unmount = svc.Fallible(void, WireError);
             pub const Transfer = svc.Fallible(Cap.Token, WireError);
             pub const Create = svc.Fallible(IdentityCap, WireError);
             pub const SetState = svc.Fallible(void, WireError);
@@ -390,22 +567,30 @@ fn Protocol(comptime Thread: type) type {
             /// identity was removed from.
             pub const SchedUnset = svc.Fallible(Cap.Token, WireError);
             pub const GetState = svc.Fallible(Thread, WireError);
-            pub const WaitFor = svc.Fallible(u64, WireError);
+            pub const WaitFor = svc.Fallible(Stop, WireError);
             pub const Destroy = svc.Fallible(Cap.Token, WireError);
             /// SpaceRefcount reports how many mounts a frame carries. `control`
             /// (MaxU32) means the kernel owns it as a control block.
-            pub const SpaceRefcount = svc.Fallible(u32, WireError);
-            /// Resolve is the hardware address behind a caller address.
-            pub const Resolve = svc.Fallible(u64, WireError);
+            pub const SpaceRefcount = svc.Fallible(i64, WireError);
             pub const IrqBind = svc.Fallible(void, WireError);
+            pub const GetRoot = svc.Fallible(Cap.Token, WireError);
+            pub const SetRoot = svc.Fallible(void, WireError);
+            pub const MemSize = svc.Fallible(u64, WireError);
+            pub const PttNodeCreate = svc.Fallible(Cap.Token, WireError);
+            pub const PttNodeDestroy = svc.Fallible(Cap.Token, WireError);
+            pub const PttNodePutEntry = svc.Fallible(void, WireError);
+            pub const PttNodePutRange = svc.Fallible(void, WireError);
+            pub const PttNodePutBlock = svc.Fallible(void, WireError);
+            pub const PttNodePutIndex = svc.Fallible(void, WireError);
+            pub const PttNodeGet = svc.Fallible(Cap.Token, WireError);
+            pub const PttNodeList = svc.Fallible(ListResult, WireError);
+            pub const PttNodeDelete = svc.Fallible(void, WireError);
 
             whoami: IdentityCap,
             mint_space: MintSpace,
             mint_compute: MintCompute,
             current_compute: CurrentCompute,
             split_compute: SplitCompute,
-            mount: Mount,
-            unmount: Unmount,
             transfer: Transfer,
             create: Create,
             setState: SetState,
@@ -416,8 +601,19 @@ fn Protocol(comptime Thread: type) type {
             waitFor: WaitFor,
             destroy: Destroy,
             space_refcount: SpaceRefcount,
-            resolve: Resolve,
             irq_bind: IrqBind,
+            get_root: GetRoot,
+            set_root: SetRoot,
+            mem_size: MemSize,
+            ptnode_create: PttNodeCreate,
+            ptnode_destroy: PttNodeDestroy,
+            ptnode_put_entry: PttNodePutEntry,
+            ptnode_put_range: PttNodePutRange,
+            ptnode_put_block: PttNodePutBlock,
+            ptnode_put_index: PttNodePutIndex,
+            ptnode_get: PttNodeGet,
+            ptnode_list: PttNodeList,
+            ptnode_delete: PttNodeDelete,
         };
 
         pub const proto = svc.AskProtocol(@This().ReqBody, @This().RespBody, false);
@@ -484,6 +680,11 @@ pub const Error = error{
     PermissionDenied,
     /// A bounded structure the server owns could not grow.
     OutOfMemory,
+    /// A page moved between kernel and userspace while it was still
+    /// referenced, or a node was destroyed while a tree still pointed at it.
+    NotEmpty,
+    /// A ptnode index, slot, or level is out of range or inconsistent.
+    BadIndex,
 };
 
 /// WireError is the on-the-wire error code: `OK` means the request succeeded.
@@ -500,6 +701,8 @@ pub const WireError = enum(u8) {
     BadSlice = 9,
     Destroyed = 10,
     OutOfMemory = 11,
+    NotEmpty = 12,
+    BadIndex = 13,
     _,
 
     /// asError turns a wire code into the client's error set.
@@ -516,6 +719,8 @@ pub const WireError = enum(u8) {
             .BadSlice => error.BadSlice,
             .Destroyed => error.Destroyed,
             .OutOfMemory => error.OutOfMemory,
+            .NotEmpty => error.NotEmpty,
+            .BadIndex => error.BadIndex,
             // Including a code this build does not know.
             else => error.CapDecryptFailed,
         };
@@ -535,6 +740,8 @@ pub const WireError = enum(u8) {
             error.BadSlice => .BadSlice,
             error.Destroyed => .Destroyed,
             error.OutOfMemory => .OutOfMemory,
+            error.NotEmpty => .NotEmpty,
+            error.BadIndex => .BadIndex,
         };
     }
 
@@ -641,15 +848,6 @@ pub const Client = struct {
         return r.mint_space.payload;
     }
 
-    /// resolve returns the hardware address backing the caller's page at
-    /// `addr`, so a driver can name a device-visible physical address for the
-    /// buffers it hands a shared-memory device.
-    pub fn resolve(self: *Client, io: std.Io, addr: u64) SendError!u64 {
-        const r = try self.transport.ask(io, .{ .tag = .resolve, .data = .{ .resolve = .{ .addr = addr } } });
-        try r.resolve.err.asError();
-        return r.resolve.payload;
-    }
-
     /// currentCompute reads the caller's current timeslice. A caller that
     /// wants to split its slice into shares needs its length, and the
     /// capability is sealed, so it is read here instead.
@@ -676,25 +874,6 @@ pub const Client = struct {
         return r.split_compute.payload;
     }
 
-    /// mount maps `len` bytes of the range named by `contents` into the space
-    /// named by `iden` at `dst`, and returns how many bytes it mapped. `iden`
-    /// authorizes the mount; it need not belong to the caller.
-    pub fn mount(self: *Client, io: std.Io, iden: Cap.Token, dst: MemPrefix, contents: Cap.Token, len: u64) SendError!u64 {
-        const r = try self.transport.ask(io, .{
-            .tag = .mount,
-            .data = .{ .mount = .{ .iden = iden, .dst = dst, .contents = contents, .len = len } },
-        });
-        try r.mount.err.asError();
-        return r.mount.payload;
-    }
-
-    /// unmount drops the mount named by `dst` from the space named by `iden`.
-    /// `iden` authorizes the unmount; it need not belong to the caller.
-    pub fn unmount(self: *Client, io: std.Io, iden: Cap.Token, dst: MemPrefix) SendError!void {
-        const r = try self.transport.ask(io, .{ .tag = .unmount, .data = .{ .unmount = .{ .iden = iden, .dst = dst } } });
-        try r.unmount.err.asError();
-    }
-
     /// getState reads the hart state of the thread named by `iden`.
     pub fn getState(self: *Client, io: std.Io, iden: Cap.Token) SendError!mach.Thread {
         const r = try self.transport.ask(io, .{
@@ -705,10 +884,11 @@ pub const Client = struct {
         return r.getState.payload;
     }
 
-    /// waitFor blocks until the thread named by `iden` exits, then returns its
-    /// exit status. The server holds the request open rather than answering, so
-    /// a caller may `submit` several and await whichever finishes first.
-    pub fn waitFor(self: *Client, io: std.Io, iden: Cap.Token) SendError!u64 {
+    /// waitFor blocks until the thread named by `iden` stops (exits or
+    /// faults), then returns the stop event. The server holds the request open
+    /// rather than answering, so a caller may `submit` several and await
+    /// whichever finishes first.
+    pub fn waitFor(self: *Client, io: std.Io, iden: Cap.Token) SendError!Stop {
         const r = try self.transport.ask(io, .{
             .tag = .waitFor,
             .data = .{ .waitFor = .{ .iden = iden } },
@@ -723,11 +903,11 @@ pub const Client = struct {
         return self.transport.submit(io, .{ .tag = .waitFor, .data = .{ .waitFor = .{ .iden = iden } } });
     }
 
-    /// tryWaitFor returns the status of a `submitWaitFor` that has already
+    /// tryWaitFor returns the stop of a `submitWaitFor` that has already
     /// answered, and null otherwise, without blocking.
-    pub fn tryWaitFor(self: *Client, id: u64) ?u64 {
+    pub fn tryWaitFor(self: *Client, id: u64) ?Stop {
         const r = self.transport.tryAwait(id) orelse return null;
-        r.waitFor.err.asError() catch return 0;
+        r.waitFor.err.asError() catch return null;
         return r.waitFor.payload;
     }
 
@@ -795,9 +975,10 @@ pub const Client = struct {
     /// the caller's. The two are one wire payload: a null config is sent as an
     /// `ECallConfig` whose `addr` is zero, which is what the server reads as
     /// "inherit".
-    pub fn create(self: *Client, io: std.Io, control_block: Cap.Token, config: ?ECallConfig) SendError!IdentityCap {
+    pub fn create(self: *Client, io: std.Io, control_block: Cap.Token, root: Cap.Token, config: ?ECallConfig) SendError!IdentityCap {
         const r = try self.transport.ask(io, .{ .tag = .create, .data = .{ .create = .{
             .control_block = control_block,
+            .root = root,
             .ecall = config orelse .{},
         } } });
         try r.create.err.asError();
@@ -821,13 +1002,43 @@ pub const Client = struct {
     /// carries. The frame capability must grant `refcount`. The special value
     /// MaxU32 means the kernel holds the frame as an environment's control
     /// block, so it is not mountable.
-    pub fn space_refcount(self: *Client, io: std.Io, frame: Cap.Token) SendError!u32 {
+    pub fn space_refcount(self: *Client, io: std.Io, frame: Cap.Token) SendError!i64 {
         const r = try self.transport.ask(io, .{
             .tag = .space_refcount,
             .data = .{ .space_refcount = .{ .frame = frame } },
         });
         try r.space_refcount.err.asError();
         return r.space_refcount.payload;
+    }
+
+    /// getRoot returns the ptnode capability naming `iden`'s page-table root.
+    pub fn getRoot(self: *Client, io: std.Io, iden: Cap.Token) SendError!Cap.Token {
+        const r = try self.transport.ask(io, .{
+            .tag = .get_root,
+            .data = .{ .get_root = .{ .iden = iden } },
+        });
+        try r.get_root.err.asError();
+        return r.get_root.payload;
+    }
+
+    /// setRoot installs `root` as `iden`'s page-table root. It is how a parent
+    /// hands a child the tree it built.
+    pub fn setRoot(self: *Client, io: std.Io, iden: Cap.Token, root: Cap.Token) SendError!void {
+        const r = try self.transport.ask(io, .{
+            .tag = .set_root,
+            .data = .{ .set_root = .{ .iden = iden, .root = root } },
+        });
+        try r.set_root.err.asError();
+    }
+
+    /// memSize reports how many bytes the memory capability `frame` covers.
+    pub fn memSize(self: *Client, io: std.Io, frame: Cap.Token) SendError!u64 {
+        const r = try self.transport.ask(io, .{
+            .tag = .mem_size,
+            .data = .{ .mem_size = .{ .frame = frame } },
+        });
+        try r.mem_size.err.asError();
+        return r.mem_size.payload;
     }
 
     /// bindIrq routes the device interrupt named by `token` to wake waiters on
@@ -850,6 +1061,298 @@ pub const Client = struct {
         try r.transfer.err.asError();
         return r.transfer.payload;
     }
+
+    /// ptnodeCreate reinterprets the frames named by `mem` as `count`
+    /// page-table nodes at `level` and returns a capability naming them.
+    /// `mem` must name unreferenced frames; the kernel refuses a page that is
+    /// still mapped.
+    pub fn ptnodeCreate(self: *Client, io: std.Io, mem: Cap.Token, count: u16, level: u8) SendError!Cap.Token {
+        const r = try self.transport.ask(io, .{
+            .tag = .ptnode_create,
+            .data = .{ .ptnode_create = .{ .mem = mem, .count = count, .level = level } },
+        });
+        try r.ptnode_create.err.asError();
+        return r.ptnode_create.payload;
+    }
+
+    /// ptnodeDestroy turns a node capability back into a frame capability. It
+    /// fails if any node is still referenced.
+    pub fn ptnodeDestroy(self: *Client, io: std.Io, node: Cap.Token) SendError!Cap.Token {
+        const r = try self.transport.ask(io, .{
+            .tag = .ptnode_destroy,
+            .data = .{ .ptnode_destroy = .{ .node = node } },
+        });
+        try r.ptnode_destroy.err.asError();
+        return r.ptnode_destroy.payload;
+    }
+
+    /// ptnodePutRange installs `count` consecutive leaf mappings in `node`'s
+    /// page `index`, starting at `slot`, backed by `count` pages of `frame`
+    /// from page `frame_off`. `slot + count` must not cross the table.
+    pub fn ptnodePutRange(self: *Client, io: std.Io, node: Cap.Token, index: u16, slot: u16, frame: Cap.Token, frame_off: u32, count: u16, prot: Prot) SendError!void {
+        const r = try self.transport.ask(io, .{
+            .tag = .ptnode_put_range,
+            .data = .{ .ptnode_put_range = .{ .node = node, .index = index, .slot = slot, .frame = frame, .frame_off = frame_off, .count = count, .prot = prot } },
+        });
+        try r.ptnode_put_range.err.asError();
+    }
+
+    /// ptnodePutBlock installs a block mapping at `node`'s page `index`, entry
+    /// `slot`, spanning 2^(9*level) pages of `frame` from page `frame_off`.
+    pub fn ptnodePutBlock(self: *Client, io: std.Io, node: Cap.Token, index: u16, slot: u16, frame: Cap.Token, frame_off: u32, level: u8, prot: Prot) SendError!void {
+        const r = try self.transport.ask(io, .{
+            .tag = .ptnode_put_block,
+            .data = .{ .ptnode_put_block = .{ .node = node, .index = index, .slot = slot, .frame = frame, .frame_off = frame_off, .level = level, .prot = prot } },
+        });
+        try r.ptnode_put_block.err.asError();
+    }
+
+    /// ptnodePutEntry installs a leaf mapping in `node`'s page `index`, entry
+    /// `slot`, backed by `frame`.
+    pub fn ptnodePutEntry(self: *Client, io: std.Io, node: Cap.Token, index: u16, slot: u16, frame: Cap.Token, frame_off: u32, prot: Prot) SendError!void {
+        const r = try self.transport.ask(io, .{
+            .tag = .ptnode_put_entry,
+            .data = .{ .ptnode_put_entry = .{ .node = node, .index = index, .slot = slot, .frame = frame, .frame_off = frame_off, .prot = prot } },
+        });
+        try r.ptnode_put_entry.err.asError();
+    }
+
+    /// ptnodePutIndex installs an index entry in `node`'s page `index`, entry
+    /// `slot`, pointing at `child`'s page `child_index`.
+    pub fn ptnodePutIndex(self: *Client, io: std.Io, node: Cap.Token, index: u16, slot: u16, child: Cap.Token, child_index: u16) SendError!void {
+        const r = try self.transport.ask(io, .{
+            .tag = .ptnode_put_index,
+            .data = .{ .ptnode_put_index = .{ .node = node, .index = index, .slot = slot, .child = child, .child_index = child_index } },
+        });
+        try r.ptnode_put_index.err.asError();
+    }
+
+    /// ptnodeGet reads `node`'s page `index`, entry `slot`, and returns the
+    /// capability the entry names (a frame or a child node).
+    pub fn ptnodeGet(self: *Client, io: std.Io, node: Cap.Token, index: u16, slot: u16) SendError!Cap.Token {
+        const r = try self.transport.ask(io, .{
+            .tag = .ptnode_get,
+            .data = .{ .ptnode_get = .{ .node = node, .index = index, .slot = slot } },
+        });
+        try r.ptnode_get.err.asError();
+        return r.ptnode_get.payload;
+    }
+
+    /// ptnodeList reads up to `list_count` raw entries from `node`'s page
+    /// `index`, starting at entry `offset`. A request for more than
+    /// `list_count` is rejected.
+    pub fn ptnodeList(self: *Client, io: std.Io, node: Cap.Token, index: u16, offset: u16, count: u16) SendError!ListResult {
+        const r = try self.transport.ask(io, .{
+            .tag = .ptnode_list,
+            .data = .{ .ptnode_list = .{ .node = node, .index = index, .offset = offset, .count = count } },
+        });
+        try r.ptnode_list.err.asError();
+        return r.ptnode_list.payload;
+    }
+
+    /// ptnodeDelete clears `node`'s page `index`, entry `slot`.
+    pub fn ptnodeDelete(self: *Client, io: std.Io, node: Cap.Token, index: u16, slot: u16) SendError!void {
+        const r = try self.transport.ask(io, .{
+            .tag = .ptnode_delete,
+            .data = .{ .ptnode_delete = .{ .node = node, .index = index, .slot = slot } },
+        });
+        try r.ptnode_delete.err.asError();
+    }
+};
+
+/// vpn is the radix-tree index for `va` at `level`, where level 0 is the leaf
+/// level and each level takes 9 bits of the virtual address.
+pub fn vpn(va: u64, level: u5) u16 {
+    const shift: u6 = @intCast(Space.PAGE_LOG_BYTES + 9 * @as(u6, level));
+    return @intCast((va >> shift) & 0x1ff);
+}
+
+/// PageTable maps frames into a caller-built page table by walking it with the
+/// ptnode primitives. It allocates interior nodes from caller-provided pools,
+/// one pool per radix level, so the kernel never keeps a page-table allocator.
+///
+/// A pool is a ptnode capability naming a run of free nodes at one level. The
+/// caller builds it from memory it has minted and unmapped (so the pages have
+/// no userspace reference), then hands it over with `setPool`. Nodes are handed
+/// out in order; a space that outgrows its pool fails with `OutOfMemory` rather
+/// than allocating.
+pub const PageTable = struct {
+    client: *Client,
+    io: std.Io,
+    /// root is the capability naming the table's root node.
+    root: Cap.Token,
+    /// levels is how many radix levels the table has (4 on the machines dnu
+    /// supports).
+    levels: u5,
+    /// pools[level] is the node run to draw level-`level` nodes from.
+    pools: [max_levels]?Pool = @splat(null),
+    /// used[level] is how many nodes have been handed out from that pool.
+    used: [max_levels]u16 = @splat(0),
+
+    pub const max_levels = 5;
+
+    /// Pool is a run of free page-table nodes at one level.
+    pub const Pool = struct { cap: Cap.Token, count: u16 };
+
+    /// NodeRef names one node inside a ptnode run.
+    const NodeRef = struct { cap: Cap.Token, index: u16 };
+
+    /// init returns a builder over `root`.
+    pub fn init(client: *Client, io: std.Io, root: Cap.Token, levels: u5) PageTable {
+        return .{ .client = client, .io = io, .root = root, .levels = levels };
+    }
+
+    /// setPool installs the node run to allocate `level` nodes from.
+    pub fn setPool(self: *PageTable, level: u4, cap: Cap.Token, count: u16) void {
+        self.pools[level] = .{ .cap = cap, .count = count };
+    }
+
+    /// mapRange maps `count` pages of `frame` starting at page `frame_off` at
+    /// `va`, choosing the largest aligned block for each chunk. The frame's
+    /// size (from `memSize`) bounds the block size, since a block must be
+    /// aligned to it. The request count is logarithmic in the run; the kernel
+    /// writes one entry per block.
+    pub fn mapRange(self: *PageTable, va: u64, frame: Cap.Token, frame_off: u32, count: u64, prot: Prot) SendError!void {
+        const page_bytes: u64 = 4096;
+        const frame_bytes = try self.client.memSize(self.io, frame);
+        const max_block: u4 = 2;
+        var i: u64 = 0;
+        while (i < count) {
+            const at = va + i * page_bytes;
+            var level: u4 = 0;
+            var l: u4 = 1;
+            while (l <= max_block) : (l += 1) {
+                const pages = @as(u64, 1) << @intCast(9 * @as(u6, l));
+                const bytes = pages * page_bytes;
+                if (bytes > frame_bytes) break;
+                if (count - i < pages) break;
+                if (at & (bytes - 1) != 0) break;
+                if ((@as(u64, frame_off) + i) & (pages - 1) != 0) break;
+                level = l;
+            }
+            if (level == 0) {
+                const in_table = 512 - @as(u64, vpn(at, 0));
+                const chunk = @min(count - i, in_table);
+                const leaf = try self.ensure(at, 0);
+                try self.client.ptnodePutRange(self.io, leaf.cap, leaf.index, vpn(at, 0), frame, frame_off + @as(u32, @intCast(i)), @intCast(chunk), prot);
+                i += chunk;
+            } else {
+                const node = try self.ensure(at, level);
+                try self.client.ptnodePutBlock(self.io, node.cap, node.index, vpn(at, level), frame, frame_off + @as(u32, @intCast(i)), @intCast(level), prot);
+                i += @as(u64, 1) << @intCast(9 * @as(u6, level));
+            }
+        }
+    }
+
+    /// ensureRange creates the interior nodes covering every page in
+    /// `[at, at + bytes)`, so a later `ptnode` write to any of them finds a
+    /// path. It is how a caller pre-builds a region the kernel must reach,
+    /// such as the capability pipe.
+    pub fn ensureRange(self: *PageTable, at: u64, bytes: u64) SendError!void {
+        if (bytes == 0) return;
+        const end = std.math.add(u64, at, bytes) catch return error.CapDecryptFailed;
+        var p = std.mem.alignBackward(u64, at, 512 * Space.PAGE_BYTES);
+        while (p < end) : (p += 512 * Space.PAGE_BYTES) _ = try self.ensure(p, 0);
+    }
+
+    /// mapLeaves installs `count` pages of `frame` from page `frame_off` at
+    /// `va` using only 4 KiB leaves, so the result is removable with `unmap`
+    /// even when it is larger than one table.
+    pub fn mapLeaves(self: *PageTable, va: u64, frame: Cap.Token, frame_off: u32, count: u64, prot: Prot) SendError!void {
+        var i: u64 = 0;
+        while (i < count) {
+            const at = va + i * Space.PAGE_BYTES;
+            const in_table = 512 - @as(u64, vpn(at, 0));
+            const chunk = @min(count - i, in_table);
+            const leaf = try self.ensure(at, 0);
+            try self.client.ptnodePutRange(self.io, leaf.cap, leaf.index, vpn(at, 0), frame, frame_off + @as(u32, @intCast(i)), @intCast(chunk), prot);
+            i += chunk;
+        }
+    }
+
+    /// unmapRange clears every entry covering `bytes` from `va`, deleting the
+    /// largest aligned block that fits so a mapping made with `mapRange` comes
+    /// apart in one entry per block rather than one per page.
+    pub fn unmapRange(self: *PageTable, va: u64, bytes: u64) SendError!void {
+        var at = va;
+        var rem = bytes;
+        while (rem > 0) {
+            const gb = @as(u64, 1) << 30;
+            const mb = @as(u64, 1) << 21;
+            if (rem >= gb and at % gb == 0) {
+                if (self.tryDeleteLevel(at, 2)) {
+                    at += gb;
+                    rem -= gb;
+                    continue;
+                }
+            } else if (rem >= mb and at % mb == 0) {
+                if (self.tryDeleteLevel(at, 1)) {
+                    at += mb;
+                    rem -= mb;
+                    continue;
+                }
+            }
+            try self.unmap(at);
+            at += Space.PAGE_BYTES;
+            rem -= @min(rem, Space.PAGE_BYTES);
+        }
+    }
+
+    /// tryDeleteLevel removes the entry naming the whole block at `level`
+    /// covering `va`, if one exists.
+    fn tryDeleteLevel(self: *PageTable, va: u64, level: u4) bool {
+        const node = self.ensureNoAlloc(va, level) orelse return false;
+        self.client.ptnodeDelete(self.io, node.cap, node.index, vpn(va, level)) catch return false;
+        return true;
+    }
+
+    /// ensureNoAlloc is `ensure` without creating missing interior nodes.
+    fn ensureNoAlloc(self: *PageTable, va: u64, level: u4) ?NodeRef {
+        var node: NodeRef = .{ .cap = self.root, .index = 0 };
+        var l: u5 = self.levels - 1;
+        while (l > level) : (l -= 1) {
+            const existing = self.client.ptnodeGet(self.io, node.cap, node.index, vpn(va, l)) catch return null;
+            node = .{ .cap = existing, .index = 0 };
+        }
+        return node;
+    }
+
+    /// unmap clears the leaf at `va`.
+    pub fn unmap(self: *PageTable, va: u64) SendError!void {
+        const leaf = try self.ensure(va, 0);
+        try self.client.ptnodeDelete(self.io, leaf.cap, leaf.index, vpn(va, 0));
+    }
+
+    /// ensure returns the node at `level` covering `va`, creating the nodes on
+    /// the path that do not exist yet.
+    fn ensure(self: *PageTable, va: u64, level: u4) SendError!NodeRef {
+        if (self.levels == 0 or level >= self.levels) return error.CapDecryptFailed;
+        var node: NodeRef = .{ .cap = self.root, .index = 0 };
+        var l: u5 = self.levels - 1;
+        while (l > level) : (l -= 1) {
+            const existing: ?Cap.Token = self.client.ptnodeGet(self.io, node.cap, node.index, vpn(va, l)) catch |e| switch (e) {
+                error.NotMounted => null,
+                else => return e,
+            };
+            if (existing) |cap| {
+                node = .{ .cap = cap, .index = 0 };
+            } else {
+                const fresh = try self.allocNode(@intCast(l - 1));
+                try self.client.ptnodePutIndex(self.io, node.cap, node.index, vpn(va, l), fresh.cap, fresh.index);
+                node = fresh;
+            }
+        }
+        return node;
+    }
+
+    /// allocNode hands out the next node from `level`'s pool.
+    fn allocNode(self: *PageTable, level: u4) SendError!NodeRef {
+        const pool = self.pools[level] orelse return error.OutOfMemory;
+        if (self.used[level] >= pool.count) return error.OutOfMemory;
+        const index = self.used[level];
+        self.used[level] += 1;
+        return .{ .cap = pool.cap, .index = index };
+    }
 };
 
 /// Service is the environment's side of the capability service. It is the
@@ -867,26 +1370,19 @@ pub fn Service(comptime Thread: type) type {
             /// mint_space resolves `[addr, addr + len)` in the handler's space to the
             /// prefix of hardware pages behind it.
             mint_space: *const fn (ctx: ?*anyopaque, caller_id: Identity, addr: u64, len: u64) Error!MemPrefix,
-            /// mount maps `len` bytes of the pages named by `prefix` into
-            /// `target`'s space at `dst` and returns how many bytes it mapped.
-            /// A local mount names the caller's own identity, so
-            /// `target == caller_id`.
-            mount: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, prefix: MemPrefix, dst: MemPrefix, len: u64) Error!u64,
-            /// unmount drops the mount named by `dst` from `target`'s space.
-            unmount: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, dst: MemPrefix) Error!void,
             /// create makes one new identity for `id`, the identity the request
             /// came in under. `control_block` names the single page the kernel
             /// will store the new environment in; the server has already turned
             /// the sealed token into the hardware prefix behind it. `config` is
             /// the child's ecall queues, or null to inherit the caller's; the
             /// server has already turned the wire's `addr == 0` into null.
-            create: *const fn (ctx: ?*anyopaque, caller_id: Identity, control_block: MemPrefix, config: ?ECallConfig) Error!Identity,
+            create: *const fn (ctx: ?*anyopaque, caller_id: Identity, control_block: MemPrefix, root: ?PttNode, config: ?ECallConfig) Error!Identity,
             /// getState reads the hart state of `target`'s thread.
             getState: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity) Error!Thread,
-            /// waitFor reports the status of `target`'s thread if it has
-            /// exited, or null to ask the server to hold the request until
+            /// waitFor reports the stop event of `target`'s thread if it has
+            /// stopped, or null to ask the server to hold the request until
             /// it does.
-            waitFor: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity) Error!?u64,
+            waitFor: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity) Error!?Stop,
             /// setState installs the hart state of `target`'s thread.
             setState: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, state: Thread) Error!void,
             /// destroy removes `target` and everything it names, and returns
@@ -896,10 +1392,7 @@ pub fn Service(comptime Thread: type) type {
             /// space_refcount reports how many mounts the frame named by
             /// `frame` carries. `control` (MaxU32) means the kernel owns it as
             /// an environment's control block.
-            space_refcount: *const fn (ctx: ?*anyopaque, caller_id: Identity, frame: MemPrefix) Error!u32,
-            /// resolve returns the hardware address backing `addr` in the
-            /// caller's own space.
-            resolve: *const fn (ctx: ?*anyopaque, caller_id: Identity, addr: u64) Error!u64,
+            space_refcount: *const fn (ctx: ?*anyopaque, caller_id: Identity, frame: MemPrefix) Error!i64,
             /// schedSet puts `target`'s thread in `slice`.
             schedSet: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, slice: ComputeSlice) Error!void,
             /// schedGet reads the identity scheduled at `slice`, or null
@@ -916,6 +1409,33 @@ pub fn Service(comptime Thread: type) type {
             /// irq_bind routes the device interrupt named by `irq` to wake
             /// waiters on the word at `word` in the caller's space.
             irq_bind: *const fn (ctx: ?*anyopaque, caller_id: Identity, irq: u32, word: u64) Error!void,
+            /// ptnode_create reinterprets the frames named by `mem` as `count`
+            /// page-table nodes at `level` and returns their description.
+            /// get_root reads `target`'s page-table root.
+            get_root: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity) Error!NodeInfo,
+            /// set_root installs `root` as `target`'s page-table root.
+            set_root: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, root: PttNode) Error!void,
+            ptnode_create: *const fn (ctx: ?*anyopaque, caller_id: Identity, mem: MemPrefix, count: u16, level: u8) Error!NodeInfo,
+            /// ptnode_destroy turns a node capability back into the frame
+            /// prefix it was made from, failing if any node is still
+            /// referenced.
+            ptnode_destroy: *const fn (ctx: ?*anyopaque, caller_id: Identity, node: PttNode) Error!MemPrefix,
+            /// ptnode_put_entry installs a leaf mapping in `node`, slot `slot`,
+            /// backed by `frame`.
+            ptnode_put_entry: *const fn (ctx: ?*anyopaque, caller_id: Identity, node: PttNode, index: u16, slot: u16, frame: MemPrefix, frame_off: u32, prot: Prot) Error!void,
+            /// ptnode_put_range installs `count` consecutive leaves in `node`.
+            ptnode_put_range: *const fn (ctx: ?*anyopaque, caller_id: Identity, node: PttNode, index: u16, slot: u16, frame: MemPrefix, frame_off: u32, count: u16, prot: Prot) Error!void,
+            /// ptnode_put_block installs a block mapping in `node`.
+            ptnode_put_block: *const fn (ctx: ?*anyopaque, caller_id: Identity, node: PttNode, index: u16, slot: u16, frame: MemPrefix, frame_off: u32, level: u8, prot: Prot) Error!void,
+            /// ptnode_put_index installs an index entry in `node`, slot `slot`,
+            /// pointing at `child`.
+            ptnode_put_index: *const fn (ctx: ?*anyopaque, caller_id: Identity, node: PttNode, index: u16, slot: u16, child: PttNode, child_index: u16) Error!void,
+            /// ptnode_get reads `node`, slot `slot` and describes the entry.
+            ptnode_get: *const fn (ctx: ?*anyopaque, caller_id: Identity, node: PttNode, index: u16, slot: u16) Error!EntryInfo,
+            /// ptnode_list reads a window of raw entries from `node`.
+            ptnode_list: *const fn (ctx: ?*anyopaque, caller_id: Identity, node: PttNode, index: u16, offset: u16, count: u16) Error!ListResult,
+            /// ptnode_delete clears `node`, slot `slot`.
+            ptnode_delete: *const fn (ctx: ?*anyopaque, caller_id: Identity, node: PttNode, index: u16, slot: u16) Error!void,
         };
 
         /// init erases a concrete handler and its context.
@@ -926,19 +1446,13 @@ pub fn Service(comptime Thread: type) type {
         pub fn mint_space(self: Self, caller_id: Identity, addr: u64, len: u64) Error!MemPrefix {
             return self.vtable.mint_space(self.ctx, caller_id, addr, len);
         }
-        pub fn mount(self: Self, caller_id: Identity, target: Identity, prefix: MemPrefix, dst: MemPrefix, len: u64) Error!u64 {
-            return self.vtable.mount(self.ctx, caller_id, target, prefix, dst, len);
-        }
-        pub fn unmount(self: Self, caller_id: Identity, target: Identity, dst: MemPrefix) Error!void {
-            return self.vtable.unmount(self.ctx, caller_id, target, dst);
-        }
-        pub fn create(self: Self, caller_id: Identity, control_block: MemPrefix, config: ?ECallConfig) Error!Identity {
-            return self.vtable.create(self.ctx, caller_id, control_block, config);
+        pub fn create(self: Self, caller_id: Identity, control_block: MemPrefix, root: ?PttNode, config: ?ECallConfig) Error!Identity {
+            return self.vtable.create(self.ctx, caller_id, control_block, root, config);
         }
         pub fn getState(self: Self, caller_id: Identity, target: Identity) Error!Thread {
             return self.vtable.getState(self.ctx, caller_id, target);
         }
-        pub fn waitFor(self: Self, caller_id: Identity, target: Identity) Error!?u64 {
+        pub fn waitFor(self: Self, caller_id: Identity, target: Identity) Error!?Stop {
             return self.vtable.waitFor(self.ctx, caller_id, target);
         }
         pub fn setState(self: Self, caller_id: Identity, target: Identity, state: Thread) Error!void {
@@ -947,11 +1461,8 @@ pub fn Service(comptime Thread: type) type {
         pub fn destroy(self: Self, caller_id: Identity, target: Identity) Error!MemPrefix {
             return self.vtable.destroy(self.ctx, caller_id, target);
         }
-        pub fn space_refcount(self: Self, caller_id: Identity, frame: MemPrefix) Error!u32 {
+        pub fn space_refcount(self: Self, caller_id: Identity, frame: MemPrefix) Error!i64 {
             return self.vtable.space_refcount(self.ctx, caller_id, frame);
-        }
-        pub fn resolve(self: Self, caller_id: Identity, addr: u64) Error!u64 {
-            return self.vtable.resolve(self.ctx, caller_id, addr);
         }
         pub fn schedSet(self: Self, caller_id: Identity, target: Identity, slice: ComputeSlice) Error!void {
             return self.vtable.schedSet(self.ctx, caller_id, target, slice);
@@ -970,6 +1481,39 @@ pub fn Service(comptime Thread: type) type {
         }
         pub fn irq_bind(self: Self, caller_id: Identity, irq: u32, word: u64) Error!void {
             return self.vtable.irq_bind(self.ctx, caller_id, irq, word);
+        }
+        pub fn get_root(self: Self, caller_id: Identity, target: Identity) Error!NodeInfo {
+            return self.vtable.get_root(self.ctx, caller_id, target);
+        }
+        pub fn set_root(self: Self, caller_id: Identity, target: Identity, root: PttNode) Error!void {
+            return self.vtable.set_root(self.ctx, caller_id, target, root);
+        }
+        pub fn ptnode_create(self: Self, caller_id: Identity, mem: MemPrefix, count: u16, level: u8) Error!NodeInfo {
+            return self.vtable.ptnode_create(self.ctx, caller_id, mem, count, level);
+        }
+        pub fn ptnode_destroy(self: Self, caller_id: Identity, node: PttNode) Error!MemPrefix {
+            return self.vtable.ptnode_destroy(self.ctx, caller_id, node);
+        }
+        pub fn ptnode_put_entry(self: Self, caller_id: Identity, node: PttNode, index: u16, slot: u16, frame: MemPrefix, frame_off: u32, prot: Prot) Error!void {
+            return self.vtable.ptnode_put_entry(self.ctx, caller_id, node, index, slot, frame, frame_off, prot);
+        }
+        pub fn ptnode_put_range(self: Self, caller_id: Identity, node: PttNode, index: u16, slot: u16, frame: MemPrefix, frame_off: u32, count: u16, prot: Prot) Error!void {
+            return self.vtable.ptnode_put_range(self.ctx, caller_id, node, index, slot, frame, frame_off, count, prot);
+        }
+        pub fn ptnode_put_block(self: Self, caller_id: Identity, node: PttNode, index: u16, slot: u16, frame: MemPrefix, frame_off: u32, level: u8, prot: Prot) Error!void {
+            return self.vtable.ptnode_put_block(self.ctx, caller_id, node, index, slot, frame, frame_off, level, prot);
+        }
+        pub fn ptnode_put_index(self: Self, caller_id: Identity, node: PttNode, index: u16, slot: u16, child: PttNode, child_index: u16) Error!void {
+            return self.vtable.ptnode_put_index(self.ctx, caller_id, node, index, slot, child, child_index);
+        }
+        pub fn ptnode_get(self: Self, caller_id: Identity, node: PttNode, index: u16, slot: u16) Error!EntryInfo {
+            return self.vtable.ptnode_get(self.ctx, caller_id, node, index, slot);
+        }
+        pub fn ptnode_list(self: Self, caller_id: Identity, node: PttNode, index: u16, offset: u16, count: u16) Error!ListResult {
+            return self.vtable.ptnode_list(self.ctx, caller_id, node, index, offset, count);
+        }
+        pub fn ptnode_delete(self: Self, caller_id: Identity, node: PttNode, index: u16, slot: u16) Error!void {
+            return self.vtable.ptnode_delete(self.ctx, caller_id, node, index, slot);
         }
     };
 }
@@ -1052,6 +1596,9 @@ pub fn Server(comptime Thread: type) type {
             self.lock();
             defer self.unlock();
             _ = self.drainNotify();
+            // Do not consume a request we cannot answer: a full reply lane would
+            // drop the reply and hang the client.
+            if (!self.pipe.lane(self.asker.base + 1).hasRoom(@sizeOf(P.Response))) return false;
             var request: P.Request = undefined;
             if (self.pipe.lane(self.asker.base).tryConsume(std.mem.asBytes(&request)) == null) return false;
             const body = serveHandle(self, request.req_id, request.body) orelse return true;
@@ -1064,7 +1611,7 @@ pub fn Server(comptime Thread: type) type {
         /// exited with `status`, and reports whether it answered any. A waiter
         /// fields its `waitFor` on its own capability server, so the kernel asks
         /// every server, not just the target's.
-        pub fn halted(self: *@This(), target: Identity, status: u64) bool {
+        pub fn halted(self: *@This(), target: Identity, stop: Stop) bool {
             self.lock();
             defer self.unlock();
             var answered = false;
@@ -1076,7 +1623,7 @@ pub fn Server(comptime Thread: type) type {
                 }
                 const response = P.Response{
                     .req_id = self.pending_wait[i].req_id,
-                    .body = .{ .waitFor = .{ .payload = status, .err = .OK } },
+                    .body = .{ .waitFor = .{ .payload = stop, .err = .OK } },
                 };
                 _ = self.pipe.lane(self.asker.base + 1).tryProduce(std.mem.asBytes(&response));
                 answered = true;
@@ -1120,6 +1667,7 @@ pub fn Server(comptime Thread: type) type {
                 .get_state = true,
                 .set_state = true,
                 .destroy = true,
+                .root = true,
             } }, .tag = .iden };
             return cap.encrypt(&deriveKey(self.secret, self.id));
         }
@@ -1173,25 +1721,6 @@ pub fn Server(comptime Thread: type) type {
                         cap_b.encrypt(&deriveKey(self.secret, self.id)),
                     }, .err = .OK } };
                 },
-                .mount => {
-                    const m = req.data.mount;
-                    // `iden` selects the target identity; it is sealed for this
-                    // server, so the server can open it even though the space it
-                    // names is another identity's.
-                    const iden = Cap.decrypt(&deriveKey(self.secret, self.id), m.iden) catch return error.CapDecryptFailed;
-                    if (iden.tag != .iden) return error.CapDecryptFailed;
-                    const contents = Cap.decrypt(&deriveKey(self.secret, self.id), m.contents) catch return error.CapDecryptFailed;
-                    if (contents.tag != .mem) return error.CapDecryptFailed;
-                    const count = try self.service.mount(self.id, iden.target.iden.id, contents.target.shared.prefix, m.dst, m.len);
-                    return .{ .mount = .{ .payload = count, .err = .OK } };
-                },
-                .unmount => {
-                    const m = req.data.unmount;
-                    const iden = Cap.decrypt(&deriveKey(self.secret, self.id), m.iden) catch return error.CapDecryptFailed;
-                    if (iden.tag != .iden) return error.CapDecryptFailed;
-                    try self.service.unmount(self.id, iden.target.iden.id, m.dst);
-                    return .{ .unmount = .{ .payload = {}, .err = .OK } };
-                },
                 .transfer => {
                     const t = req.data.transfer;
                     const cap = Cap.decrypt(&deriveKey(self.secret, self.id), t.tok) catch return error.CapDecryptFailed;
@@ -1204,10 +1733,17 @@ pub fn Server(comptime Thread: type) type {
                     const c = req.data.create;
                     const block = Cap.decrypt(&deriveKey(self.secret, self.id), c.control_block) catch return error.CapDecryptFailed;
                     if (block.tag != .mem) return error.CapDecryptFailed;
+                    // An all-zero root token means the kernel owns the page
+                    // tables; a ptnode token installs a caller-built tree.
+                    const root: ?PttNode = if (std.mem.allEqual(u8, c.root[0..], 0)) null else blk: {
+                        const r = Cap.decrypt(&deriveKey(self.secret, self.id), c.root) catch return error.CapDecryptFailed;
+                        if (r.tag != .ptnode) return error.CapDecryptFailed;
+                        break :blk r.target.ptnode;
+                    };
                     // The wire has no tag: a zero `addr` is what "inherit"
                     // looks like, so the service only sees the override.
                     const config: ?ECallConfig = if (c.ecall.addr == 0) null else c.ecall;
-                    const new_id = try self.service.create(self.id, block.target.shared.prefix, config);
+                    const new_id = try self.service.create(self.id, block.target.shared.prefix, root, config);
                     return .{ .create = .{ .payload = .{
                         .id = new_id,
                         .cap = self.identityCap(new_id),
@@ -1226,8 +1762,8 @@ pub fn Server(comptime Thread: type) type {
                     const iden = Cap.decrypt(&deriveKey(self.secret, self.id), m.iden) catch return error.CapDecryptFailed;
                     if (iden.tag != .iden) return error.CapDecryptFailed;
                     if (!iden.target.iden.get_state) return error.PermissionDenied;
-                    if (try self.service.waitFor(self.id, iden.target.iden.id)) |status| {
-                        return .{ .waitFor = .{ .payload = status, .err = .OK } };
+                    if (try self.service.waitFor(self.id, iden.target.iden.id)) |stop| {
+                        return .{ .waitFor = .{ .payload = stop, .err = .OK } };
                     }
                     // Not halted yet: hold the request and answer it from
                     // `halted` when the thread exits.
@@ -1300,17 +1836,146 @@ pub fn Server(comptime Thread: type) type {
                     const count = try self.service.space_refcount(self.id, frame.target.shared.prefix);
                     return .{ .space_refcount = .{ .payload = count, .err = .OK } };
                 },
-                .resolve => {
-                    const m = req.data.resolve;
-                    const phys = try self.service.resolve(self.id, m.addr);
-                    return .{ .resolve = .{ .payload = phys, .err = .OK } };
-                },
                 .irq_bind => {
                     const m = req.data.irq_bind;
                     const irq_cap = Cap.decrypt(&deriveKey(self.secret, self.id), m.token) catch return error.CapDecryptFailed;
                     if (irq_cap.tag != .irq) return error.CapDecryptFailed;
                     try self.service.irq_bind(self.id, irq_cap.target.irq.irq, m.word);
                     return .{ .irq_bind = .{ .payload = {}, .err = .OK } };
+                },
+                .get_root => {
+                    const m = req.data.get_root;
+                    const iden = Cap.decrypt(&deriveKey(self.secret, self.id), m.iden) catch return error.CapDecryptFailed;
+                    if (iden.tag != .iden) return error.CapDecryptFailed;
+                    if (!iden.target.iden.root) return error.PermissionDenied;
+                    const info = try self.service.get_root(self.id, iden.target.iden.id);
+                    const cap: Cap = .{ .target = .{ .ptnode = .{
+                        .base = @intCast(info.base),
+                        .count = info.count,
+                        .level = @intCast(info.level),
+                        .read = true,
+                        .write = true,
+                        .execute = true,
+                    } }, .tag = .ptnode };
+                    return .{ .get_root = .{ .payload = cap.encrypt(&deriveKey(self.secret, self.id)), .err = .OK } };
+                },
+                .mem_size => {
+                    const m = req.data.mem_size;
+                    const frame = Cap.decrypt(&deriveKey(self.secret, self.id), m.frame) catch return error.CapDecryptFailed;
+                    if (frame.tag != .mem) return error.CapDecryptFailed;
+                    return .{ .mem_size = .{ .payload = frame.target.shared.prefix.bytes(), .err = .OK } };
+                },
+                .set_root => {
+                    const m = req.data.set_root;
+                    const iden = Cap.decrypt(&deriveKey(self.secret, self.id), m.iden) catch return error.CapDecryptFailed;
+                    if (iden.tag != .iden) return error.CapDecryptFailed;
+                    if (!iden.target.iden.root) return error.PermissionDenied;
+                    const root = Cap.decrypt(&deriveKey(self.secret, self.id), m.root) catch return error.CapDecryptFailed;
+                    if (root.tag != .ptnode) return error.CapDecryptFailed;
+                    try self.service.set_root(self.id, iden.target.iden.id, root.target.ptnode);
+                    return .{ .set_root = .{ .payload = {}, .err = .OK } };
+                },
+                .ptnode_create => {
+                    const m = req.data.ptnode_create;
+                    const mem = Cap.decrypt(&deriveKey(self.secret, self.id), m.mem) catch return error.CapDecryptFailed;
+                    if (mem.tag != .mem) return error.CapDecryptFailed;
+                    const info = try self.service.ptnode_create(self.id, mem.target.shared.prefix, m.count, m.level);
+                    const cap: Cap = .{ .target = .{ .ptnode = .{
+                        .base = @intCast(info.base),
+                        .count = info.count,
+                        .level = @intCast(info.level),
+                        .read = true,
+                        .write = true,
+                        .execute = true,
+                    } }, .tag = .ptnode };
+                    return .{ .ptnode_create = .{ .payload = cap.encrypt(&deriveKey(self.secret, self.id)), .err = .OK } };
+                },
+                .ptnode_destroy => {
+                    const m = req.data.ptnode_destroy;
+                    const node = Cap.decrypt(&deriveKey(self.secret, self.id), m.node) catch return error.CapDecryptFailed;
+                    if (node.tag != .ptnode) return error.CapDecryptFailed;
+                    const prefix = try self.service.ptnode_destroy(self.id, node.target.ptnode);
+                    const cap: Cap = .{ .target = .{ .shared = .{
+                        .prefix = prefix,
+                        .read = true,
+                        .write = true,
+                        .execute = false,
+                        .refcount = true,
+                    } }, .tag = .mem };
+                    return .{ .ptnode_destroy = .{ .payload = cap.encrypt(&deriveKey(self.secret, self.id)), .err = .OK } };
+                },
+                .ptnode_put_entry => {
+                    const m = req.data.ptnode_put_entry;
+                    const node = Cap.decrypt(&deriveKey(self.secret, self.id), m.node) catch return error.CapDecryptFailed;
+                    if (node.tag != .ptnode) return error.CapDecryptFailed;
+                    const frame = Cap.decrypt(&deriveKey(self.secret, self.id), m.frame) catch return error.CapDecryptFailed;
+                    if (frame.tag != .mem) return error.CapDecryptFailed;
+                    try self.service.ptnode_put_entry(self.id, node.target.ptnode, m.index, m.slot, frame.target.shared.prefix, m.frame_off, m.prot);
+                    return .{ .ptnode_put_entry = .{ .payload = {}, .err = .OK } };
+                },
+                .ptnode_put_range => {
+                    const m = req.data.ptnode_put_range;
+                    const node = Cap.decrypt(&deriveKey(self.secret, self.id), m.node) catch return error.CapDecryptFailed;
+                    if (node.tag != .ptnode) return error.CapDecryptFailed;
+                    const frame = Cap.decrypt(&deriveKey(self.secret, self.id), m.frame) catch return error.CapDecryptFailed;
+                    if (frame.tag != .mem) return error.CapDecryptFailed;
+                    try self.service.ptnode_put_range(self.id, node.target.ptnode, m.index, m.slot, frame.target.shared.prefix, m.frame_off, m.count, m.prot);
+                    return .{ .ptnode_put_range = .{ .payload = {}, .err = .OK } };
+                },
+                .ptnode_put_block => {
+                    const m = req.data.ptnode_put_block;
+                    const node = Cap.decrypt(&deriveKey(self.secret, self.id), m.node) catch return error.CapDecryptFailed;
+                    if (node.tag != .ptnode) return error.CapDecryptFailed;
+                    const frame = Cap.decrypt(&deriveKey(self.secret, self.id), m.frame) catch return error.CapDecryptFailed;
+                    if (frame.tag != .mem) return error.CapDecryptFailed;
+                    try self.service.ptnode_put_block(self.id, node.target.ptnode, m.index, m.slot, frame.target.shared.prefix, m.frame_off, m.level, m.prot);
+                    return .{ .ptnode_put_block = .{ .payload = {}, .err = .OK } };
+                },
+                .ptnode_put_index => {
+                    const m = req.data.ptnode_put_index;
+                    const node = Cap.decrypt(&deriveKey(self.secret, self.id), m.node) catch return error.CapDecryptFailed;
+                    if (node.tag != .ptnode) return error.CapDecryptFailed;
+                    const child = Cap.decrypt(&deriveKey(self.secret, self.id), m.child) catch return error.CapDecryptFailed;
+                    if (child.tag != .ptnode) return error.CapDecryptFailed;
+                    try self.service.ptnode_put_index(self.id, node.target.ptnode, m.index, m.slot, child.target.ptnode, m.child_index);
+                    return .{ .ptnode_put_index = .{ .payload = {}, .err = .OK } };
+                },
+                .ptnode_get => {
+                    const m = req.data.ptnode_get;
+                    const node = Cap.decrypt(&deriveKey(self.secret, self.id), m.node) catch return error.CapDecryptFailed;
+                    if (node.tag != .ptnode) return error.CapDecryptFailed;
+                    const info = try self.service.ptnode_get(self.id, node.target.ptnode, m.index, m.slot);
+                    const cap: Cap = switch (info.kind) {
+                        .frame => .{ .target = .{ .shared = .{
+                            .prefix = .{ .start = @intCast(info.phys), .log_size = Space.PAGE_LOG_BYTES },
+                            .read = info.read,
+                            .write = info.write,
+                            .execute = info.execute,
+                        } }, .tag = .mem },
+                        else => .{ .target = .{ .ptnode = .{
+                            .base = @intCast(info.phys),
+                            .count = info.count,
+                            .level = @intCast(info.level),
+                            .read = info.read,
+                            .write = info.write,
+                            .execute = info.execute,
+                        } }, .tag = .ptnode },
+                    };
+                    return .{ .ptnode_get = .{ .payload = cap.encrypt(&deriveKey(self.secret, self.id)), .err = .OK } };
+                },
+                .ptnode_list => {
+                    const m = req.data.ptnode_list;
+                    const node = Cap.decrypt(&deriveKey(self.secret, self.id), m.node) catch return error.CapDecryptFailed;
+                    if (node.tag != .ptnode) return error.CapDecryptFailed;
+                    const result = try self.service.ptnode_list(self.id, node.target.ptnode, m.index, m.offset, m.count);
+                    return .{ .ptnode_list = .{ .payload = result, .err = .OK } };
+                },
+                .ptnode_delete => {
+                    const m = req.data.ptnode_delete;
+                    const node = Cap.decrypt(&deriveKey(self.secret, self.id), m.node) catch return error.CapDecryptFailed;
+                    if (node.tag != .ptnode) return error.CapDecryptFailed;
+                    try self.service.ptnode_delete(self.id, node.target.ptnode, m.index, m.slot);
+                    return .{ .ptnode_delete = .{ .payload = {}, .err = .OK } };
                 },
                 else => return error.CapDecryptFailed,
             }
@@ -1326,21 +1991,30 @@ pub fn Server(comptime Thread: type) type {
                 .mint_space => .{ .mint_space = .{ .payload = @splat(0), .err = wire } },
                 .mint_compute => .{ .mint_compute = .{ .payload = @splat(0), .err = wire } },
                 .split_compute => .{ .split_compute = .{ .payload = std.mem.zeroes([2]Cap.Token), .err = wire } },
-                .mount => .{ .mount = .{ .payload = 0, .err = wire } },
-                .unmount => .{ .unmount = .{ .payload = {}, .err = wire } },
                 .transfer => .{ .transfer = .{ .payload = @splat(0), .err = wire } },
                 .create => .{ .create = .{ .payload = .{ .id = 0, .cap = @splat(0) }, .err = wire } },
                 .destroy => .{ .destroy = .{ .payload = @splat(0), .err = wire } },
                 .space_refcount => .{ .space_refcount = .{ .payload = 0, .err = wire } },
-                .resolve => .{ .resolve = .{ .payload = 0, .err = wire } },
                 .irq_bind => .{ .irq_bind = .{ .payload = {}, .err = wire } },
+                .get_root => .{ .get_root = .{ .payload = @splat(0), .err = wire } },
+                .set_root => .{ .set_root = .{ .payload = {}, .err = wire } },
+                .mem_size => .{ .mem_size = .{ .payload = 0, .err = wire } },
                 .setState => .{ .setState = .{ .payload = {}, .err = wire } },
                 .sched_set => .{ .sched_set = .{ .payload = {}, .err = wire } },
                 .sched_get => .{ .sched_get = .{ .payload = 0, .err = wire } },
                 .sched_unset => .{ .sched_unset = .{ .payload = @splat(0), .err = wire } },
                 .getState => .{ .getState = .{ .payload = std.mem.zeroes(Thread), .err = wire } },
-                .waitFor => .{ .waitFor = .{ .payload = 0, .err = wire } },
-                else => .{ .mount = .{ .payload = 0, .err = wire } },
+                .waitFor => .{ .waitFor = .{ .payload = .{}, .err = wire } },
+                .ptnode_create => .{ .ptnode_create = .{ .payload = @splat(0), .err = wire } },
+                .ptnode_destroy => .{ .ptnode_destroy = .{ .payload = @splat(0), .err = wire } },
+                .ptnode_put_entry => .{ .ptnode_put_entry = .{ .payload = {}, .err = wire } },
+                .ptnode_put_range => .{ .ptnode_put_range = .{ .payload = {}, .err = wire } },
+                .ptnode_put_block => .{ .ptnode_put_block = .{ .payload = {}, .err = wire } },
+                .ptnode_put_index => .{ .ptnode_put_index = .{ .payload = {}, .err = wire } },
+                .ptnode_get => .{ .ptnode_get = .{ .payload = @splat(0), .err = wire } },
+                .ptnode_list => .{ .ptnode_list = .{ .payload = .{}, .err = wire } },
+                .ptnode_delete => .{ .ptnode_delete = .{ .payload = {}, .err = wire } },
+                else => .{ .space_refcount = .{ .payload = 0, .err = wire } },
             };
         }
 

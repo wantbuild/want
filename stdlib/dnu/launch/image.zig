@@ -12,6 +12,9 @@ pub const TAG_CAP_MEMORY = "cap/memory";
 pub const TAG_CAP_COMPUTE = "cap/compute";
 /// TAG_CAP_IRQS tags the run of device interrupt capabilities the launcher mints.
 pub const TAG_CAP_IRQ = "cap/irq";
+/// TAG_CAP_PTT tags the run of bootstrap page-table node capabilities the
+/// launcher mints for the first process.
+pub const TAG_CAP_PTT = "cap/ptt";
 
 /// Protect is a mount's page protection: the read, write, and execute bits.
 pub const Protect = packed struct(u3) {
@@ -40,25 +43,25 @@ pub const Device = extern struct {
     };
 
     pub const Pipe = extern struct {
-        phys: u64,
+        phys: LocalAddr,
         config: Slice(dev.LaneSpec),
         /// side is which side of this pipe is mounted from the user's perspective, not the launcher
         side: dev.Origin,
     };
 
     pub const DynPipe = extern struct {
-        phys: u64,
+        phys: LocalAddr,
         initial_config: Slice(dev.LaneSpec),
         side: dev.Origin,
     };
 
     pub const UART = extern struct {
-        phys: u64,
+        phys: LocalAddr,
     };
 
     pub const Virtio = extern struct {
         /// phys is the first virtio-mmio device's register window.
-        phys: u64,
+        phys: HWAddr,
         /// pages is the total size of the virtio-mmio window.
         pages: u32,
         /// irq_base and irq_count name the device interrupt lines each
@@ -68,6 +71,17 @@ pub const Device = extern struct {
     };
 };
 
+/// LocalAddr is an address in the launcher's own (current) address space:
+/// something the launcher can dereference right now. `Mount.Source` and the
+/// machine devices name resources this way, so a userspace launcher can pass
+/// its own memory through page-table mappings or capabilities.
+pub const LocalAddr = u64;
+
+/// HWAddr is a hardware (device-visible) address, the kind a device model or a
+/// separately-addressed agent needs. Only the device that is not reached by a
+/// local mapping carries one.
+pub const HWAddr = u64;
+
 pub const TokenRun = extern struct {
     max_len: u32,
 };
@@ -76,6 +90,10 @@ pub const TokenRun = extern struct {
 /// environment. Everything is carried in the data; the launcher assumes no
 /// userspace address.
 pub const Mount = struct {
+    /// Virtio describes a region served out-of-process; `phys` is its hardware
+    /// address.
+    pub const Virtio = extern struct { phys: HWAddr, pages: u32 };
+
     dst: u64,
     /// len is the number of pages the mount occupies.
     len: u32,
@@ -88,9 +106,9 @@ pub const Mount = struct {
     pub const Source = union(SourceType) {
         /// Host-seeded bytes: `data` is loaded at physical `phys` before the
         /// machine starts, then the mount's pages from `phys` appear at dst.
-        seeded: struct { phys: u64, data: []const u8 },
+        seeded: struct { phys: LocalAddr, data: []const u8 },
         /// Hardware memory that is already populated, with no host seed.
-        mem: struct { phys: u64 },
+        mem: struct { phys: LocalAddr },
         /// Kernel-provided pages filled with `byte`. A zero byte means zeroed
         /// pages.
         fill: struct { byte: u8 },
@@ -109,13 +127,24 @@ pub const Mount = struct {
         /// dev_pipe is a region of memory containing a Pipe device.
         dev_pipe: Device.Pipe,
         dev_dynpipe: Device.DynPipe,
+
+        /// The launcher fills this region with bootstrap page-table node
+        /// capabilities (levels 0, 1, 2), zeroing any leftover bytes. The first
+        /// process maps its own scratch from them with `getRoot` + `ptnode`.
+        cap_ptt: TokenRun,
+
+        /// dev_virtio is a region a device outside the launcher serves. Unlike
+        /// the others its address is a hardware one (`HWAddr`), because the
+        /// serving device names it that way; the child reads it to address the
+        /// device's descriptors.
+        dev_virtio: Virtio,
     };
 };
 
 /// SourceType is the tag of `Mount.Source`, used as the on-image discriminant
 /// and in the child-visible handoff. Its value order matches the union
 /// members, so `@backingInt(m.src)` and `@enumFromInt` agree.
-pub const SourceType = enum(u32) { seeded, mem, fill, cap_mem, cap_compute, handoff, dev_pipe, dev_dynpipe };
+pub const SourceType = enum(u32) { seeded, mem, fill, cap_mem, cap_compute, handoff, dev_pipe, dev_dynpipe, cap_ptt, dev_virtio };
 
 /// Image is a user-mode image.
 /// It precisely describes all the usermode visible state including
@@ -267,6 +296,11 @@ pub fn encode(a: std.mem.Allocator, image: Image) ![]u8 {
             .fill => |f| rec.slots = f.byte,
             .cap_mem => |run| rec.slots = run.max_len,
             .cap_compute => |run| rec.slots = run.max_len,
+            .cap_ptt => |run| rec.slots = run.max_len,
+            .dev_virtio => |v| {
+                rec.phys = v.phys;
+                rec.slots = v.pages;
+            },
             .dev_pipe => |p| {
                 rec.phys = p.phys;
                 rec.side = @backingInt(p.side);
@@ -351,6 +385,8 @@ fn decodeMount(a: std.mem.Allocator, data: []const u8, i: usize) !Mount {
         .fill => .{ .fill = .{ .byte = @intCast(rec.slots) } },
         .cap_mem => .{ .cap_mem = .{ .max_len = rec.slots } },
         .cap_compute => .{ .cap_compute = .{ .max_len = rec.slots } },
+        .cap_ptt => .{ .cap_ptt = .{ .max_len = rec.slots } },
+        .dev_virtio => .{ .dev_virtio = .{ .phys = rec.phys, .pages = rec.slots } },
         .dev_pipe => .{ .dev_pipe = .{
             .phys = rec.phys,
             .config = Slice(dev.LaneSpec).init(@constCast(try decodeLanes(a, data, rec))),

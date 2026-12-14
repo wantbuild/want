@@ -404,6 +404,7 @@ pub const Server = struct {
         a: std.mem.Allocator,
         service: Service,
         cap_client: *caps.Client,
+        pt: *caps.PageTable,
         config: Config,
         queue_mem: []const u8,
     ) !Server {
@@ -415,7 +416,7 @@ pub const Server = struct {
         return .{
             .service = service,
             .caps = cap_client,
-            .mount_cache = try cache.Cache.init(a, cap_client, base, .{ .entries = config.cache_entries }),
+            .mount_cache = try cache.Cache.init(a, pt, base, .{ .entries = config.cache_entries }),
             .config = config,
             .pipe = pipe,
             .asker = .init(pipe),

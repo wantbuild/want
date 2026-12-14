@@ -1261,7 +1261,11 @@ fn runDnuGuest(
 ) !?vm.AMD64UOutcome {
     const program = (try usermodeElf(io, alloc, wo, program_name)) orelse return null;
     defer program.deinit(alloc);
-    if (!hasQemu(io)) return null;
+    if (!hasQemu(io)) {
+        // Not a skip: a test that boots a real VMM should say why it cannot.
+        std.debug.print("vm.amd64_u: qemu-system-x86_64 not found (searched WANT_QEMU and PATH)\n", .{});
+        return error.QemuNotFound;
+    }
     const bytes = try readFlatSegment(io, alloc, ro, program);
     defer alloc.free(bytes);
     const loaded = try Executor.loadElfImage(alloc, bytes);

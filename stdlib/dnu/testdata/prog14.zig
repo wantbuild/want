@@ -38,7 +38,9 @@ fn main(init: user.Init) !void {
     const me = caps.whoami(init.io) catch user.exit(0xee);
     const mem_mount = launch.findSource(boot_cfg, .cap_mem) orelse user.exit(0xee);
     const mem_region = @as([*]const u8, @ptrFromInt(mem_mount.dst))[0 .. @as(usize, mem_mount.len) * 4096];
-    const scratch_len = launch.mountMemory(caps, init.io, me.cap, launch.runTokens(mem_region), window_va) catch user.exit(0xee);
+    const ptt_mount = launch.findSource(boot_cfg, .cap_ptt) orelse user.exit(0xee);
+    const ptt_region = @as([*]const u8, @ptrFromInt(ptt_mount.dst))[0 .. @as(usize, ptt_mount.len) * 4096];
+    const scratch_len = launch.mountMemory(caps, init.io, me.cap, launch.runTokens(mem_region), launch.runTokens(ptt_region), window_va) catch user.exit(0xee);
     if (scratch_len < want) {
         uart.write("small\n");
         user.exit(0x41);

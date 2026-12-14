@@ -66,9 +66,11 @@ const Block = struct {
 caps_client: *caps.Client,
 mem_client: *mem.Client,
 io: std.Io,
-/// local is the identity capability `whoami` handed out, cached so a local
-/// mount can name the caller's own identity.
-local: ?caps.Cap.Token = null,
+/// pt is the page table of the caller's space, built in `init` from the
+/// caller's own root and node pools minted from dyn mem.
+pt: caps.PageTable = undefined,
+/// ready is whether `pt` was built (the identity had a root and pools).
+ready: bool = false,
 /// next is where the next block starts. It begins at the base the caller chose
 /// and only moves forward, so freed pages are unmapped but not handed out again.
 next: u64,
@@ -90,9 +92,20 @@ pub fn init(self: *PageAllocator, caps_client: *caps.Client, mem_client: *mem.Cl
         .caps_client = caps_client,
         .mem_client = mem_client,
         .io = io,
-        .local = null,
         .next = base,
     };
+}
+
+/// ensureTable builds the page table for the caller's own space on first use.
+/// It needs no pools: the parent that built the space pre-built the path over
+/// this allocator's window, so mapping into it only writes leaves.
+fn ensureTable(self: *PageAllocator) bool {
+    if (self.ready) return true;
+    const me = self.caps_client.whoami(self.io) catch return false;
+    const root = self.caps_client.getRoot(self.io, me.cap) catch return false;
+    self.pt = caps.PageTable.init(self.caps_client, self.io, root, 4);
+    self.ready = true;
+    return true;
 }
 
 /// allocator returns the `std.mem.Allocator` interface over this state.
@@ -112,6 +125,7 @@ const vtable = std.mem.Allocator.VTable{
 fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
     _ = ret_addr;
     const self: *PageAllocator = @ptrCast(@alignCast(ctx));
+    if (!self.ensureTable()) return null;
 
     const align_bytes: u64 = alignment.toByteUnits();
     const addr = std.mem.alignForward(u64, self.next, @max(align_bytes, page_size));
@@ -123,11 +137,7 @@ fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: us
     const pages = pageCount(len);
 
     const tok = self.mem_client.alloc(self.io, pages) catch return null;
-    const local = self.localIdentity() orelse {
-        self.mem_client.free(self.io, tok) catch {};
-        return null;
-    };
-    _ = self.caps_client.mount(self.io, local, .{ .start = @intCast(addr), .log_size = 0 }, tok, pages * page_size) catch {
+    self.pt.mapLeaves(addr, tok, 0, pages, .{ .read = true, .write = true, .execute = true }) catch {
         // The host buffer exists but could not be mapped: hand it back instead
         // of leaking it.
         self.mem_client.free(self.io, tok) catch {};
@@ -218,16 +228,13 @@ fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: u
 /// are the only ones known to be unmapped, so nothing can be mounted over. The
 /// extension is a fresh DynMem allocation, because the service cannot extend one.
 fn grow(self: *PageAllocator, slot: usize, extra: u64) bool {
+    if (!self.ensureTable()) return false;
     const block = &self.blocks[slot];
     if (block.addr + block.pages * page_size != self.next) return false;
     if (block.chunk_count == max_chunks) return false;
 
     const tok = self.mem_client.alloc(self.io, extra) catch return false;
-    const local = self.localIdentity() orelse {
-        self.mem_client.free(self.io, tok) catch {};
-        return false;
-    };
-    _ = self.caps_client.mount(self.io, local, .{ .start = @intCast(self.next), .log_size = 0 }, tok, extra * page_size) catch {
+    self.pt.mapLeaves(self.next, tok, 0, extra, .{ .read = true, .write = true, .execute = true }) catch {
         self.mem_client.free(self.io, tok) catch {};
         return false;
     };
@@ -248,6 +255,7 @@ fn grow(self: *PageAllocator, slot: usize, extra: u64) bool {
 /// chunks is refused: undoing a half-finished multi-chunk move is not worth the
 /// risk, and the caller's alloc + copy + free handles it.
 fn relocate(self: *PageAllocator, slot: usize, extra: u64, alignment: u64) ?u64 {
+    if (!self.ensureTable()) return null;
     const block = &self.blocks[slot];
     if (block.chunk_count != 1) return null;
 
@@ -258,13 +266,12 @@ fn relocate(self: *PageAllocator, slot: usize, extra: u64, alignment: u64) ?u64 
     // The extension first, then the block's own pages. Both new mappings are
     // established before the old one is touched, so the data never becomes
     // unreachable.
-    const local = self.localIdentity() orelse return null;
     const tok = self.mem_client.alloc(self.io, extra) catch return null;
-    _ = self.caps_client.mount(self.io, local, .{ .start = @intCast(at + pages * page_size), .log_size = 0 }, tok, extra * page_size) catch {
+    self.pt.mapLeaves(at + pages * page_size, tok, 0, extra, .{ .read = true, .write = true, .execute = true }) catch {
         self.mem_client.free(self.io, tok) catch {};
         return null;
     };
-    _ = self.caps_client.mount(self.io, local, .{ .start = @intCast(at), .log_size = 0 }, block.chunks[0].tok, pages * page_size) catch {
+    self.pt.mapLeaves(at, block.chunks[0].tok, 0, pages, .{ .read = true, .write = true, .execute = true }) catch {
         _ = unmount(self, at + pages * page_size, extra);
         self.mem_client.free(self.io, tok) catch {};
         return null;
@@ -285,21 +292,8 @@ fn relocate(self: *PageAllocator, slot: usize, extra: u64, alignment: u64) ?u64 
 /// whether it worked. The region names the whole chunk, so one request releases
 /// every page of it.
 fn unmount(self: *PageAllocator, addr: u64, pages: u64) bool {
-    const local = self.localIdentity() orelse return false;
-    const dst: caps.MemPrefix = .{
-        .start = @intCast(addr),
-        .log_size = @intCast(std.math.log2_int(u64, pages * page_size)),
-    };
-    self.caps_client.unmount(self.io, local, dst) catch return false;
+    self.pt.unmapRange(addr, pages * page_size) catch return false;
     return true;
-}
-
-/// localIdentity returns the cached identity capability, asking `whoami` once.
-fn localIdentity(self: *PageAllocator) ?caps.Cap.Token {
-    if (self.local) |t| return t;
-    const who = self.caps_client.whoami(self.io) catch return null;
-    self.local = who.cap;
-    return self.local.?;
 }
 
 /// freeSlot returns an unused table slot.

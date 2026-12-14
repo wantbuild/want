@@ -218,6 +218,12 @@ phnum: u64 = 0,
 slice: ?cap.Cap.Token = null,
 slice_len: u32 = 0,
 slice_part: u32 = 0,
+/// pt_table is the process's shared page-table builder. Every thread uses
+/// the same root, so a mapping made for one thread is visible to all, which
+/// is what `clone(CLONE_VM)` and pthreads need.
+pt_table: cap.PageTable = undefined,
+/// pt_ready is set once `ensureDomain` has minted the shared root and pools.
+pt_ready: bool = false,
 /// now_nanos is the guest's clock. dnu has a clock service, but a hosted
 /// program only needs a monotonic count, and owning the counter keeps the
 /// emulator independent of a pipe the host may not have mapped.
@@ -273,6 +279,40 @@ pub fn result(r: SyscallError!Result) Result {
 
 // -- memory ------------------------------------------------------------
 
+/// ensureDomain mints this process's page-table root and per-level pools from
+/// its own memory the first time it is needed. Every thread shares the one
+/// root, so the kernel keeps no allocator and a mapping is process-wide.
+fn ensureDomain(self: *Process) SyscallError!void {
+    if (self.pt_ready) return;
+    const pool_pages: u16 = 8;
+    const pool_bytes: u64 = @as(u64, pool_pages) * page_bytes;
+    // One page-aligned run: the root page, then three pool runs at 32 KiB
+    // offsets. `mint_space` only needs each sub-range page-aligned with a
+    // power-of-two byte length, not aligned to that length.
+    const domain_bytes: u64 = 4 * pool_bytes;
+    const mem = self.linux.alloc.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(page_bytes), @intCast(domain_bytes)) catch return error.NoMemory;
+    @memset(mem, 0);
+    const base = @intFromPtr(mem.ptr);
+    const root_tok = self.linux.caps.mint_space(self.linux.io, base, page_bytes) catch return error.NoMemory;
+    const l0_tok = self.linux.caps.mint_space(self.linux.io, base + pool_bytes, pool_bytes) catch return error.NoMemory;
+    const l1_tok = self.linux.caps.mint_space(self.linux.io, base + 2 * pool_bytes, pool_bytes) catch return error.NoMemory;
+    const l2_tok = self.linux.caps.mint_space(self.linux.io, base + 3 * pool_bytes, pool_bytes) catch return error.NoMemory;
+    // The frames must have no userspace reference before the kernel can take
+    // them as page-table nodes, so drop our own mapping of the run.
+    if (self.linux.ownTable()) |tbl| {
+        tbl.unmapRange(base, domain_bytes) catch {};
+    }
+    const root = self.linux.caps.ptnodeCreate(self.linux.io, root_tok, 1, 3) catch return error.NoMemory;
+    const p0 = self.linux.caps.ptnodeCreate(self.linux.io, l0_tok, pool_pages, 0) catch return error.NoMemory;
+    const p1 = self.linux.caps.ptnodeCreate(self.linux.io, l1_tok, pool_pages, 1) catch return error.NoMemory;
+    const p2 = self.linux.caps.ptnodeCreate(self.linux.io, l2_tok, pool_pages, 2) catch return error.NoMemory;
+    self.pt_table = cap.PageTable.init(self.linux.caps, self.linux.io, root, 4);
+    self.pt_table.setPool(0, p0, pool_pages);
+    self.pt_table.setPool(1, p1, pool_pages);
+    self.pt_table.setPool(2, p2, pool_pages);
+    self.pt_ready = true;
+}
+
 /// allocRun asks the host for `bytes` (rounded up to a power-of-two page
 /// run) and returns the mapping plus a capability naming it.
 fn allocRun(self: *Process, bytes: u64) SyscallError!Run {
@@ -317,12 +357,21 @@ fn reserve(self: *Process, va: u64, len: u64) SyscallError!void {
     try self.record(.{ .start = va, .len = bytes, .prot = PROT.NONE });
 }
 
-/// mountAll maps `len` bytes of a run into every live thread.
+/// mountAll maps `len` bytes of a run into the process's shared table. One
+/// mapping serves every thread, since they all point at the same root.
 fn mountAll(self: *Process, dst: cap.MemPrefix, tok: cap.Cap.Token, len: u64) !void {
-    for (self.threads) |maybe| {
-        const t = maybe orelse continue;
-        if (t.exited) continue;
-        _ = try self.linux.caps.mount(self.linux.io, t.cap, dst, tok, len);
+    try self.ensureDomain();
+    const pages = len / page_bytes;
+    try self.pt_table.mapRange(dst.start, tok, 0, pages, .{ .read = true, .write = true, .execute = true });
+}
+
+/// mapAllRegions maps every backed region into the process's shared table. It
+/// is how a fork child inherits the parent's pages after minting its own root.
+fn mapAllRegions(self: *Process) void {
+    for (self.regions[0..self.region_count]) |region| {
+        if (region.host == null) continue;
+        const tok = self.mintRegion(region) catch continue;
+        self.mountAll(.{ .start = @intCast(region.start), .log_size = 0 }, tok, region.len) catch continue;
     }
 }
 
@@ -597,24 +646,20 @@ fn createThread(self: *Process) SyscallError!*Thread {
         .resp_queue_len = cfg.resp_queue_len,
     };
     // The new environment's state lives in a page of our memory; the kernel
-    // takes the page over, so it is never mapped into the child.
+    // takes the page over, so it is never mapped into the child. A page with a
+    // userspace reference cannot be claimed, so drop our own mapping first.
     const block = try self.allocRun(page_bytes);
-    const child = self.linux.caps.create(self.linux.io, block.tok, config) catch return error.NoMemory;
+    if (self.linux.ownTable()) |tbl| {
+        tbl.unmapRange(@intFromPtr(block.host), page_bytes) catch {};
+    }
+    try self.ensureDomain();
+    // Every thread shares the process's one root, so the new environment sees
+    // every mapping already made and needs none of its own.
+    const child = self.linux.caps.create(self.linux.io, block.tok, self.pt_table.root, config) catch return error.NoMemory;
     t.id = child.id;
     t.cap = child.cap;
     t.tid = self.next_tid;
     self.next_tid += 1;
-
-    // Mount every live region into the new environment so it shares memory.
-    for (self.regions[0..self.region_count]) |region| {
-        if (region.host == null) continue;
-        const mem = cap.MemPrefix{
-            .start = @intCast(region.start),
-            .log_size = @intCast(std.math.log2_int(u64, region.run)),
-        };
-        const tok = self.mintRegion(region) catch continue;
-        _ = self.linux.caps.mount(self.linux.io, child.cap, mem, tok, region.len) catch {};
-    }
 
     self.threads[slot] = t;
     return t;
@@ -1205,21 +1250,8 @@ pub fn sysMprotect(self: *Process, addr: u64, len: u64, prot: u64) SyscallError!
 /// protocol names a mapping by a power-of-two prefix, so a non-power-of-two
 /// range is unmounted as the sum of its aligned power-of-two pieces.
 fn unmountRange(self: *Process, at0: u64, len: u64) void {
-    var at = at0;
-    var rem = len;
-    while (rem > 0) {
-        var lg: u6 = @intCast(std.math.log2_int(u64, rem));
-        while (lg > 0 and (at & ((@as(u64, 1) << lg) - 1)) != 0) lg -= 1;
-        const dst = cap.MemPrefix{ .start = @intCast(at), .log_size = @intCast(lg) };
-        for (self.threads) |maybe| {
-            const t = maybe orelse continue;
-            if (t.exited) continue;
-            self.linux.caps.unmount(self.linux.io, t.cap, dst) catch {};
-        }
-        const chunk = @as(u64, 1) << lg;
-        at += chunk;
-        rem -= chunk;
-    }
+    if (!self.pt_ready) return;
+    self.pt_table.unmapRange(at0, len) catch {};
 }
 
 /// sysMunmap releases the committed regions fully inside `[va, va + len)`:
@@ -1575,6 +1607,11 @@ fn forkChild(self: *Process, t: *Thread) SyscallError!*Process {
     }
     child.initFds();
     child.initCompute();
+    // The child gets its own root and maps the copied regions into it; it does
+    // not share the parent's page table, so a store in one does not reach the
+    // other.
+    child.ensureDomain() catch return error.NoMemory;
+    child.mapAllRegions();
     const ct = try child.createThread();
     child.root = ct;
     var state = self.linux.caps.getState(self.linux.io, t.cap) catch return error.NoMemory;

@@ -875,7 +875,8 @@ pub fn build(b: *std.Build) void {
     // `exec-<name>` step (see exec_test_groups above), so e.g.
     // `zig build exec-mvm` rebuilds and runs only the mvm executor's tests.
     const exec_step = b.step("exec", "Build and test every exec module");
-    exec_step.dependOn(&b.addRunArtifact(exec_tests).step);
+    const exec_all_run = b.addRunArtifact(exec_tests);
+    exec_step.dependOn(&exec_all_run.step);
     for (exec_test_runs, exec_test_groups) |run, group| {
         const step = b.step(group.step, group.desc);
         step.dependOn(&run.step);
@@ -964,13 +965,26 @@ pub fn build(b: *std.Build) void {
     // they must depend on the install steps; otherwise changing linuxemu leaves
     // the test reading a stale ELF (the build runner has no other reason to
     // rebuild it).
-    for (exec_test_runs, exec_test_groups) |run, group| {
-        if (std.mem.eql(u8, group.step, "exec-vm")) {
-            run.step.dependOn(dnu_payloads.linuxemu_amd64);
-            run.step.dependOn(dnu_payloads.linuxemu_riscv64);
-            run.step.dependOn(dnu_payloads.httpguest_amd64);
-            run.step.dependOn(dnu_payloads.github_guest_amd64);
-            run.step.dependOn(dnu_payloads.cloudflare_guest_amd64);
+    //
+    // The aggregate `exec` step runs the unfiltered artifact, which contains
+    // the same usermode tests, so it needs the installs too. Without them
+    // `zig build exec` (and therefore `zig build test`) boots whatever guest
+    // ELF already sits in zig-out/bin, which can predate host-side ABI changes
+    // and fail inside the guest.
+    const dnu_payload_steps = [_]*std.Build.Step{
+        dnu_payloads.linuxemu_amd64,
+        dnu_payloads.linuxemu_riscv64,
+        dnu_payloads.guest_amd64,
+        dnu_payloads.guest_riscv64,
+        dnu_payloads.httpguest_amd64,
+        dnu_payloads.httpguest_riscv64,
+        dnu_payloads.github_guest_amd64,
+        dnu_payloads.cloudflare_guest_amd64,
+    };
+    for (dnu_payload_steps) |payload_step| {
+        exec_all_run.step.dependOn(payload_step);
+        for (exec_test_runs, exec_test_groups) |run, group| {
+            if (std.mem.eql(u8, group.step, "exec-vm")) run.step.dependOn(payload_step);
         }
     }
 

@@ -1578,6 +1578,7 @@ fn parallelAttempt(
     // The concurrency limit covers a HEAD probe per URL plus the chunk window.
     var threaded = std.Io.Threaded.init(jc.allocator, .{
         .stack_size = chunk_stack_size,
+        .async_limit = .unlimited,
         .concurrent_limit = .limited(@max(max_chunk_workers, urls.len)),
     });
     defer threaded.deinit();

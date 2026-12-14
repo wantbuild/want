@@ -111,6 +111,14 @@ pub const Linux = struct {
     /// emulator answers `/proc/self/exe` (open and readlink) with it, so a
     /// program that looks up its own executable finds a real path.
     guest_path: []const u8 = &.{},
+    /// own is the capability naming this emulator process, cached from
+    /// `whoami`. It is how the emulator drops a mapping from its own space.
+    own: ?cap.Cap.Token = null,
+    /// own_table is the page table of the emulator's own space, built lazily
+    /// from its root. Unmounting never allocates nodes, so it needs no pools:
+    /// it is only used to drop the emulator's own mappings (the pages it hands
+    /// the kernel, for instance).
+    own_table: ?cap.PageTable = null,
 
     /// init builds the emulator's host state from the services a dnu program
     /// was given. The caller owns the environment: it turns the queue addresses
@@ -153,6 +161,26 @@ pub const Linux = struct {
         const root = Process.allocProcess(self) orelse return error.OutOfMemory;
         root.rand = self.config.seed;
         return root.runPath(path, argv, env);
+    }
+
+    /// ownTable returns the page table of the emulator's own space, building
+    /// it from the root on first use.
+    pub fn ownTable(self: *Linux) ?*cap.PageTable {
+        if (self.own_table == null) {
+            const me = self.ownIdentity() orelse return null;
+            const root = self.caps.getRoot(self.io, me) catch return null;
+            self.own_table = cap.PageTable.init(self.caps, self.io, root, 4);
+        }
+        return &self.own_table.?;
+    }
+
+    /// ownIdentity returns the capability naming this emulator process,
+    /// asking `whoami` once and caching it.
+    pub fn ownIdentity(self: *Linux) ?cap.Cap.Token {
+        if (self.own) |t| return t;
+        const who = self.caps.whoami(self.io) catch return null;
+        self.own = who.cap;
+        return self.own;
     }
 
     /// nextPid numbers a new process. Pid 1 is the emulator's own process.

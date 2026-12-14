@@ -40,7 +40,6 @@ fn main(init: user.Init) !void {
         error.MissingRegion => user.exit(0x1c),
         error.MemMountFailed => user.exit(0x1d),
         error.FsQueue => user.exit(0x1e),
-        error.FsPhys => user.exit(0x1f),
         error.FsBadReply => user.exit(0x20),
         error.FsFuseError => user.exit(0x21),
         error.FsQueueFull => user.exit(0x22),

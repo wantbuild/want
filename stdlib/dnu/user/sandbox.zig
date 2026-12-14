@@ -75,20 +75,23 @@ pub const Sandbox = struct {
         const me = caps.whoami(io) catch return error.NoIdentity;
         const mem_mount = launch.findSource(boot_cfg, .cap_mem) orelse return error.MissingRegion;
         const mem_region = @as([*]const u8, @ptrFromInt(mem_mount.dst))[0 .. @as(usize, mem_mount.len) * 4096];
-        const scratch_len = launch.mountMemory(caps, io, me.cap, launch.runTokens(mem_region), mem_va) catch return error.MemMountFailed;
+        const ptt_mount = launch.findSource(boot_cfg, .cap_ptt) orelse return error.MissingRegion;
+        const ptt_region = @as([*]const u8, @ptrFromInt(ptt_mount.dst))[0 .. @as(usize, ptt_mount.len) * 4096];
+        const scratch_len = launch.mountMemory(caps, io, me.cap, launch.runTokens(mem_region), launch.runTokens(ptt_region), mem_va) catch return error.MemMountFailed;
         self.pool = Pool.init((@as([*]u8, @ptrFromInt(mem_va)))[0..@intCast(scratch_len)]);
 
         self.has_fs = cfg.fs_len != 0;
         if (self.has_fs) {
-            const region = (@as([*]u8, @ptrFromInt(scenario_va + cfg.fs_off)))[0..@intCast(cfg.fs_len)];
+            const vfs = launch.findSource(boot_cfg, .dev_virtio) orelse return error.MissingRegion;
+            const region = (@as([*]u8, @ptrFromInt(vfs.dst)))[0..@intCast(@as(usize, vfs.len) * 4096)];
             const queue = dev.virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch return error.FsQueue;
-            const phys = launch.physOf(caps, io, scenario_va + cfg.fs_off) catch return error.FsPhys;
+            const hw = vfs.source.dev_virtio.phys;
             self.vfs = virtiofs.Client.init(
                 queue,
                 virtiofs.Layout.req(region),
                 virtiofs.Layout.resp(region),
-                virtiofs.Layout.reqAddr(phys),
-                virtiofs.Layout.respAddr(phys),
+                virtiofs.Layout.reqAddr(hw),
+                virtiofs.Layout.respAddr(hw),
             );
             // The device is another process, so the driver polls instead of
             // parking on a futex the device cannot reach.
