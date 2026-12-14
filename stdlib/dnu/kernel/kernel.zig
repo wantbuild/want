@@ -713,9 +713,9 @@ pub const Kernel = struct {
     /// await handles an AWAIT. The watch set lives in guest memory; the kernel
     /// records it as the waiting status, registers it in the lock index, and
     /// then re-checks it. A word that changed before the registration would
-    /// have missed its notify, so the env is woken for it. Either way the call
-    /// sleeps out the rest of the timeslice; the guest resumes on its next
-    /// scheduling, with `wake` having wired the changed index into a0.
+    /// have missed its notify, so the env is woken for it. Either way the guest
+    /// resumes on its next scheduling, with `wake` having wired the changed
+    /// index into a0.
     pub fn await(self: *Kernel, caller: ID, len: u64, ptr: u64) void {
         const env = self.lookup(caller) orelse return;
         const space = &env.vm.space;
@@ -754,8 +754,10 @@ pub const Kernel = struct {
             }
         }
 
-        // 4. Sleep out the rest of the timeslice.
-        self.env.sleep(self.config.round_cycles);
+        // The environment is parked; return to the scheduler so another one
+        // can run. Do not busy-wait here: a blocked caller has already given
+        // up its slice, and spinning out `round_cycles` in the kernel is pure
+        // overhead (ruinous under QEMU's TCG, where PAUSE is very slow).
     }
 
     /// exit records that `caller` stopped with `status`.
