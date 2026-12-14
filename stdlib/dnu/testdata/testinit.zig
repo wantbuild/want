@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const launch = @import("dnu/launch");
+const scenario_mod = @import("dnu/scenario");
 const svc = @import("dnu/svc");
 const cap = svc.cap;
 const ecall = svc.ecall;
@@ -20,7 +21,6 @@ const random = svc.random;
 const bytestream = svc.bytestream;
 const dev = user.dev;
 const user = @import("dnu/user");
-const plan_mod = @import("dnu/plan");
 
 pub const std_options: std.Options = .{
     .page_size_min = 4096,
@@ -39,7 +39,7 @@ const max_envs: usize = 7;
 const max_cores: usize = 8;
 /// scenario_va is where the boot maps the host's scenario blob. It is test
 /// information, so it lives here in the testinit ELF rather than in the
-/// `launch.InitConfig` the boot hands over.
+/// `launch.Handoff` the boot hands over.
 const scenario_va: u64 = 0x6_0000_0000;
 /// mem_va is where testinit maps the `memory` capability the boot granted; the
 /// child stacks, service pipes, and heaps are carved from this window.
@@ -321,19 +321,21 @@ fn serveRandom(io: std.Io, server: *random.Server256, pipe: *const dev.Pipe) voi
 fn main(init: user.Init) !void {
     const boot_cfg = init.boot orelse user.exit(0xee);
     const caps = init.caps orelse user.exit(0xee);
-    // The boot named where the capability pipe is; every child gets its own at
-    // the same address, so this is also the address to hand each child.
-    const caps_queue = boot_cfg.cap_queue.slice();
+    // The capability queue is the pipe mount tagged `TAG_SVC_CAP`.
+    const cap_mount = launch.findTag(boot_cfg, launch.TAG_SVC_CAP) orelse user.exit(0xef);
+    const caps_queue = @as([*]u8, @ptrFromInt(cap_mount.dst))[0..cap.Client.pipe_config.size()];
 
     // Map the memory capability the boot granted. The child stacks, service
     // pipes, and heaps are carved from this window.
     const me = caps.whoami(init.io) catch user.exit(0xa1);
-    const scratch_len = launch.mountMemory(caps, init.io, me.cap, boot_cfg.memory, mem_va) catch user.exit(0xa1);
+    const mem_mount = launch.findSource(boot_cfg, .cap_mem) orelse user.exit(0xef);
+    const mem_region = @as([*]const u8, @ptrFromInt(mem_mount.dst))[0 .. @as(usize, mem_mount.len) * page_bytes];
+    const scratch_len = launch.mountMemory(caps, init.io, me.cap, launch.runTokens(mem_region), mem_va) catch user.exit(0xa1);
     const scratch_va = mem_va;
 
-    const p: *const plan_mod.Plan = @ptrFromInt(scenario_va);
-    if (p.magic != plan_mod.magic) user.exit(0xb0);
-    const elf_base = scenario_va + plan_mod.blob_off;
+    const p: *const scenario_mod.Plan = @ptrFromInt(scenario_va);
+    if (p.magic != scenario_mod.magic) user.exit(0xb0);
+    const elf_base = scenario_va + scenario_mod.blob_off;
     const eh: *const ElfHeader = @ptrFromInt(elf_base);
     if (eh.e_machine != em_expected) user.exit(0xb1);
     const n: usize = @intCast(p.num_envs);
@@ -341,12 +343,12 @@ fn main(init: user.Init) !void {
 
     var fba = std.heap.FixedBufferAllocator.init(&server_pool);
 
-    const mem_on = p.flags & plan_mod.Plan.flag_mem != 0;
-    const time_on = p.flags & plan_mod.Plan.flag_time != 0;
-    const random_on = p.flags & plan_mod.Plan.flag_random != 0;
-    const console_on = p.flags & plan_mod.Plan.flag_console != 0;
-    const shared_on = p.flags & plan_mod.Plan.flag_shared != 0;
-    const ecall_on = p.flags & plan_mod.Plan.flag_ecall != 0;
+    const mem_on = p.flags & scenario_mod.Plan.flag_mem != 0;
+    const time_on = p.flags & scenario_mod.Plan.flag_time != 0;
+    const random_on = p.flags & scenario_mod.Plan.flag_random != 0;
+    const console_on = p.flags & scenario_mod.Plan.flag_console != 0;
+    const shared_on = p.flags & scenario_mod.Plan.flag_shared != 0;
+    const ecall_on = p.flags & scenario_mod.Plan.flag_ecall != 0;
 
     // Scratch layout: one stack per environment, then the shared page, then one
     // DynMem pipe, one clock pipe, and one entropy pipe per environment, then
@@ -403,7 +405,13 @@ fn main(init: user.Init) !void {
     // and are assigned to cores in turn.
     const part_shift: u5 = @intCast(32 - @as(u6, slot_bits));
     const part_len: u32 = @as(u32, 1) << part_shift;
-    var ncores: usize = @intCast(boot_cfg.cores.len);
+    // The compute run holds one capability per core. Core 0 is the one the
+    // boot scheduled us on, so `mint_compute` hands back its slice; the rest
+    // come from the run.
+    const comp_mount = launch.findSource(boot_cfg, .cap_compute);
+    const comp_region = if (comp_mount) |m| @as([*]const u8, @ptrFromInt(m.dst))[0 .. @as(usize, m.len) * page_bytes] else &.{};
+    const comp_tokens = launch.runTokens(comp_region);
+    var ncores: usize = @intCast(comp_tokens.len);
     if (ncores == 0) ncores = 1;
     if (ncores > max_cores) ncores = max_cores;
     var rest: [max_cores]cap.Cap.Token = undefined;
@@ -412,7 +420,7 @@ fn main(init: user.Init) !void {
         rest[c] = if (c == 0)
             caps.mint_compute(init.io) catch user.exit(0xa5)
         else
-            boot_cfg.cores.slice()[c];
+            comp_tokens[c];
         rest_len[c] = std.math.maxInt(u32);
     }
     for (0..n) |i| {
@@ -560,7 +568,7 @@ fn main(init: user.Init) !void {
     // lost.
     if (shared_on) for (0..p.num_actions) |k| {
         const action = p.actions[k];
-        if (action.kind != plan_mod.action_write) continue;
+        if (action.kind != scenario_mod.action_write) continue;
         const cell: *volatile u32 = @ptrFromInt(shared_phys + action.offset);
         cell.* = @intCast(action.value);
         user.notify(shared_phys + action.offset, std.math.maxInt(u32));

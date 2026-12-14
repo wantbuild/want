@@ -20,6 +20,7 @@ pub const Service = struct {
         .setState = set_state,
         .destroy = destroy,
         .space_refcount = space_refcount,
+        .resolve = resolve,
         .schedSet = sched_set,
         .schedGet = sched_get,
         .schedUnset = sched_unset,
@@ -42,6 +43,10 @@ pub const Service = struct {
     /// `Space`, so the kernel cannot call it yet; nothing here relies on it.
     fn mint_space(ctx: ?*anyopaque, caller_id: ID, addr: u64, len: u64) cap.Error!cap.MemPrefix {
         return kernelOf(ctx).mintSpace(caller_id, addr, len);
+    }
+
+    fn resolve(ctx: ?*anyopaque, caller_id: ID, addr: u64) cap.Error!u64 {
+        return kernelOf(ctx).resolveAddr(caller_id, addr) catch |err| cap.initSpace(err);
     }
 
     fn mount(ctx: ?*anyopaque, _: ID, target: ID, prefix: cap.MemPrefix, dst: cap.MemPrefix, len: u64) cap.Error!u64 {

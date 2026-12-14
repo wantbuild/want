@@ -10,28 +10,54 @@
 //! a full-sized Go binary, and the only thing that changes is the descriptor.
 //!
 //! The image is not self-contained: QEMU loads the boot with `-kernel` and the
-//! descriptor and loaders with `-device loader`. `qemuArgs` writes every piece
-//! into a directory and returns the whole argument list.
+//! descriptor and seeded mounts with `-device loader`. `qemuArgs` writes every
+//! piece into a directory and returns the whole argument list.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const mach = @import("dnu/mach");
-const plan = @import("dnu/plan");
 const launch = @import("dnu/launch");
 
 const Mount = launch.Mount;
 const Image = launch.Image;
 
-/// handoff_va is where a usermode task's `InitConfig` appears. It sits above
+/// handoff_va is where a usermode task's `Handoff` appears. It sits above
 /// the task image, stack, and device regions and clear of the cap service's
 /// fixed address.
 pub const handoff_va: u64 = 0x5_0000_0000;
 
+/// memory_va and compute_va are where the launcher places the capability
+/// regions the `memory` and `compute` mounts declare: the remaining hardware
+/// memory and one compute slice per core. They sit below `handoff_va`, clear of
+/// the task image, stack, and device regions.
+pub const memory_va: u64 = handoff_va - 0x10_0000;
+pub const compute_va: u64 = handoff_va - 0x20_0000;
+
 /// default_ram is the RAM `createBootImage` asks QEMU for when none is given.
 /// It must hold the boot image, the descriptor, the program, and the arena.
 pub const default_ram: u64 = 256 << 20;
-/// default_scratch is the arena PID 1 may carve its children's memory from.
+
+/// page_bytes is the page size every supported machine maps at.
+pub const page_bytes: u64 = mach.Space.PAGE_BYTES;
+
+/// max_cores bounds the harts a boot image may bring up. Every supported
+/// machine caps at the same count, so one bound covers all of them.
+pub const max_cores: u32 = mach.Mach.max_harts;
+
+/// default_scratch is the arena size the freestanding boots carve after
+/// `arena_start`: the RAM the launcher fills capability and fill mounts from
+/// and the first process owns. It is fixed per boot image, so the host and the
+/// guest agree without the image naming it.
 pub const default_scratch: u64 = 48 << 20;
+
+/// compute_slots is the compute region's capacity: one capability per core the
+/// machine can bring up.
+pub const compute_slots: u32 = max_cores;
+
+/// memory_pages and compute_pages are the page counts the capability regions
+/// occupy: enough pages for `launch.memory_slots` / `compute_slots` tokens.
+pub const memory_pages: u32 = @intCast((launch.memory_slots * launch.cap_token_bytes + page_bytes - 1) / page_bytes);
+pub const compute_pages: u32 = @intCast((compute_slots * launch.cap_token_bytes + page_bytes - 1) / page_bytes);
 
 /// Arch names the qemu machine a boot image targets. The boot and the host
 /// must agree on every fixed address, so both come from `ArchConfig`.
@@ -74,12 +100,11 @@ pub fn archConfig(arch: Arch) ArchConfig {
 pub const Options = struct {
     /// ram_bytes is QEMU's `-m`.
     ram_bytes: u64 = default_ram,
-    /// scratch_bytes is how much RAM the boot may carve for zero/fill mounts.
-    scratch_bytes: u64 = default_scratch,
     /// serial is QEMU's `-serial` target. It defaults to `stdio`; a caller that
     /// wants the output in a file (to inspect a hang) names one.
     serial: ?[]const u8 = null,
-    /// cores is QEMU's `-smp` count and how many harts the boot brings up.
+    /// cores is QEMU's `-smp` count; the boot discovers how many harts the
+    /// machine actually started.
     cores: u32 = 1,
     /// arch selects the QEMU machine and the fixed addresses the boot reads.
     arch: Arch = .riscv64,
@@ -97,9 +122,7 @@ pub const BootImage = struct {
     kernel: []const u8,
     /// image is the environment the boot builds.
     image: Image,
-    /// scratch_bytes is the RAM the boot may carve zero/fill mounts from.
-    scratch_bytes: u64,
-    /// cores is how many harts the boot brings up.
+    /// cores is QEMU's `-smp` count.
     cores: u32,
     /// ram_bytes is QEMU's `-m`.
     ram_bytes: u64,
@@ -115,19 +138,21 @@ pub const BootImage = struct {
     /// create records the image and rejects one that cannot fit.
     pub fn create(kernel: []const u8, image: Image, options: Options) !BootImage {
         const cfg = archConfig(options.arch);
-        const scratch = std.mem.alignForward(u64, options.scratch_bytes, 4096);
         const ram_top = cfg.ram_base + options.ram_bytes;
-        for (image.loaders) |l| {
-            const len = std.mem.alignForward(u64, l.bytes.len, 4096);
-            const end = l.addr + len;
-            if (l.addr < cfg.ram_base or end > ram_top) return error.ProgramTooLarge;
-            // The arena and the loaders must not overlap.
-            if (l.addr < cfg.arena_start + scratch and end > cfg.arena_start) return error.ProgramTooLarge;
-        }
+        for (image.mounts) |m| switch (m.src) {
+            .seeded => |s| {
+                const len = @as(u64, m.len) * page_bytes;
+                if (s.data.len > len) return error.ProgramTooLarge;
+                const end = s.phys + len;
+                if (s.phys < cfg.ram_base or end > ram_top) return error.ProgramTooLarge;
+                // The arena and the seeded hosts must not overlap.
+                if (s.phys < cfg.arena_start + default_scratch and end > cfg.arena_start) return error.ProgramTooLarge;
+            },
+            else => {},
+        };
         return .{
             .kernel = kernel,
             .image = image,
-            .scratch_bytes = scratch,
             .cores = if (options.cores == 0) 1 else options.cores,
             .ram_bytes = options.ram_bytes,
             .serial = options.serial,
@@ -153,13 +178,18 @@ pub const BootImage = struct {
 
         var loader_args: std.ArrayList([]const u8) = .empty;
         errdefer loader_args.deinit(a);
-        for (self.image.loaders, 0..) |l, i| {
-            const name = try std.fmt.allocPrint(a, "boot-image-{d}.bin", .{i});
-            try dir.writeFile(io, .{ .sub_path = name, .data = l.bytes });
-            const path = try realPath(a, dir, io, name);
-            const arg = try std.fmt.allocPrint(a, "loader,file={s},addr=0x{x},force-raw=on", .{ path, l.addr });
-            try loader_args.append(a, arg);
-        }
+        var loader_i: usize = 0;
+        for (self.image.mounts) |m| switch (m.src) {
+            .seeded => |s| {
+                const name = try std.fmt.allocPrint(a, "boot-image-{d}.bin", .{loader_i});
+                try dir.writeFile(io, .{ .sub_path = name, .data = s.data });
+                const path = try realPath(a, dir, io, name);
+                const arg = try std.fmt.allocPrint(a, "loader,file={s},addr=0x{x},force-raw=on", .{ path, s.phys });
+                try loader_args.append(a, arg);
+                loader_i += 1;
+            },
+            else => {},
+        };
 
         const cfg = archConfig(self.arch);
         const plan_loader = try std.fmt.allocPrint(a, "loader,file={s},addr=0x{x},force-raw=on", .{ plan_path, cfg.plan_addr });
@@ -226,53 +256,11 @@ pub const BootImage = struct {
         return argv.toOwnedSlice(a);
     }
 
-    /// planBlob serializes the descriptor: the `BootPlan` header, then the
-    /// thread bytes, the `BootMount` array, and the `BootCap` arrays, all at
-    /// offsets relative to `plan_addr`.
+    /// planBlob serializes the image into the blob QEMU loads at `plan_addr`.
+    /// The blob carries only the userspace layout; the boot supplies the
+    /// machine facts itself.
     fn planBlob(self: BootImage, a: std.mem.Allocator) ![]u8 {
-        var blob: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer blob.deinit(a);
-
-        try blob.appendNTimes(a, 0, @sizeOf(plan.BootPlan));
-        const thread_off: u64 = blob.items.len;
-        try blob.appendSlice(a, self.image.thread);
-        while (blob.items.len % 8 != 0) try blob.append(a, 0);
-        const mounts_off: u64 = blob.items.len;
-        try blob.appendNTimes(a, 0, self.image.mounts.len * @sizeOf(plan.BootMount));
-
-        for (self.image.mounts, 0..) |m, i| {
-            var bm = plan.BootMount{ .dst = m.dst };
-            switch (m.src) {
-                .mem => |s| {
-                    bm.kind = .mem;
-                    bm.len = s.len;
-                    bm.arg = s.phys;
-                },
-                .zero => |len| {
-                    bm.kind = .zero;
-                    bm.len = len;
-                },
-                .fill => |f| {
-                    bm.kind = .fill;
-                    bm.len = f.len;
-                    bm.arg = f.byte;
-                },
-                .handoff => bm.kind = .handoff,
-            }
-            const at: usize = @intCast(mounts_off + @as(u64, i) * @sizeOf(plan.BootMount));
-            @memcpy(blob.items[at..][0..@sizeOf(plan.BootMount)], std.mem.asBytes(&bm));
-        }
-
-        const bp = plan.BootPlan{
-            .thread_len = @intCast(self.image.thread.len),
-            .num_mounts = @intCast(self.image.mounts.len),
-            .thread_off = thread_off,
-            .mounts_off = mounts_off,
-            .scratch = self.scratch_bytes,
-            .cores = self.cores,
-        };
-        @memcpy(blob.items[0..@sizeOf(plan.BootPlan)], std.mem.asBytes(&bp));
-        return blob.toOwnedSlice(a);
+        return launch.encode(a, self.image);
     }
 };
 
@@ -281,16 +269,20 @@ pub fn createBootImage(kernel: []const u8, image: Image, options: Options) !Boot
     return BootImage.create(kernel, image, options);
 }
 
-/// userImage returns `image` with a `handoff` mount at `handoff_va` and the
-/// initial thread's boot-config register pointed at it. The boot fills that
-/// `InitConfig` with the memory, compute, console, and interrupt resources it
-/// owns, so a usermode program reaches them without the caller naming any
-/// address (see `launch.handOffBoot`). The thread's entry, stack, and other
-/// registers are preserved.
+/// userImage returns `image` with `cap_mem` and `cap_compute` mounts below
+/// `handoff_va` and a `handoff` mount at `handoff_va`, with the initial
+/// thread's boot-config register pointed at the latter. The boot fills the
+/// `cap_mem` region with the remaining hardware memory, the `cap_compute`
+/// region with one capability per core, and the `Handoff` with the console
+/// and interrupt resources it owns, so a usermode program reaches them without
+/// the caller naming any address (see `launch.handOffBoot`). The thread's
+/// entry, stack, and other registers are preserved.
 pub fn userImage(a: std.mem.Allocator, arch: Arch, image: Image, cfg_va: u64) !Image {
-    const mounts = try a.alloc(Mount, image.mounts.len + 1);
+    const mounts = try a.alloc(Mount, image.mounts.len + 3);
     @memcpy(mounts[0..image.mounts.len], image.mounts);
-    mounts[image.mounts.len] = .{ .dst = cfg_va, .src = .handoff };
+    mounts[image.mounts.len] = .{ .dst = memory_va, .len = memory_pages, .src = .{ .cap_mem = .{ .max_len = launch.memory_slots } } };
+    mounts[image.mounts.len + 1] = .{ .dst = compute_va, .len = compute_pages, .src = .{ .cap_compute = .{ .max_len = compute_slots } } };
+    mounts[image.mounts.len + 2] = .{ .dst = cfg_va, .len = 0, .src = .handoff };
 
     const thread: []const u8 = switch (arch) {
         .riscv64 => blk: {
@@ -312,7 +304,7 @@ pub fn userImage(a: std.mem.Allocator, arch: Arch, image: Image, cfg_va: u64) !I
             break :blk std.mem.asBytes(t);
         },
     };
-    return .{ .thread = thread, .mounts = mounts, .loaders = image.loaders };
+    return .{ .thread = thread, .mounts = mounts };
 }
 
 /// kvmAvailable reports whether the host exposes /dev/kvm to this process.

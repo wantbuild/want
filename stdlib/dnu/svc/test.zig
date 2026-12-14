@@ -87,6 +87,7 @@ const TestSpace = struct {
         .setState = setState,
         .destroy = destroy,
         .space_refcount = space_refcount,
+        .resolve = resolveStub,
         .schedSet = schedSet,
         .schedGet = schedGet,
         .schedUnset = schedUnset,
@@ -103,6 +104,10 @@ const TestSpace = struct {
         _ = caller_id;
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         return cap.span(self.space, addr, len);
+    }
+    fn resolveStub(ctx: ?*anyopaque, _: cap.Identity, addr: u64) cap.Error!u64 {
+        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+        return self.space.resolve(addr) catch |err| cap.initSpace(err);
     }
     fn mount(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, prefix: cap.MemPrefix, dst: cap.MemPrefix, len: u64) cap.Error!u64 {
         const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
@@ -1688,6 +1693,7 @@ test "cap server mounts memory into a newly created identity" {
             .setState = setState,
             .destroy = destroy,
             .space_refcount = space_refcount,
+            .resolve = mounterResolve,
             .schedSet = schedSet,
             .schedGet = schedGet,
             .schedUnset = schedUnset,
@@ -1698,6 +1704,10 @@ test "cap server mounts memory into a newly created identity" {
 
         fn handler(self: *@This()) cap.Service(mach.Thread) {
             return .{ .ctx = self, .vtable = &vtable };
+        }
+        fn mounterResolve(ctx: ?*anyopaque, _: cap.Identity, addr: u64) cap.Error!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.src.resolve(addr) catch |err| cap.initSpace(err);
         }
         fn mint_space(ctx: ?*anyopaque, caller_id: cap.Identity, addr: u64, len: u64) cap.Error!cap.MemPrefix {
             _ = caller_id;

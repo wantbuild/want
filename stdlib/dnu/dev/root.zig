@@ -11,6 +11,12 @@ const std = @import("std");
 
 /// Pipe is a single-producer single-consumer pipe device.
 pub const Pipe = @import("Pipe.zig");
+/// LaneSpec, Origin, and Direction describe a pipe's lanes and which end
+/// writes what, so an embedder (the launcher, say) can configure a pipe's
+/// memory without importing `Pipe`.
+pub const LaneSpec = Pipe.LaneSpec;
+pub const Origin = Pipe.Origin;
+pub const Direction = Pipe.Direction;
 pub const Timer = @import("Timer.zig").Timer;
 /// Uart is the machine's first console: memory-mapped on riscv64, port I/O on
 /// an amd64 guest.

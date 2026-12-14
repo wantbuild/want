@@ -375,10 +375,21 @@ pub const Kernel = struct {
         try env.unmount(&self.refcounts, at, len);
     }
 
+    /// resolveAddr returns the hardware address backing `addr` in the
+    /// caller's own space, so it can name a device-visible physical address
+    /// for the pages a device serves.
+    pub fn resolveAddr(self: *Kernel, caller_id: ID, addr: u64) !HWAddr {
+        const env = self.lookup(caller_id) orelse return error.NotMapped;
+        if (!env.mu.tryLock()) return error.NotMapped;
+        defer env.mu.unlock();
+        return env.vm.space.resolve(addr);
+    }
+
     /// mintSpace resolves `[addr, addr + len)` in `caller_id`'s own space to
     /// the hardware pages behind it. `svc.cap.span` is still typed against the
     /// emulator's `Space`, so the kernel cannot call it yet; nothing relies on
     /// minting.
+
     /// mintSpace resolves `[addr, addr + len)` in `caller_id`'s own space to
     /// the prefix of hardware pages behind it. A capability names one run, so
     /// the pages must be physically contiguous and the span a power of two.

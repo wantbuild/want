@@ -13,6 +13,7 @@
 const std = @import("std");
 const boot_mod = @import("dnu/boot");
 const launch_mod = @import("dnu/launch");
+const scenario_mod = @import("dnu/scenario");
 const boot_image = @import("boot_image");
 const boot_image_amd64 = @import("boot_image_amd64");
 const testinit_image = @import("testinit_image");
@@ -22,7 +23,6 @@ const user_guest_amd64 = @import("user_guest_amd64");
 const boot_image_arm64 = @import("boot_image_arm64");
 const testinit_image_arm64 = @import("testinit_image_arm64");
 const user_guest_arm64 = @import("user_guest_arm64");
-const plan_mod = @import("dnu/plan");
 const elf_mod = @import("elf");
 const mach = @import("dnu/mach");
 const virtio = @import("dnu/dev").virtio;
@@ -91,14 +91,14 @@ fn prog(arch: Arch, comptime name: []const u8) []const u8 {
 /// scenarioBlob builds the scenario region: the `plan` descriptor in the first
 /// page, the scenario ELF at `plan.blob_off`, zero-padded to the region size so
 /// every mapped page is defined.
-fn scenarioBlob(a: std.mem.Allocator, elf: []const u8, plan: plan_mod.Plan) ![]u8 {
+fn scenarioBlob(a: std.mem.Allocator, elf: []const u8, plan: scenario_mod.Plan) ![]u8 {
     // Only the bytes that are actually used: the boot maps the whole fixed
     // scenario region, but QEMU zeroes the pages past the loaded blob.
-    const blob = try a.alloc(u8, plan_mod.blob_off + elf.len);
+    const blob = try a.alloc(u8, scenario_mod.blob_off + elf.len);
     @memset(blob, 0);
-    const p: *plan_mod.Plan = @ptrCast(@alignCast(blob.ptr));
+    const p: *scenario_mod.Plan = @ptrCast(@alignCast(blob.ptr));
     p.* = plan;
-    @memcpy(blob[plan_mod.blob_off..][0..elf.len], elf);
+    @memcpy(blob[scenario_mod.blob_off..][0..elf.len], elf);
     return blob;
 }
 
@@ -110,7 +110,7 @@ const scenario_va: u64 = 0x6_0000_0000;
 /// fixed guest address, above the image the host loads.
 const stack_top: u64 = 0x2_0000_0000;
 const stack_pages: u64 = 2048;
-/// cfg_va is where the boot places the first process's `InitConfig`.
+/// cfg_va is where the boot places the first process's `Handoff`.
 const cfg_va: u64 = 0x5_0000_0000;
 /// scenario_max is the scenario region the boot maps. It is larger than the
 /// blob so a scenario ELF's in-memory (BSS) extent, which `testinit` mints
@@ -126,7 +126,7 @@ fn padTo(blob: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, align_to: u64)
 /// imageFromProgram folds a program ELF and an optional scenario blob into the
 /// `launch.Image` the boot maps. It is the host-side counterpart of the old
 /// boot's guest-side ELF loading: each PT_LOAD segment becomes a `mem` mount at
-/// its virtual address, the stack and the `InitConfig` are boot-provided, and
+/// its virtual address, the stack and the `Handoff` are boot-provided, and
 /// the initial thread is `mach.setEntry` for the guest architecture. Nothing
 /// about the program is compiled into the boot; only this descriptor changes.
 ///
@@ -139,7 +139,7 @@ fn imageFromProgram(a: std.mem.Allocator, arch: Arch, elf_bytes: []const u8, sce
 
     var blob: std.ArrayListUnmanaged(u8) = .empty;
     var mounts: std.ArrayListUnmanaged(launch_mod.Mount) = .empty;
-    const Patch = struct { slot: usize, off: u64 };
+    const Patch = struct { slot: usize, off: u64, len: u64 };
     var patches: std.ArrayListUnmanaged(Patch) = .empty;
 
     for (parsed.segments) |seg| {
@@ -153,8 +153,8 @@ fn imageFromProgram(a: std.mem.Allocator, arch: Arch, elf_bytes: []const u8, sce
         try blob.appendSlice(a, seg.bytes(elf_bytes));
         const len = std.mem.alignForward(u64, head + seg.memsz, page_bytes);
         try blob.appendNTimes(a, 0, @intCast(len - head - seg.filesz));
-        try mounts.append(a, .{ .dst = dst, .src = .{ .mem = .{ .phys = off, .len = len } } });
-        try patches.append(a, .{ .slot = mounts.items.len - 1, .off = off });
+        try mounts.append(a, .{ .dst = dst, .len = @intCast(len / page_bytes), .src = .{ .mem = .{ .phys = off } } });
+        try patches.append(a, .{ .slot = mounts.items.len - 1, .off = off, .len = len });
     }
 
     var scenario_len: u64 = 0;
@@ -163,80 +163,68 @@ fn imageFromProgram(a: std.mem.Allocator, arch: Arch, elf_bytes: []const u8, sce
         scenario_len = scenario_max;
         // The scenario keeps its fixed hardware address: a host-served device
         // computes physical addresses relative to it.
-        try mounts.append(a, .{ .dst = scenario_va, .src = .{ .mem = .{ .phys = cfg.scenario_addr, .len = scenario_max } } });
+        try mounts.append(a, .{ .dst = scenario_va, .len = @intCast(scenario_max / page_bytes), .src = .{ .seeded = .{ .phys = cfg.scenario_addr, .data = s } } });
     }
 
     const stack_len = stack_pages * page_bytes;
-    try mounts.append(a, .{ .dst = stack_top - stack_len, .src = .{ .zero = stack_len } });
-    try mounts.append(a, .{ .dst = cfg_va, .src = .handoff });
+    try mounts.append(a, .{ .dst = stack_top - stack_len, .len = @intCast(stack_len / page_bytes), .src = .{ .fill = .{ .byte = 0 } } });
+    try mounts.append(a, .{ .dst = boot_mod.memory_va, .len = boot_mod.memory_pages, .src = .{ .cap_mem = .{ .max_len = launch_mod.memory_slots } } });
+    try mounts.append(a, .{ .dst = boot_mod.compute_va, .len = boot_mod.compute_pages, .src = .{ .cap_compute = .{ .max_len = boot_mod.compute_slots } } });
+    try mounts.append(a, .{ .dst = cfg_va, .len = 0, .src = .handoff });
 
     const image_bytes = std.mem.alignForward(u64, blob.items.len, page_bytes);
     const image_addr = cfg.ram_base + ram_bytes - reserve - image_bytes;
-    for (patches.items) |p| mounts.items[p.slot].src.mem.phys = image_addr + p.off;
+    for (patches.items) |p| {
+        const bytes = blob.items[@intCast(p.off)..][0..@intCast(p.len)];
+        mounts.items[p.slot].src = .{ .seeded = .{ .phys = image_addr + p.off, .data = bytes } };
+    }
 
     // The initial thread: entry, stack, and the boot handoff registers. The
-    // last register points at the `InitConfig`; a0/a1 name the scenario.
-    const max_thread = @max(@sizeOf(mach.riscv64.Thread), @max(@sizeOf(mach.amd64.Thread), @sizeOf(mach.arm64.Thread)));
-    var state: [max_thread]u8 align(16) = @splat(0);
+    // last register points at the `Handoff`; a0/a1 name the scenario.
     const thread: []const u8 = switch (boot_arch) {
         .riscv64 => blk: {
-            const t: *mach.riscv64.Thread = @ptrCast(@alignCast(&state));
+            const t = try a.create(mach.riscv64.Thread);
+            @memset(std.mem.asBytes(t), 0);
             mach.riscv64.setEntry(t, parsed.entry, stack_top, cfg_va, scenario_va, scenario_len);
             break :blk std.mem.asBytes(t);
         },
         .amd64 => blk: {
-            const t: *mach.amd64.Thread = @ptrCast(@alignCast(&state));
+            const t = try a.create(mach.amd64.Thread);
+            @memset(std.mem.asBytes(t), 0);
             mach.amd64.setEntry(t, parsed.entry, stack_top, cfg_va, scenario_va, scenario_len);
             break :blk std.mem.asBytes(t);
         },
         .arm64 => blk: {
-            const t: *mach.arm64.Thread = @ptrCast(@alignCast(&state));
+            const t = try a.create(mach.arm64.Thread);
+            @memset(std.mem.asBytes(t), 0);
             mach.arm64.setEntry(t, parsed.entry, stack_top, cfg_va, scenario_va, scenario_len);
             break :blk std.mem.asBytes(t);
         },
     };
 
-    const loaders = try a.alloc(launch_mod.Image.Loader, 2);
-    var loader_n: usize = 0;
-    if (blob.items.len != 0) {
-        loaders[loader_n] = .{ .bytes = blob.items, .addr = image_addr };
-        loader_n += 1;
-    }
-    if (scenario) |s| {
-        loaders[loader_n] = .{ .bytes = s, .addr = cfg.scenario_addr };
-        loader_n += 1;
-    }
-
     return .{
         .thread = thread,
         .mounts = mounts.items,
-        .loaders = loaders[0..loader_n],
     };
 }
 
 /// boot loads the kernel, `testinit`, and one scenario under QEMU and returns
 /// the serial output. The image is built by `boot.createBootImage`: the host
-/// picks the program's address and the scratch size, and the boot reads them
-/// from the descriptor, so no size is compiled into the boot.
-fn boot(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, plan: plan_mod.Plan) ![]u8 {
-    return bootSized(a, io, arch, elf, plan, boot_mod.default_scratch);
+/// picks the program's address, and the boot builds the environment from the
+/// image and its own machine facts, so no size is compiled into the boot.
+fn boot(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, plan: scenario_mod.Plan) ![]u8 {
+    return bootCores(a, io, arch, elf, plan, 1);
 }
 
-/// bootSized is `boot` with an explicit PID 1 scratch size, for a scenario
-/// that needs more than the default.
-fn bootSized(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, plan: plan_mod.Plan, scratch_bytes: u64) ![]u8 {
-    return bootSerial(a, io, arch, elf, plan, scratch_bytes, 1, null);
+/// bootCores is `boot` with an explicit QEMU `-smp` count, so a test can bring
+/// up secondary cores; the boot discovers how many harts the machine starts.
+fn bootCores(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, plan: scenario_mod.Plan, cores: u32) ![]u8 {
+    return bootSerial(a, io, arch, elf, plan, cores, null);
 }
 
-/// bootCores is `bootSized` with an explicit hart count, so a test can bring
-/// up secondary cores.
-fn bootCores(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, plan: plan_mod.Plan, scratch_bytes: u64, cores: u32) ![]u8 {
-    return bootSerial(a, io, arch, elf, plan, scratch_bytes, cores, null);
-}
-
-/// bootSerial is `bootSized` with an explicit hart count and serial target, so
-/// a hanging guest can be inspected in a file.
-fn bootSerial(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, plan: plan_mod.Plan, scratch_bytes: u64, cores: u32, serial: ?[]const u8) ![]u8 {
+/// bootSerial is `bootCores` with an explicit serial target, so a hanging
+/// guest can be inspected in a file.
+fn bootSerial(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, plan: scenario_mod.Plan, cores: u32, serial: ?[]const u8) ![]u8 {
     const scenario = try scenarioBlob(a, elf, plan);
     defer a.free(scenario);
 
@@ -259,7 +247,6 @@ fn bootSerial(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, pla
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const image = try boot_mod.createBootImage(kernelFor(arch), try imageFromProgram(arena_state.allocator(), arch, testinitFor(arch), scenario, boot_mod.default_ram), .{
-        .scratch_bytes = scratch_bytes,
         .serial = serial_arg,
         .cores = cores,
         .arch = bootArchOf(arch),
@@ -295,16 +282,15 @@ fn bootSerial(a: std.mem.Allocator, io: std.Io, arch: Arch, elf: []const u8, pla
 }
 
 /// bootProgram loads the kernel with `program` as PID 1, not `testinit`, and
-/// `scratch_bytes` of memory, and returns the serial output. It is how a test
-/// exercises a first process the boot sizes for directly.
-fn bootProgram(a: std.mem.Allocator, io: std.Io, arch: Arch, program: []const u8, scratch_bytes: u64) ![]u8 {
+/// returns the serial output. It is how a test exercises a first process the
+/// boot runs directly.
+fn bootProgram(a: std.mem.Allocator, io: std.Io, arch: Arch, program: []const u8) ![]u8 {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const image = try boot_mod.createBootImage(kernelFor(arch), try imageFromProgram(arena_state.allocator(), arch, program, null, boot_mod.default_ram), .{
-        .scratch_bytes = scratch_bytes,
         .arch = bootArchOf(arch),
     });
     const argv = try image.qemuArgs(arena_state.allocator(), tmp.dir, io, try qemuExe(arena_state.allocator(), arch));
@@ -330,8 +316,8 @@ fn bootProgram(a: std.mem.Allocator, io: std.Io, arch: Arch, program: []const u8
 }
 
 /// twoEnv is a plan with two roles and a shared page.
-fn twoEnv(first: u64, second: u64) plan_mod.Plan {
-    var plan = plan_mod.Plan{ .num_envs = 2, .flags = plan_mod.Plan.flag_shared };
+fn twoEnv(first: u64, second: u64) scenario_mod.Plan {
+    var plan = scenario_mod.Plan{ .num_envs = 2, .flags = scenario_mod.Plan.flag_shared };
     plan.roles[0] = first;
     plan.roles[1] = second;
     return plan;
@@ -339,19 +325,15 @@ fn twoEnv(first: u64, second: u64) plan_mod.Plan {
 
 /// checkBoth runs the scenario `name` on every architecture and requires every
 /// needle in each output.
-fn checkBoth(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: plan_mod.Plan, scratch: ?u64, needles: []const []const u8) !void {
-    return checkBothOn(a, io, &archs, name, plan, scratch, needles);
+fn checkBoth(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: scenario_mod.Plan, needles: []const []const u8) !void {
+    return checkBothOn(a, io, &archs, name, plan, needles);
 }
 
 /// checkBothOn is `checkBoth` over an explicit architecture list, so a scenario
 /// with an architecture-specific payload can narrow the set.
-fn checkBothOn(a: std.mem.Allocator, io: std.Io, arches: []const Arch, comptime name: []const u8, plan: plan_mod.Plan, scratch: ?u64, needles: []const []const u8) !void {
+fn checkBothOn(a: std.mem.Allocator, io: std.Io, arches: []const Arch, comptime name: []const u8, plan: scenario_mod.Plan, needles: []const []const u8) !void {
     for (arches) |arch| {
-        const program = prog(arch, name);
-        const out = if (scratch) |s|
-            try bootSized(a, io, arch, program, plan, s)
-        else
-            try boot(a, io, arch, program, plan);
+        const out = try boot(a, io, arch, prog(arch, name), plan);
         defer a.free(out);
         for (needles) |needle| {
             if (std.mem.indexOf(u8, out, needle) == null) {
@@ -364,9 +346,9 @@ fn checkBothOn(a: std.mem.Allocator, io: std.Io, arches: []const Arch, comptime 
 
 /// checkBothCores is `checkBoth` with `cores` harts brought online, so a test
 /// can exercise secondary-core bringup and cross-core wake.
-fn checkBothCores(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: plan_mod.Plan, cores: u32, needles: []const []const u8) !void {
+fn checkBothCores(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: scenario_mod.Plan, cores: u32, needles: []const []const u8) !void {
     for (archs) |arch| {
-        const out = try bootCores(a, io, arch, prog(arch, name), plan, boot_mod.default_scratch, cores);
+        const out = try bootCores(a, io, arch, prog(arch, name), plan, cores);
         defer a.free(out);
         for (needles) |needle| {
             if (std.mem.indexOf(u8, out, needle) == null) {
@@ -389,7 +371,7 @@ fn pageFaultStatus(arch: Arch) u64 {
 
 /// checkBothFault is `checkBoth` for a scenario whose expected status is the
 /// machine's page-fault cause.
-fn checkBothFault(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: plan_mod.Plan) !void {
+fn checkBothFault(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, plan: scenario_mod.Plan) !void {
     for (archs) |arch| {
         const out = try boot(a, io, arch, prog(arch, name), plan);
         defer a.free(out);
@@ -403,10 +385,10 @@ fn checkBothFault(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, p
 }
 
 /// checkBothProgram is `checkBoth` for a program the boot runs as PID 1
-/// directly, with an explicit scratch size.
-fn checkBothProgram(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, scratch: u64, needles: []const []const u8) !void {
+/// directly.
+fn checkBothProgram(a: std.mem.Allocator, io: std.Io, comptime name: []const u8, needles: []const []const u8) !void {
     for (archs) |arch| {
-        const out = try bootProgram(a, io, arch, prog(arch, name), scratch);
+        const out = try bootProgram(a, io, arch, prog(arch, name));
         defer a.free(out);
         for (needles) |needle| {
             if (std.mem.indexOf(u8, out, needle) == null) {
@@ -419,7 +401,7 @@ fn checkBothProgram(a: std.mem.Allocator, io: std.Io, comptime name: []const u8,
 
 /// checkOne runs the scenario `name` on `arch` alone, for the programs that are
 /// still architecture-specific.
-fn checkOne(a: std.mem.Allocator, io: std.Io, arch: Arch, comptime name: []const u8, plan: plan_mod.Plan, needles: []const []const u8) !void {
+fn checkOne(a: std.mem.Allocator, io: std.Io, arch: Arch, comptime name: []const u8, plan: scenario_mod.Plan, needles: []const []const u8) !void {
     const program = prog(arch, name);
     const out = try boot(a, io, arch, program, plan);
     defer a.free(out);
@@ -432,11 +414,10 @@ test "createBootImage sizes the first process's memory" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
-    // `prog14` is PID 1 directly. It writes a page pattern across 32 MiB of the
-    // scratch the descriptor asked for, verifies it, and exits 0x77. The boot a
-    // test used to link gave PID 1 a fixed 1 MiB scratch, so this only passes
-    // because the size now comes from the image.
-    try checkBothProgram(a, io, "prog14", 64 << 20, &.{ "ok", "init status = 0x77" });
+    // `prog14` is PID 1 directly. It maps the memory capability the boot
+    // granted, verifies the window is at least 32 MiB of the fixed arena, and
+    // exits 0x77.
+    try checkBothProgram(a, io, "prog14", &.{ "ok", "init status = 0x77" });
 }
 
 test "prog1: two environments synchronize on a shared page" {
@@ -444,7 +425,7 @@ test "prog1: two environments synchronize on a shared page" {
     const io = std.testing.io;
 
     // Role 0 waits for the cell; role 1 writes it and notifies.
-    try checkBoth(a, io, "prog1", twoEnv(0, 1), null, &.{"env status = 0xfeed"});
+    try checkBoth(a, io, "prog1", twoEnv(0, 1), &.{"env status = 0xfeed"});
 }
 
 test "prog1: two environments synchronize with a second hart online" {
@@ -463,7 +444,7 @@ test "prog2: the std.Io futex pair synchronizes two environments" {
 
     // The same roles through `std.Io`'s futex wrappers instead of the raw
     // syscalls, so the user interface is exercised end to end.
-    try checkBoth(a, io, "prog2", twoEnv(0, 1), null, &.{"env status = 0xfeed"});
+    try checkBoth(a, io, "prog2", twoEnv(0, 1), &.{"env status = 0xfeed"});
 }
 
 test "prog11: a wake through the capability service releases a raw waiter" {
@@ -472,7 +453,7 @@ test "prog11: a wake through the capability service releases a raw waiter" {
 
     // The notifier wakes through the kernel's capability service instead of the
     // raw NOTIFY, so its child environment needs a capability server of its own.
-    try checkBoth(a, io, "prog11", twoEnv(0, 1), null, &.{"env status = 0xfeed"});
+    try checkBoth(a, io, "prog11", twoEnv(0, 1), &.{"env status = 0xfeed"});
 }
 
 test "prog12: a forwarded ecall is answered by the parent" {
@@ -483,8 +464,8 @@ test "prog12: a forwarded ecall is answered by the parent" {
     // answers with, and exits 0x5a only when it matched. The parent owns that
     // EXIT too: it records the status and destroys the child. The child is not
     // awaited, because its EXIT is itself a forwarded ecall.
-    const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_ecall, .wait_mask = 0 };
-    try checkBoth(a, io, "prog12", plan, null, &.{"env status = 0x5a"});
+    const plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_ecall, .wait_mask = 0 };
+    try checkBoth(a, io, "prog12", plan, &.{"env status = 0x5a"});
 }
 
 test "prog13: linuxemu runs a Linux guest" {
@@ -495,12 +476,12 @@ test "prog13: linuxemu runs a Linux guest" {
     // Linux ELF into it, and emulates the guest's syscalls. The guest writes to
     // its stdout (which linuxemu forwards to the console), maps a page, reads
     // the clock, and exits 0. A DynMem heap and a console are its resources.
-    const plan = plan_mod.Plan{
+    const plan = scenario_mod.Plan{
         .num_envs = 1,
-        .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_console | plan_mod.Plan.flag_random,
+        .flags = scenario_mod.Plan.flag_mem | scenario_mod.Plan.flag_console | scenario_mod.Plan.flag_random,
         .wait_mask = 1,
     };
-    try checkBothOn(a, io, &linux_archs, "prog13", plan, null, &.{ "linuxemu: hello from linux", "linuxemu: done", "env status = 0x0" });
+    try checkBothOn(a, io, &linux_archs, "prog13", plan, &.{ "linuxemu: hello from linux", "linuxemu: done", "env status = 0x0" });
 }
 
 test "prog5: the hosted DynMem service backs the allocator" {
@@ -510,9 +491,9 @@ test "prog5: the hosted DynMem service backs the allocator" {
     // Role 2 allocates a page, writes inside it, and exits with the byte it
     // wrote. The DynMem server runs in `testinit`: it mints over its own
     // scratch and reseals the capability for the child.
-    var plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_mem };
+    var plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_mem };
     plan.roles[0] = 2;
-    try checkBoth(a, io, "prog5", plan, null, &.{"env status = 0x1"});
+    try checkBoth(a, io, "prog5", plan, &.{"env status = 0x1"});
 }
 
 test "prog3: the hosted clock answers a sleep" {
@@ -522,8 +503,8 @@ test "prog3: the hosted clock answers a sleep" {
     // prog3 asks the clock service directly: read, sleep one microsecond, exit
     // with the time it woke at. `testinit` advances the clock to the earliest
     // deadline, so the answer is the deterministic 1000ns.
-    const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_time };
-    try checkBoth(a, io, "prog3", plan, null, &.{"env status = 0x3e8"});
+    const plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_time };
+    try checkBoth(a, io, "prog3", plan, &.{"env status = 0x3e8"});
 }
 
 test "prog4: the Io clock serves a futex timeout" {
@@ -532,26 +513,26 @@ test "prog4: the Io clock serves a futex timeout" {
 
     // The same clock through `std.Io`: the futex word never changes, so only
     // the deadline ends the wait.
-    const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_time };
-    try checkBoth(a, io, "prog4", plan, null, &.{"env status = 0x3e8"});
+    const plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_time };
+    try checkBoth(a, io, "prog4", plan, &.{"env status = 0x3e8"});
 }
 
 test "prog5 role 6: resize grows the block in place" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
-    var plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_mem };
+    var plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_mem };
     plan.roles[0] = 6;
-    try checkBoth(a, io, "prog5", plan, null, &.{"env status = 0x77"});
+    try checkBoth(a, io, "prog5", plan, &.{"env status = 0x77"});
 }
 
 test "prog5 role 7: remap relocates and preserves contents" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
-    var plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_mem };
+    var plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_mem };
     plan.roles[0] = 7;
-    try checkBoth(a, io, "prog5", plan, null, &.{"env status = 0x88"});
+    try checkBoth(a, io, "prog5", plan, &.{"env status = 0x88"});
 }
 
 test "prog5 role 3: free unmounts the block" {
@@ -560,7 +541,7 @@ test "prog5 role 3: free unmounts the block" {
 
     // After `free` the pages are unmounted, so the store faults: the kernel
     // halts the environment with the trap cause (15 is a store page fault).
-    var plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_mem };
+    var plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_mem };
     plan.roles[0] = 3;
     try checkBothFault(a, io, "prog5", plan);
 }
@@ -569,7 +550,7 @@ test "prog5 role 0: a write before the mapping faults" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
-    var plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_mem };
+    var plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_mem };
     plan.roles[0] = 0;
     try checkBothFault(a, io, "prog5", plan);
 }
@@ -578,7 +559,7 @@ test "prog5 role 1: a write after the mapping faults" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
-    var plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_mem };
+    var plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_mem };
     plan.roles[0] = 1;
     try checkBothFault(a, io, "prog5", plan);
 }
@@ -592,11 +573,11 @@ test "prog10: a notify wakes only the environment watching the address" {
     // watcher of that word may wake, so the other stays parked. The plan waits
     // only for the two environments expected to halt, and the run ends when a
     // pass makes no progress.
-    var plan = plan_mod.Plan{ .num_envs = 3, .flags = plan_mod.Plan.flag_shared, .wait_mask = 0x6 };
+    var plan = scenario_mod.Plan{ .num_envs = 3, .flags = scenario_mod.Plan.flag_shared, .wait_mask = 0x6 };
     plan.roles[0] = 1; // watches B
     plan.roles[1] = 0; // watches A
     plan.roles[2] = 2; // writes A and notifies
-    try checkBoth(a, io, "prog10", plan, null, &.{"env status = 0xa0"});
+    try checkBoth(a, io, "prog10", plan, &.{"env status = 0xa0"});
 }
 
 test "prog7: the console server writes the UART" {
@@ -605,8 +586,8 @@ test "prog7: the console server writes the UART" {
 
     // Role 0 prints one formatted line to stderr. The console server runs in
     // `testinit` and writes the real UART the boot mapped in.
-    const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_console };
-    try checkBoth(a, io, "prog7", plan, null, &.{"hello 7"});
+    const plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_console };
+    try checkBoth(a, io, "prog7", plan, &.{"hello 7"});
 }
 
 test "prog8 role 0: two fibers released one word at a time" {
@@ -616,15 +597,15 @@ test "prog8 role 0: two fibers released one word at a time" {
     // Two fibers park on different words of the shared page; the scripted host
     // writes release each. A word written before the fiber parks still reads as
     // changed, so both finish.
-    var plan = plan_mod.Plan{
+    var plan = scenario_mod.Plan{
         .num_envs = 1,
-        .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_shared,
+        .flags = scenario_mod.Plan.flag_mem | scenario_mod.Plan.flag_shared,
         .num_actions = 2,
     };
     plan.roles[0] = 0;
-    plan.actions[0] = .{ .kind = plan_mod.action_write, .offset = 0, .value = 1 };
-    plan.actions[1] = .{ .kind = plan_mod.action_write, .offset = 4, .value = 1 };
-    try checkBoth(a, io, "prog8", plan, null, &.{"env status = 0x2"});
+    plan.actions[0] = .{ .kind = scenario_mod.action_write, .offset = 0, .value = 1 };
+    plan.actions[1] = .{ .kind = scenario_mod.action_write, .offset = 4, .value = 1 };
+    try checkBoth(a, io, "prog8", plan, &.{"env status = 0x2"});
 }
 
 test "prog8 role 1: one wake releases every fiber on the word" {
@@ -632,14 +613,14 @@ test "prog8 role 1: one wake releases every fiber on the word" {
     const io = std.testing.io;
 
     // Three fibers park on one word; one write and notify releases all of them.
-    var plan = plan_mod.Plan{
+    var plan = scenario_mod.Plan{
         .num_envs = 1,
-        .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_shared,
+        .flags = scenario_mod.Plan.flag_mem | scenario_mod.Plan.flag_shared,
         .num_actions = 1,
     };
     plan.roles[0] = 1;
-    plan.actions[0] = .{ .kind = plan_mod.action_write, .offset = 0, .value = 1 };
-    try checkBoth(a, io, "prog8", plan, null, &.{"env status = 0x3"});
+    plan.actions[0] = .{ .kind = scenario_mod.action_write, .offset = 0, .value = 1 };
+    try checkBoth(a, io, "prog8", plan, &.{"env status = 0x3"});
 }
 
 test "prog9: fiber futex timeouts share the hosted clock" {
@@ -649,19 +630,19 @@ test "prog9: fiber futex timeouts share the hosted clock" {
     // Two fibers each wait with a deadline on a word that never changes, so
     // only the clock ends them. It needs DynMem for the fiber stacks and the
     // clock service, and uses an address above the DynMem region for the pipe.
-    var plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_mem | plan_mod.Plan.flag_time | plan_mod.Plan.flag_shared };
+    var plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_mem | scenario_mod.Plan.flag_time | scenario_mod.Plan.flag_shared };
     plan.time_pipe = 0x1_0002_0000;
-    try checkBoth(a, io, "prog9", plan, null, &.{"env status = 0x2"});
+    try checkBoth(a, io, "prog9", plan, &.{"env status = 0x2"});
 }
 
 test "prog16: std.Io random draws from the seeded entropy service" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
-    // The first process seeds the entropy pool from `launch.InitConfig.entropy`
+    // The first process seeds the entropy pool from `launch.Handoff.entropy`
     // and serves this pipe; a zero draw would mean the service never ran.
-    const plan = plan_mod.Plan{ .num_envs = 1, .flags = plan_mod.Plan.flag_random, .wait_mask = 1 };
-    try checkBoth(a, io, "prog16", plan, null, &.{"env status = 0x99"});
+    const plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_random, .wait_mask = 1 };
+    try checkBoth(a, io, "prog16", plan, &.{"env status = 0x99"});
 }
 
 test "prog19: two environments speak virtio over shared memory" {
@@ -671,16 +652,16 @@ test "prog19: two environments speak virtio over shared memory" {
     // Role 0 is a virtio device and role 1 its driver; both live in the dnu
     // kernel and share a multi-page region that holds the split ring and every
     // buffer. QEMU never sees a device.
-    var plan = plan_mod.Plan{
+    var plan = scenario_mod.Plan{
         .num_envs = 2,
-        .flags = plan_mod.Plan.flag_shared | plan_mod.Plan.flag_console,
+        .flags = scenario_mod.Plan.flag_shared | scenario_mod.Plan.flag_console,
         .shared_addr = 0x3_0000_0000,
         .shared_pages = 256,
         .wait_mask = 0x3,
     };
     plan.roles[0] = 0;
     plan.roles[1] = 1;
-    try checkBoth(a, io, "prog19", plan, null, &.{ "virtio driver: 4096 messages ok", "vring ok", "dev done" });
+    try checkBoth(a, io, "prog19", plan, &.{ "virtio driver: 4096 messages ok", "vring ok", "dev done" });
 }
 
 test "prog20: two environments speak virtio-fs over shared memory" {
@@ -692,16 +673,16 @@ test "prog20: two environments speak virtio-fs over shared memory" {
     // the shared region, so QEMU never sees a device; the driver waits on the
     // used word with futexes and the device polls, yielding a timeslice each
     // pass. QEMU is required: the harness fails without it.
-    var plan = plan_mod.Plan{
+    var plan = scenario_mod.Plan{
         .num_envs = 2,
-        .flags = plan_mod.Plan.flag_shared | plan_mod.Plan.flag_console,
+        .flags = scenario_mod.Plan.flag_shared | scenario_mod.Plan.flag_console,
         .shared_addr = 0x3_0000_0000,
         .shared_pages = 16,
         .wait_mask = 0x3,
     };
     plan.roles[0] = 0;
     plan.roles[1] = 1;
-    try checkBoth(a, io, "prog20", plan, null, &.{ "virtiofs driver: ok", "virtiofs dev done" });
+    try checkBoth(a, io, "prog20", plan, &.{ "virtiofs driver: ok", "virtiofs dev done" });
 }
 
 /// gpaSlice views the shared RAM at a guest physical address.

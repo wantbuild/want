@@ -6,7 +6,6 @@
         "build.zig.zon",
         "dnu.zig",
         "init.zig",
-        "plan.zig",
         "boot",
         "dev",
         "kernel",

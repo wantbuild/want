@@ -272,7 +272,7 @@ pub fn regions(self: Pipe) Regions {
 /// Origin names the end that writes a cursors page. The left end produces lane
 /// 0; its peer is the right end. Naming by lane 0 keeps both ends' views of the
 /// same page in agreement.
-pub const Origin = enum { left, right };
+pub const Origin = enum(u32) { left, right };
 
 /// CursorLine is one cursor padded to a cache line, so a write to one lane's
 /// cursor never invalidates a neighbour's line.

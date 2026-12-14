@@ -28,19 +28,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "dnu/mach", .module = mach },
         },
     });
-    const plan = b.createModule(.{ .root_source_file = b.path("../../dnu/plan.zig") });
     const launch = b.createModule(.{
         .root_source_file = b.path("../../dnu/launch/launch.zig"),
         .imports = &.{
             .{ .name = "dnu/mach", .module = mach },
+            .{ .name = "dnu/dev", .module = dev },
             .{ .name = "dnu/svc", .module = svc },
-            .{ .name = "dnu/plan", .module = plan },
         },
     });
     const boot = b.createModule(.{
         .root_source_file = b.path("../../dnu/boot/root.zig"),
         .imports = &.{
-            .{ .name = "dnu/plan", .module = plan },
             .{ .name = "dnu/svc", .module = svc },
             .{ .name = "dnu/mach", .module = mach },
             .{ .name = "dnu/launch", .module = launch },

@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const user = @import("dnu/user");
+const launch = @import("dnu/launch");
 const virtio = user.dev.virtio;
 const contract = @import("test_virtio.zig");
 const Config = contract.Config;
@@ -93,7 +94,9 @@ fn main(init: user.Init) !void {
 
     const boot = init.boot orelse user.exit(0xee);
     const caps = init.caps orelse user.exit(0xee);
-    const irq_cap = boot.irqs.slice()[blk.slot];
+    const irq_mount = launch.findTag(boot, launch.TAG_CAP_IRQ) orelse user.exit(0xee);
+    const irq_region = @as([*]const u8, @ptrFromInt(irq_mount.dst))[0 .. @as(usize, irq_mount.len) * 4096];
+    const irq_cap = launch.runTokens(irq_region)[blk.slot];
     caps.bindIrq(init.io, irq_cap, @intFromPtr(q.usedWord())) catch user.exit(0x14);
 
     const req_va = ring_va + std.mem.alignForward(usize, virtio.Queue.size(num), 16);

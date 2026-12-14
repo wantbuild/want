@@ -233,6 +233,9 @@ pub const Tag = enum(u32) {
     waitFor,
     /// destroy removes an identity.
     destroy,
+    /// resolve reports the hardware address backing an address in the
+    /// caller's own space.
+    resolve,
     /// space_refcount reports how many mounts a frame carries.
     space_refcount,
     /// irq_bind routes a device interrupt capability to a futex word.
@@ -301,6 +304,11 @@ fn Protocol(comptime Thread: type) type {
                 iden: Cap.Token,
                 /// dst is the region to drop.
                 dst: MemPrefix,
+            },
+            /// resolve asks for the hardware address backing one page at
+            /// `addr` in the caller's own space.
+            resolve: extern struct {
+                addr: u64,
             },
             transfer: extern struct {
                 tok: Cap.Token,
@@ -387,6 +395,8 @@ fn Protocol(comptime Thread: type) type {
             /// SpaceRefcount reports how many mounts a frame carries. `control`
             /// (MaxU32) means the kernel owns it as a control block.
             pub const SpaceRefcount = svc.Fallible(u32, WireError);
+            /// Resolve is the hardware address behind a caller address.
+            pub const Resolve = svc.Fallible(u64, WireError);
             pub const IrqBind = svc.Fallible(void, WireError);
 
             whoami: IdentityCap,
@@ -406,6 +416,7 @@ fn Protocol(comptime Thread: type) type {
             waitFor: WaitFor,
             destroy: Destroy,
             space_refcount: SpaceRefcount,
+            resolve: Resolve,
             irq_bind: IrqBind,
         };
 
@@ -628,6 +639,15 @@ pub const Client = struct {
         });
         try r.mint_space.err.asError();
         return r.mint_space.payload;
+    }
+
+    /// resolve returns the hardware address backing the caller's page at
+    /// `addr`, so a driver can name a device-visible physical address for the
+    /// buffers it hands a shared-memory device.
+    pub fn resolve(self: *Client, io: std.Io, addr: u64) SendError!u64 {
+        const r = try self.transport.ask(io, .{ .tag = .resolve, .data = .{ .resolve = .{ .addr = addr } } });
+        try r.resolve.err.asError();
+        return r.resolve.payload;
     }
 
     /// currentCompute reads the caller's current timeslice. A caller that
@@ -877,6 +897,9 @@ pub fn Service(comptime Thread: type) type {
             /// `frame` carries. `control` (MaxU32) means the kernel owns it as
             /// an environment's control block.
             space_refcount: *const fn (ctx: ?*anyopaque, caller_id: Identity, frame: MemPrefix) Error!u32,
+            /// resolve returns the hardware address backing `addr` in the
+            /// caller's own space.
+            resolve: *const fn (ctx: ?*anyopaque, caller_id: Identity, addr: u64) Error!u64,
             /// schedSet puts `target`'s thread in `slice`.
             schedSet: *const fn (ctx: ?*anyopaque, caller_id: Identity, target: Identity, slice: ComputeSlice) Error!void,
             /// schedGet reads the identity scheduled at `slice`, or null
@@ -926,6 +949,9 @@ pub fn Service(comptime Thread: type) type {
         }
         pub fn space_refcount(self: Self, caller_id: Identity, frame: MemPrefix) Error!u32 {
             return self.vtable.space_refcount(self.ctx, caller_id, frame);
+        }
+        pub fn resolve(self: Self, caller_id: Identity, addr: u64) Error!u64 {
+            return self.vtable.resolve(self.ctx, caller_id, addr);
         }
         pub fn schedSet(self: Self, caller_id: Identity, target: Identity, slice: ComputeSlice) Error!void {
             return self.vtable.schedSet(self.ctx, caller_id, target, slice);
@@ -1274,6 +1300,11 @@ pub fn Server(comptime Thread: type) type {
                     const count = try self.service.space_refcount(self.id, frame.target.shared.prefix);
                     return .{ .space_refcount = .{ .payload = count, .err = .OK } };
                 },
+                .resolve => {
+                    const m = req.data.resolve;
+                    const phys = try self.service.resolve(self.id, m.addr);
+                    return .{ .resolve = .{ .payload = phys, .err = .OK } };
+                },
                 .irq_bind => {
                     const m = req.data.irq_bind;
                     const irq_cap = Cap.decrypt(&deriveKey(self.secret, self.id), m.token) catch return error.CapDecryptFailed;
@@ -1301,6 +1332,7 @@ pub fn Server(comptime Thread: type) type {
                 .create => .{ .create = .{ .payload = .{ .id = 0, .cap = @splat(0) }, .err = wire } },
                 .destroy => .{ .destroy = .{ .payload = @splat(0), .err = wire } },
                 .space_refcount => .{ .space_refcount = .{ .payload = 0, .err = wire } },
+                .resolve => .{ .resolve = .{ .payload = 0, .err = wire } },
                 .irq_bind => .{ .irq_bind = .{ .payload = {}, .err = wire } },
                 .setState => .{ .setState = .{ .payload = {}, .err = wire } },
                 .sched_set => .{ .sched_set = .{ .payload = {}, .err = wire } },

@@ -1,114 +1,248 @@
-//! handoff is the boot-to-userspace ABI: the `InitConfig` the boot hands ID 1,
-//! and the `Slice` helper its fields use. The launcher and `boot/root.zig`
-//! re-export them, so the boot and the `user` library share one definition.
+//! handoff is the boot-to-userspace ABI: the `Handoff` the launcher hands
+//! ID 1, and the `Slice` helper its fields use. The launcher and the `user`
+//! library re-export them, so the boot and userspace share one definition.
 
 const std = @import("std");
+const dev = @import("dnu/dev");
 const svc = @import("dnu/svc");
 const cap = svc.cap;
+/// cap_token_bytes is the size of one capability token slot.
+pub const cap_token_bytes = @sizeOf(cap.Cap.Token);
 
-/// Slice is a stable ABI slice: a pointer and a length. It is `extern` so a
-/// parent that is compiled separately still agrees on the layout.
-pub fn Slice(comptime T: type) type {
-    return extern struct {
-        ptr: ?[*]T,
-        len: u64,
+const image = @import("image.zig");
+const Slice = image.Slice;
 
-        pub fn init(x: []T) @This() {
-            return .{ .ptr = x.ptr, .len = @intCast(x.len) };
-        }
-
-        pub fn empty() @This() {
-            return .{ .ptr = null, .len = 0 };
-        }
-
-        pub fn present(self: @This()) bool {
-            return self.ptr != null;
-        }
-
-        pub fn slice(self: @This()) []T {
-            const p = self.ptr orelse return &.{};
-            return p[0..@intCast(self.len)];
-        }
-    };
-}
-
-pub const TokenSlice = Slice(cap.Cap.Token);
-
-/// max_memory_pieces bounds the tokens a `memory` slice may name. A boot
+/// max_memory_pieces bounds the tokens a `memory` run may name. A boot
 /// decomposes a range into at most `2 * log2(bytes)` aligned power-of-two
 /// pieces, so 64 covers any region a machine hands over.
 pub const max_memory_pieces = 64;
 
-/// MapEntry is one boot-installed virtual→physical mapping: the boot placed
-/// `len` bytes of physical memory at virtual address `va`, backed by physical
-/// `phys`. A guest that knows a region's virtual base (for example a scenario
-/// service window) uses the map to name the device-visible physical address
-/// its virtio descriptors carry, instead of assuming a fixed layout.
-pub const MapEntry = extern struct {
-    va: u64,
-    phys: u64,
-    len: u64,
-};
+/// memory_slots is the slot count a boot image declares for the memory
+/// capability region: one slot per token the `memory` run may hold.
+pub const memory_slots: u32 = max_memory_pieces;
 
-/// mountMemory mounts every piece of a `memory` slice at `base + offset`,
+/// run_header_bytes is the head of a capability run: a u32 live-token count
+/// followed by the tokens. The launcher writes runs into the regions the
+/// image declares; userspace reads them back with `runTokens`.
+pub const run_header_bytes = 8;
+
+/// writeRun writes `tokens` into the head of a capability run.
+pub fn writeRun(region: []u8, tokens: []const cap.Cap.Token) void {
+    std.mem.writeInt(u32, region[0..4], @intCast(tokens.len), .little);
+    const p: [*]cap.Cap.Token = @ptrCast(@alignCast(region.ptr + run_header_bytes));
+    @memcpy(p[0..tokens.len], tokens);
+}
+
+/// runCount is the number of live tokens `region`'s run holds.
+pub fn runCount(region: []const u8) u32 {
+    return std.mem.readInt(u32, region[0..4], .little);
+}
+
+/// runTokens is the run's live tokens, at offset `run_header_bytes`.
+pub fn runTokens(region: []const u8) []const cap.Cap.Token {
+    const count = runCount(region);
+    const p: [*]const cap.Cap.Token = @ptrCast(@alignCast(region.ptr + run_header_bytes));
+    return p[0..count];
+}
+
+/// mountMemory mounts every token of a memory run at `base + offset`,
 /// concatenated, and returns the total length mapped. The pieces are
 /// power-of-two prefixes (a capability names nothing else), but taken together
 /// they cover the whole region the boot granted, not just the largest prefix
 /// that fits.
-pub fn mountMemory(caps: *cap.Client, io: std.Io, id: cap.Cap.Token, memory: TokenSlice, base: u64) !u64 {
+pub fn mountMemory(caps: *svc.cap.Client, io: std.Io, id: cap.Cap.Token, tokens: []const cap.Cap.Token, base: u64) !u64 {
     var total: u64 = 0;
-    for (memory.slice()) |tok| {
+    for (tokens) |tok| {
         total += try caps.mount(io, id, .{ .start = @intCast(base + total), .log_size = 0 }, tok, std.math.maxInt(u64));
     }
     return total;
 }
 
-/// regionPhys translates `va`, a virtual address inside a region the boot
-/// mapped, to the physical address backing it, or null when no mapped region
-/// covers it. A guest names virtio buffers in device-visible physical
-/// addresses; the boot places regions wherever the machine's RAM is, so the
-/// map is the only truthful translation.
-pub fn regionPhys(config: *const InitConfig, va: u64) ?u64 {
-    for (config.mmap.slice()) |e| {
-        if (va >= e.va and va < e.va + e.len) return e.phys + (va - e.va);
+/// physOf returns the guest physical address backing the caller's own page at
+/// `addr`, via the capability service's `resolve`. The handoff hides hardware
+/// addresses, so a guest that must name a device-visible physical address (a
+/// virtio queue, say) recovers it this way.
+pub fn physOf(caps: *svc.cap.Client, io: std.Io, addr: u64) !u64 {
+    return caps.resolve(io, addr);
+}
+
+/// Handoff is the environment a child process sets itself up from: the mounts
+/// the launcher installed, tagged with the services on them, and the entropy
+/// that seeds the child's random service.
+pub const Handoff = extern struct {
+    mounts: Slice(Mount),
+    entropy: [32]u8,
+
+    /// Mount describes what the child should expect to see.
+    /// It does not include hardware addresses or other information only visible to the caller.
+    pub const Mount = extern struct {
+        /// matches the corresponding image.Mount
+        dst: u64,
+        /// matches the corresponding field in image.Mount
+        /// it is measured in pages.
+        len: u32,
+        /// protect is the `image.Protect` backing bits.
+        protect: u8 = 7,
+        /// matches the corresponding field in image.Mount
+        tags: Slice(Slice(u8)),
+
+        source: Source,
+        source_tag: SourceType,
+
+        /// Source is tagged with SourceType from the image format.
+        pub const Source = extern union {
+            mem: extern struct {},
+            seeded: extern struct {},
+            fill: u8,
+            dev_pipe: Pipe,
+            dev_dynpipe: Pipe,
+            dev_uart: image.Device.UART,
+
+            pub const Pipe = extern struct {
+                lanes: Slice(dev.LaneSpec),
+                side: dev.Origin,
+            };
+        };
+
+        pub const SourceType = image.SourceType;
+    };
+
+    /// initSave lays the handoff's wire form down in `a`'s buffer, whose first
+    /// byte is `base`. Every pointer the handoff carries is stored as an
+    /// offset from `base`, so the bytes are valid in any address space; a
+    /// child rebuilds real pointers from its own view of `base` with
+    /// `initLoad`. The first allocation is the handoff's own header, so the
+    /// caller copies the returned struct to `base` after init.
+    pub fn initSave(a: std.mem.Allocator, base: [*]u8, img: image.Image, entropy: [32]u8) !Handoff {
+        _ = try a.alloc(u8, @sizeOf(Handoff));
+        const mounts = try a.alloc(Mount, img.mounts.len);
+        for (img.mounts, mounts) |src, *dst| dst.* = try mountOf(a, base, src);
+        var h = Handoff{ .mounts = Slice(Mount).init(mounts), .entropy = entropy };
+        if (h.mounts.ptr) |p| h.mounts.ptr = offsetPtr(base, p);
+        return h;
+    }
+
+    /// initLoad rebuilds a useable `Handoff` from the wire form at `base`:
+    /// every stored slice pointer is an offset from `base`, converted here to
+    /// a real pointer in the caller's address space. `base` is where the
+    /// caller read the wire form (for ID 1, the last register's value), so
+    /// the loaded handoff names memory the caller can actually reach.
+    pub fn initLoad(base: [*]u8, src: *const Handoff) Handoff {
+        var h = src.*;
+        if (h.mounts.ptr) |p| h.mounts.ptr = loadPtr(base, p);
+        const mounts: []Mount = if (h.mounts.ptr) |p|
+            p[0..@intCast(h.mounts.len)]
+        else blk: {
+            var empty: [0]Mount = .{};
+            break :blk empty[0..0];
+        };
+        for (mounts, 0..) |_, mi| {
+            if (mounts[mi].tags.ptr) |p| _ = p;
+            mounts[mi].tags.ptr = loadPtr(base, mounts[mi].tags.ptr);
+            const tags: []Slice(u8) = if (mounts[mi].tags.ptr) |p|
+                p[0..@intCast(mounts[mi].tags.len)]
+            else blk: {
+                var empty: [0]Slice(u8) = .{};
+                break :blk empty[0..0];
+            };
+            for (tags, 0..) |_, ti| {
+                if (tags[ti].ptr) |p| _ = p;
+                tags[ti].ptr = loadPtr(base, tags[ti].ptr);
+            }
+            switch (mounts[mi].source_tag) {
+                .dev_pipe, .dev_dynpipe => mounts[mi].source.dev_pipe.lanes.ptr = loadPtr(base, mounts[mi].source.dev_pipe.lanes.ptr),
+                else => {},
+            }
+        }
+        return h;
+    }
+
+    /// offsetPtr is `*p - base`, stored in a pointer so it survives the wire
+    /// untouched.
+    fn offsetPtr(base: [*]u8, p: anytype) @TypeOf(p) {
+        return @ptrFromInt(@intFromPtr(p) - @intFromPtr(base));
+    }
+
+    /// loadPtr is the inverse of `offsetPtr`: `base + offset`.
+    fn loadPtr(base: [*]u8, p: anytype) @TypeOf(p) {
+        return @ptrFromInt(@intFromPtr(base) + @intFromPtr(p));
+    }
+
+    /// mountOf is one `image.Mount` in its child-visible form. Sources the
+    /// launcher materializes (a seeded host blob, a capability region, the
+    /// handoff span itself) all read as plain memory at dst; only a fill's
+    /// byte and a pipe's lane list and side carry something a child must act
+    /// on. The tag is the image's own, so a child can tell the memory kinds
+    /// apart even though the payload union carries just the plain cases. All
+    /// slices are copied into the handoff and stored as offsets from `base`.
+    fn mountOf(a: std.mem.Allocator, base: [*]u8, m: image.Mount) !Mount {
+        var tags = Slice(Slice(u8)).empty();
+        if (m.tags.len != 0) {
+            const tags_buf = try a.alloc(Slice(u8), m.tags.len);
+            for (m.tags, tags_buf) |tag, *out| {
+                var t = Slice(u8).init(try a.dupe(u8, tag));
+                if (t.ptr) |p| t.ptr = offsetPtr(base, p);
+                out.* = t;
+            }
+            tags = Slice(Slice(u8)).init(tags_buf);
+            if (tags.ptr) |p| tags.ptr = offsetPtr(base, p);
+        }
+
+        var out: Mount = .{
+            .dst = m.dst,
+            .len = m.len,
+            .protect = @intCast(@as(u3, @bitCast(m.protect))),
+            .tags = tags,
+            .source = .{ .mem = .{} },
+            .source_tag = std.meta.activeTag(m.src),
+        };
+        switch (m.src) {
+            .mem, .cap_mem, .cap_compute, .handoff => {},
+            .seeded => out.source = .{ .seeded = .{} },
+            .fill => |f| out.source = .{ .fill = f.byte },
+            .dev_pipe => |p| {
+                var pipe = pipeOf(try a.dupe(dev.LaneSpec, p.config.slice()), p.side);
+                if (pipe.lanes.ptr) |q| pipe.lanes.ptr = offsetPtr(base, q);
+                out.source = .{ .dev_pipe = pipe };
+            },
+            .dev_dynpipe => |p| {
+                var pipe = pipeOf(try a.dupe(dev.LaneSpec, p.initial_config.slice()), p.side);
+                if (pipe.lanes.ptr) |q| pipe.lanes.ptr = offsetPtr(base, q);
+                out.source = .{ .dev_dynpipe = pipe };
+            },
+        }
+        return out;
+    }
+
+    fn pipeOf(lanes: []dev.LaneSpec, side: dev.Origin) Mount.Source.Pipe {
+        return .{
+            .lanes = Slice(dev.LaneSpec).init(lanes),
+            .side = side,
+        };
+    }
+};
+
+/// withTag reports whether mount `m` carries `tag`.
+pub fn withTag(m: Handoff.Mount, tag: []const u8) bool {
+    for (m.tags.slice()) |t| {
+        if (std.mem.eql(u8, t.slice(), tag)) return true;
+    }
+    return false;
+}
+
+/// findTag returns the first mount carrying `tag`, or null.
+pub fn findTag(h: *const Handoff, tag: []const u8) ?Handoff.Mount {
+    for (h.mounts.slice()) |m| {
+        if (withTag(m, tag)) return m;
     }
     return null;
 }
 
-/// InitConfig is the environment the boot hands ID 1. It is `extern`, so the
-/// layout is fixed and a parent compiled separately can build it: a pointer to
-/// one is passed in the last 64-bit register.
-///
-/// ID 1 gets raw resources (`memory`, `entropy`, `cores`, `uarts`, `timers`) and
-/// sets userspace up from them. A scenario a dnu program launches gets a
-/// `user.Config` instead, not this.
-pub const InitConfig = extern struct {
-    /// cap_queue points to where the capability queue is mounted.
-    cap_queue: Slice(u8),
-    /// memory is a set of capabilities covering all of the memory the system
-    /// granted: the boot decomposes the free arena tail into aligned
-    /// power-of-two pieces, one token each, so the first process gets the whole
-    /// tail rather than only the largest single power-of-two that fits.
-    memory: TokenSlice,
-    /// entropy seeds the first process's random service. It is derived from a
-    /// fresh draw and is not the kernel's capability secret, so handing it over
-    /// does not let userspace forge capabilities.
-    entropy: [32]u8,
-    /// cores is a slice of capabilities to each CPU core: each token points to
-    /// a `ComputeSlice` for a full core.
-    cores: Slice(cap.Cap.Token),
-
-    /// uarts contains capabilities to each UART device available to the system.
-    uarts: Slice(cap.Cap.Token),
-    /// timers contains capabilities to each system timer, when the kernel can
-    /// mint them.
-    timers: Slice(cap.Cap.Token),
-    /// irqs contains capabilities to each device interrupt line the machine
-    /// wires to userspace, in device-slot order. A holder binds one to a futex
-    /// word so an interrupt wakes the word instead of being handled.
-    irqs: Slice(cap.Cap.Token),
-    /// mmap is the boot's virtual→physical map of the memory regions it
-    /// installed. A guest translates the virtual base of a region it was told
-    /// about to the physical address its device descriptors must use.
-    mmap: Slice(MapEntry),
-};
+/// findSource returns the first mount whose image source kind is `kind`, or
+/// null. It is how a child finds the memory and compute capability runs.
+pub fn findSource(h: *const Handoff, kind: Handoff.Mount.SourceType) ?Handoff.Mount {
+    for (h.mounts.slice()) |m| {
+        if (m.source_tag == kind) return m;
+    }
+    return null;
+}

@@ -36,12 +36,12 @@ pub fn add(
     const faayn = dep.module("dnu/faayn");
     const dev = dep.module("dnu/dev");
     const svc = dep.module("dnu/svc");
-    const plan_mod = dep.module("dnu/plan");
     const boot_mod = dep.module("dnu/boot");
     const user = dep.module("dnu/user");
     const kernel = dep.module("dnu/kernel");
     const init_mod = dep.module("init");
     const launch_mod = dep.module("dnu/launch");
+    const scenario_mod = dep.module("dnu/scenario");
 
     // The bare-metal riscv64 guest programs the user-space tests embed. Each
     // `stdlib/dnu/testdata/prog*.zig` becomes an executable and an entry in
@@ -197,9 +197,9 @@ pub fn add(
             .imports = &.{
                 .{ .name = "dnu/user", .module = user },
                 .{ .name = "dnu/svc", .module = svc },
-                .{ .name = "dnu/plan", .module = plan_mod },
                 .{ .name = "dnu/boot", .module = boot_mod },
                 .{ .name = "dnu/launch", .module = launch_mod },
+                .{ .name = "dnu/scenario", .module = scenario_mod },
             },
         }),
     });
@@ -227,7 +227,6 @@ pub fn add(
                 .{ .name = "dnu/launch", .module = launch_mod },
                 .{ .name = "dnu/kernel", .module = kernel },
                 .{ .name = "init", .module = init_mod },
-                .{ .name = "dnu/plan", .module = plan_mod },
             },
         }),
     });
@@ -261,7 +260,6 @@ pub fn add(
                 .{ .name = "dnu/launch", .module = launch_mod },
                 .{ .name = "dnu/kernel", .module = kernel },
                 .{ .name = "init", .module = init_mod },
-                .{ .name = "dnu/plan", .module = plan_mod },
             },
         }),
     });
@@ -298,7 +296,6 @@ pub fn add(
                 .{ .name = "dnu/launch", .module = launch_mod },
                 .{ .name = "dnu/kernel", .module = kernel },
                 .{ .name = "init", .module = init_mod },
-                .{ .name = "dnu/plan", .module = plan_mod },
             },
         }),
     });
@@ -478,9 +475,9 @@ pub fn add(
             .imports = &.{
                 .{ .name = "dnu/user", .module = user },
                 .{ .name = "dnu/svc", .module = svc },
-                .{ .name = "dnu/plan", .module = plan_mod },
                 .{ .name = "dnu/boot", .module = boot_mod },
                 .{ .name = "dnu/launch", .module = launch_mod },
+                .{ .name = "dnu/scenario", .module = scenario_mod },
             },
         }),
     });
@@ -534,9 +531,9 @@ pub fn add(
             .imports = &.{
                 .{ .name = "dnu/user", .module = user },
                 .{ .name = "dnu/svc", .module = svc },
-                .{ .name = "dnu/plan", .module = plan_mod },
                 .{ .name = "dnu/boot", .module = boot_mod },
                 .{ .name = "dnu/launch", .module = launch_mod },
+                .{ .name = "dnu/scenario", .module = scenario_mod },
             },
         }),
     });
@@ -675,10 +672,10 @@ pub fn add(
                 .{ .name = "boot_image_arm64", .module = boot_image_arm64 },
                 .{ .name = "testinit_image_arm64", .module = testinit_image_arm64 },
                 .{ .name = "user_guest_arm64", .module = user_guest_arm64 },
-                .{ .name = "dnu/plan", .module = plan_mod },
                 .{ .name = "dnu/dev", .module = dev },
                 .{ .name = "dnu/boot", .module = boot_mod },
                 .{ .name = "dnu/launch", .module = launch_mod },
+                .{ .name = "dnu/scenario", .module = scenario_mod },
                 .{ .name = "dnu/mach", .module = mach },
                 .{ .name = "elf", .module = elf_mod },
             },

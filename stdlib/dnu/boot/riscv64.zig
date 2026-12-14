@@ -8,11 +8,11 @@
 const std = @import("std");
 const dev = @import("dnu/dev");
 const mach = @import("dnu/mach");
-const plan = @import("dnu/plan");
 const kernel_mod = @import("dnu/kernel");
 
 const launch = @import("launch.zig").launch;
-const Config = @import("dnu/launch").Config;
+const launch_mod = @import("dnu/launch");
+const Config = launch_mod.Config;
 
 /// uart0 is where the `virt` machine maps the SiFive UART.
 const uart0 = 0x1000_0000;
@@ -23,7 +23,7 @@ const test_finisher: *volatile u32 = @ptrFromInt(0x10_0000);
 const finisher_pass: u32 = 0x5555;
 const finisher_fail: u32 = 0x3333;
 
-/// plan_addr is where the host places the `plan.BootPlan` descriptor with
+/// plan_addr is where the host places the `launch_mod` image descriptor with
 /// QEMU's `-device loader`; the boot reads it there. It is the one address the
 /// host and boot must agree on beyond the board itself.
 const plan_addr: u64 = 0x8100_0000;
@@ -32,6 +32,9 @@ const plan_addr: u64 = 0x8100_0000;
 /// It sits above the boot image (whose `pool` and stack are linked here) and
 /// the descriptor page, so nothing the boot already owns is reused.
 const arena_start: u64 = 0x8190_0000;
+
+/// arena_bytes is the arena size; it must match `boot.default_scratch`.
+const arena_bytes: u64 = 48 << 20;
 
 /// pool backs the kernel's allocator, including its page tables, the pipe, and
 /// the userspace pages.
@@ -59,6 +62,15 @@ var harts: [max_cores]mach.riscv64.Hart = undefined;
 /// boot_ready is set once hart 0 has initialized the kernel and installed its
 /// own trap vector; a secondary waits on it before installing and running.
 var boot_ready: std.atomic.Value(bool) = .init(false);
+
+/// alive records the harts that actually entered the boot. Every hart the
+/// machine started runs `bootMain`; hart 0 counts them after a short settle,
+/// so the kernel is sized to the machine rather than to anything the host
+/// wrote in the image.
+var alive: [max_cores]std.atomic.Value(bool) = @splat(.init(false));
+
+/// settle_cycles bounds the wait for every started hart to check in.
+const settle_cycles: usize = 1 << 20;
 
 /// core_wake is set by `wakeCore` for a core with nothing to do. `idle` polls
 /// it instead of using `wfi`: the trap vector assumes user-mode traps, so a
@@ -195,31 +207,68 @@ fn shutdownSink(bytes: []const u8) void {
     uart.write(bytes);
 }
 
+/// launchFail reports a decode or launch error and fails the finisher.
+fn launchFail(err: anyerror) noreturn {
+    uart.write("dnu init: launch failed: ");
+    uart.write(@errorName(err));
+    uart.putc('\n');
+    test_finisher.* = finisher_fail;
+    unreachable;
+}
+
 export fn bootMain(hartid: u64) callconv(.c) noreturn {
+    if (hartid < max_cores) alive[hartid].store(true, .release);
     if (hartid != 0) secondaryMain(@intCast(hartid));
     uart.write("dnu init: riscv64 qemu virt\n");
 
-    // The descriptor the host placed in RAM with QEMU's `-device loader`. It
-    // names the first process and the arena; nothing about them is linked in,
-    // so one boot runs any program.
-    const bp: *const plan.BootPlan = @ptrFromInt(plan_addr);
-    if (bp.magic != plan.boot_magic) {
+    // The image the host placed in RAM with QEMU's `-device loader`. It names
+    // only the first process's layout; nothing about it is linked in, so one
+    // boot runs any program.
+    const plan: [*]const u8 = @ptrFromInt(plan_addr);
+    if (launch_mod.headerMagic(plan) != launch_mod.image_magic) {
         uart.write("dnu init: bad boot plan\n");
         test_finisher.* = finisher_fail;
         unreachable;
     }
-    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..@intCast(bp.scratch)];
-    const ncores: u32 = @min(if (bp.cores == 0) 1 else bp.cores, max_cores);
+    const plan_slice: []const u8 = plan[0..@intCast(launch_mod.headerLen(plan))];
+
+    // Count the harts the machine started: every live hart recorded itself
+    // above, and they all start together, so a short settle suffices.
+    var settle: usize = 0;
+    while (settle < settle_cycles) : (settle += 1) std.atomic.spinLoopHint();
+    var ncores: u32 = 0;
+    for (&alive) |a| {
+        if (a.load(.acquire)) ncores += 1;
+    }
+
+    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..arena_bytes];
+
+    // Decode the image against the arena; the launcher carves its spans from
+    // where the decode left off, so nothing the image's mount array, tags, or
+    // pipe lanes live on is reused.
+    var decode_fba = std.heap.FixedBufferAllocator.init(arena);
+    const dalloc = decode_fba.allocator();
+    const mounts = dalloc.alloc(launch_mod.Mount, launch_mod.headerNumMounts(plan)) catch |err| launchFail(err);
+    const image = launch_mod.decode(dalloc, plan_slice, mounts) catch |err| launchFail(err);
+    const arena_used = std.mem.alignForward(usize, decode_fba.end_index, 4096);
+
+    const devices = [_]launch_mod.Device{
+        .{ .kind = .pipe, .data = .{ .pipe = .{ .phys = 0x1_0000_8000, .config = launch_mod.Slice(dev.LaneSpec).empty(), .side = .left } } },
+        .{ .kind = .uart, .data = .{ .uart = .{ .phys = uart0 } } },
+        .{ .kind = .virtio, .data = .{ .virtio = .{ .phys = 0x1000_1000, .pages = 8, .irq_base = 1, .irq_count = 8 } } },
+    };
+    const virtio = blk: {
+        for (&devices) |*d| switch (d.kind) {
+            .virtio => break :blk d.data.virtio,
+            else => {},
+        };
+        unreachable;
+    };
     const config = Config{
-        .plan = bp,
-        .arena = arena,
-        .caps_addr = 0x1_0000_8000,
-        .uart_addr = uart0,
-        .uart_pages = 1,
-        .virtio_addr = 0x1000_1000,
-        .virtio_pages = 8,
-        .virtio_irq_base = 1,
-        .virtio_irq_count = 8,
+        .arena = @alignCast(arena[arena_used..]),
+        .page_bytes = mach.Space.PAGE_BYTES,
+        .max_cores = max_cores,
+        .devices = &devices,
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
         .cores = ncores,
@@ -259,12 +308,12 @@ export fn bootMain(hartid: u64) callconv(.c) noreturn {
         var c: u32 = 0;
         while (c < ncores) : (c += 1) {
             var irq_i: u32 = 0;
-            while (irq_i < config.virtio_irq_count) : (irq_i += 1) {
-                mach.irqEnable(c, config.virtio_irq_base + irq_i);
+            while (irq_i < virtio.irq_count) : (irq_i += 1) {
+                mach.irqEnable(c, virtio.irq_base + irq_i);
             }
         }
     }
-    const status = launch(&kernel, config) catch unreachable;
+    const status = launch(&kernel, config, image) catch |err| launchFail(err);
 
     uart.write("init status = ");
     putHex(status);

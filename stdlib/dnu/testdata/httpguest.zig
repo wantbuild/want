@@ -34,7 +34,19 @@ fn main(init: user.Init) !void {
     const caps = init.caps orelse user.exit(exit_no_caps);
 
     var sb: user.sandbox.Sandbox = undefined;
-    sb.init(caps, init.io, boot_cfg) catch user.exit(exit_sandbox);
+    sb.init(caps, init.io, boot_cfg) catch |err| switch (err) {
+        error.BadConfig => user.exit(0x1a),
+        error.NoIdentity => user.exit(0x1b),
+        error.MissingRegion => user.exit(0x1c),
+        error.MemMountFailed => user.exit(0x1d),
+        error.FsQueue => user.exit(0x1e),
+        error.FsPhys => user.exit(0x1f),
+        error.FsBadReply => user.exit(0x20),
+        error.FsFuseError => user.exit(0x21),
+        error.FsQueueFull => user.exit(0x22),
+        error.FsStart => user.exit(0x23),
+        else => user.exit(exit_sandbox),
+    };
     const vfs = sb.vfsClient() orelse user.exit(exit_no_fs);
     var fs_client = posix.Client.init(sb.pool.allocator(), init.io, vfs) catch user.exit(exit_no_fs);
     const fs = &fs_client;

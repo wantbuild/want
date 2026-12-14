@@ -10,11 +10,11 @@
 const std = @import("std");
 const dev = @import("dnu/dev");
 const mach = @import("dnu/mach");
-const plan = @import("dnu/plan");
 const kernel_mod = @import("dnu/kernel");
 
 const launch = @import("launch.zig").launch;
-const Config = @import("dnu/launch").Config;
+const launch_mod = @import("dnu/launch");
+const Config = launch_mod.Config;
 
 /// panic prints the message and halts, so a safety check is not a silent hang.
 pub const panic = std.debug.FullPanic(panicFn);
@@ -32,12 +32,15 @@ fn panicFn(msg: []const u8, first_trace_addr: ?usize) noreturn {
 /// through the TTBR1 device mapping; the guest sees it at the same low address.
 const uart0: u64 = 0x0900_0000;
 
-/// plan_addr is where the host places the `plan.BootPlan` descriptor with
+/// plan_addr is where the host places the `launch_mod` image descriptor with
 /// QEMU's `-device loader`; the boot reads it there through the high mapping.
 const plan_addr: u64 = 0x4200_0000;
 /// arena_start is the first byte of RAM the boot hands the first process. It
 /// sits above the kernel image and the descriptor page.
 const arena_start: u64 = 0x4400_0000;
+
+/// arena_bytes is the arena size; it must match `boot.default_scratch`.
+const arena_bytes: u64 = 48 << 20;
 
 /// pool backs the kernel's allocator, including its page tables, the pipe, and
 /// the userspace pages.
@@ -65,6 +68,14 @@ var harts: [max_cores]mach.arm64.Hart = @splat(.{});
 /// boot_ready is set once hart 0 has initialized the kernel and installed its
 /// own trap vector, so a secondary knows the shared kernel is usable.
 var boot_ready: std.atomic.Value(bool) = .init(false);
+
+/// alive records the secondary harts that arrived through PSCI, so hart 0 can
+/// size the kernel to the machine: it starts every possible core and counts
+/// which ones actually check in.
+var alive: [max_cores]std.atomic.Value(bool) = @splat(.init(false));
+
+/// settle_cycles bounds the wait for the secondaries to check in.
+const settle_cycles: usize = 1 << 20;
 
 /// core_wake is set by `wakeCore` for a core with nothing to do. `idle` polls
 /// it instead of sleeping: no interrupt wakes a `wfe` yet.
@@ -137,11 +148,13 @@ fn cpuOn(target: u64, entry: u64, context: u64) i64 {
     return ret;
 }
 
-/// startAps starts every secondary hart through PSCI CPU_ON.
-fn startAps(ncores: u32) void {
+/// startAps starts every possible secondary hart through PSCI CPU_ON. A core
+/// the machine does not have gets an invalid-parameter reply and never checks
+/// in; the ones it does have record themselves in `alive`.
+fn startAps() void {
     const entry = @intFromPtr(&secondary_entry);
     var core: u64 = 1;
-    while (core < ncores) : (core += 1) {
+    while (core < max_cores) : (core += 1) {
         _ = cpuOn(core, entry, core);
     }
 }
@@ -186,23 +199,49 @@ export fn bootMain() callconv(.c) noreturn {
     serialWrite("dnu init: arm64 qemu virt\n");
 
     const kv = mach.arm64.kernel_link_vma;
-    const bp: *const plan.BootPlan = @ptrFromInt(kv + plan_addr);
-    if (bp.magic != plan.boot_magic) {
+    const plan: [*]const u8 = @ptrFromInt(kv + plan_addr);
+    if (launch_mod.headerMagic(plan) != launch_mod.image_magic) {
         serialWrite("dnu init: bad boot plan\n");
         poweroff();
     }
-    const arena = @as([*]align(4096) u8, @ptrFromInt(kv + arena_start))[0..@intCast(bp.scratch)];
-    const ncores: u32 = @min(if (bp.cores == 0) 1 else bp.cores, max_cores);
+    const plan_slice: []const u8 = plan[0..@intCast(launch_mod.headerLen(plan))];
+
+    // Start every secondary the machine has and count the ones that check in,
+    // so the kernel is sized to the machine rather than to the image.
+    startAps();
+    var settle: usize = 0;
+    while (settle < settle_cycles) : (settle += 1) std.atomic.spinLoopHint();
+    var ncores: u32 = 1;
+    for (&alive) |a| {
+        if (a.load(.acquire)) ncores += 1;
+    }
+    const arena = @as([*]align(4096) u8, @ptrFromInt(kv + arena_start))[0..arena_bytes];
+
+    // Decode the image against the arena; the launcher carves its spans from
+    // where the decode left off so nothing the image lives on is reused.
+    var decode_fba = std.heap.FixedBufferAllocator.init(arena);
+    const dalloc = decode_fba.allocator();
+    const mounts = dalloc.alloc(launch_mod.Mount, launch_mod.headerNumMounts(plan)) catch |err| launchFail(err);
+    const image = launch_mod.decode(dalloc, plan_slice, mounts) catch |err| launchFail(err);
+    const arena_used = std.mem.alignForward(usize, decode_fba.end_index, 4096);
+
+    const devices = [_]launch_mod.Device{
+        .{ .kind = .pipe, .data = .{ .pipe = .{ .phys = 0x1_0000_8000, .config = launch_mod.Slice(dev.LaneSpec).empty(), .side = .left } } },
+        .{ .kind = .uart, .data = .{ .uart = .{ .phys = uart0 } } },
+        .{ .kind = .virtio, .data = .{ .virtio = .{ .phys = 0x0a00_0000, .pages = 16, .irq_base = 16, .irq_count = 32 } } },
+    };
+    const virtio = blk: {
+        for (&devices) |*d| switch (d.kind) {
+            .virtio => break :blk d.data.virtio,
+            else => {},
+        };
+        unreachable;
+    };
     const config = Config{
-        .plan = bp,
-        .arena = arena,
-        .caps_addr = 0x1_0000_8000,
-        .uart_addr = uart0,
-        .uart_pages = 1,
-        .virtio_addr = 0x0a00_0000,
-        .virtio_pages = 16,
-        .virtio_irq_base = 16,
-        .virtio_irq_count = 32,
+        .arena = @alignCast(arena[arena_used..]),
+        .page_bytes = mach.Space.PAGE_BYTES,
+        .max_cores = max_cores,
+        .devices = &devices,
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
         .cores = ncores,
@@ -237,7 +276,6 @@ export fn bootMain() callconv(.c) noreturn {
     // Release the APs, then run hart 0's own schedule. They may reach
     // `kernel.run` before `launch` schedules ID 1; they idle until it does.
     boot_ready.store(true, .release);
-    if (ncores > 1) startAps(ncores);
 
     // Enable the device interrupt lines the first process may route.
     mach.irqInit();
@@ -245,16 +283,11 @@ export fn bootMain() callconv(.c) noreturn {
         var c: u32 = 0;
         while (c < ncores) : (c += 1) {
             var irq_i: u32 = 0;
-            while (irq_i < 32) : (irq_i += 1) mach.irqEnable(c, 16 + irq_i);
+            while (irq_i < virtio.irq_count) : (irq_i += 1) mach.irqEnable(c, virtio.irq_base + irq_i);
         }
     }
 
-    const status = launch(&kernel, config) catch |err| {
-        serialWrite("dnu init: launch failed: ");
-        serialWrite(@errorName(err));
-        serialPutc('\n');
-        halt();
-    };
+    const status = launch(&kernel, config, image) catch |err| launchFail(err);
 
     serialWrite("init status = ");
     putHex(status);
@@ -268,10 +301,12 @@ export fn bootMain() callconv(.c) noreturn {
     poweroff();
 }
 
-/// secondaryMain is a secondary hart: it waits for hart 0's kernel to be ready,
-/// installs its own trap vector, and drives the run loop until shutdown.
+/// secondaryMain is a secondary hart: it records that it arrived, waits for
+/// hart 0's kernel to be ready, installs its own trap vector, and drives the
+/// run loop until shutdown.
 export fn secondaryMain(core: u32) callconv(.c) noreturn {
     if (core >= max_cores) halt();
+    alive[core].store(true, .release);
     while (!boot_ready.load(.acquire)) std.atomic.spinLoopHint();
     mach.arm64.install(&harts[core], ecall);
     kernel.run(core) catch {};
@@ -291,6 +326,14 @@ fn coreOf(hart_ptr: *mach.arm64.Hart) u32 {
 
 /// poweroff asks QEMU's PSCI to enter SYSTEM_OFF, which ends the emulator
 /// cleanly.
+/// launchFail reports a decode or launch error and powers off.
+fn launchFail(err: anyerror) noreturn {
+    serialWrite("dnu init: launch failed: ");
+    serialWrite(@errorName(err));
+    serialPutc('\n');
+    halt();
+}
+
 fn poweroff() noreturn {
     var ret: i64 = undefined;
     asm volatile (".inst 0xd4000003"

@@ -1,8 +1,8 @@
 //! launch builds the first environment from the boot descriptor and runs it.
 //! It assumes nothing about userspace: the thread, the page mappings, and the
-//! capabilities all come from the `plan.BootPlan` blob the host wrote. The
-//! only things it knows are hardware facts (the arena, the UART, the virtio
-//! window) and how to mint capabilities.
+//! capabilities all come from the image blob the host wrote. The only
+//! things it knows are hardware facts (the arena, the UART, the virtio window)
+//! and how to mint capabilities.
 //!
 //! The environment operations go through a `KernelAPI`, so the same launcher
 //! drives the machine-mode kernel or a userspace parent using the capability
@@ -11,98 +11,57 @@
 
 const std = @import("std");
 const mach = @import("dnu/mach");
+const dev = @import("dnu/dev");
 const svc = @import("dnu/svc");
 const cap = svc.cap;
 const handoff = @import("handoff.zig");
-const plan = @import("dnu/plan");
+const image_mod = @import("image.zig");
+const kernel_mod = @import("kernel.zig");
 
-/// Slice and InitConfig are the boot-to-userspace handoff. They live beside
-/// the launcher so the boot and the `user` library share the exact same type.
-pub const Slice = handoff.Slice;
-pub const TokenSlice = handoff.TokenSlice;
-pub const InitConfig = handoff.InitConfig;
-pub const MapEntry = handoff.MapEntry;
-pub const regionPhys = handoff.regionPhys;
+/// Slice and Handoff are the boot-to-userspace handoff. They live beside the
+/// launcher so the boot and the `user` library share the exact same type.
+pub const Slice = image_mod.Slice;
+pub const TokenSlice = image_mod.TokenSlice;
+pub const Handoff = handoff.Handoff;
 pub const mountMemory = handoff.mountMemory;
+pub const runCount = handoff.runCount;
+pub const runTokens = handoff.runTokens;
+pub const physOf = handoff.physOf;
+pub const findTag = handoff.findTag;
+pub const findSource = handoff.findSource;
 pub const max_memory_pieces = handoff.max_memory_pieces;
+pub const memory_slots = handoff.memory_slots;
+pub const cap_token_bytes = handoff.cap_token_bytes;
 
-const image = @import("image.zig");
-pub const Image = image.Image;
-pub const Mount = image.Mount;
+pub const Image = image_mod.Image;
+pub const Device = image_mod.Device;
+pub const Mount = image_mod.Mount;
+pub const SourceType = Mount.SourceType;
+pub const Protect = image_mod.Protect;
+pub const image_magic = image_mod.magic;
+pub const headerMagic = image_mod.headerMagic;
+pub const headerNumMounts = image_mod.headerNumMounts;
+pub const headerLen = image_mod.headerLen;
+pub const Tags = image_mod.Tags;
+pub const mountTags = image_mod.mountTags;
+pub const encode = image_mod.encode;
+pub const decode = image_mod.decode;
+pub const TAG_SVC_CAP = image_mod.TAG_SVC_CAP;
+pub const TAG_MEM = image_mod.TAG_MEM;
+pub const TAG_COMPUTE = image_mod.TAG_COMPUTE;
+pub const TAG_CAP_IRQ = image_mod.TAG_CAP_IRQ;
 
-/// ID identifies an environment.
-pub const ID = cap.Identity;
+/// ID, KernelAPI, and KernelClient are the launcher's view of an environment
+/// manager; they live in `kernel.zig` beside the launcher.
+pub const ID = kernel_mod.ID;
+pub const KernelAPI = kernel_mod.API;
+pub const KernelClient = kernel_mod.Client;
+const prefix = kernel_mod.prefix;
 
-/// KernelAPI is the launcher's view of an environment manager: an erased
-/// `userdata` pointer and the table of operations that act on it.
-pub const KernelAPI = struct {
-    userdata: ?*anyopaque,
-    vtable: *const VTable,
-
-    pub const VTable = struct {
-        /// create makes a new environment under `parent`. `control_block` is
-        /// the address of the page set aside for its state: a hardware address
-        /// for the machine kernel, a virtual address for a userspace caller.
-        /// The implementation owns reserving or minting that page.
-        create: *const fn (userdata: ?*anyopaque, parent: ID, control_block: u64, config: ?cap.ECallConfig) anyerror!ID,
-        /// mount maps `bytes` starting at `hw` at `at` in `id`'s space.
-        mount: *const fn (userdata: ?*anyopaque, id: ID, at: u64, hw: u64, bytes: u64) anyerror!void,
-        /// attachCapServer gives `id` its capability service at `addr`.
-        attachCapServer: *const fn (userdata: ?*anyopaque, id: ID, addr: u64) anyerror!void,
-        /// getState reads `id`'s hart state.
-        getState: *const fn (userdata: ?*anyopaque, id: ID) anyerror!mach.Thread,
-        /// setState installs `id`'s hart state.
-        setState: *const fn (userdata: ?*anyopaque, id: ID, state: mach.Thread) anyerror!void,
-        /// schedSet puts `id` in `slice`.
-        schedSet: *const fn (userdata: ?*anyopaque, slice: cap.ComputeSlice, id: ID) anyerror!void,
-        /// run hands control to the implementation until `id` finishes. The
-        /// kernel runs its scheduler; a userspace parent waits for the child.
-        run: *const fn (userdata: ?*anyopaque, id: ID) anyerror!void,
-        /// mint seals `c` for `id`.
-        mint: *const fn (userdata: ?*anyopaque, c: cap.Cap, id: ID) anyerror!cap.Cap.Token,
-        /// random fills `buf` from the implementation's entropy source.
-        random: *const fn (userdata: ?*anyopaque, buf: []u8) anyerror!void,
-    };
-
-    pub fn create(self: KernelAPI, parent: ID, control_block: u64, config: ?cap.ECallConfig) anyerror!ID {
-        return self.vtable.create(self.userdata, parent, control_block, config);
-    }
-
-    pub fn mount(self: KernelAPI, id: ID, at: u64, hw: u64, bytes: u64) anyerror!void {
-        return self.vtable.mount(self.userdata, id, at, hw, bytes);
-    }
-
-    pub fn attachCapServer(self: KernelAPI, id: ID, addr: u64) anyerror!void {
-        return self.vtable.attachCapServer(self.userdata, id, addr);
-    }
-
-    pub fn getState(self: KernelAPI, id: ID) anyerror!mach.Thread {
-        return self.vtable.getState(self.userdata, id);
-    }
-
-    pub fn setState(self: KernelAPI, id: ID, state: mach.Thread) anyerror!void {
-        return self.vtable.setState(self.userdata, id, state);
-    }
-
-    pub fn schedSet(self: KernelAPI, slice: cap.ComputeSlice, id: ID) anyerror!void {
-        return self.vtable.schedSet(self.userdata, slice, id);
-    }
-
-    pub fn run(self: KernelAPI, id: ID) anyerror!void {
-        return self.vtable.run(self.userdata, id);
-    }
-
-    pub fn mint(self: KernelAPI, c: cap.Cap, id: ID) anyerror!cap.Cap.Token {
-        return self.vtable.mint(self.userdata, c, id);
-    }
-
-    pub fn random(self: KernelAPI, buf: []u8) anyerror!void {
-        return self.vtable.random(self.userdata, buf);
-    }
-};
-
-/// page_bytes is the page size the region and the mappings use.
-const page_bytes: u64 = 4096;
+/// page_bytes is the page size the launcher mounts at. It is a machine fact
+/// the environment provides through `Config.page_bytes`; `launch` records it
+/// here so the mount loops and the arena allocator agree.
+var page_bytes: u64 = 4096;
 
 /// arena is the RAM the boot may carve zero/fill/capability spans from.
 /// `cursor` is the next free byte.
@@ -129,26 +88,21 @@ fn writeResult(sink: Sink, state: mach.Thread) void {
     sink(&frame);
 }
 
-/// Config is the machine facts `launch` needs beyond the descriptor. Every
-/// userspace address comes from the plan, not here.
+/// Config is the environment description `launch` actualizes against: the
+/// machine facts its mounts are resolved with. The userspace layout itself is
+/// a separate `Image` argument, so nothing here describes the program.
 pub const Config = struct {
-    /// plan is the descriptor at the fixed `plan_addr`.
-    plan: *const plan.BootPlan,
-    /// arena is the RAM zero/fill/capability mounts are carved from.
+    /// arena is the RAM the launcher carves fill and capability mounts from.
     arena: []align(4096) u8 = &.{},
-    /// caps_addr is where the capability service pipe is mapped in ID 1.
-    caps_addr: u64,
-    /// uart_addr and uart_pages describe the console window.
-    uart_addr: u64,
-    uart_pages: u64 = 1,
-    /// virtio_addr and virtio_pages describe the virtio-mmio window, when the
-    /// machine has one.
-    virtio_addr: u64 = 0,
-    virtio_pages: u64 = 0,
-    /// virtio_irq_base and virtio_irq_count describe the device interrupt
-    /// lines the boot enables.
-    virtio_irq_base: u32 = 0,
-    virtio_irq_count: u32 = 0,
+    /// page_bytes is the page size the machine maps at.
+    page_bytes: u64,
+    /// max_cores is the largest number of harts the machine can bring up.
+    max_cores: u32,
+    /// devices are the machine's devices: the capability-service pipe, the
+    /// console, and the virtio window. The launcher maps every device into ID 1
+    /// and mints its capabilities, so the boots hand over one list instead of
+    /// a spread of fixed addresses.
+    devices: []const image_mod.Device,
     /// round_cycles and slot_min_cycles configure the scheduler.
     round_cycles: u64,
     slot_min_cycles: u32,
@@ -164,50 +118,63 @@ pub const Config = struct {
     shutdown_sink: ?Sink = null,
 };
 
-/// launch builds and runs the first environment, returning the status it left
-/// in a0.
-pub fn launch(api: KernelAPI, config: Config) !u64 {
-    const bp = config.plan;
+/// launch builds and runs the environment `image` describes in the
+/// environment `config` provides, returning the status it left in a0. The two
+/// are separate: the image is the desired userspace layout, while the config
+/// is the machine facts the launcher actualizes it against.
+pub fn launch(api: KernelAPI, config: Config, image: Image) !u64 {
+    // The environment describes the machine; refuse one that contradicts
+    // itself. The image itself never names cores or memory, so these are the
+    // only bounds the launcher checks.
+    page_bytes = config.page_bytes;
+    if (page_bytes == 0 or page_bytes & (page_bytes - 1) != 0) return error.InvalidConfig;
+    if (config.max_cores == 0 or config.cores == 0 or config.cores > config.max_cores) return error.InvalidConfig;
     arena = config.arena;
     cursor = 0;
 
-    const plan_base = @intFromPtr(bp);
-    const thread = @as([*]const u8, @ptrFromInt(plan_base + bp.thread_off))[0..bp.thread_len];
-    const mounts = @as([*]const plan.BootMount, @ptrFromInt(plan_base + bp.mounts_off))[0..bp.num_mounts];
+    const mounts = image.mounts;
+    const thread = image.thread;
+
+    // The capability service lives at a pipe device (`Device.pipe`) the boot
+    // lists; a pipe mount tagged `TAG_SVC_CAP` in the image names a guest
+    // address for the same queue and wins when it is present.
+    const caps_addr = capPipe(mounts) orelse (capDevice(config.devices) orelse return error.InvalidConfig);
 
     // The environment's state lives in a page the boot sets aside for it.
     const block = try allocSpan(page_bytes);
     const id = try api.create(0, @intFromPtr(block.ptr) - config.phys_offset, null);
 
     // Memory first: the spanned regions must exist before a handoff can point
-    // at them.
-    for (mounts) |m| switch (m.kind) {
-        .mem => try api.mount(id, m.dst, m.arg, m.len),
-        .zero => {
-            const span = try allocSpan(m.len);
-            @memset(span, 0);
-            try api.mount(id, m.dst, @intFromPtr(span.ptr) - config.phys_offset, m.len);
+    // at them. The capability-service pipe is not mounted here: its server
+    // maps its own buffer when it attaches.
+    for (mounts) |m| switch (m.src) {
+        .seeded => |s| try api.mount(id, m.dst, s.phys, @as(u64, m.len) * page_bytes),
+        .mem => |s| try api.mount(id, m.dst, s.phys, @as(u64, m.len) * page_bytes),
+        .fill => |f| {
+            const bytes = @as(u64, m.len) * page_bytes;
+            const span = try allocSpan(bytes);
+            @memset(span, f.byte);
+            try api.mount(id, m.dst, @intFromPtr(span.ptr) - config.phys_offset, bytes);
         },
-        .fill => {
-            const span = try allocSpan(m.len);
-            @memset(span, @intCast(m.arg));
-            try api.mount(id, m.dst, @intFromPtr(span.ptr) - config.phys_offset, m.len);
-        },
+        .dev_pipe => |p| if (!isCapPipe(m)) try api.mount(id, m.dst, p.phys, @as(u64, m.len) * page_bytes),
+        .dev_dynpipe => |p| if (!isCapPipe(m)) try api.mount(id, m.dst, p.phys, @as(u64, m.len) * page_bytes),
         else => {},
     };
 
     // Then the first process's bootstrap resources.
-    for (mounts) |m| switch (m.kind) {
-        .handoff => try handOffBoot(api, id, config, m.dst, mounts),
+    for (mounts) |m| switch (m.src) {
+        .handoff => try handOffBoot(api, id, config, caps_addr, m.dst, image),
         else => {},
     };
 
-    // Machine resources: the capability pipe, the UART, and the virtio window.
-    try api.attachCapServer(id, config.caps_addr);
-    try api.mount(id, config.uart_addr, config.uart_addr, config.uart_pages * page_bytes);
-    if (config.virtio_pages != 0) {
-        try api.mount(id, config.virtio_addr, config.virtio_addr, config.virtio_pages * page_bytes);
-    }
+    // Machine resources: the capability pipe, then every device. The
+    // capability pipe's server maps its own buffer.
+    try api.attachCapServer(id, caps_addr);
+    for (config.devices) |d| switch (d.kind) {
+        .uart => try api.mount(id, d.data.uart.phys, d.data.uart.phys, page_bytes),
+        .virtio => try api.mount(id, d.data.virtio.phys, d.data.virtio.phys, @as(u64, d.data.virtio.pages) * page_bytes),
+        .pipe, .dynpipe => {},
+    };
 
     // The exact thread the adapter described.
     var state: mach.Thread = .{};
@@ -222,89 +189,161 @@ pub fn launch(api: KernelAPI, config: Config) !u64 {
     return final.ret();
 }
 
-/// handOffBoot builds the `InitConfig` the first process bootstraps from. Its
-/// resources are machine facts, known here, not a userspace choice: the free
-/// arena tail as memory, one full-compute slice per core, the console, and the
-/// device interrupt lines. It is what the boot always handed PID 1.
-fn handOffBoot(api: KernelAPI, id: ID, config: Config, dst: u64, mounts: []const plan.BootMount) !void {
-    const mem_max: usize = handoff.max_memory_pieces;
+/// handOffBoot materializes the resources the first process owns and builds
+/// the `Handoff` that names them: the memory and compute capability runs, the
+/// device interrupt run, the capability queue, and the mounts the child will
+/// see. The handoff is laid out in a span mounted at `dst`, with every pointer
+/// it carries made a guest address.
+fn handOffBoot(api: KernelAPI, id: ID, config: Config, caps_addr: u64, dst: u64, image: Image) !void {
     const core_n: usize = config.cores;
-    const uart_n: usize = 1;
-    const irq_n: usize = config.virtio_irq_count;
-    // One map entry per boot-installed physical region. The guest uses the map
-    // to translate a region's virtual base to the physical address its
-    // device-visible virtio descriptors carry.
-    var map_n: usize = 0;
-    for (mounts) |m| {
-        if (m.kind == .mem) map_n += 1;
-    }
-    const head: u64 = std.mem.alignForward(u64, @sizeOf(InitConfig), 16);
-    const tokens_off = head;
-    const map_off = std.mem.alignForward(u64, tokens_off + @as(u64, mem_max + core_n + uart_n + irq_n) * @sizeOf(cap.Cap.Token), @as(u64, @alignOf(handoff.MapEntry)));
-    const span_len = std.mem.alignForward(u64, map_off + @as(u64, map_n) * @sizeOf(handoff.MapEntry), page_bytes);
-    const span = try allocSpan(span_len);
-    try api.mount(id, dst, @intFromPtr(span.ptr) - config.phys_offset, span_len);
-    // The kernel writes the tokens/map at its own address for `span`; the guest
-    // reads them at `dst`, so the `InitConfig` slices name guest addresses.
-    const tokens: [*]cap.Cap.Token = @ptrFromInt(@intFromPtr(span.ptr) + tokens_off);
-    const tokens_va: [*]cap.Cap.Token = @ptrFromInt(dst + tokens_off);
-    const map: [*]handoff.MapEntry = @ptrFromInt(@intFromPtr(span.ptr) + map_off);
-    const map_va: [*]handoff.MapEntry = @ptrFromInt(dst + map_off);
+    const virtio = virtioDevice(config.devices);
 
-    // Memory: the free arena tail, after every other mapping and this span.
-    const mem_n = try mintArenaTail(api, id, config, tokens[0..mem_max]);
-
-    var n: usize = mem_n;
-    var core_i: u32 = 0;
-    while (core_i < core_n) : (core_i += 1) {
-        const core_cap: cap.Cap = .{
-            .target = .{ .time = .{ .slice = cap.ComputeSlice.all(core_i), .read = true, .write = true } },
-            .tag = .time,
-        };
-        tokens[n] = try api.mint(core_cap, id);
-        n += 1;
-    }
-    const uart_cap: cap.Cap = .{
-        .target = .{ .shared = .{
-            .prefix = prefix(config.uart_addr, config.uart_pages * page_bytes),
-            .read = true,
-            .write = true,
-            .execute = false,
-        } },
-        .tag = .mem,
+    // The mount table the child learns from: the image's own mounts plus the
+    // capability queue (the pipe the server attaches at) and the interrupt
+    // run. These extras are named here and only appear in the handoff.
+    const child_mounts = blk: {
+        const extra_n: usize = if (virtio == null) 1 else 2;
+        const bytes = try allocSpan(@sizeOf(Mount) * (image.mounts.len + extra_n));
+        const arr: [*]Mount = @ptrCast(@alignCast(bytes.ptr));
+        @memcpy(arr[0..image.mounts.len], image.mounts);
+        break :blk arr[0 .. image.mounts.len + extra_n];
     };
-    tokens[n] = try api.mint(uart_cap, id);
-    n += 1;
-    var irq_i: u32 = 0;
-    while (irq_i < irq_n) : (irq_i += 1) {
-        const irq_cap: cap.Cap = .{
-            .target = .{ .irq = .{ .irq = config.virtio_irq_base + irq_i } },
-            .tag = .irq,
+
+    // Compute run: one capability per core, at the cap_compute mount's dst.
+    if (computeMount(image.mounts)) |m| {
+        const slots: usize = m.src.cap_compute.max_len;
+        const map_len = @as(u64, m.len) * page_bytes;
+        if (map_len < run_header_bytes + @as(u64, slots) * @sizeOf(cap.Cap.Token)) return error.MountTooSmall;
+        const span = try allocSpan(map_len);
+        @memset(span, 0);
+        try api.mount(id, m.dst, @intFromPtr(span.ptr) - config.phys_offset, map_len);
+        const out: [*]cap.Cap.Token = @ptrFromInt(@intFromPtr(span.ptr) + run_header_bytes);
+        var core_i: u32 = 0;
+        while (core_i < core_n) : (core_i += 1) {
+            const core_cap: cap.Cap = .{
+                .target = .{ .time = .{ .slice = cap.ComputeSlice.all(core_i), .read = true, .write = true } },
+                .tag = .time,
+            };
+            out[core_i] = try api.mint(core_cap, id);
+        }
+        std.mem.writeInt(u32, span[0..4], @intCast(core_n), .little);
+    }
+
+    // Memory run: allocate the region now, but mint after the handoff span so
+    // its tokens name the tail left over.
+    var memory_run_span: ?[]u8 = null;
+    var memory_cap: usize = 0;
+    if (memoryMount(image.mounts)) |m| {
+        const slots: usize = m.src.cap_mem.max_len;
+        const map_len = @as(u64, m.len) * page_bytes;
+        if (map_len < run_header_bytes + @as(u64, slots) * @sizeOf(cap.Cap.Token)) return error.MountTooSmall;
+        const span = try allocSpan(map_len);
+        @memset(span, 0);
+        try api.mount(id, m.dst, @intFromPtr(span.ptr) - config.phys_offset, map_len);
+        memory_run_span = span;
+        memory_cap = @min(slots, handoff.max_memory_pieces);
+    }
+
+    // Interrupt run: the virtio device's lines, at a fixed handoff address.
+    const irqs_va: u64 = 0x4_0000_0000;
+    const irq_n: usize = if (virtio) |v| v.irq_count else 0;
+    var irq_run_span: ?[]u8 = null;
+    if (virtio != null) {
+        const bytes = run_header_bytes + @as(u64, irq_n) * @sizeOf(cap.Cap.Token);
+        const pages: u32 = @intCast((bytes + page_bytes - 1) / page_bytes);
+        const span = try allocSpan(@as(u64, pages) * page_bytes);
+        @memset(span, 0);
+        try api.mount(id, irqs_va, @intFromPtr(span.ptr) - config.phys_offset, span.len);
+        irq_run_span = span;
+        child_mounts[image.mounts.len + 1] = .{
+            .dst = irqs_va,
+            .len = pages,
+            .src = .{ .mem = .{ .phys = 0 } },
+            .tags = &.{image_mod.TAG_CAP_IRQ},
         };
-        tokens[n] = try api.mint(irq_cap, id);
-        n += 1;
     }
 
-    var map_i: usize = 0;
-    for (mounts) |m| {
-        if (m.kind != .mem) continue;
-        map[map_i] = .{ .va = m.dst, .phys = m.arg, .len = m.len };
-        map_i += 1;
-    }
+    // The capability queue the child finds by tag.
+    child_mounts[image.mounts.len] = .{
+        .dst = caps_addr,
+        .len = @intCast(std.mem.alignForward(usize, cap.Client.pipe_config.size(), @intCast(page_bytes)) / page_bytes),
+        .src = .{ .dev_pipe = .{
+            .phys = caps_addr,
+            .config = Slice(dev.LaneSpec).init(@constCast(cap.Client.pipe_config.lanes)),
+            .side = .left,
+        } },
+        .tags = &.{image_mod.TAG_SVC_CAP},
+    };
 
+    // The handoff span: `Handoff.init` lays the handoff and everything it
+    // names down with a fixed-buffer allocator over the span. Grow until the
+    // whole image fits.
     var entropy: [32]u8 = undefined;
     try api.random(&entropy);
-    const cfg: *InitConfig = @ptrFromInt(@intFromPtr(span.ptr));
-    cfg.* = .{
-        .cap_queue = Slice(u8).init(@as([*]u8, @ptrFromInt(config.caps_addr))[0..cap.Client.pipe_config.size()]),
-        .memory = handoff.TokenSlice.init(tokens_va[0..mem_n]),
-        .entropy = deriveHandoffEntropy(entropy),
-        .cores = handoff.Slice(cap.Cap.Token).init(tokens_va[mem_n..][0..core_n]),
-        .uarts = handoff.Slice(cap.Cap.Token).init(tokens_va[mem_n + core_n ..][0..uart_n]),
-        .timers = handoff.Slice(cap.Cap.Token).empty(),
-        .irqs = handoff.Slice(cap.Cap.Token).init(tokens_va[mem_n + core_n + uart_n ..][0..irq_n]),
-        .mmap = handoff.Slice(handoff.MapEntry).init(map_va[0..map_n]),
+    var span_len: u64 = page_bytes;
+    var built: ?handoff.Handoff = null;
+    const span = blk: {
+        while (true) {
+            const s = try allocSpan(span_len);
+            var fba = std.heap.FixedBufferAllocator.init(s);
+            const child_image = Image{ .thread = image.thread, .mounts = child_mounts };
+            built = handoff.Handoff.initSave(fba.allocator(), s.ptr, child_image, deriveHandoffEntropy(entropy)) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    span_len *= 2;
+                    continue;
+                },
+            };
+            break :blk s;
+        }
     };
+    // The wire form lives at the span's start; every pointer it carries is an
+    // offset from there, valid in any address space, so no translation is
+    // needed. Mount the span at `dst` and the child reads it where the last
+    // register points.
+    @memcpy(span[0..@sizeOf(handoff.Handoff)], std.mem.asBytes(&built.?));
+    try api.mount(id, dst, @intFromPtr(span.ptr) - config.phys_offset, span.len);
+
+    if (memory_run_span) |mspan| {
+        const out: [*]cap.Cap.Token = @ptrFromInt(@intFromPtr(mspan.ptr) + run_header_bytes);
+        const n = try mintArenaTail(api, id, config, out[0..memory_cap]);
+        std.mem.writeInt(u32, mspan[0..4], @intCast(n), .little);
+    }
+    if (virtio) |v| {
+        const ispan = irq_run_span.?;
+        const out: [*]cap.Cap.Token = @ptrFromInt(@intFromPtr(ispan.ptr) + run_header_bytes);
+        var irq_i: u32 = 0;
+        while (irq_i < irq_n) : (irq_i += 1) {
+            const irq_cap: cap.Cap = .{
+                .target = .{ .irq = .{ .irq = v.irq_base + irq_i } },
+                .tag = .irq,
+            };
+            out[irq_i] = try api.mint(irq_cap, id);
+        }
+        std.mem.writeInt(u32, ispan[0..4], @intCast(irq_n), .little);
+    }
+}
+
+/// run_header_bytes is the head of a capability run the launcher writes.
+const run_header_bytes = handoff.run_header_bytes;
+
+/// memoryMount finds the cap_mem mount, whose region the launcher fills with
+/// the memory run.
+fn memoryMount(mounts: []const Mount) ?Mount {
+    for (mounts) |m| switch (m.src) {
+        .cap_mem => return m,
+        else => {},
+    };
+    return null;
+}
+
+/// computeMount finds the cap_compute mount, whose region the launcher fills
+/// with the compute run.
+fn computeMount(mounts: []const Mount) ?Mount {
+    for (mounts) |m| switch (m.src) {
+        .cap_compute => return m,
+        else => {},
+    };
+    return null;
 }
 
 /// mintArenaTail mints memory capabilities for the free tail of the boot arena,
@@ -338,13 +377,6 @@ fn mintArenaTail(api: KernelAPI, id: ID, config: Config, out: []cap.Cap.Token) !
     return n;
 }
 
-/// prefix names the span `[start, start + bytes)`. `log_size` is rounded up to
-/// a power of two, so `mount` may map a few trailing pages of the region.
-fn prefix(start: u64, bytes: u64) cap.MemPrefix {
-    const log_size: u6 = @intCast(std.math.log2_int_ceil(u64, bytes));
-    return .{ .start = @intCast(start), .log_size = log_size };
-}
-
 /// handoff_domain separates the handoff entropy from the kernel's secret.
 const handoff_domain = "dnu boot handoff entropy v1";
 
@@ -371,126 +403,50 @@ fn allocSpan(len: u64) ![]u8 {
     return span;
 }
 
-/// KernelClient is a `KernelAPI` over the capability service. The launcher's
-/// arena is in the caller's own address space, so the control block and
-/// mapping addresses are virtual: a caller must leave `Config.phys_offset`
-/// zero. `root` is the child the launcher creates; subsequent operations name
-/// it with the capability `create` returned.
-pub const KernelClient = struct {
-    client: *svc.CapClient,
-    io: std.Io,
-    me: cap.IdentityCap,
-    root: ?cap.IdentityCap = null,
-
-    const Error = error{ UnknownIdentity, Unsupported };
-
-    const vtable: KernelAPI.VTable = .{
-        .create = create,
-        .mount = mount,
-        .attachCapServer = attachCapServer,
-        .getState = getState,
-        .setState = setState,
-        .schedSet = schedSet,
-        .run = run,
-        .mint = mint,
-        .random = random,
+/// capDevice finds the capability-service pipe among the machine's devices.
+fn capDevice(devices: []const image_mod.Device) ?u64 {
+    for (devices) |d| switch (d.kind) {
+        .pipe => return d.data.pipe.phys,
+        else => {},
     };
+    return null;
+}
 
-    /// init wraps a capability client and the identity it was issued.
-    pub fn init(client: *svc.CapClient, io: std.Io, me: cap.IdentityCap) KernelClient {
-        return .{ .client = client, .io = io, .me = me };
-    }
+/// uartDevice finds the console among the machine's devices.
+fn uartDevice(devices: []const image_mod.Device) ?image_mod.Device.UART {
+    for (devices) |d| switch (d.kind) {
+        .uart => return d.data.uart,
+        else => {},
+    };
+    return null;
+}
 
-    /// fromClient asks the service who the caller is, then wraps it.
-    pub fn fromClient(client: *svc.CapClient, io: std.Io) !KernelClient {
-        return init(client, io, try client.whoami(io));
-    }
+/// virtioDevice finds the virtio-mmio window among the machine's devices.
+fn virtioDevice(devices: []const image_mod.Device) ?image_mod.Device.Virtio {
+    for (devices) |d| switch (d.kind) {
+        .virtio => return d.data.virtio,
+        else => {},
+    };
+    return null;
+}
 
-    /// kernelAPI erases this adapter for `launch`.
-    pub fn kernelAPI(self: *KernelClient) KernelAPI {
-        return .{ .userdata = self, .vtable = &vtable };
+/// capPipe finds the pipe mount tagged `TAG_SVC_CAP`, the capability service's
+/// queue, and returns the address the launcher attaches the server at.
+fn capPipe(mounts: []const Mount) ?u64 {
+    for (mounts) |m| {
+        if (isCapPipe(m)) return m.dst;
     }
+    return null;
+}
 
-    /// api is an alias for `kernelAPI`.
-    pub fn api(self: *KernelClient) KernelAPI {
-        return self.kernelAPI();
+/// isCapPipe reports whether `m` is a pipe mount tagged `TAG_SVC_CAP`.
+fn isCapPipe(m: Mount) bool {
+    switch (m.src) {
+        .dev_pipe, .dev_dynpipe => {},
+        else => return false,
     }
-
-    fn selfOf(ctx: ?*anyopaque) *KernelClient {
-        return @ptrCast(@alignCast(ctx.?));
+    for (m.tags) |tag| {
+        if (std.mem.eql(u8, tag, image_mod.TAG_SVC_CAP)) return true;
     }
-
-    fn rootOf(self: *KernelClient) !cap.IdentityCap {
-        return self.root orelse error.UnknownIdentity;
-    }
-
-    fn create(ctx: ?*anyopaque, _: ID, control_block: u64, config: ?cap.ECallConfig) anyerror!ID {
-        const self = selfOf(ctx);
-        const block = try self.client.mint_space(self.io, control_block, page_bytes);
-        // The kernel owns the control block after create, so the caller must
-        // not keep it mapped in its own space.
-        const block_prefix: cap.MemPrefix = .{ .start = @intCast(control_block), .log_size = 12 };
-        self.client.unmount(self.io, self.me.cap, block_prefix) catch {};
-        const child = try self.client.create(self.io, block, config);
-        self.root = child;
-        return child.id;
-    }
-
-    fn mount(ctx: ?*anyopaque, id: ID, at: u64, hw: u64, bytes: u64) anyerror!void {
-        const self = selfOf(ctx);
-        const root = try self.rootOf();
-        if (id != root.id) return error.UnknownIdentity;
-        const contents = try self.client.mint_space(self.io, hw, bytes);
-        const dst = prefix(at, bytes);
-        _ = try self.client.mount(self.io, root.cap, dst, contents, bytes);
-    }
-
-    fn attachCapServer(ctx: ?*anyopaque, _: ID, _: u64) anyerror!void {
-        // The capability server attaches the child's service at create time.
-        _ = ctx;
-    }
-
-    fn getState(ctx: ?*anyopaque, id: ID) anyerror!mach.Thread {
-        const self = selfOf(ctx);
-        const root = try self.rootOf();
-        if (id != root.id) return error.UnknownIdentity;
-        return self.client.getState(self.io, root.cap);
-    }
-
-    fn setState(ctx: ?*anyopaque, id: ID, state: mach.Thread) anyerror!void {
-        const self = selfOf(ctx);
-        const root = try self.rootOf();
-        if (id != root.id) return error.UnknownIdentity;
-        try self.client.setState(self.io, root.cap, state);
-    }
-
-    fn schedSet(ctx: ?*anyopaque, slice: cap.ComputeSlice, id: ID) anyerror!void {
-        const self = selfOf(ctx);
-        const root = try self.rootOf();
-        if (id != root.id) return error.UnknownIdentity;
-        _ = slice;
-        const compute = try self.client.mint_compute(self.io);
-        try self.client.schedSet(self.io, compute, root.cap);
-    }
-
-    fn run(ctx: ?*anyopaque, id: ID) anyerror!void {
-        const self = selfOf(ctx);
-        const root = try self.rootOf();
-        if (id != root.id) return error.UnknownIdentity;
-        _ = try self.client.waitFor(self.io, root.cap);
-    }
-
-    fn mint(ctx: ?*anyopaque, c: cap.Cap, _: ID) anyerror!cap.Cap.Token {
-        const self = selfOf(ctx);
-        return switch (c.tag) {
-            .mem => try self.client.mint_space(self.io, c.target.shared.prefix.start, c.target.shared.prefix.bytes()),
-            .time => try self.client.mint_compute(self.io),
-            else => error.Unsupported,
-        };
-    }
-
-    fn random(ctx: ?*anyopaque, _: []u8) anyerror!void {
-        _ = ctx;
-        return error.Unsupported;
-    }
-};
+    return false;
+}

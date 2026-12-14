@@ -11,7 +11,7 @@ const std = @import("std");
 pub const Modules = struct {
     dev: *std.Build.Module,
     svc: *std.Build.Module,
-    plan: *std.Build.Module,
+    scenario: *std.Build.Module,
     boot: *std.Build.Module,
     user: *std.Build.Module,
     kernel: *std.Build.Module,
@@ -129,15 +129,15 @@ fn wire(b: *std.Build, target: std.Build.ResolvedTarget) Modules {
             .{ .name = "dnu/mach", .module = mach },
         },
     });
-    const plan_mod = b.addModule("dnu/plan", .{
-        .root_source_file = b.path("plan.zig"),
+    const scenario_mod = b.addModule("dnu/scenario", .{
+        .root_source_file = b.path("boot/scenario.zig"),
     });
     const launch = b.addModule("dnu/launch", .{
         .root_source_file = b.path("launch/launch.zig"),
         .imports = &.{
             .{ .name = "dnu/mach", .module = mach },
+            .{ .name = "dnu/dev", .module = dev },
             .{ .name = "dnu/svc", .module = svc },
-            .{ .name = "dnu/plan", .module = plan_mod },
         },
     });
     const user = b.addModule("dnu/user", .{
@@ -173,7 +173,6 @@ fn wire(b: *std.Build, target: std.Build.ResolvedTarget) Modules {
         .root_source_file = b.path("boot/root.zig"),
         .target = target,
         .imports = &.{
-            .{ .name = "dnu/plan", .module = plan_mod },
             .{ .name = "dnu/svc", .module = svc },
             .{ .name = "dnu/mach", .module = mach },
             .{ .name = "dnu/launch", .module = launch },
@@ -190,5 +189,5 @@ fn wire(b: *std.Build, target: std.Build.ResolvedTarget) Modules {
             .{ .name = "dnu/user", .module = user },
         },
     });
-    return .{ .dev = dev, .svc = svc, .plan = plan_mod, .boot = boot_mod, .user = user, .kernel = kernel, .init = init_mod, .launch = launch, .dnu = dnu };
+    return .{ .dev = dev, .svc = svc, .scenario = scenario_mod, .boot = boot_mod, .user = user, .kernel = kernel, .init = init_mod, .launch = launch, .dnu = dnu };
 }

@@ -214,7 +214,7 @@ pub const Executor = struct {
         defer image_blob.deinit(alloc);
         var mounts: std.ArrayListUnmanaged(launch.Mount) = .empty;
         defer mounts.deinit(alloc);
-        const Patch = struct { slot: usize, off: u64 };
+        const Patch = struct { slot: usize, off: u64, len: u64 };
         var patches: std.ArrayListUnmanaged(Patch) = .empty;
         defer patches.deinit(alloc);
         // Device regions live in shared RAM below the arena, where the host
@@ -235,14 +235,14 @@ pub const Executor = struct {
             const dst = m.dst.start();
             const prefix_len = m.dst.size();
             switch (m.src) {
-                .undef => try mounts.append(alloc, .{ .dst = dst, .src = .{ .zero = prefix_len } }),
-                .memset => |fill| try mounts.append(alloc, .{ .dst = dst, .src = .{ .fill = .{ .byte = fill, .len = prefix_len } } }),
+                .undef => try mounts.append(alloc, .{ .dst = dst, .len = @intCast(prefix_len / boot.page_bytes), .src = .{ .fill = .{ .byte = 0 } } }),
+                .memset => |fill| try mounts.append(alloc, .{ .dst = dst, .len = @intCast(prefix_len / boot.page_bytes), .src = .{ .fill = .{ .byte = fill } } }),
                 .bytes_ro => |bytes| {
                     const off: u64 = @intCast(image_blob.items.len);
                     try image_blob.appendSlice(alloc, bytes);
                     if (prefix_len > bytes.len) try image_blob.appendNTimes(alloc, 0, @intCast(prefix_len - bytes.len));
-                    try mounts.append(alloc, .{ .dst = dst, .src = .{ .mem = .{ .phys = off, .len = prefix_len } } });
-                    try patches.append(alloc, .{ .slot = mounts.items.len - 1, .off = off });
+                    try mounts.append(alloc, .{ .dst = dst, .len = @intCast(prefix_len / boot.page_bytes), .src = .{ .mem = .{ .phys = off } } });
+                    try patches.append(alloc, .{ .slot = mounts.items.len - 1, .off = off, .len = prefix_len });
                 },
                 .file => |seg| {
                     const off: u64 = @intCast(image_blob.items.len);
@@ -250,8 +250,8 @@ pub const Executor = struct {
                     if (image_blob.items.len < off + prefix_len) {
                         try image_blob.appendNTimes(alloc, 0, @intCast(off + prefix_len - image_blob.items.len));
                     }
-                    try mounts.append(alloc, .{ .dst = dst, .src = .{ .mem = .{ .phys = off, .len = prefix_len } } });
-                    try patches.append(alloc, .{ .slot = mounts.items.len - 1, .off = off });
+                    try mounts.append(alloc, .{ .dst = dst, .len = @intCast(prefix_len / boot.page_bytes), .src = .{ .mem = .{ .phys = off } } });
+                    try patches.append(alloc, .{ .slot = mounts.items.len - 1, .off = off, .len = prefix_len });
                 },
                 .virtiofs => |fs| {
                     const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{i});
@@ -263,10 +263,10 @@ pub const Executor = struct {
                     };
                     try overlays.append(alloc, try overlay_mod.Overlay.init(alloc, io, ro, lower, dir));
                     const len = virtiofs.Layout.total;
-                    dev_phys = std.mem.alignForward(u64, dev_phys, 4096);
-                    try mounts.append(alloc, .{ .dst = dst, .src = .{ .mem = .{ .phys = dev_phys, .len = len } } });
+                    dev_phys = std.mem.alignForward(u64, dev_phys, boot.page_bytes);
+                    try mounts.append(alloc, .{ .dst = dst, .len = @intCast(len / boot.page_bytes), .src = .{ .mem = .{ .phys = dev_phys } } });
                     try vfs_phys.append(alloc, .{ .phys = dev_phys });
-                    dev_phys += std.mem.alignForward(u64, len, 4096);
+                    dev_phys += std.mem.alignForward(u64, len, boot.page_bytes);
                 },
                 .port_http => |port| {
                     const cap = jc.lookupPort(port) orelse return error.UnknownPort;
@@ -276,10 +276,10 @@ pub const Executor = struct {
                     };
                     try http_mounts.append(alloc, .{ .client = client });
                     const len = http.Layout.total;
-                    dev_phys = std.mem.alignForward(u64, dev_phys, 4096);
-                    try mounts.append(alloc, .{ .dst = dst, .src = .{ .mem = .{ .phys = dev_phys, .len = len } } });
+                    dev_phys = std.mem.alignForward(u64, dev_phys, boot.page_bytes);
+                    try mounts.append(alloc, .{ .dst = dst, .len = @intCast(len / boot.page_bytes), .src = .{ .mem = .{ .phys = dev_phys } } });
                     try http_phys.append(alloc, .{ .phys = dev_phys });
-                    dev_phys += std.mem.alignForward(u64, len, 4096);
+                    dev_phys += std.mem.alignForward(u64, len, boot.page_bytes);
                 },
             }
         }
@@ -289,21 +289,17 @@ pub const Executor = struct {
 
         const image_bytes = std.mem.alignForward(u64, image_blob.items.len, 4096);
         const image_addr = ram_top - reserve - image_bytes;
-        for (patches.items) |p| mounts.items[p.slot].src.mem.phys = image_addr + p.off;
-
-        const loaders_buf = try alloc.alloc(launch.Image.Loader, 1);
-        var loader_n: usize = 0;
-        if (image_blob.items.len != 0) {
-            loaders_buf[0] = .{ .bytes = image_blob.items, .addr = image_addr };
-            loader_n = 1;
+        for (patches.items) |p| {
+            const data = image_blob.items[@intCast(p.off)..][0..@intCast(p.len)];
+            mounts.items[p.slot].src = .{ .seeded = .{ .phys = image_addr + p.off, .data = data } };
         }
+
         // Fold in the boot handoff: a usermode program reaches the resources
         // the boot owns through `launch.InitConfig`, and never names its
         // address.
         const base = launch.Image{
             .thread = std.mem.asBytes(&task.thread),
             .mounts = mounts.items,
-            .loaders = loaders_buf[0..loader_n],
         };
         const user_image = try boot.userImage(alloc, boot_arch, base, boot.handoff_va);
         const image = try boot.createBootImage(boot_elf, user_image, .{

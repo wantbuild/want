@@ -8,8 +8,8 @@
 //! the allocator, the hart, and the ELF the host placed in RAM.
 
 const std = @import("std");
+const dev = @import("dnu/dev");
 const mach = @import("dnu/mach");
-const plan = @import("dnu/plan");
 const kernel_mod = @import("dnu/kernel");
 
 /// amd64_boot_pml4 is the boot's static top-level table, defined in
@@ -17,17 +17,21 @@ const kernel_mod = @import("dnu/kernel");
 extern var amd64_boot_pml4: mach.amd64.Table;
 
 const launch = @import("launch.zig").launch;
-const Config = @import("dnu/launch").Config;
+const launch_mod = @import("dnu/launch");
+const Config = launch_mod.Config;
 
 /// com1 is the QEMU `pc` machine's first serial port.
 const com1: u16 = 0x3f8;
 
-/// plan_addr is where the host places the `plan.BootPlan` descriptor with
+/// plan_addr is where the host places the `launch_mod` image descriptor with
 /// QEMU's `-device loader`; the boot reads it there.
 const plan_addr: u64 = 0x0200_0000;
 /// arena_start is the first byte of RAM the boot hands the first process. It
 /// sits above the kernel image and the descriptor page.
 const arena_start: u64 = 0x0400_0000;
+
+/// arena_bytes is the arena size; it must match `boot.default_scratch`.
+const arena_bytes: u64 = 48 << 20;
 
 /// pool backs the kernel's allocator, including its page tables, the pipe, and
 /// the userspace pages.
@@ -55,6 +59,14 @@ export var ap_stacks: [max_cores][stack_bytes]u8 align(16) = undefined;
 /// boot_ready is set once hart 0 has initialized the kernel and installed its
 /// own trap vector, so an AP knows the shared kernel is usable.
 var boot_ready: std.atomic.Value(bool) = .init(false);
+
+/// ap_count records the APs that arrived in `apMain`, so hart 0 can size the
+/// kernel to the machine: the trampoline's broadcast starts every AP QEMU
+/// made, and absent ones never check in.
+var ap_count: std.atomic.Value(u32) = .init(0);
+
+/// settle_cycles bounds the wait for the APs to check in.
+const settle_cycles: usize = 1 << 20;
 
 /// core_wake is set by `wakeCore` for a core with nothing to do. `idle` polls
 /// it instead of `hlt`: no interrupt wakes a halted core yet.
@@ -165,6 +177,7 @@ fn startAps() void {
 /// it must be exported under that name.
 export fn apMain(core: u32) callconv(.c) noreturn {
     if (core >= max_cores) halt();
+    _ = ap_count.fetchAdd(1, .seq_cst);
     mach.amd64.install(&harts[core], core, &amd64_boot_pml4, ecall);
     while (!boot_ready.load(.acquire)) asm volatile ("pause");
     kernel.run(core) catch {};
@@ -213,19 +226,39 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
     _ = info;
     serialWrite("dnu init: amd64 qemu pc\n");
 
-    const bp: *const plan.BootPlan = @ptrFromInt(plan_addr);
-    if (bp.magic != plan.boot_magic) {
+    const plan: [*]const u8 = @ptrFromInt(plan_addr);
+    if (launch_mod.headerMagic(plan) != launch_mod.image_magic) {
         serialWrite("dnu init: bad boot plan\n");
         halt();
     }
-    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..@intCast(bp.scratch)];
-    const ncores: u32 = @min(if (bp.cores == 0) 1 else bp.cores, max_cores);
+    const plan_slice: []const u8 = plan[0..@intCast(launch_mod.headerLen(plan))];
+
+    // Start every AP QEMU made and count the ones that check in, so the
+    // kernel is sized to the machine rather than to anything in the image.
+    copyTrampoline();
+    startAps();
+    var settle: usize = 0;
+    while (settle < settle_cycles) : (settle += 1) asm volatile ("pause");
+    const ncores: u32 = 1 + ap_count.load(.acquire);
+    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..arena_bytes];
+
+    // Decode the image against the arena; the launcher carves its spans from
+    // where the decode left off so nothing the image lives on is reused.
+    var decode_fba = std.heap.FixedBufferAllocator.init(arena);
+    const dalloc = decode_fba.allocator();
+    const mounts = dalloc.alloc(launch_mod.Mount, launch_mod.headerNumMounts(plan)) catch |err| launchFail(err);
+    const image = launch_mod.decode(dalloc, plan_slice, mounts) catch |err| launchFail(err);
+    const arena_used = std.mem.alignForward(usize, decode_fba.end_index, 4096);
+
+    const devices = [_]launch_mod.Device{
+        .{ .kind = .pipe, .data = .{ .pipe = .{ .phys = 0x1_0000_8000, .config = launch_mod.Slice(dev.LaneSpec).empty(), .side = .left } } },
+        .{ .kind = .uart, .data = .{ .uart = .{ .phys = 0x3f8 } } },
+    };
     const config = Config{
-        .plan = bp,
-        .arena = arena,
-        .caps_addr = 0x1_0000_8000,
-        .uart_addr = 0x3f8,
-        .uart_pages = 1,
+        .arena = @alignCast(arena[arena_used..]),
+        .page_bytes = mach.Space.PAGE_BYTES,
+        .max_cores = max_cores,
+        .devices = &devices,
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
         .cores = ncores,
@@ -258,17 +291,8 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
     // Release the APs, then run hart 0's own schedule. They may reach
     // `kernel.run` before `launch` schedules ID 1; they idle until it does.
     boot_ready.store(true, .release);
-    if (ncores > 1) {
-        copyTrampoline();
-        startAps();
-    }
 
-    const status = launch(&kernel, config) catch |err| {
-        serialWrite("dnu init: launch failed: ");
-        serialWrite(@errorName(err));
-        serialPutc('\n');
-        halt();
-    };
+    const status = launch(&kernel, config, image) catch |err| launchFail(err);
 
     serialWrite("init status = ");
     putHex(status);
@@ -280,6 +304,14 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
         serialPutc('\n');
     } else |_| {}
     poweroff();
+}
+
+/// launchFail reports a decode or launch error and halts.
+fn launchFail(err: anyerror) noreturn {
+    serialWrite("dnu init: launch failed: ");
+    serialWrite(@errorName(err));
+    serialPutc('\n');
+    halt();
 }
 
 /// ecall is the machine trap handler: it forwards the trap to the kernel, which

@@ -3,7 +3,7 @@
 //! the scenario config names into the guest.
 //!
 //! The host places the scenario blob and the service windows at guest virtual
-//! addresses; the boot hands the guest a virtual→physical map (`InitConfig`).
+//! addresses via the capability service's `resolve`.
 //! The guest reads the fixed `Config` at `scenario_va`, maps the memory
 //! capability, translates each window's virtual base through the map, and
 //! builds a `virtiofs.Client` for the `.fs` region and an `http.Client` for
@@ -65,22 +65,24 @@ pub const Sandbox = struct {
 
     /// init wires the services the scenario config names. `caps` and
     /// `boot_cfg` are what the boot handed ID 1; both come from `user.Init`.
-    pub fn init(self: *Sandbox, caps: *svc.caps.Client, io: std.Io, boot_cfg: *const launch.InitConfig) !void {
+    pub fn init(self: *Sandbox, caps: *svc.caps.Client, io: std.Io, boot_cfg: *const launch.Handoff) !void {
         const cfg: *const Config = @ptrFromInt(scenario_va);
         if (cfg.magic != magic) return error.BadConfig;
         self.io = io;
 
         // The boot's memory capability is the guest's whole heap: map it, then
         // hand out pages from the free-list allocator over it.
-        const me = try caps.whoami(io);
-        const scratch_len = try launch.mountMemory(caps, io, me.cap, boot_cfg.memory, mem_va);
+        const me = caps.whoami(io) catch return error.NoIdentity;
+        const mem_mount = launch.findSource(boot_cfg, .cap_mem) orelse return error.MissingRegion;
+        const mem_region = @as([*]const u8, @ptrFromInt(mem_mount.dst))[0 .. @as(usize, mem_mount.len) * 4096];
+        const scratch_len = launch.mountMemory(caps, io, me.cap, launch.runTokens(mem_region), mem_va) catch return error.MemMountFailed;
         self.pool = Pool.init((@as([*]u8, @ptrFromInt(mem_va)))[0..@intCast(scratch_len)]);
 
         self.has_fs = cfg.fs_len != 0;
         if (self.has_fs) {
             const region = (@as([*]u8, @ptrFromInt(scenario_va + cfg.fs_off)))[0..@intCast(cfg.fs_len)];
-            const queue = try dev.virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num);
-            const phys = launch.regionPhys(boot_cfg, scenario_va + cfg.fs_off) orelse return error.MissingRegion;
+            const queue = dev.virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch return error.FsQueue;
+            const phys = launch.physOf(caps, io, scenario_va + cfg.fs_off) catch return error.FsPhys;
             self.vfs = virtiofs.Client.init(
                 queue,
                 virtiofs.Layout.req(region),
@@ -91,7 +93,12 @@ pub const Sandbox = struct {
             // The device is another process, so the driver polls instead of
             // parking on a futex the device cannot reach.
             self.vfs.same_process = false;
-            try self.vfs.start(io);
+            self.vfs.start(io) catch |err| switch (err) {
+                error.BadReply => return error.FsBadReply,
+                error.FuseError => return error.FsFuseError,
+                error.QueueFull => return error.FsQueueFull,
+                else => return error.FsStart,
+            };
         }
 
         self.has_http = cfg.http_len != 0;

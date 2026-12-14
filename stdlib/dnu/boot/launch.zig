@@ -33,10 +33,10 @@ pub fn kernelAPI(k: *Kernel) launcher.KernelAPI {
     return .{ .userdata = k, .vtable = &vtable };
 }
 
-/// launch builds and runs the first environment, returning the status it left
-/// in a0.
-pub fn launch(k: *Kernel, config: launcher.Config) !u64 {
-    return launcher.launch(kernelAPI(k), config);
+/// launch builds and runs the environment `image` describes in the environment
+/// `config` provides, returning the status it left in a0.
+pub fn launch(k: *Kernel, config: launcher.Config, image: launcher.Image) !u64 {
+    return launcher.launch(kernelAPI(k), config, image);
 }
 
 fn create(ctx: ?*anyopaque, parent: ID, control_block: u64, config: ?cap.ECallConfig) anyerror!ID {

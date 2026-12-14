@@ -92,10 +92,10 @@ pub const Init = struct {
     /// config is the `Config` a dnu parent pointed the last register at. It is
     /// null for the first process, whose handoff is `boot` instead.
     config: ?*const Config = null,
-    /// boot is the `launch.InitConfig` the first process's parent pointed the last
+    /// boot is the `launch.Handoff` the first process's parent pointed the last
     /// register at. It carries the raw resources (`memory`, `cores`, `uarts`,
     /// `timers`) ID 1 sets userspace up from; null for a scenario.
-    boot: ?*const launch.InitConfig = null,
+    boot: ?*const launch.Handoff = null,
 };
 
 /// Main is a guest program's entry point. Returning normally is a clean exit;
@@ -140,9 +140,9 @@ pub fn entrypoint(comptime main: *const Main) void {
 }
 
 /// entrypointBoot is `entrypoint` for ID 1: the last register points at a
-/// `launch.InitConfig` (raw resources) instead of a `Config`. The entry builds
-/// the capability client and leaves the resources reachable through `Init.boot`
-/// for testinit to set userspace up from.
+/// `launch.Handoff` (the mounts the launcher installed) instead of a `Config`.
+/// The entry builds the capability client and leaves the resources reachable
+/// through `Init.boot` for a sandbox root to set userspace up from.
 ///
 ///     comptime { user.entrypointBoot(&main); }
 pub fn entrypointBoot(comptime main: *const Main) void {
@@ -253,14 +253,16 @@ const Services = struct {
         }
     }
 
-    /// wireBoot builds the capability client ID 1 gets from the queue
-    /// `launch.InitConfig` names, and the bare interface it runs on. The raw
-    /// resources (`memory`, `cores`, `uarts`, `timers`) stay reachable through
-    /// `Init.boot` for testinit to set userspace up from.
-    fn wireBoot(self: *Services, config: launch.InitConfig) void {
+    /// wireBoot builds the capability client ID 1 gets from the tagged cap
+    /// pipe mount of its handoff, and the bare interface it runs on. The raw
+    /// resources stay reachable through `Init.boot` for a sandbox root to set
+    /// userspace up from.
+    fn wireBoot(self: *Services, config: launch.Handoff) void {
         self.alloc = std.mem.Allocator.failing;
         self.sock = null;
-        const pipe = dev.Pipe.init(config.cap_queue.slice(), &caps.client_lanes) catch unreachable;
+        const cap_mount = launch.findTag(&config, launch.TAG_SVC_CAP) orelse unreachable;
+        const queue = @as([*]u8, @ptrFromInt(cap_mount.dst))[0..caps.Client.pipe_config.size()];
+        const pipe = dev.Pipe.init(queue, &caps.client_lanes) catch unreachable;
         self.caps_ask = caps.proto.FixedClient(8).initOn(pipe, caps.ask_base) catch unreachable;
         self.caps_client = .init(self.caps_ask.service(), pipe.lane(caps.notify_lane));
         self.io = initIO(&self.io_state, .{ .caps = &self.caps_client });
@@ -297,13 +299,15 @@ fn entryFor(comptime main: *const Main, comptime is_boot: bool) type {
             // may never use would be the first thing every guest did.
             var services: Services = undefined;
             if (is_boot) {
-                // ID 1: the last register points at a `launch.InitConfig`, the
-                // raw resources testinit sets userspace up from.
-                const config: *const launch.InitConfig = @ptrFromInt(regs[31]);
-                services.wireBoot(config.*);
+                // ID 1: the last register points at the wire `launch.Handoff`;
+                // its slice pointers are offsets from there, in the launcher's
+                // address space, so rebuild them for ours.
+                const raw: *const launch.Handoff = @ptrFromInt(regs[31]);
+                const config = launch.Handoff.initLoad(@ptrFromInt(regs[31]), raw);
+                services.wireBoot(config);
                 main(.{
                     .regs = regs,
-                    .boot = config,
+                    .boot = &config,
                     .io = services.io,
                     .alloc = services.alloc,
                     .caps = &services.caps_client,
@@ -396,4 +400,11 @@ fn entryFor(comptime main: *const Main, comptime is_boot: bool) type {
             thunk(&regs);
         }
     };
+}
+
+/// spawn runs a program as a new identity and returns a capability to the identity.
+pub fn spawn(io: std.Io, cc: *caps.Client, img: launch.Image) !caps.Cap {
+    const kapi = launch.KernelClient.init(cc, io);
+    const config = launch.Config{};
+    launch.launch(kapi, config, img);
 }
