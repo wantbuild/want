@@ -1,6 +1,6 @@
 bld    = (#import "build")
 linux  = (#import "linux")
-docker = (#import "docker")
+docker = (#import "com/docker")
 
 /// podman runs podman inside a want legacy linux.cspawn container (the Images are OCI
 /// image layout directories (as produced by docker.pull), loaded into podman

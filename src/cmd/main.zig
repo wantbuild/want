@@ -407,7 +407,7 @@ const Cmds = [_]Cmd{
     .{
         .name = "config",
         .usage = "config",
-        .help = "Print the resolved state and config directories and the config package's exports",
+        .help = "Print the resolved state and config directories, the config package's exports, secrets, and HTTP clients",
         .run = cmdConfig,
         .needs_system = false,
     },

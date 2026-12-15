@@ -25,7 +25,7 @@
 /// imports this package and makes its unbound value a ClientSpec, so the loader
 /// compiles it and gets exactly the structure it needs to build the client:
 ///
-///   http = (#import "want:http")
+///   http = (#import "want:net/http")
 ///   (http.ClientSpec {
 ///       .allowed_prefixes = ["https://api.github.com/"]
 ///       .headers = [{.key = "Accept" .value = "application/json"} {.key = "authorization" .value = "Bearer <token>"}]

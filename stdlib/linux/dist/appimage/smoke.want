@@ -1,13 +1,13 @@
-// Exercises stdlib/appimage in a real build: appimage.make assembles the
+// Exercises stdlib/linux/dist/appimage in a real build: appimage.make assembles the
 // conventional AppDir and packages it, then the built AppImage is run in a
 // second container through the type 2 runtime's extract-and-run path (no
 // FUSE). The unit output is the AppImage itself, so
-// `want cat stdlib/appimage/smoke > smoke.AppImage` materializes a runnable
+// `want cat stdlib/linux/dist/appimage/smoke > smoke.AppImage` materializes a runnable
 // artifact.
 build    = (#import "want:build")
 linux    = (#import "want:linux")
 debian   = (#import "want:linux/dist/debian")
-appimage = (#import "want:appimage")
+appimage = (#import "want:linux/dist/appimage")
 
 // apprunScript is the AppRun the smoke AppDir carries: a shell script, so the
 // target needs no compiler or toolchain, only the pinned Debian rootfs. The

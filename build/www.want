@@ -12,7 +12,7 @@
 // advertise an example that does not compile here.
 build      = (#import "want:build")
 cloudflare = (#import "want:com/cloudflare")
-http       = (#import "want:http")
+http       = (#import "want:net/http")
 ns         = (#import "core:ns")
 paths      = (#import "want:build/paths")
 zig        = (#import "want:lang/zig")

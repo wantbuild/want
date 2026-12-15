@@ -9,7 +9,7 @@
 // import its sibling stdlib packages without a prefix.
 build  = (#import "want:build")
 linux  = (#import "want:linux")
-docker = (#import "want:docker")
+docker = (#import "want:com/docker")
 
 /// amd64Digest is the x86_64 image manifest digest for
 /// quay.io/podman/stable:latest.

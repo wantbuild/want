@@ -3,7 +3,7 @@
 //! request names the session's URL, which must start with one of the client's
 //! prefixes, so a holder cannot reach a host the client was not created for.
 //!
-//! There is no host-side session type: a `want:http` Session is a plain spore
+//! There is no host-side session type: a `want:net/http` Session is a plain spore
 //! value bundling a client port with the URL `connect` was given, and every
 //! request it makes travels through the client port. The client owns nothing
 //! but a borrowed std.http.Client plus the prefix and header lists; the caller
@@ -14,7 +14,7 @@
 //! `wantfs.Segment` whose root file the host reads and streams, so uploading
 //! an artifact never materializes its bytes in the VM. The response body is
 //! always a String. These are plain Structs so the task marshaller annotates
-//! them and the spore `want:http` package names the same shapes.
+//! them and the spore `want:net/http` package names the same shapes.
 
 const std = @import("std");
 const wantfs = @import("wantfs");
@@ -114,7 +114,7 @@ pub const RespString = struct {
 /// max_redirect_buffer bounds the head buffer a redirect is parsed into.
 const max_redirect_buffer = 8 * 1024;
 
-/// ClientSpec is the host-side form of the `want:http` ClientSpec a `--http`
+/// ClientSpec is the host-side form of the `want:net/http` ClientSpec a `--http`
 /// client spec file evaluates to: the URL prefixes the client may reach, the
 /// headers sent with every request (which may carry a secret), and literal
 /// find-and-replace parameters. It marshals to the same annotated Struct the

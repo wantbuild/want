@@ -1,5 +1,5 @@
 build  = (#import "build")
-docker = (#import "docker")
+docker = (#import "com/docker")
 
 /// postgres.sp pins the PostgreSQL server image used by container tests and
 /// encapsulates pulling it, so callers never spell out the registry URL,

@@ -1,5 +1,5 @@
 build  = (#import "build")
-docker = (#import "docker")
+docker = (#import "com/docker")
 
 /// debian.sp pins the Debian base image the build containers run on and
 /// encapsulates pulling and unpacking it, so callers never spell out the

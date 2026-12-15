@@ -7,7 +7,7 @@
 // The target's output is the captured release file (the derived output name
 // "build", so the result lands at example/docker-run/build).
 build  = (#import "want:build")
-docker = (#import "want:docker")
+docker = (#import "want:com/docker")
 linux  = (#import "want:linux")
 
 // scriptBudget bounds the cat container: it only reads a version file, so two

@@ -1,7 +1,7 @@
 build      = (#import "want:build")
 cloudflare = (#import "want:com/cloudflare")
-http       = (#import "want:http")
-mdbook     = (#import "want:mdbook")
+http       = (#import "want:net/http")
+mdbook     = (#import "want:doc/mdbook")
 ns         = (#import "core:ns")
 paths      = (#import "want:build/paths")
 

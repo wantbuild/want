@@ -4,7 +4,7 @@
 //! session URL, which the host checks against those prefixes, so the program
 //! can only reach the hosts it was granted.
 //!
-//! A `want:http` Session is a pure spore value (a client port plus a URL);
+//! A `want:net/http` Session is a pure spore value (a client port plus a URL);
 //! this file only implements the port's request protocol. The motor is a Sum
 //! with one case per request body format: ReqString (a String body already in
 //! the store) and ReqFS (an `wantfs.Segment` the host reads, so an artifact's
@@ -38,7 +38,7 @@ const MarshaledClientResp = exec_root.task_marshaller.typeOfMarshal(ClientResp);
 
 /// HttpPort is the typed port a VM program holds: the capability to make
 /// HTTP requests to a set of allowed URL prefixes. Its descriptor is the
-/// marshaled ClientReq/ClientResp pair the spore `want:http` package names.
+/// marshaled ClientReq/ClientResp pair the spore `want:net/http` package names.
 pub const HttpPort = myc.Port(MarshaledClientReq, MarshaledClientResp);
 
 /// ClientCtx is the per-apply handler context: the job's Ctx plus the client

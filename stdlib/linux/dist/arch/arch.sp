@@ -1,5 +1,5 @@
 build  = (#import "build")
-docker = (#import "docker")
+docker = (#import "com/docker")
 
 /// arch.sp pins the official Arch Linux container image the packaging
 /// containers run on and encapsulates pulling and unpacking it, so callers

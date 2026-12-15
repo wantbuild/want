@@ -12,7 +12,7 @@ paths = (#import "want:build/paths")
 
 // The docs and www sinks publish to Cloudflare Pages, so build/doc.want and
 // build/www.want may access the "cloudflare" parameter. Supply it on a publish
-// run with `--http cloudflare:<spec>`: a want:http ClientSpec allowing
+// run with `--http cloudflare:<spec>`: a want:net/http ClientSpec allowing
 // https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/, with
 // parameters = [("CLOUDFLARE_ACCOUNT_ID", "<account id>")] and an
 // authorization header whose value is the API token. The spec file itself

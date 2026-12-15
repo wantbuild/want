@@ -37,7 +37,7 @@ test "want stdlib is embedded and every .sp package parses" {
     try std.testing.expect(obj.contains("build/build.sp"));
     try std.testing.expect(obj.contains("build/fs.sp"));
     try std.testing.expect(obj.contains("linux/linux.sp"));
-    try std.testing.expect(obj.contains("docker/docker.sp"));
+    try std.testing.expect(obj.contains("com/docker/docker.sp"));
     try std.testing.expect(obj.contains("lang/zig/zig.sp"));
 
     // Every embedded .sp package must parse cleanly. Non-.sp files (future
@@ -70,7 +70,7 @@ test "want stdlib is importable from the want module via the spore Source" {
     // The want module exposes the embedding as a spore JSONSource; importing
     // a package through it is exactly the path `run` will use.
     const src = want.STDLIB.source();
-    const fs_files = try src.import(std.testing.io, alloc, "docker");
+    const fs_files = try src.import(std.testing.io, alloc, "com/docker");
     // A dir listing can only grow as split files land in a package, so only
     // check a floor (and that the canonical file is present).
     try std.testing.expect(fs_files.len >= 1);
@@ -113,7 +113,7 @@ test "want stdlib packages compile cleanly" {
     // same way, exercising the release upload wrapper. The list covers every
     // package the build's planning files reach, so a package that only a
     // planning file imports cannot rot unseen.
-    for ([_][]const u8{ "want:build", "want:http", "want:build/paths", "want:host", "want:docker", "want:linux", "want:dnu", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:appimage", "want:mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian", "want:vm/crosvm", "want:vm/qemu", "want:vm" }) |pkg| {
+    for ([_][]const u8{ "want:build", "want:net/http", "want:build/paths", "want:host", "want:com/docker", "want:linux", "want:dnu", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:linux/dist/appimage", "want:doc/mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian", "want:vm/crosvm", "want:vm/qemu", "want:vm" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
@@ -3060,7 +3060,7 @@ test "publish checks and attaches http grants" {
     const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n.allow = [{{.all = {}}, [\"api\"]}]\n");
     const http_sink =
         \\build = (#import "want:build")
-        \\http = (#import "want:http")
+        \\http = (#import "want:net/http")
         \\ns = (#import "core:ns")
         \\.input = []
         \\.do = \(ctx: build.Ctx) build.FS { (build.emptyDir ctx.jobs) }

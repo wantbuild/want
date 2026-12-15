@@ -221,7 +221,7 @@ The WANT grants the client to the publishing file.
 
 ```spore
 // ~/.config/want/http/github: the client spec (it holds the token)
-http = (#import "want:http")
+http = (#import "want:net/http")
 (http.ClientSpec {
     .allowed_prefixes = ["https://api.github.com/" "https://uploads.github.com/"]
     .headers = [{.key = "Accept" .value = "application/vnd.github+json"} {.key = "authorization" .value = "Bearer <github token>"}]
@@ -264,7 +264,7 @@ The WANT grants the `cloudflare` http client, and `--http cloudflare:@cloudflare
 supplies it (the spec file holds the token):
 
 ```spore
-http = (#import "want:http")
+http = (#import "want:net/http")
 (http.ClientSpec {
     .allowed_prefixes = ["https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/"]
     .headers = [{.key = "authorization" .value = "Bearer <api token>"}]
@@ -519,9 +519,9 @@ The Zig release pins and the mirror URLs used to fetch them (`stdlib/lang/zig/di
 part of the `zig` package): `Version`, `LATEST`, `STABLE`, `v0_16_0`, `Platform`,
 `x86_64_linux`, `tarballName`, `topDir`, `dist`, and `mkurls`.
 
-## `mdbook`
+## `doc/mdbook`
 Renders a markdown book to static HTML, using the pinned static-musl mdbook
-release inside an Alpine container.  The environment (Alpine rootfs and mdbook)
+release inside an Alpine container (`stdlib/doc/mdbook`).  The environment (Alpine rootfs and mdbook)
 is mounted from constant snapshots, so only the book source changes between
 builds.
 

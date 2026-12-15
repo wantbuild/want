@@ -2,11 +2,11 @@
 //!
 //! `--http NAME:PATH` compiles the client spec at `PATH` and pairs it with
 //! `NAME`, matching the names a WANT's `.allow` grants declare. The spec is a
-//! spore script that imports `want:http` and ends with a `ClientSpec` value,
+//! spore script that imports `want:net/http` and ends with a `ClientSpec` value,
 //! so the loader compiles it and gets exactly the structure it needs to build
 //! the client:
 //!
-//!   http = (#import "want:http")
+//!   http = (#import "want:net/http")
 //!   (http.ClientSpec {
 //!       .allowed_prefixes = ["https://api.github.com/"]
 //!       .headers = [{.key = "Accept" .value = "application/json"} {.key = "authorization" .value = "Bearer <token>"}]
@@ -95,7 +95,7 @@ pub fn load(system: *sys.System, alloc: std.mem.Allocator, spec: Spec, config_pa
 fn compileSpec(system: *sys.System, alloc: std.mem.Allocator, src: []const u8, path: []const u8) !sys.http.ClientSpec {
     const io = system.io;
 
-    // The spec is self-contained apart from its `want:http` import, so it
+    // The spec is self-contained apart from its `want:net/http` import, so it
     // compiles in an in-memory store and never reaches the content store.
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
@@ -195,7 +195,7 @@ test "parseSpec reads NAME:PATH with an optional @ config prefix" {
     try std.testing.expectError(error.HttpPathEmpty, parseSpec("github:@"));
 }
 
-test "compileSpec compiles a want:http ClientSpec script" {
+test "compileSpec compiles a want:net/http ClientSpec script" {
     const alloc = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -203,10 +203,10 @@ test "compileSpec compiles a want:http ClientSpec script" {
     var system = try sys.System.initTestWith(alloc, tmp.dir, try exec.Executor.create(sys.testIo(), alloc), .{ .budget = try sys.hostCost() });
     defer system.deinit();
 
-    // The spec imports want:http and ends in a ClientSpec value; the loader
+    // The spec imports want:net/http and ends in a ClientSpec value; the loader
     // evaluates it and gets the allowed prefixes and headers it needs.
     const src =
-        \\http = (#import "want:http")
+        \\http = (#import "want:net/http")
         \\(http.ClientSpec {
         \\  .allowed_prefixes = ["https://api.github.com/"]
         \\  .headers = [{.key = "Accept" .value = "application/json"} {.key = "authorization" .value = "Bearer test-token"}]

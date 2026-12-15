@@ -76,9 +76,10 @@ pub fn resolveBudget(io: std.Io, alloc: std.mem.Allocator, config_path: []const 
 /// printConfig implements `want config`: it reports the resolved state and
 /// config directories and the vm executor's crosvm override, then compiles
 /// the config directory as a spore package (see Config.loadPackage) and prints
-/// the package's exported names, one per line. A missing config directory is
-/// an empty package; a package that fails to compile has already been reported
-/// by loadPackage.
+/// the package's exported names, one per line, followed by the config's secret
+/// names and HTTP client names. A missing config directory is an empty
+/// package; a package that fails to compile has already been reported by
+/// loadPackage.
 pub fn printConfig(io: std.Io, alloc: std.mem.Allocator, environ_map: anytype, state_path: []const u8, config_path: []const u8) !void {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
@@ -128,6 +129,16 @@ pub fn printConfig(io: std.Io, alloc: std.mem.Allocator, environ_map: anytype, s
     try stdout_writer.print("SECRETS:\n", .{});
     try config.listSecrets(io, alloc, &secrets);
     for (secrets.items) |name| try stdout_writer.print("  {s}\n", .{name});
+
+    // print http clients
+    var http_clients: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (http_clients.items) |name| alloc.free(name);
+        http_clients.deinit(alloc);
+    }
+    try stdout_writer.print("HTTP:\n", .{});
+    try config.listHttpSessions(io, alloc, &http_clients);
+    for (http_clients.items) |name| try stdout_writer.print("  {s}\n", .{name});
     try stdout_writer.flush();
 }
 
@@ -251,7 +262,7 @@ pub const Config = struct {
 
     /// getHttpSession reads the HTTP session spec source at `name` in the
     /// config's http directory. The spec is a spore script ending in a
-    /// `want:http.ClientSpec` value; the http loader compiles and evaluates
+    /// `want:net/http.ClientSpec` value; the http loader compiles and evaluates
     /// it (see cmd/http.zig).
     pub fn getHttpSession(self: Config, io: std.Io, a: std.mem.Allocator, name: []const u8) ![]const u8 {
         const hdir = try self.httpDir(io);

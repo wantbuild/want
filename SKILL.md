@@ -37,7 +37,7 @@ Lisp-like language that compiles to Mycelium values.
 | `want sp fmt [-w] <dir>` | Check (or with `-w`, rewrite) formatting of `.sp` files. |
 | `want fmt [-w]` | Check/rewrite formatting of `.sp` **and** config (`.want`/`.wants`/`WANT`) files. |
 | `want build-git [ref] [path...] [--publish] [--json]` | Build the WANT module at a git revision's tree (default ref: `HEAD`), targets matching `path...` (default: all). `--json` as for `build`. |
-| `want config` | Print the resolved state directory (`WANT_STATE_DIR`). |
+| `want config` | Print the resolved state and config directories, the config package's exports, secret names, and HTTP client names. |
 | `want ui` | Interactive UI (must be run inside a git repo). |
 | `want help` | Usage. |
 
