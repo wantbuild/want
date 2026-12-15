@@ -58,7 +58,6 @@ const request_queue: usize = 1;
 /// DAX therefore needs a QEMU patched to expose the window (a later project;
 /// see stdlib/dnu/svc/VIRTIOFS_PERF.md). The page cache and writeback cache
 /// below are what make builds fast in the meantime.
-
 /// FsConfig is `struct virtio_fs_config`.
 const FsConfig = extern struct {
     tag: [36]u8 = @splat(0),
@@ -73,10 +72,9 @@ const max_in: usize = max_reply + (1 << 12);
 
 // ---- FUSE wire ------------------------------------------------------------
 //
-// The opcodes, errno values, wire sizes, and root node id come from the shared
-// protocol module so the in-process and vhost-user paths see one definition.
-// The request/reply structs stay local: they carry this backend's attr/entry
-// cache timeouts.
+// The protocol lives in the shared virtiofs module so the in-process and
+// vhost-user paths see one definition. Only the transport (vhost-user rings)
+// and the host filesystem backend are local to this file.
 
 const virtiofs = @import("dnu/svc").virtiofs;
 
@@ -100,14 +98,14 @@ const err_inval: i32 = virtiofs.Errno.inval;
 const err_nosys: i32 = virtiofs.Errno.nosys;
 
 /// `fuse_init_out.flags` bits we support.
-const fuse_big_writes: u32 = 1 << 5;
-const fuse_max_pages: u32 = 1 << 22;
-const fuse_do_readdirplus: u32 = 1 << 13;
-const fuse_readdirplus_auto: u32 = 1 << 14;
-const fuse_async_dio: u32 = 1 << 15;
-const fuse_writeback_cache: u32 = 1 << 16;
-const fuse_parallel_dirops: u32 = 1 << 18;
-const fuse_cache_symlinks: u32 = 1 << 23;
+const fuse_big_writes: u32 = virtiofs.Flags.big_writes;
+const fuse_max_pages: u32 = virtiofs.Flags.max_pages;
+const fuse_do_readdirplus: u32 = virtiofs.Flags.do_readdirplus;
+const fuse_readdirplus_auto: u32 = virtiofs.Flags.readdirplus_auto;
+const fuse_async_dio: u32 = virtiofs.Flags.async_dio;
+const fuse_writeback_cache: u32 = virtiofs.Flags.writeback_cache;
+const fuse_parallel_dirops: u32 = virtiofs.Flags.parallel_dirops;
+const fuse_cache_symlinks: u32 = virtiofs.Flags.cache_symlinks;
 
 /// supported_flags is what the backend offers the guest in INIT. The writeback
 /// cache lets the kernel coalesce dirty pages into large sequential flushes
@@ -128,14 +126,14 @@ const attr_timeout: u64 = 1;
 const entry_timeout: u64 = 1;
 
 /// `fuse_setattr_in.valid` bits we act on.
-const fatr_mode: u32 = 1 << 0;
-const fatr_uid: u32 = 1 << 1;
-const fatr_gid: u32 = 1 << 2;
-const fatr_size: u32 = 1 << 3;
-const fatr_atime: u32 = 1 << 4;
-const fatr_mtime: u32 = 1 << 5;
-const fatr_fh: u32 = 1 << 6;
-const fatr_ctime: u32 = 1 << 10;
+const fatr_mode: u32 = virtiofs.Fatr.mode;
+const fatr_uid: u32 = virtiofs.Fatr.uid;
+const fatr_gid: u32 = virtiofs.Fatr.gid;
+const fatr_size: u32 = virtiofs.Fatr.size;
+const fatr_atime: u32 = virtiofs.Fatr.atime;
+const fatr_mtime: u32 = virtiofs.Fatr.mtime;
+const fatr_fh: u32 = virtiofs.Fatr.fh;
+const fatr_ctime: u32 = virtiofs.Fatr.ctime;
 
 /// Linux `O_*` bits carried in `fuse_open_in.flags` (asm-generic numbering).
 const o_accmode: u32 = 3;
@@ -145,296 +143,47 @@ const o_creat: u32 = 0o100;
 const o_excl: u32 = 0o200;
 const o_trunc: u32 = 0o1000;
 
-const InHeader = extern struct {
-    len: u32 = 0,
-    opcode: u32 = 0,
-    unique: u64 = 0,
-    nodeid: u64 = 0,
-    uid: u32 = 0,
-    gid: u32 = 0,
-    pid: u32 = 0,
-    total_extlen: u16 = 0,
-    padding: u16 = 0,
-};
+const InHeader = virtiofs.InHeader;
+const OutHeader = virtiofs.OutHeader;
+const Attr = virtiofs.Attr;
+const EntryOut = virtiofs.EntryOut;
+const AttrOut = virtiofs.AttrOut;
+const ForgetIn = virtiofs.ForgetIn;
+const ForgetOne = virtiofs.ForgetOne;
+const BatchForgetIn = virtiofs.BatchForgetIn;
+const GetattrIn = virtiofs.GetattrIn;
+const OpenIn = virtiofs.OpenIn;
+const OpenOut = virtiofs.OpenOut;
+const ReadIn = virtiofs.ReadIn;
+const LseekIn = virtiofs.LseekIn;
+const LseekOut = virtiofs.LseekOut;
+const FsyncIn = virtiofs.FsyncIn;
+const FallocateIn = virtiofs.FallocateIn;
+const CopyFileRangeIn = virtiofs.CopyFileRangeIn;
+const CopyFileRangeOut = virtiofs.CopyFileRangeOut;
+const ReleaseIn = virtiofs.ReleaseIn;
+const AccessIn = virtiofs.AccessIn;
+const WriteIn = virtiofs.WriteIn;
+const WriteOut = virtiofs.WriteOut;
+const SetattrIn = virtiofs.SetattrIn;
+const CreateIn = virtiofs.CreateIn;
+const CreateOut = virtiofs.CreateOut;
+const MknodIn = virtiofs.MknodIn;
+const MkdirIn = virtiofs.MkdirIn;
+const RenameIn = virtiofs.RenameIn;
+const LinkIn = virtiofs.LinkIn;
+const Rename2In = virtiofs.Rename2In;
+const InitIn = virtiofs.InitIn;
+const InitOut = virtiofs.InitOut;
+const Kstatfs = virtiofs.Kstatfs;
+const StatfsOut = virtiofs.StatfsOut;
+const Dirent = virtiofs.Dirent;
+const dirent_name_offset = virtiofs.dirent_name_offset;
+const direntplus_name_offset = virtiofs.direntplus_name_offset;
 
-const OutHeader = extern struct {
-    len: u32 = 0,
-    err: i32 = 0,
-    unique: u64 = 0,
-};
-
-const Attr = extern struct {
-    ino: u64 = 0,
-    size: u64 = 0,
-    blocks: u64 = 0,
-    atime: u64 = 0,
-    mtime: u64 = 0,
-    ctime: u64 = 0,
-    atimensec: u32 = 0,
-    mtimensec: u32 = 0,
-    ctimensec: u32 = 0,
-    mode: u32 = 0,
-    nlink: u32 = 1,
-    uid: u32 = 0,
-    gid: u32 = 0,
-    rdev: u32 = 0,
-    blksize: u32 = 4096,
-    flags: u32 = 0,
-};
-
-const EntryOut = extern struct {
-    nodeid: u64 = 0,
-    generation: u64 = 0,
-    entry_valid: u64 = entry_timeout,
-    attr_valid: u64 = attr_timeout,
-    entry_valid_nsec: u32 = 0,
-    attr_valid_nsec: u32 = 0,
-    attr: Attr = .{},
-};
-
-const AttrOut = extern struct {
-    attr_valid: u64 = attr_timeout,
-    attr_valid_nsec: u32 = 0,
-    dummy: u32 = 0,
-    attr: Attr = .{},
-};
-
-const ForgetIn = extern struct {
-    nlookup: u64 = 0,
-};
-
-const ForgetOne = extern struct {
-    nodeid: u64 = 0,
-    nlookup: u64 = 0,
-};
-
-const BatchForgetIn = extern struct {
-    count: u32 = 0,
-    dummy: u32 = 0,
-};
-
-const GetattrIn = extern struct {
-    getattr_flags: u32 = 0,
-    dummy: u32 = 0,
-    fh: u64 = 0,
-};
-
-const OpenIn = extern struct {
-    flags: u32 = 0,
-    open_flags: u32 = 0,
-};
-
-const OpenOut = extern struct {
-    fh: u64 = 0,
-    open_flags: u32 = 0,
-    backing_id: i32 = 0,
-};
-
-const ReadIn = extern struct {
-    fh: u64 = 0,
-    offset: u64 = 0,
-    size: u32 = 0,
-    read_flags: u32 = 0,
-    lock_owner: u64 = 0,
-    flags: u32 = 0,
-    padding: u32 = 0,
-};
-
-const LseekIn = extern struct {
-    fh: u64 = 0,
-    offset: u64 = 0,
-    whence: u32 = 0,
-    padding: u32 = 0,
-};
-
-const LseekOut = extern struct {
-    offset: u64 = 0,
-};
-
-const FsyncIn = extern struct {
-    fh: u64 = 0,
-    fsync_flags: u32 = 0,
-    padding: u32 = 0,
-};
-
-const FallocateIn = extern struct {
-    fh: u64 = 0,
-    offset: u64 = 0,
-    length: u64 = 0,
-    mode: u32 = 0,
-    padding: u32 = 0,
-};
-
-const CopyFileRangeIn = extern struct {
-    fh_in: u64 = 0,
-    off_in: u64 = 0,
-    nodeid_out: u64 = 0,
-    fh_out: u64 = 0,
-    off_out: u64 = 0,
-    len: u64 = 0,
-    flags: u64 = 0,
-};
-
-const CopyFileRangeOut = extern struct {
-    bytes_copied: u64 = 0,
-};
-
-const ReleaseIn = extern struct {
-    fh: u64 = 0,
-    flags: u32 = 0,
-    release_flags: u32 = 0,
-    lock_owner: u64 = 0,
-};
-
-const AccessIn = extern struct {
-    mask: u32 = 0,
-    padding: u32 = 0,
-};
-
-const WriteIn = extern struct {
-    fh: u64 = 0,
-    offset: u64 = 0,
-    size: u32 = 0,
-    write_flags: u32 = 0,
-    lock_owner: u64 = 0,
-    flags: u32 = 0,
-    padding: u32 = 0,
-};
-
-const WriteOut = extern struct {
-    size: u32 = 0,
-    padding: u32 = 0,
-};
-
-const SetattrIn = extern struct {
-    valid: u32 = 0,
-    padding: u32 = 0,
-    fh: u64 = 0,
-    size: u64 = 0,
-    lock_owner: u64 = 0,
-    atime: u64 = 0,
-    mtime: u64 = 0,
-    ctime: u64 = 0,
-    atimensec: u32 = 0,
-    mtimensec: u32 = 0,
-    ctimensec: u32 = 0,
-    mode: u32 = 0,
-    unused4: u32 = 0,
-    uid: u32 = 0,
-    gid: u32 = 0,
-    unused5: u32 = 0,
-};
-
-const CreateIn = extern struct {
-    flags: u32 = 0,
-    mode: u32 = 0,
-    umask: u32 = 0,
-    open_flags: u32 = 0,
-};
-
-const CreateOut = extern struct {
-    entry: EntryOut = .{},
-    open: OpenOut = .{},
-};
-
-const MknodIn = extern struct {
-    mode: u32 = 0,
-    rdev: u32 = 0,
-    umask: u32 = 0,
-    padding: u32 = 0,
-};
-
-const MkdirIn = extern struct {
-    mode: u32 = 0,
-    umask: u32 = 0,
-};
-
-const RenameIn = extern struct {
-    newdir: u64 = 0,
-};
-
-const LinkIn = extern struct {
-    oldnodeid: u64 = 0,
-};
-
-const Rename2In = extern struct {
-    newdir: u64 = 0,
-    flags: u32 = 0,
-    padding: u32 = 0,
-};
-
-const InitIn = extern struct {
-    major: u32 = 0,
-    minor: u32 = 0,
-    max_readahead: u32 = 0,
-    flags: u32 = 0,
-    flags2: u32 = 0,
-    unused: [11]u32 = @splat(0),
-};
-
-const InitOut = extern struct {
-    major: u32 = 0,
-    minor: u32 = 0,
-    max_readahead: u32 = 0,
-    flags: u32 = 0,
-    max_background: u16 = 0,
-    congestion_threshold: u16 = 0,
-    max_write: u32 = 0,
-    time_gran: u32 = 0,
-    max_pages: u16 = 0,
-    map_alignment: u16 = 0,
-    flags2: u32 = 0,
-    max_stack_depth: u32 = 0,
-    request_timeout: u16 = 0,
-    unused: [11]u16 = @splat(0),
-};
-
-const Kstatfs = extern struct {
-    blocks: u64 = 0,
-    bfree: u64 = 0,
-    bavail: u64 = 0,
-    files: u64 = 0,
-    ffree: u64 = 0,
-    bsize: u32 = 4096,
-    namelen: u32 = 255,
-    frsize: u32 = 4096,
-    padding: u32 = 0,
-    spare: [6]u32 = @splat(0),
-};
-
-const StatfsOut = extern struct {
-    st: Kstatfs = .{},
-};
-
-const Dirent = extern struct {
-    ino: u64 = 0,
-    off: u64 = 0,
-    namelen: u32 = 0,
-    type: u32 = 0,
-};
-
-const dirent_name_offset: usize = 24;
-
-/// direntplus_name_offset is `offsetof(struct fuse_direntplus, dirent.name)`:
-/// `fuse_entry_out` then `fuse_dirent`, then the name.
-const direntplus_name_offset: usize = @sizeOf(EntryOut) + dirent_name_offset;
-
-fn get(comptime T: type, buf: []const u8, off: usize) T {
-    var v: T = undefined;
-    @memcpy(std.mem.asBytes(&v), buf[off..][0..@sizeOf(T)]);
-    return v;
-}
-
-fn put(comptime T: type, buf: []u8, off: usize, v: T) void {
-    @memcpy(buf[off..][0..@sizeOf(T)], std.mem.asBytes(&v));
-}
-
-fn cstr(buf: []const u8, off: usize) ?[]const u8 {
-    if (off > buf.len) return null;
-    const rest = buf[off..];
-    const end = std.mem.indexOfScalar(u8, rest, 0) orelse return null;
-    return rest[0..end];
-}
+const get = virtiofs.get;
+const put = virtiofs.put;
+const cstr = virtiofs.cstr;
 
 /// validName reports whether `name` is a single, non-special path component.
 fn validName(name: []const u8) bool {
@@ -900,6 +649,10 @@ pub const Config = struct {
 /// queue, so queue workers never share it.
 const Scratch = struct {
     in_buf: []u8,
+    /// in_len is how many bytes `gather` actually staged in `in_buf`. A WRITE
+    /// stages only the header and `fuse_write_in`; its payload stays in the
+    /// guest's own descriptors (`ins`) for a direct host write.
+    in_len: usize = 0,
     out_buf: []u8,
     /// outs and n_outs are the current chain's writable descriptors, filled by
     /// `gather` and consumed by `finish`.
@@ -969,15 +722,20 @@ const Backend = struct {
         self.fs.deinit();
     }
 
-    /// gather walks a descriptor chain, copying readable descriptors into
-    /// `in_buf` and recording the writable ones in `outs`.
+    /// gather walks a descriptor chain, staging the readable request header and
+    /// arguments in `in_buf` and recording the writable ones in `outs`. The
+    /// full readable descriptors also stay available as views in `ins`; a WRITE
+    /// only stages its headers so its payload is never copied through `in_buf`.
     fn gather(self: *Backend, sc: *Scratch, v: *vhost_user.Vring, head: u16) bool {
         var idx = head;
-        var in_len: usize = 0;
+        var staged: usize = 0;
+        var stage_limit: usize = sc.in_buf.len;
+        sc.in_len = 0;
         sc.n_outs = 0;
         sc.out_cap = 0;
         sc.n_ins = 0;
         sc.direct_payload = false;
+        const write_stage_limit = in_header_bytes + @sizeOf(WriteIn);
         var hops: usize = 0;
         while (hops < 256) : (hops += 1) {
             const d = v.descAt(&self.mem, idx) orelse return false;
@@ -991,24 +749,39 @@ const Backend = struct {
                 if (sc.n_ins == sc.ins.len) return false;
                 sc.ins[sc.n_ins] = base[0..d.len];
                 sc.n_ins += 1;
-                const room = sc.in_buf.len - in_len;
-                const n = @min(d.len, room);
-                @memcpy(sc.in_buf[in_len..][0..n], base[0..n]);
-                in_len += n;
+                var src = base[0..d.len];
+                while (src.len > 0 and staged < stage_limit) {
+                    const need_header = staged < in_header_bytes;
+                    const limit = if (need_header) @min(stage_limit, in_header_bytes) else stage_limit;
+                    const n = @min(src.len, limit - staged);
+                    @memcpy(sc.in_buf[staged..][0..n], src[0..n]);
+                    staged += n;
+                    src = src[n..];
+                    if (need_header and staged >= in_header_bytes) {
+                        const hdr = get(InHeader, sc.in_buf, 0);
+                        if (@as(Opcode, @fromBackingInt(hdr.opcode)) == .write)
+                            stage_limit = @min(stage_limit, write_stage_limit);
+                    }
+                }
             }
             if (d.flags & vhost_user.VRING_DESC_F_NEXT == 0) break;
             idx = d.next;
         }
-        return in_len > 0;
+        sc.in_len = staged;
+        return staged > 0;
     }
 
     fn handle(self: *Backend, sc: *Scratch, v: *vhost_user.Vring, head: u16) void {
-        if (!self.gather(sc, v, head) or sc.in_buf.len < in_header_bytes) {
+        if (!self.gather(sc, v, head) or sc.in_len < in_header_bytes) {
             v.addUsed(&self.mem, head, 0);
             return;
         }
         const in = get(InHeader, sc.in_buf, 0);
-        const body = sc.in_buf[0..@min(@as(usize, in.len), sc.in_buf.len)];
+        const body = sc.in_buf[0..@min(@as(usize, in.len), sc.in_len)];
+        if (body.len < in_header_bytes) {
+            v.addUsed(&self.mem, head, 0);
+            return;
+        }
         const args = body[in_header_bytes..];
         const op: Opcode = @fromBackingInt(@intCast(in.opcode));
 
@@ -1055,9 +828,25 @@ const Backend = struct {
         // nodes or handles take it exclusively. Transport work (gather, the
         // reply copy in finish) runs outside the lock.
         const exclusive = switch (op) {
-            .lookup, .setattr, .mknod, .mkdir, .unlink, .rmdir, .rename, .rename2,
-            .link, .symlink, .open, .opendir, .create, .release, .releasedir,
-            .readdir, .readdirplus, .fallocate, .copy_file_range,
+            .lookup,
+            .setattr,
+            .mknod,
+            .mkdir,
+            .unlink,
+            .rmdir,
+            .rename,
+            .rename2,
+            .link,
+            .symlink,
+            .open,
+            .opendir,
+            .create,
+            .release,
+            .releasedir,
+            .readdir,
+            .readdirplus,
+            .fallocate,
+            .copy_file_range,
             => true,
             else => false,
         };
@@ -1104,7 +893,7 @@ const Backend = struct {
                     self.fs.alloc.free(path);
                     return .{ .err = errnoOf(e) };
                 };
-                var e: EntryOut = .{ .nodeid = id };
+                var e: EntryOut = .{ .nodeid = id, .entry_valid = entry_timeout, .attr_valid = attr_timeout };
                 e.attr = Fs.attrFromOverlay(st, id);
                 put(EntryOut, sc.out_buf, out_header_bytes, e);
                 return .{ .len = @sizeOf(EntryOut) };
@@ -1113,7 +902,7 @@ const Backend = struct {
                 var a: Attr = .{};
                 const r = self.fs.statNode(in.nodeid, &a);
                 if (r != 0) return .{ .err = r };
-                put(AttrOut, sc.out_buf, out_header_bytes, .{ .attr = a });
+                put(AttrOut, sc.out_buf, out_header_bytes, .{ .attr_valid = attr_timeout, .attr = a });
                 return .{ .len = @sizeOf(AttrOut) };
             },
             .readlink => {
@@ -1304,7 +1093,7 @@ const Backend = struct {
                 var a: Attr = .{};
                 const r = self.fs.statNode(in.nodeid, &a);
                 if (r != 0) return .{ .err = r };
-                put(AttrOut, sc.out_buf, out_header_bytes, .{ .attr = a });
+                put(AttrOut, sc.out_buf, out_header_bytes, .{ .attr_valid = attr_timeout, .attr = a });
                 return .{ .len = @sizeOf(AttrOut) };
             },
             .write => {
@@ -1354,7 +1143,7 @@ const Backend = struct {
                     return .{ .err = errnoOf(e) };
                 };
                 const co = CreateOut{
-                    .entry = .{ .nodeid = id, .attr = Fs.attrFromOverlay(st, id) },
+                    .entry = .{ .nodeid = id, .entry_valid = entry_timeout, .attr_valid = attr_timeout, .attr = Fs.attrFromOverlay(st, id) },
                     .open = .{ .fh = self.fs.addFile(cr.entry, fd) },
                 };
                 put(CreateOut, sc.out_buf, out_header_bytes, co);
@@ -1390,7 +1179,7 @@ const Backend = struct {
                     self.fs.alloc.free(path);
                     return .{ .err = errnoOf(e) };
                 };
-                put(EntryOut, sc.out_buf, out_header_bytes, .{ .nodeid = id, .attr = Fs.attrFromOverlay(st, id) });
+                put(EntryOut, sc.out_buf, out_header_bytes, .{ .nodeid = id, .entry_valid = entry_timeout, .attr_valid = attr_timeout, .attr = Fs.attrFromOverlay(st, id) });
                 return .{ .len = @sizeOf(EntryOut) };
             },
             .mkdir => {
@@ -1416,7 +1205,7 @@ const Backend = struct {
                     self.fs.alloc.free(path);
                     return .{ .err = errnoOf(e) };
                 };
-                put(EntryOut, sc.out_buf, out_header_bytes, .{ .nodeid = id, .attr = Fs.attrFromOverlay(st, id) });
+                put(EntryOut, sc.out_buf, out_header_bytes, .{ .nodeid = id, .entry_valid = entry_timeout, .attr_valid = attr_timeout, .attr = Fs.attrFromOverlay(st, id) });
                 return .{ .len = @sizeOf(EntryOut) };
             },
             .unlink => {
@@ -1487,7 +1276,7 @@ const Backend = struct {
                     self.fs.alloc.free(newpath);
                     return .{ .err = errnoOf(e) };
                 };
-                put(EntryOut, sc.out_buf, out_header_bytes, .{ .nodeid = id, .attr = Fs.attrFromOverlay(st, id) });
+                put(EntryOut, sc.out_buf, out_header_bytes, .{ .nodeid = id, .entry_valid = entry_timeout, .attr_valid = attr_timeout, .attr = Fs.attrFromOverlay(st, id) });
                 return .{ .len = @sizeOf(EntryOut) };
             },
             .symlink => {
@@ -1511,7 +1300,7 @@ const Backend = struct {
                     self.fs.alloc.free(path);
                     return .{ .err = errnoOf(e) };
                 };
-                put(EntryOut, sc.out_buf, out_header_bytes, .{ .nodeid = id, .attr = Fs.attrFromOverlay(st, id) });
+                put(EntryOut, sc.out_buf, out_header_bytes, .{ .nodeid = id, .entry_valid = entry_timeout, .attr_valid = attr_timeout, .attr = Fs.attrFromOverlay(st, id) });
                 return .{ .len = @sizeOf(EntryOut) };
             },
             else => return .{ .err = err_nosys },
@@ -1625,7 +1414,7 @@ const Backend = struct {
             if (sr != 0) continue;
             const reclen = std.mem.alignForward(usize, direntplus_name_offset + name.len, 8);
             if (written + reclen > out.len) break;
-            const entry = EntryOut{ .nodeid = ino, .attr = Fs.attrFromOverlay(st, ino) };
+            const entry = EntryOut{ .nodeid = ino, .entry_valid = entry_timeout, .attr_valid = attr_timeout, .attr = Fs.attrFromOverlay(st, ino) };
             put(EntryOut, out, written, entry);
             put(Dirent, out, written + @sizeOf(EntryOut), .{ .ino = ino, .off = index + 1, .namelen = @intCast(name.len), .type = typ });
             @memcpy(out[written + direntplus_name_offset ..][0..name.len], name);
@@ -2050,9 +1839,9 @@ test "init negotiates writeback caching and a positive attr timeout" {
     try std.testing.expect(out.flags & fuse_cache_symlinks != 0);
     try std.testing.expect(out.flags & fuse_do_readdirplus != 0);
 
-    const e: EntryOut = .{};
+    const e = EntryOut{ .entry_valid = entry_timeout, .attr_valid = attr_timeout };
     try std.testing.expectEqual(entry_timeout, e.entry_valid);
-    const ao: AttrOut = .{};
+    const ao = AttrOut{ .attr_valid = attr_timeout };
     try std.testing.expectEqual(attr_timeout, ao.attr_valid);
 }
 

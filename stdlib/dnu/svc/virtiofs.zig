@@ -121,7 +121,13 @@ pub const Flags = struct {
     pub const big_writes: u32 = 1 << 5;
     pub const dont_mask: u32 = 1 << 6;
     pub const auto_inval_data: u32 = 1 << 12;
+    pub const do_readdirplus: u32 = 1 << 13;
+    pub const readdirplus_auto: u32 = 1 << 14;
+    pub const async_dio: u32 = 1 << 15;
+    pub const writeback_cache: u32 = 1 << 16;
+    pub const parallel_dirops: u32 = 1 << 18;
     pub const max_pages: u32 = 1 << 22;
+    pub const cache_symlinks: u32 = 1 << 23;
     pub const no_opendir_support: u32 = 1 << 24;
 };
 
@@ -453,6 +459,20 @@ pub const FallocateIn = extern struct {
     padding: u32 = 0,
 };
 
+pub const CopyFileRangeIn = extern struct {
+    fh_in: u64 = 0,
+    off_in: u64 = 0,
+    nodeid_out: u64 = 0,
+    fh_out: u64 = 0,
+    off_out: u64 = 0,
+    len: u64 = 0,
+    flags: u64 = 0,
+};
+
+pub const CopyFileRangeOut = extern struct {
+    bytes_copied: u64 = 0,
+};
+
 /// CreateOut is a `FUSE_CREATE` reply: an entry then an open.
 pub const CreateOut = extern struct {
     entry: EntryOut = .{},
@@ -469,6 +489,10 @@ pub const Dirent = extern struct {
 
 /// dirent_name_offset is `offsetof(struct fuse_dirent, name)`.
 pub const dirent_name_offset: usize = 24;
+
+/// direntplus_name_offset is `offsetof(struct fuse_direntplus, dirent.name)`:
+/// `fuse_entry_out` then `fuse_dirent`, then the name.
+pub const direntplus_name_offset: usize = @sizeOf(EntryOut) + dirent_name_offset;
 
 /// Fatr is the bit set of `fuse_setattr_in.valid`.
 pub const Fatr = struct {
@@ -1787,6 +1811,9 @@ test "wire layout matches fuse.h" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(WriteIn));
     try std.testing.expectEqual(@as(usize, 80), @sizeOf(Kstatfs));
     try std.testing.expectEqual(@as(usize, 24), dirent_name_offset);
+    try std.testing.expectEqual(@as(usize, 152), direntplus_name_offset);
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(CopyFileRangeIn));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(CopyFileRangeOut));
 }
 
 test "client and server exchange FUSE requests over one ring" {
