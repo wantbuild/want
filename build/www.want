@@ -12,6 +12,8 @@
 // advertise an example that does not compile here.
 build      = (#import "want:build")
 cloudflare = (#import "want:com/cloudflare")
+http       = (#import "want:http")
+ns         = (#import "core:ns")
 paths      = (#import "want:build/paths")
 zig        = (#import "want:lang/zig")
 
@@ -63,7 +65,8 @@ pages_branch  = ""
 // The sink publishes the built site through the Pages Direct Upload API, so
 // every `want build --publish` deploys the current site.
 .sink = \(ctx: build.SinkCtx) Unit {
-	cf = (cloudflare.new ctx.jobs (#listslot ctx.http 0))
+	http_port = (#unwrap http.Client ((ns.get ctx.env "cloudflare") 1))
+	cf = (cloudflare.new ctx.jobs http_port)
 
 	(cloudflare.deployPreview cf (cloudflare.DeployOpts {
 		.project        = pages_project

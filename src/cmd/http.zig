@@ -29,8 +29,6 @@ const stores = @import("stores");
 const want = @import("want");
 const config = @import("config.zig");
 
-pub const NamedHttp = exec.want_exec.NamedHttp;
-
 /// max_http_spec bounds the size of a client spec file the loader reads.
 /// A spec is small; the bound keeps a mistaken path from being slurped.
 const max_http_spec = 64 << 10;
@@ -60,46 +58,33 @@ pub fn parseSpec(value: []const u8) !Spec {
     return .{ .name = name, .path = path, .config = from_config };
 }
 
-/// load compiles one ClientSpec per spec, returning the named clients in
-/// order. Every failure (a bad spec, an unreadable file, a compile error, an
-/// invalid prefix) is reported before the error is returned; on success the
-/// caller frees the specs with unload. The spec names/paths are borrowed from
-/// the caller. `config_path` is the config directory `@` specs are looked up
-/// in; it is opened at most once, and only when a spec needs it.
-pub fn load(system: *sys.System, alloc: std.mem.Allocator, specs: []const Spec, config_path: []const u8) ![]NamedHttp {
-    var out = std.array_list.Managed(NamedHttp).init(alloc);
-    errdefer {
-        for (out.items) |h| deinitSpec(alloc, h.spec);
-        out.deinit();
-    }
+/// load compiles one ClientSpec for one spec. Every failure (an unreadable
+/// file, a compile error, an invalid prefix) is reported before the error is
+/// returned; on success the caller frees the spec with unload. The spec is
+/// borrowed from the caller. `config_path` is the config directory an `@`
+/// spec is looked up in; it is opened only when the spec needs it.
+pub fn load(system: *sys.System, alloc: std.mem.Allocator, spec: Spec, config_path: []const u8) !sys.http.ClientSpec {
     var config_dir: ?std.Io.Dir = null;
-    defer if (config_dir) |dir| dir.close(system.io);
-    for (specs, 0..) |spec, i| {
-        for (specs[0..i]) |prior| {
-            if (std.mem.eql(u8, prior.name, spec.name)) return error.DuplicateHttpName;
-        }
-        if (spec.config and config_dir == null) {
-            config_dir = std.Io.Dir.cwd().openDir(system.io, config_path, .{}) catch |err| {
-                std.log.err("http: {s}: {s}", .{ spec.path, @errorName(err) });
-                return error.HttpFileUnreadable;
-            };
-        }
-        const src = if (spec.config)
-            config.Config.init(config_dir orelse unreachable).getHttpSession(system.io, alloc, spec.path) catch |err| {
-                std.log.err("http: {s}: {s}", .{ spec.path, @errorName(err) });
-                return error.HttpFileUnreadable;
-            }
-        else
-            std.Io.Dir.cwd().readFileAlloc(system.io, spec.path, alloc, .limited(max_http_spec)) catch |err| {
-                std.log.err("http: {s}: {s}", .{ spec.path, @errorName(err) });
-                return error.HttpFileUnreadable;
-            };
-        defer alloc.free(src);
-
-        const session_spec = try compileSpec(system, alloc, src, spec.path);
-        try out.append(.{ .name = spec.name, .spec = session_spec });
+    if (spec.config) {
+        config_dir = std.Io.Dir.cwd().openDir(system.io, config_path, .{}) catch |err| {
+            std.log.err("http: {s}: {s}", .{ spec.path, @errorName(err) });
+            return error.HttpFileUnreadable;
+        };
     }
-    return out.toOwnedSlice();
+    defer if (config_dir) |dir| dir.close(system.io);
+    const src = if (spec.config)
+        config.Config.init(config_dir orelse unreachable).getHttpSession(system.io, alloc, spec.path) catch |err| {
+            std.log.err("http: {s}: {s}", .{ spec.path, @errorName(err) });
+            return error.HttpFileUnreadable;
+        }
+    else
+        std.Io.Dir.cwd().readFileAlloc(system.io, spec.path, alloc, .limited(max_http_spec)) catch |err| {
+            std.log.err("http: {s}: {s}", .{ spec.path, @errorName(err) });
+            return error.HttpFileUnreadable;
+        };
+    defer alloc.free(src);
+
+    return try compileSpec(system, alloc, src, spec.path);
 }
 
 /// compileSpec compiles one client spec script against the embedded want
@@ -151,10 +136,9 @@ fn compileSpec(system: *sys.System, alloc: std.mem.Allocator, src: []const u8, p
     return spec;
 }
 
-/// unload frees the specs load allocated. The list's own storage is owned by
-/// the allocator that backed load (the caller's arena).
-pub fn unload(alloc: std.mem.Allocator, named: []const NamedHttp) void {
-    for (named) |h| deinitSpec(alloc, h.spec);
+/// unload frees the heap parts of one ClientSpec load returned.
+pub fn unload(alloc: std.mem.Allocator, spec: sys.http.ClientSpec) void {
+    deinitSpec(alloc, spec);
 }
 
 /// deinitSpec frees the heap parts of a loaded ClientSpec: each allowed

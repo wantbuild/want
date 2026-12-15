@@ -940,7 +940,7 @@ test "secrets.parseSpec splits name and path at the first colon" {
     try std.testing.expectError(error.SecretPathEmpty, secrets_cmd.parseSpec("name:", false));
 }
 
-test "secrets.load reads a raw secret and rejects duplicate names" {
+test "secrets.load reads a raw secret" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -954,13 +954,11 @@ test "secrets.load reads a raw secret and rejects duplicate names" {
     var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const specs = [_]secrets_cmd.Spec{.{ .name = "TOKEN", .path = token_path, .map = false }};
-    const named = try secrets_cmd.load(&system, alloc, &specs, "");
-    defer secrets_cmd.unload(&system, named);
-    defer alloc.free(named);
+    const spec = secrets_cmd.Spec{ .name = "TOKEN", .path = token_path, .map = false };
+    const port = try secrets_cmd.load(&system, alloc, spec, "");
+    defer system.drop_port(port);
 
-    try std.testing.expectEqual(@as(usize, 1), named.len);
-    const cap = system.get_port(named[0].port).?;
+    const cap = system.get_port(port).?;
     try std.testing.expectEqualStrings("hunter2", cap.secret);
 }
 
@@ -982,13 +980,11 @@ test "secrets.load compiles a spore map" {
     var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const specs = [_]secrets_cmd.Spec{.{ .name = "cloudflare", .path = map_path, .map = true }};
-    const named = try secrets_cmd.load(&system, alloc, &specs, "");
-    defer secrets_cmd.unload(&system, named);
-    defer alloc.free(named);
+    const spec = secrets_cmd.Spec{ .name = "cloudflare", .path = map_path, .map = true };
+    const port = try secrets_cmd.load(&system, alloc, spec, "");
+    defer system.drop_port(port);
 
-    try std.testing.expectEqual(@as(usize, 1), named.len);
-    const cap = system.get_port(named[0].port).?;
+    const cap = system.get_port(port).?;
     try std.testing.expectEqualStrings("token-value", cap.secrets.get("CLOUDFLARE_API_TOKEN").?);
     try std.testing.expectEqualStrings("acct-value", cap.secrets.get("CLOUDFLARE_ACCOUNT_ID").?);
 }
@@ -1014,17 +1010,15 @@ test "secrets.load resolves @ paths in the config secret directory" {
     var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
-    const specs = [_]secrets_cmd.Spec{
-        .{ .name = "TOKEN", .path = "token", .map = false, .config = true },
-        .{ .name = "cloudflare", .path = "map.sp", .map = true, .config = true },
-    };
-    const named = try secrets_cmd.load(&system, alloc, &specs, config_path);
-    defer secrets_cmd.unload(&system, named);
-    defer alloc.free(named);
+    const raw_spec = secrets_cmd.Spec{ .name = "TOKEN", .path = "token", .map = false, .config = true };
+    const raw_port = try secrets_cmd.load(&system, alloc, raw_spec, config_path);
+    defer system.drop_port(raw_port);
+    const map_spec = secrets_cmd.Spec{ .name = "cloudflare", .path = "map.sp", .map = true, .config = true };
+    const map_port = try secrets_cmd.load(&system, alloc, map_spec, config_path);
+    defer system.drop_port(map_port);
 
-    try std.testing.expectEqual(@as(usize, 2), named.len);
-    try std.testing.expectEqualStrings("hunter2", system.get_port(named[0].port).?.secret);
-    try std.testing.expectEqualStrings("token-value", system.get_port(named[1].port).?.secrets.get("CLOUDFLARE_API_TOKEN").?);
+    try std.testing.expectEqualStrings("hunter2", system.get_port(raw_port).?.secret);
+    try std.testing.expectEqualStrings("token-value", system.get_port(map_port).?.secrets.get("CLOUDFLARE_API_TOKEN").?);
 }
 
 // A test artifact only covers its root file plus the files its tests reach, so

@@ -792,17 +792,13 @@ pub const Build = struct {
     /// and every sub-build has succeeded (see run). A plain build ignores
     /// sinks even though the plan carries them.
     publish: bool = false,
-    /// secrets are the named secrets supplied for a publish build, in command
-    /// line order. Only publish builds consult them: the named ports are
-    /// attached to the build/sink contexts of the planning files a WANT
-    /// `.secrets` grant matches, and every name a directly queried target
-    /// needs must be present or the build fails (see checkSecrets).
-    secrets: []const exec.want_exec.NamedSecret = &.{},
-    /// http are the named HTTP clients supplied for a publish build, in
-    /// command line order. Like secrets they are only consulted on publish: a
-    /// granted name resolves to the client spec a sink's http client is built
-    /// from, and a missing one fails the build (see checkHttp).
-    http: []const exec.want_exec.NamedHttp = &.{},
+    /// params are the named capabilities supplied for a publish build, in
+    /// command line order, with unique names across secrets and HTTP clients.
+    /// Only publish builds consult them: a matching `.allow` name resolves to
+    /// the port in the build/planning contexts and to an entry in the sink's
+    /// env namespace, and every name a directly queried target needs must be
+    /// present or the build fails (see checkAllow).
+    params: []const exec.want_exec.Param = &.{},
     /// metadata is the build's metadata namespace, carried into every
     /// BuildCtx and SinkCtx this build (and its sub-builds) hands out. It is
     /// empty for a workspace build and carries the "git" GitInfo entry for
@@ -874,7 +870,7 @@ pub const Build = struct {
     meta_lock: std.Io.Mutex = .init,
     // End Build state
 
-    pub fn init(system: *sys.System, jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret, http: []const exec.want_exec.NamedHttp, metadata: myccanon.NS) Build {
+    pub fn init(system: *sys.System, jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet, publish: bool, params: []const exec.want_exec.Param, metadata: myccanon.NS) Build {
         const modules = std.StringHashMap(wantfs.Segment).init(state);
         return .{
             .jc = jc,
@@ -883,8 +879,7 @@ pub const Build = struct {
             .srcfs = srcfs,
             .query = query,
             .publish = publish,
-            .secrets = secrets,
-            .http = http,
+            .params = params,
             .metadata = metadata,
             .modules = modules,
             .submodules = std.array_list.Managed(Submodule).init(state),
@@ -1098,10 +1093,10 @@ pub const Build = struct {
 
     /// runSinks is the build's publish phase: it runs every selected unit
     /// target's sink. Each sink is a want.sink child job carrying the target's
-    /// do result, so the sink proc receives its SinkCtx (jobs port, input,
-    /// internet) from the op. Every job is scheduled before any is awaited:
-    /// sinks run in parallel, and one sink's failure never cancels or blocks
-    /// another — it only clears all_ok.
+    /// do result and its granted parameter env, so the sink proc receives its
+    /// SinkCtx (jobs port, input, internet, env) from the op. Every job is
+    /// scheduled before any is awaited: sinks run in parallel, and one sink's
+    /// failure never cancels or blocks another — it only clears all_ok.
     fn runSinks(self: *Build, planned: []const Target, selected: []const bool, all_ok: *bool) !void {
         const io = self.jc.io;
         const alloc = self.jc.allocator;
@@ -1120,7 +1115,7 @@ pub const Build = struct {
         // sink is eligible when its target was selected, was named directly
         // by the build query (a sink of a transitive need does not publish),
         // and produced a result to hand it. The target's file also supplies
-        // the secret ports the sink receives.
+        // the parameters the sink receives in its env namespace.
         var jobs = std.array_list.Managed(sys.Ctx.JobHandle).init(alloc);
         defer jobs.deinit();
         for (planned, 0..) |t, i| {
@@ -1128,15 +1123,13 @@ pub const Build = struct {
             const work = sink_for[i] orelse continue;
             const raw = self.target_states[i].raw orelse continue;
             const allowed = if (self.publish) try self.allowPorts(alloc, t.defined_at.path) else Allowed{};
-            defer alloc.free(allowed.secrets);
-            defer alloc.free(allowed.http);
+            defer alloc.free(allowed.entries);
             const task = sys.Task{
                 .op_name = try myccanon.SmallString.init(exec.want_exec.OP_SINK),
                 .input = try self.system.makeAnyValue(exec.want_exec.SinkTask, io, .{
                     .sink = work,
                     .input = raw,
-                    .secrets = allowed.secrets,
-                    .http_specs = allowed.http,
+                    .env = try self.sinkEnv(alloc, allowed),
                     .metadata = self.metadata,
                 }),
             };
@@ -1204,7 +1197,7 @@ pub const Build = struct {
             const names = try models.allowNamesFor(self.allow_grants, alloc, t.defined_at.path);
             defer alloc.free(names);
             for (names) |name| {
-                if (self.secretPort(name) != null or self.httpSpec(name) != null) continue;
+                if (self.hasParam(name)) continue;
                 try missing.append(.{ .file = t.defined_at.path, .name = name });
             }
         }
@@ -1215,51 +1208,57 @@ pub const Build = struct {
         return error.MissingAllow;
     }
 
-    /// secretPort resolves a supplied secret name to its port, or null when
-    /// the name was not supplied.
-    fn secretPort(self: *const Build, name: []const u8) ?myc.Port(void, void) {
-        for (self.secrets) |s| {
-            if (std.mem.eql(u8, s.name, name)) return s.port;
+    /// hasParam reports whether the combined env supplied a parameter `name`.
+    fn hasParam(self: *const Build, name: []const u8) bool {
+        for (self.params) |param| {
+            if (std.mem.eql(u8, param.name, name)) return true;
         }
-        return null;
+        return false;
     }
 
-    /// httpSpec resolves a supplied HTTP client name to its spec, or null
-    /// when the name was not supplied.
-    fn httpSpec(self: *const Build, name: []const u8) ?sys.http.ClientSpec {
-        for (self.http) |h| {
-            if (std.mem.eql(u8, h.name, name)) return h.spec;
-        }
-        return null;
-    }
-
-    /// Allowed is the set of values a planning file's `.allow` names resolve
-    /// to: secret ports and HTTP client specs, each in WANT declaration order.
+    /// Allowed is the set of combined-env parameters a planning file's
+    /// `.allow` names resolve to, in WANT declaration order.
     const Allowed = struct {
-        secrets: []const myc.Port(void, void) = &.{},
-        http: []const sys.http.ClientSpec = &.{},
+        entries: []const exec.want_exec.Param = &.{},
     };
 
     /// allowPorts resolves the parameter names granted to the planning file at
-    /// `path` to the secret ports and HTTP client specs the command line
-    /// supplied, preserving the WANT declaration order within each list. A
-    /// name supplied as both appears in both. The result is owned by `alloc`.
+    /// `path` to the combined env supplied for the build, preserving the WANT
+    /// declaration order. The result is owned by `alloc`.
     fn allowPorts(self: *Build, alloc: std.mem.Allocator, path: []const u8) !Allowed {
         const names = try models.allowNamesFor(self.allow_grants, alloc, path);
         defer alloc.free(names);
         if (names.len == 0) return .{};
-        var secrets = std.array_list.Managed(myc.Port(void, void)).init(alloc);
-        errdefer secrets.deinit();
-        var http = std.array_list.Managed(sys.http.ClientSpec).init(alloc);
-        errdefer http.deinit();
+        var entries = std.array_list.Managed(exec.want_exec.Param).init(alloc);
+        errdefer entries.deinit();
         for (names) |name| {
-            if (self.secretPort(name)) |port| try secrets.append(port);
-            if (self.httpSpec(name)) |spec| try http.append(spec);
+            for (self.params) |param| {
+                if (std.mem.eql(u8, param.name, name)) try entries.append(param);
+            }
         }
-        return .{
-            .secrets = try secrets.toOwnedSlice(),
-            .http = try http.toOwnedSlice(),
-        };
+        return .{ .entries = try entries.toOwnedSlice() };
+    }
+
+    /// sinkEnv builds the `env` namespace a sink task carries: one entry per
+    /// allowed value, keyed by its `.allow` name. Secret entries are typed
+    /// `(#Port Unit Unit)` AnyValues; HTTP entries stay `ClientSpec`
+    /// AnyValues until execSink builds their typed client ports.
+    fn sinkEnv(self: *Build, alloc: std.mem.Allocator, allowed: Allowed) !myccanon.NS {
+        const io = self.jc.io;
+        const wo = self.jc.store.wo();
+        var entries = std.array_list.Managed(myccanon.NSEntry).init(alloc);
+        defer entries.deinit();
+        for (allowed.entries) |entry| {
+            const value = switch (entry.value) {
+                .secret => |port| try self.system.makeAnyValue(myc.Port(void, void), io, port),
+                .http => |spec| try self.system.makeAnyValue(sys.http.ClientSpec, io, spec),
+            };
+            try entries.append(.{
+                .key = try myc.String.init(io, wo, entry.name),
+                .value = value,
+            });
+        }
+        return myccanon.makeNS(io, wo, entries.items);
     }
 
     /// scanModules prepares this module and delegates its submodules. The WANT
@@ -1381,7 +1380,7 @@ pub const Build = struct {
                     .env = exec.want_exec.buildEnvID(io),
                     .query = query.items,
                     .publish = @intFromBool(sub_publish),
-                    .secrets = if (sub_publish) self.secrets else &.{},
+                    .params = if (sub_publish) self.params else &.{},
                     // Sub-builds carry this build's metadata (see BuildTask).
                     .metadata = self.metadata,
                 }),
@@ -1916,12 +1915,17 @@ pub const Build = struct {
             try self.allowPorts(alloc, target.defined_at.path)
         else
             Allowed{};
-        defer alloc.free(allowed.secrets);
-        defer alloc.free(allowed.http);
+        defer alloc.free(allowed.entries);
+        var secret_ports = std.array_list.Managed(myc.Port(void, void)).init(alloc);
+        defer secret_ports.deinit();
+        for (allowed.entries) |entry| switch (entry.value) {
+            .secret => |port| try secret_ports.append(port),
+            .http => {},
+        };
         const ctx = models.BuildCtx{
             .jobs = .{ .token = sys_port.token },
             .input = input,
-            .secrets = allowed.secrets,
+            .secrets = secret_ports.items,
             .metadata = self.metadata,
         };
 

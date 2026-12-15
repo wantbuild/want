@@ -282,8 +282,9 @@ paths = (#import "build/paths")
   green, in parallel with the other sinks, applied to its target's `do`
   result. `build.SinkCtx` carries `jobs` (spawn child ops), `input` (the `do`
   result), `internet` (a capability port a network-capable child job can
-  be granted, as in `download.DownloadCtx`), and `secrets` (the ports granted
-  to this file by the WANT's `.allow`; see below). Sinks are never cached,
+  be granted, as in `download.DownloadCtx`), `env` (the namespace of named
+  parameters granted to this file by the WANT's `.allow`; see below), and
+  `metadata`. Sinks are never cached,
   so every `--publish` runs them again, and a sink in a submodule runs when
   the parent publishes the whole module. A sink in a `.wants` (multi) file is
   not supported and is ignored.
@@ -302,18 +303,22 @@ paths = (#import "want:build/paths")
 ]
 ```
 
-A name resolves against both the command-line secrets and HTTP clients; when a
-secret and an HTTP client share a name, both are granted. Only `want build
---publish` uses them. Supply each name with `--secret NAME:PATH` (the file's
-bytes), `--secrets NAME:PATH` (a spore package whose exports are name → string
-map entries, e.g. `.CLOUDFLARE_API_TOKEN = "..."`), or `--http NAME:PATH` (a
-client spec). A matching file's build and sink contexts get `ctx.secrets`, a
-`(#List (#Port Unit Unit))` in grant order with duplicates removed, and
-`ctx.http`, a `(#List http.Client)`; read one with `(#listslot ctx.secrets 0)`
-or `(#listslot ctx.http 0)`. Only directly queried targets are published, so
-only their files' granted names must be supplied: a publish build fails before
-running if a name is missing. If the flags are passed without `--publish`, they
-are ignored with a warning (plain builds stay hermetic and cacheable).
+A name resolves against the combined command-line env of secrets and HTTP
+clients; names must be unique across both kinds, so supplying the same name as
+a secret and an HTTP client is an error. Only `want build --publish` uses them.
+Supply each name with `--secret NAME:PATH` (the file's bytes), `--secrets
+NAME:PATH` (a spore package whose exports are name → string map entries, e.g.
+`.CLOUDFLARE_API_TOKEN = "..."`), or `--http NAME:PATH` (a client spec). A
+matching file's build context gets `ctx.secrets`, a `(#List (#Port Unit Unit))`
+in grant order with duplicates removed; its sink context gets `ctx.env` for
+the combined env, a `ns.NS` keyed by parameter name whose values are the typed
+secret port (`(#Port Unit Unit)`) or HTTP client port (`http.Client`). Read a
+sink parameter with `ns.get`, e.g.
+`(#unwrap http.Client ((ns.get ctx.env "cloudflare") 1))`. Only directly
+queried targets are published, so only their files' granted names must be
+supplied: a publish build fails before running if a name is missing. If the
+flags are passed without `--publish`, they are ignored with a warning (plain
+builds stay hermetic and cacheable).
 **Path rules** (both `.want` and `.wants`):
 
 - Inputs are module-root-relative. A leading `./` makes a path relative to the

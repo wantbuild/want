@@ -17,14 +17,11 @@
 //! through build tasks.
 const std = @import("std");
 const sys = @import("sys");
-const exec = @import("exec");
 const spore = @import("spore");
 const stores = @import("stores");
 const myccanon = @import("myccanon");
 const zigcelium = @import("zigcelium");
 const config = @import("config.zig");
-
-pub const NamedSecret = exec.want_exec.NamedSecret;
 
 /// max_secret_file bounds the size of a secret file the loader reads. Secrets
 /// are small; the bound keeps a mistaken path (a disk image, a log) from being
@@ -59,44 +56,22 @@ pub fn parseSpec(value: []const u8, map: bool) !Spec {
     return .{ .name = name, .path = path, .map = map, .config = from_config };
 }
 
-/// load interns one port per spec, returning the named secrets in order. Every
-/// failure is reported (a bad spec, an unreadable file, a compile error, a
-/// non-string export) before the error is returned. On failure every port
-/// interned so far is dropped; on success the caller drops them with unload.
-/// The spec names/paths are borrowed from the caller. `config_path` is the
-/// config directory `@` specs are looked up in; it is opened on the first such
-/// spec, so it may name a directory that does not exist as long as no spec
-/// needs it.
-pub fn load(system: *sys.System, alloc: std.mem.Allocator, specs: []const Spec, config_path: []const u8) ![]NamedSecret {
-    var out = std.array_list.Managed(NamedSecret).init(alloc);
-    errdefer {
-        for (out.items) |s| system.drop_port(s.port);
-        out.deinit();
-    }
-    // The config directory is opened at most once, and only when a spec asks
-    // for a config secret.
+/// load interns the capability port for one spec. Every failure (an
+/// unreadable file, a compile error, a non-string export) is reported before
+/// the error is returned. On success the caller owns the returned port and
+/// drops it with system.drop_port. The spec is borrowed from the caller.
+/// `config_path` is the config directory an `@` spec is looked up in; it is
+/// opened only when the spec asks for a config secret.
+pub fn load(system: *sys.System, alloc: std.mem.Allocator, spec: Spec, config_path: []const u8) !sys.System.MycPort {
     var config_dir: ?std.Io.Dir = null;
-    defer if (config_dir) |dir| dir.close(system.io);
-    for (specs, 0..) |spec, i| {
-        for (specs[0..i]) |prior| {
-            if (std.mem.eql(u8, prior.name, spec.name)) return error.DuplicateSecretName;
-        }
-        if (spec.config and config_dir == null) {
-            config_dir = std.Io.Dir.cwd().openDir(system.io, config_path, .{}) catch |err| {
-                std.log.err("secrets: {s}: {s}", .{ spec.path, @errorName(err) });
-                return error.SecretFileUnreadable;
-            };
-        }
-        const port = if (spec.map) try loadMap(system, alloc, spec, config_dir) else try loadRaw(system, alloc, spec, config_dir);
-        try out.append(.{ .name = spec.name, .port = port });
+    if (spec.config) {
+        config_dir = std.Io.Dir.cwd().openDir(system.io, config_path, .{}) catch |err| {
+            std.log.err("secrets: {s}: {s}", .{ spec.path, @errorName(err) });
+            return error.SecretFileUnreadable;
+        };
     }
-    return out.toOwnedSlice();
-}
-
-/// unload drops every loaded secret port. The list's memory is owned by the
-/// allocator that backed load.
-pub fn unload(system: *sys.System, named: []const NamedSecret) void {
-    for (named) |s| system.drop_port(s.port);
+    defer if (config_dir) |dir| dir.close(system.io);
+    return if (spec.map) try loadMap(system, alloc, spec, config_dir) else try loadRaw(system, alloc, spec, config_dir);
 }
 
 // loadRaw interns the bytes of one raw secret as a `.secret` capability: the

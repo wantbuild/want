@@ -30,11 +30,12 @@ pub const Dep = struct {
 
 /// Allow is one WANT `.allow` grant: a pattern selecting the planning files
 /// that may access a set of named parameters. A parameter name is resolved
-/// against both the command-line secrets (`--secret`/`--secrets`) and HTTP
-/// clients (`--http`): when a secret and an HTTP client share a name, both are
-/// granted. Each matching file's build and sink contexts receive the granted
-/// values in grant order (see allowNamesFor). On the wire it is the plain
-/// product `(#Product paths.Set (#List String))`.
+/// against the combined command-line env of secrets (`--secret`/`--secrets`)
+/// and HTTP clients (`--http`); names are unique across both kinds. Each
+/// matching file's build context receives the granted secret values in grant
+/// order, and its sink context receives all granted values keyed by name in
+/// `env` (see allowNamesFor). On the wire it is the plain product
+/// `(#Product paths.Set (#List String))`.
 pub const Allow = struct {
     /// paths selects the planning files the grant applies to, matched against
     /// each target's module-root-relative planning file path. `{.all = {}}`
@@ -172,25 +173,23 @@ pub const Work = myc.Proc(MycBuildCtx, myc.AnyValue);
 
 /// SinkCtx is the context handed to a unit wantfile's .sink proc: the build's
 /// job port (so the sink can spawn child ops), the FS the target's do proc
-/// produced (as `input`), an internet capability port, the HTTP client ports
-/// granted to the unit file, the named secrets granted to the unit file, and
-/// the build's metadata namespace. It mirrors the spore stdlib's build.SinkCtx
-/// (`(#Struct {.jobs = JobCtx .input = FS .internet = (#Port Unit Unit) .http =
-/// http.Clients .secrets = (#List (#Port Unit Unit)) .metadata = ns.NS})`). By
-/// convention the jobs port comes first, matching build.Ctx and
-/// download.DownloadCtx. http and secrets are empty unless the build grants
-/// them.
+/// produced (as `input`), an internet capability port, the named parameters
+/// granted to the unit file in an `env` namespace, and the build's metadata
+/// namespace. It mirrors the spore stdlib's build.SinkCtx (`(#Struct {.jobs =
+/// JobCtx .input = FS .internet = (#Port Unit Unit) .env = ns.NS .metadata =
+/// ns.NS})`). By convention the jobs port comes first, matching build.Ctx and
+/// download.DownloadCtx. `env` is empty unless the build grants parameters;
+/// each `.allow` name is a key, with the secret port (typed `(#Port Unit
+/// Unit)`) or HTTP client port (typed `http.Client`) supplied under that name
+/// as its AnyValue.
 pub const SinkCtx = struct {
     jobs: exec.JobPort,
     input: wantfs.Segment,
     internet: myc.Port(void, void),
-    /// http is the list of HTTP client ports granted to the unit file: one
-    /// per `--http` client, in grant order. Each is the typed `http.Client`
-    /// from want:http.
-    http: []const exec.HttpPort = &.{},
-    /// secrets is the list of named secret ports granted to the unit file,
-    /// in WANT declaration order.
-    secrets: []const myc.Port(void, void) = &.{},
+    /// env maps each granted `.allow` parameter name to its capability value:
+    /// the secret port supplied for that name or the typed HTTP client port
+    /// built from its `--http` spec.
+    env: myccanon.NS,
     /// metadata is the same namespace the target's BuildCtx carried.
     metadata: myccanon.NS,
 };

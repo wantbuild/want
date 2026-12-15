@@ -32,12 +32,13 @@ The core of the build library (`stdlib/build`).
   `secrets` is empty unless the build publishes; see `SinkCtx` below.
 - `SinkCtx`: the context handed to a unit file's `.sink` proc by `want build
   --publish`: `(#Struct { .jobs = JobCtx .input = FS .internet = (#Port Unit
-  Unit) .secrets = (#List (#Port Unit Unit)) })`. `input` is the target's `do`
-  result; `secrets` is the file's granted secret ports, in the order the WANT's
-  `.secrets` names them (supplied with `--secret NAME:PATH` or `--secrets
-  NAME:PATH`). Sinks run only for targets the build query names directly, and
-  a publish build fails if a directly queried target (or its running sink) is
-  granted a name that was not supplied.
+  Unit) .env = NS .metadata = NS })`. `input` is the target's `do` result;
+  `env` is the namespace of parameters granted to the file by the WANT's
+  `.allow`, keyed by name, whose AnyValue is the secret port (`(#Port Unit
+  Unit)`) or typed HTTP client port (`http.Client`) supplied for that name.
+  Sinks run only for targets the build query names directly, and a publish
+  build fails if a directly queried target (or its running sink) is granted a
+  name that was not supplied.
 - `JobCtx`: the jobs port used to spawn and await child Jobs.
 - `Task`, `JobID`, `JobState`, `JobResult`: the job system's wire types.
 - `Budget`: the resource ceiling a spawn requests for its child

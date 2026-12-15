@@ -1,6 +1,8 @@
 build      = (#import "want:build")
 cloudflare = (#import "want:com/cloudflare")
+http       = (#import "want:http")
 mdbook     = (#import "want:mdbook")
+ns         = (#import "core:ns")
 paths      = (#import "want:build/paths")
 
 // renderLimits bounds mdbook: it renders a few files and does not need the
@@ -67,7 +69,8 @@ pages_branch  = ""
 // the body's final expression: an effecting call in a non-final position is a
 // binding that never gets forced, so it would not run.
 .sink = \(ctx: build.SinkCtx) Unit {
-	cf = (cloudflare.new ctx.jobs (#listslot ctx.http 0))
+	http_port = (#unwrap http.Client ((ns.get ctx.env "cloudflare") 1))
+	cf = (cloudflare.new ctx.jobs http_port)
 
 	(cloudflare.deployPreview cf (cloudflare.DeployOpts {
 		.project        = pages_project

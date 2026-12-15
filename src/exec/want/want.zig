@@ -62,24 +62,30 @@ pub fn buildEnvID(io: std.Io) stores.CID {
     return id;
 }
 
-/// NamedSecret is one secret supplied on the command line: the name a WANT's
-/// `.allow` grant refers to, and the port that resolves to its value. Ports
-/// are process-local tokens; they travel only through publish build tasks,
-/// which are never cached, and never through the plan or the content store.
-pub const NamedSecret = struct {
+/// Param is one named capability supplied for a publish build: the name a
+/// WANT's `.allow` grant refers to and its resolved value, either a secret
+/// port or an HTTP client spec. Names are unique across both kinds; port
+/// tokens travel only through publish build tasks, which are never cached,
+/// and HTTP specs carry plain strings copied into the task and each sink.
+pub const Param = struct {
     name: []const u8,
-    port: myc.Port(void, void),
+    value: union(enum) {
+        secret: myc.Port(void, void),
+        http: sys.http.ClientSpec,
+    },
 };
 
-/// NamedHttp is one HTTP client supplied on the command line: the name a
-/// WANT's `.allow` grant refers to, and the ClientSpec its spec file evaluated
-/// to. The spec's prefixes and headers are plain strings, so they travel in
-/// the build task (which is never cached for a publish run) and are copied
-/// into each sink that receives the grant.
-pub const NamedHttp = struct {
-    name: []const u8,
-    spec: sys.http.ClientSpec,
-};
+/// validateParams rejects duplicate parameter names in a combined env list.
+/// The CLI catches collisions while parsing flags (the earliest point), and
+/// the build entry points check again so a hand-built list cannot make one
+/// name ambiguous.
+pub fn validateParams(params: []const Param) !void {
+    for (params, 0..) |param, i| {
+        for (params[0..i]) |prior| {
+            if (std.mem.eql(u8, prior.name, param.name)) return error.DuplicateParamName;
+        }
+    }
+}
 
 /// BuildTask builds the module rooted at `srcfs`: the whole tree is the build
 /// input (planning files, module sources, and everything the plan reaches).
@@ -99,13 +105,11 @@ pub const BuildTask = struct {
     /// publish runs the plan's sinks (see Build.publish). A u1 rather than a
     /// bool so the task stays marshallable stream-free; 0 is a plain build.
     publish: u1 = 0,
-    /// secrets are the named secrets supplied for a publish build, in command
-    /// line order. Empty for a plain build, which keeps the task (and so the
-    /// whole-build cache key) deterministic.
-    secrets: []const NamedSecret = &.{},
-    /// http are the named HTTP clients supplied for a publish build, in
-    /// command line order. Empty for a plain build, like secrets.
-    http: []const NamedHttp = &.{},
+    /// params are the named capabilities supplied for a publish build, in
+    /// command line order, with unique names across secrets and HTTP clients.
+    /// Empty for a plain build, which keeps the task (and so the whole-build
+    /// cache key) deterministic.
+    params: []const Param = &.{},
     /// metadata is the build's metadata namespace, carried into every
     /// BuildCtx and SinkCtx this build hands out (see want.BuildCtx). It is
     /// empty for a workspace build; `build-git` fills it with the source
@@ -118,12 +122,12 @@ pub const BuildTask = struct {
 /// every selected target) runs inside the job through want.Build, so callers
 /// watch it like any other root job. `srcfs` is the build's source tree;
 /// `query` is the build query (empty selects every target); `publish` makes
-/// the build run its sinks; `secrets` are the named secrets a publish build
-/// may grant; `http` are the named HTTP clients it may grant; `metadata` is
-/// the build's metadata namespace (empty for a workspace build); the
-/// compiled-in build environment is filled in here.
-pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, secrets: []const NamedSecret, http: []const NamedHttp, metadata: myccanon.NS) !struct { sys.FQJobID, *sys.Job } {
+/// the build run its sinks; `params` are the named capabilities a publish
+/// build may grant; `metadata` is the build's metadata namespace (empty for a
+/// workspace build); the compiled-in build environment is filled in here.
+pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, params: []const Param, metadata: myccanon.NS) !struct { sys.FQJobID, *sys.Job } {
     _ = wo;
+    try validateParams(params);
     const task = sys.Task{
         .op_name = try myccanon.SmallString.init(OP_BUILD),
         .input = try bsys.makeAnyValue(BuildTask, io, .{
@@ -131,8 +135,7 @@ pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, s
             .env = buildEnvID(io),
             .query = query,
             .publish = @intFromBool(publish),
-            .secrets = if (publish) secrets else &.{},
-            .http = if (publish) http else &.{},
+            .params = if (publish) params else &.{},
             .metadata = metadata,
         }),
     };
@@ -252,25 +255,25 @@ pub const MergeTask = struct {
 };
 
 /// SinkTask is the input to the want.sink operator: a unit wantfile's .sink
-/// proc, the FS its target's do proc produced, the HTTP clients it may use,
-/// and the secrets granted to the unit file. The op sets up a SinkCtx (its own
-/// jobs port, a fresh internet capability, one HTTP client port per granted
-/// spec, `input`, and `secrets`) and applies the proc to it on this executor's
-/// VM, in-process. Because a sink has side effects, the op's successful result
-/// is marked do_not_cache, so a task cache never serves it.
+/// proc, the FS its target's do proc produced, and the named parameters
+/// granted to the unit file in an `env` namespace. Each env entry is keyed by
+/// its `.allow` name: a secret value is a typed `(#Port Unit Unit)` AnyValue,
+/// and an HTTP client value is a `sys.http.ClientSpec` AnyValue the op turns
+/// into a typed `http.Client` port. The op sets up a SinkCtx (its own jobs
+/// port, a fresh internet capability, `input`, the built `env` namespace, and
+/// `metadata`) and applies the proc to it on this executor's VM, in-process.
+/// Because a sink has side effects, the op's successful result is marked
+/// do_not_cache, so a task cache never serves it.
 pub const SinkTask = struct {
     /// sink is the unit wantfile's sink proc: `Proc[build.SinkCtx] Unit`.
     sink: want.SinkWork,
     /// input is the FS the target's do proc produced, handed to the sink as
     /// SinkCtx.input.
     input: wantfs.Segment,
-    /// http_specs are the HTTP client specs the sink may use, in grant order.
-    /// Each becomes one capability port in SinkCtx.http. Empty for a plain
-    /// build.
-    http_specs: []const sys.http.ClientSpec = &.{},
-    /// secrets are the named secret ports granted to the unit file, in WANT
-    /// declaration order. Empty for a plain build.
-    secrets: []const myc.Port(void, void) = &.{},
+    /// env holds the granted parameters, keyed by `.allow` name: secret ports
+    /// as typed `(#Port Unit Unit)` AnyValues and HTTP client specs as
+    /// `ClientSpec` AnyValues. Empty for a plain build.
+    env: myccanon.NS,
     /// metadata is the build's metadata namespace, handed to the sink as
     /// SinkCtx.metadata.
     metadata: myccanon.NS,
@@ -381,7 +384,8 @@ pub const Executor = struct {
         // it is produced.
         var state = Arena.init(jc.io, jc.allocator);
         defer state.deinit();
-        var b = want.Build.init(system, jc.*, state.allocator(), task.srcfs, task.query, task.publish == 1, task.secrets, task.http, task.metadata);
+        try validateParams(task.params);
+        var b = want.Build.init(system, jc.*, state.allocator(), task.srcfs, task.query, task.publish == 1, task.params, task.metadata);
         const out = try b.run();
         const av = try system.makeAnyValue(want.Output, jc.io, out);
         if (!out.all_ok) return .{ .err = av };
@@ -393,20 +397,31 @@ pub const Executor = struct {
     }
 
     /// execSink runs one unit wantfile's sink: it interns this job's jobs
-    /// port, a fresh internet capability, and one HTTP client per granted spec;
-    /// builds the SinkCtx carrying the target's do output as `input` and the
-    /// file's secret ports as `secrets`; and applies the sink proc to it on the
+    /// port, a fresh internet capability, and one HTTP client per granted HTTP
+    /// spec; builds the SinkCtx carrying the target's do output as `input` and
+    /// the granted parameters as `env`; and applies the sink proc to it on the
     /// shared mvm executor, in-process (no mvm.apply child). The internet and
     /// HTTP ports are dropped as soon as the proc returns, so the capabilities
     /// cannot leak past this op. The successful result is marked do_not_cache:
     /// a sink has side effects, so the cache must never serve it.
     pub fn execSink(self: *Executor, system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: SinkTask) !sys.Result {
         const io = jc.io;
+        const ro = jc.store.ro();
         const wo = jc.store.wo();
 
         const internet = try system.add_port(.{ .internet = {} });
         defer system.drop_port(internet);
         const sys_port = try system.add_port(.sys);
+
+        // Read the granted parameters. Secret entries are already typed port
+        // AnyValues; HTTP entries carry a ClientSpec that becomes a typed
+        // http.Client port below.
+        const task_entries = try myccanon.nsList(io, ro, alloc, task.env);
+        defer alloc.free(task_entries);
+        var http_count: usize = 0;
+        for (task_entries) |e| {
+            if (e.value._type.type2.code != .PORT) http_count += 1;
+        }
 
         // One HTTP client capability per granted spec. The clients borrow the
         // single std.http.Client below (the connection pool is keyed by host,
@@ -414,26 +429,37 @@ pub const Executor = struct {
         // prefixes, so a sink can only reach the hosts it was granted.
         var client = std.http.Client{ .allocator = jc.allocator, .io = io };
         defer client.deinit();
-        const clients = try alloc.alloc(sys.HTTPClient, task.http_specs.len);
-        const http_ports = try alloc.alloc(exec_root.HttpPort, task.http_specs.len);
-        var http_tokens = try alloc.alloc(sys.System.MycPort, task.http_specs.len);
+        const clients = try alloc.alloc(sys.HTTPClient, http_count);
+        var http_tokens = try alloc.alloc(sys.System.MycPort, http_count);
         var started: usize = 0;
         errdefer for (http_tokens[0..started]) |t| system.drop_port(t);
-        for (task.http_specs, 0..) |spec, i| {
+        const env_entries = try alloc.alloc(myccanon.NSEntry, task_entries.len);
+        var http_i: usize = 0;
+        for (task_entries, 0..) |entry, i| {
+            if (entry.value._type.type2.code == .PORT) {
+                env_entries[i] = entry;
+                continue;
+            }
+            const spec = try system.unwrapAnyValue(sys.http.ClientSpec, io, alloc, entry.value);
             const prefixes = try resolvePrefixes(alloc, spec.allowed_prefixes, spec.parameters);
-            clients[i] = .{ .client = &client, .prefixes = prefixes, .headers = spec.headers, .parameters = spec.parameters };
-            http_tokens[i] = try system.add_port(.{ .http_client = &clients[i] });
-            started = i + 1;
-            http_ports[i] = .{ .token = http_tokens[i].token };
+            clients[http_i] = .{ .client = &client, .prefixes = prefixes, .headers = spec.headers, .parameters = spec.parameters };
+            http_tokens[http_i] = try system.add_port(.{ .http_client = &clients[http_i] });
+            started = http_i + 1;
+            const http_port = exec_root.HttpPort{ .token = http_tokens[http_i].token };
+            env_entries[i] = .{
+                .key = entry.key,
+                .value = try system.makeAnyValue(exec_root.HttpPort, io, http_port),
+            };
+            http_i += 1;
         }
         defer for (http_tokens) |t| system.drop_port(t);
+        const env = try myccanon.makeNS(io, wo, env_entries);
 
         const ctx = want.SinkCtx{
             .jobs = .{ .token = sys_port.token },
             .input = task.input,
             .internet = internet,
-            .http = http_ports,
-            .secrets = task.secrets,
+            .env = env,
             .metadata = task.metadata,
         };
 

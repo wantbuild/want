@@ -70,14 +70,16 @@ paths = (#import "want:build/paths")
 ]
 ```
 
-A name resolves against both the secrets supplied on the command line and the
-HTTP clients: when a secret and an HTTP client share a name, both are granted.
-Only `want build --publish` uses the grants.  Each matching target's build and
-sink contexts receive the secret names as a `(#List (#Port Unit Unit))` in
-grant order (first occurrence wins) and the HTTP clients as
-`(#List http.Client)`, so a sink reads the first granted secret with
-`(#listslot ctx.secrets 0)` and the first client with `(#listslot ctx.http 0)`.
-The names must be supplied on the command line:
+A name resolves against the combined command-line env of secrets and HTTP
+clients; names are unique across both kinds, and supplying the same name as a
+secret and an HTTP client is an error detected while parsing the flags. Only
+`want build --publish` uses the grants.  Each matching target's build context
+receives the secret names as a `(#List (#Port Unit Unit))` in grant order
+(first occurrence wins).  A matching sink context receives `ctx.env`, a
+`ns.NS` in grant order keyed by parameter name: a secret value is its
+`(#Port Unit Unit)` port and an HTTP client value is its typed `http.Client`
+port, so a sink reads one with `(ns.get ctx.env name)` and `#unwrap`.  The
+names must be supplied on the command line:
 
 - `--secret NAME:PATH` — a single secret: the file's bytes.
 - `--secrets NAME:PATH` — a spore package whose exports are the map entries:
@@ -90,8 +92,8 @@ The names must be supplied on the command line:
   spec in the config's http directory).
 
 `--http cloudflare:~/.config/want/cloudflare.sp` supplies the HTTP client under
-the name `cloudflare`, matching the grant above; if a secret with the same name
-is also supplied, both are granted.  A name supplied twice is an error; names
+the name `cloudflare`, matching the grant above.  A name supplied twice is an
+error, including a collision between a secret and an HTTP client; names
 supplied but unused are ignored.  A publish build fails before running any
 target if a file it will publish is granted a name that was supplied neither as
 a secret nor as an HTTP client.  Secret values are loaded into memory (never

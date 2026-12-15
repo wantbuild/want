@@ -130,7 +130,7 @@
 })
 
 /// Client is a host-granted HTTP capability: one port per allowed set of URL
-/// prefixes. Clients is the list a SinkCtx carries.
+/// prefixes. Clients is a list of such capabilities.
 .Client  = (#Port ClientReq ClientResp)
 .Clients = (#List Client)
 

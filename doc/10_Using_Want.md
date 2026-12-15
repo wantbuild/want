@@ -112,8 +112,9 @@ the build is green.  Sinks do not run in a normal build; `want build
 output as `ctx.input`, and reaches the outside world through the job port and
 the capabilities in `build.SinkCtx`.
 
-Secrets reach a sink through `ctx.secrets`, a list of ports in the order the
-WANT's `.allow` grants name them.  Supply them on the command line:
+Secrets and HTTP clients reach a sink through `ctx.env`, a `ns.NS` mapping
+each permitted `.allow` parameter name to its capability port (a secret port
+or a typed `http.Client`).  Supply them on the command line:
 
 ```shell
 # one raw secret
@@ -127,4 +128,4 @@ Only the targets the build query names directly are published; a target pulled
 in to satisfy a dependency is built but its sink does not run.  A publish build
 fails if a directly queried target (or the sink that will run for it) is
 granted a secret that was not supplied.  See
-[Module Files](./31_Module_Files.md) for the `.secrets` grant syntax.
+[Module Files](./31_Module_Files.md) for the `.allow` grant syntax.

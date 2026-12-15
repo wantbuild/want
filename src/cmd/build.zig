@@ -59,11 +59,9 @@ pub fn build(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Al
     const query = try parseQuery(aalloc, bargs.positionals);
     var ws = try openWorkspace(io, dir, system);
     defer ws.deinit(io, system.alloc);
-    const named = loadSecrets(system, aalloc, bargs.publish, bargs.secret_specs, config_path);
-    defer secrets_cmd.unload(system, named);
-    const named_http = loadHttp(system, aalloc, bargs.publish, bargs.http_specs, config_path);
-    defer http_cmd.unload(aalloc, named_http);
-    var out = try runBuild(system, aalloc, ws.source(), query, bargs.publish, named, named_http, output, null, sqlite_out);
+    const env = loadEnv(system, aalloc, bargs.publish, bargs.env_specs, config_path) catch std.process.exit(1);
+    defer unloadEnv(system, aalloc, env);
+    var out = try runBuild(system, aalloc, ws.source(), query, bargs.publish, env, output, null, sqlite_out);
     out.modcfg.deinit(aalloc);
 }
 
@@ -92,10 +90,8 @@ pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     const ref: []const u8 = if (positionals.len > 0) positionals[0] else "HEAD";
     const rest: []const []const u8 = if (positionals.len > 0) positionals[1..] else positionals;
     const query = try parseQuery(aalloc, rest);
-    const named = loadSecrets(system, aalloc, bargs.publish, bargs.secret_specs, config_path);
-    defer secrets_cmd.unload(system, named);
-    const named_http = loadHttp(system, aalloc, bargs.publish, bargs.http_specs, config_path);
-    defer http_cmd.unload(aalloc, named_http);
+    const env = loadEnv(system, aalloc, bargs.publish, bargs.env_specs, config_path) catch std.process.exit(1);
+    defer unloadEnv(system, aalloc, env);
 
     const git_src = gitSource(io, aalloc, dir, system, ref) catch |err| switch (err) {
         error.NotAGitRepository => {
@@ -112,7 +108,7 @@ pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     // reads it from ctx.metadata under the key "git".
     const rw = system.store.rw();
     const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
-    var out = try runBuild(system, aalloc, git_src.source, query, bargs.publish, named, named_http, output, metadata, sqlite_out);
+    var out = try runBuild(system, aalloc, git_src.source, query, bargs.publish, env, output, metadata, sqlite_out);
     out.modcfg.deinit(aalloc);
 }
 
@@ -174,7 +170,7 @@ pub fn generate(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
 
     var ws = try openWorkspace(io, dir, system);
     defer ws.deinit(io, system.alloc);
-    var out = try runBuild(system, aalloc, ws.source(), query, false, &.{}, &.{}, output, null, null);
+    var out = try runBuild(system, aalloc, ws.source(), query, false, &.{}, output, null, null);
     defer out.modcfg.deinit(aalloc);
 
     const rw = system.store.rw();
@@ -895,6 +891,41 @@ fn commandArg(args: []const [:0]const u8) ?[]const u8 {
     return null;
 }
 
+/// ParamSpec is one parsed parameter flag in the combined command-line env:
+/// a secret spec (`--secret`/`--secrets`) or an HTTP client spec (`--http`).
+const ParamSpec = union(enum) {
+    secret: secrets_cmd.Spec,
+    http: http_cmd.Spec,
+
+    fn name(self: ParamSpec) []const u8 {
+        return switch (self) {
+            .secret => |spec| spec.name,
+            .http => |spec| spec.name,
+        };
+    }
+};
+
+/// appendParamSpec appends one parsed parameter flag, rejecting a name that
+/// was already supplied by an earlier secret or HTTP flag. This is the
+/// earliest collision check: it runs while parsing argv, before any spec file
+/// is read or compiled.
+fn appendParamSpec(specs: *std.array_list.Managed(ParamSpec), spec: ParamSpec) !void {
+    for (specs.items) |prior| {
+        if (!std.mem.eql(u8, prior.name(), spec.name())) continue;
+        return switch (prior) {
+            .secret => switch (spec) {
+                .secret => error.DuplicateSecretName,
+                .http => error.DuplicateParamName,
+            },
+            .http => switch (spec) {
+                .http => error.DuplicateHttpName,
+                .secret => error.DuplicateParamName,
+            },
+        };
+    }
+    try specs.append(spec);
+}
+
 /// BuildArgs is parseBuildArgs's result: `build` and `build-git`'s flags and
 /// their positional arguments (build-query patterns; for `build-git`, the
 /// first positional is the ref). The slices are owned by the allocator passed
@@ -904,8 +935,7 @@ const BuildArgs = struct {
     json: bool = false,
     no_tty: bool = false,
     sqlite_dsn: ?[]const u8 = null,
-    secret_specs: []const secrets_cmd.Spec = &.{},
-    http_specs: []const http_cmd.Spec = &.{},
+    env_specs: []const ParamSpec = &.{},
     positionals: []const []const u8 = &.{},
 };
 
@@ -913,15 +943,14 @@ const BuildArgs = struct {
 /// (`--publish`, `--json`, `--sqlite DSN`, `--no-tty`, `--secret NAME:PATH`,
 /// `--secrets NAME:PATH`, `--http NAME:PATH`) and every other argument as a
 /// positional, in order. `--flag=value` is accepted too. Secret and http flags
-/// may be repeated and mixed; a name supplied twice is
-/// error.DuplicateSecretName / error.DuplicateHttpName. `--sqlite` takes
-/// exactly one DSN.
+/// may be repeated and mixed into one combined env; a duplicate within a kind
+/// is error.DuplicateSecretName / error.DuplicateHttpName, and a secret/HTTP
+/// name collision is error.DuplicateParamName. `--sqlite` takes exactly one
+/// DSN.
 fn parseBuildArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !BuildArgs {
     var out = BuildArgs{};
-    var specs = std.array_list.Managed(secrets_cmd.Spec).init(alloc);
-    errdefer specs.deinit();
-    var http_specs = std.array_list.Managed(http_cmd.Spec).init(alloc);
-    errdefer http_specs.deinit();
+    var env_specs = std.array_list.Managed(ParamSpec).init(alloc);
+    errdefer env_specs.deinit();
     var positionals = std.array_list.Managed([]const u8).init(alloc);
     errdefer positionals.deinit();
 
@@ -959,77 +988,89 @@ fn parseBuildArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !BuildAr
             const map = std.mem.eql(u8, arg, "--secrets");
             i += 1;
             if (i >= args.len) return error.MissingSecretValue;
-            try specs.append(try secrets_cmd.parseSpec(args[i], map));
+            try appendParamSpec(&env_specs, .{ .secret = try secrets_cmd.parseSpec(args[i], map) });
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--secrets=")) {
-            try specs.append(try secrets_cmd.parseSpec(arg["--secrets=".len..], true));
+            try appendParamSpec(&env_specs, .{ .secret = try secrets_cmd.parseSpec(arg["--secrets=".len..], true) });
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--secret=")) {
-            try specs.append(try secrets_cmd.parseSpec(arg["--secret=".len..], false));
+            try appendParamSpec(&env_specs, .{ .secret = try secrets_cmd.parseSpec(arg["--secret=".len..], false) });
             continue;
         }
         if (std.mem.eql(u8, arg, "--http")) {
             i += 1;
             if (i >= args.len) return error.MissingHttpValue;
-            try http_specs.append(try http_cmd.parseSpec(args[i]));
+            try appendParamSpec(&env_specs, .{ .http = try http_cmd.parseSpec(args[i]) });
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--http=")) {
-            try http_specs.append(try http_cmd.parseSpec(arg["--http=".len..]));
+            try appendParamSpec(&env_specs, .{ .http = try http_cmd.parseSpec(arg["--http=".len..]) });
             continue;
         }
         try positionals.append(arg);
     }
     if (out.json and out.no_tty) return error.ConflictingOutputFlags;
-    // A name may be supplied once: a WANT grant resolves to one port, so a
-    // duplicate would make the attachment ambiguous.
-    for (specs.items, 0..) |spec, si| {
-        for (specs.items[0..si]) |prior| {
-            if (std.mem.eql(u8, prior.name, spec.name)) return error.DuplicateSecretName;
-        }
-    }
-    for (http_specs.items, 0..) |spec, si| {
-        for (http_specs.items[0..si]) |prior| {
-            if (std.mem.eql(u8, prior.name, spec.name)) return error.DuplicateHttpName;
-        }
-    }
-    out.secret_specs = try specs.toOwnedSlice();
-    out.http_specs = try http_specs.toOwnedSlice();
+    out.env_specs = try env_specs.toOwnedSlice();
     out.positionals = try positionals.toOwnedSlice();
     return out;
 }
 
-/// loadSecrets loads the specs for a build: only a publish build consumes
-/// secrets, so a plain build warns and ignores them (keeping its build task,
-/// and so the whole-build cache key, free of port tokens). `config_path` is
-/// the config directory `@` specs resolve against (see secrets.load). A load
-/// failure has already been reported by secrets.load; the CLI exits non-zero.
-fn loadSecrets(system: *sys.System, alloc: std.mem.Allocator, publish: bool, specs: []const secrets_cmd.Spec, config_path: []const u8) []const secrets_cmd.NamedSecret {
+/// loadEnv loads the combined command-line parameter env for a build: one
+/// Param per secret or HTTP flag, in argv order. Only a publish build consumes
+/// them, so a plain build warns and ignores them (keeping its build task, and
+/// so the whole-build cache key, free of port tokens and specs). Names must be
+/// unique across both kinds; parseBuildArgs rejects collisions while parsing,
+/// and this checks again before loading anything. `config_path` is the config
+/// directory `@` specs resolve against. Loader failures are already reported;
+/// the caller exits non-zero.
+fn loadEnv(system: *sys.System, alloc: std.mem.Allocator, publish: bool, specs: []const ParamSpec, config_path: []const u8) ![]const exec.want_exec.Param {
     if (specs.len == 0) return &.{};
     if (!publish) {
-        std.log.warn("build: --secret/--secrets are only used with --publish; ignoring", .{});
+        var has_secret = false;
+        var has_http = false;
+        for (specs) |spec| switch (spec) {
+            .secret => has_secret = true,
+            .http => has_http = true,
+        };
+        if (has_secret) std.log.warn("build: --secret/--secrets are only used with --publish; ignoring", .{});
+        if (has_http) std.log.warn("build: --http is only used with --publish; ignoring", .{});
         return &.{};
     }
-    return secrets_cmd.load(system, alloc, specs, config_path) catch {
-        std.process.exit(1);
+    for (specs, 0..) |spec, i| {
+        for (specs[0..i]) |prior| {
+            if (std.mem.eql(u8, prior.name(), spec.name())) return error.DuplicateParamName;
+        }
+    }
+    var out = std.array_list.Managed(exec.want_exec.Param).init(alloc);
+    errdefer {
+        for (out.items) |param| switch (param.value) {
+            .secret => |port| system.drop_port(port),
+            .http => |client_spec| http_cmd.unload(alloc, client_spec),
+        };
+        out.deinit();
+    }
+    for (specs) |spec| switch (spec) {
+        .secret => |secret_spec| {
+            const port = try secrets_cmd.load(system, alloc, secret_spec, config_path);
+            errdefer system.drop_port(port);
+            try out.append(.{ .name = secret_spec.name, .value = .{ .secret = port } });
+        },
+        .http => |http_spec| {
+            const client_spec = try http_cmd.load(system, alloc, http_spec, config_path);
+            errdefer http_cmd.unload(alloc, client_spec);
+            try out.append(.{ .name = http_spec.name, .value = .{ .http = client_spec } });
+        },
     };
+    return try out.toOwnedSlice();
 }
 
-/// loadHttp loads the specs for a build: only a publish build consumes HTTP
-/// sessions, so a plain build warns and ignores them (keeping its build task,
-/// and so the whole-build cache key, free of base URLs). `config_path` is the
-/// config directory `@` specs resolve against (see http.load). A load failure
-/// has already been reported by http.load; the CLI exits non-zero.
-fn loadHttp(system: *sys.System, alloc: std.mem.Allocator, publish: bool, specs: []const http_cmd.Spec, config_path: []const u8) []const http_cmd.NamedHttp {
-    if (specs.len == 0) return &.{};
-    if (!publish) {
-        std.log.warn("build: --http is only used with --publish; ignoring", .{});
-        return &.{};
-    }
-    return http_cmd.load(system, alloc, specs, config_path) catch {
-        std.process.exit(1);
+/// unloadEnv drops every loaded capability in the combined env.
+fn unloadEnv(system: *sys.System, alloc: std.mem.Allocator, params: []const exec.want_exec.Param) void {
+    for (params) |param| switch (param.value) {
+        .secret => |port| system.drop_port(port),
+        .http => |client_spec| http_cmd.unload(alloc, client_spec),
     };
 }
 
@@ -1053,6 +1094,7 @@ fn printBuildUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
         error.HttpNameEmpty => "the http session name before ':' must not be empty",
         error.HttpPathEmpty => "the http session path after ':' must not be empty",
         error.DuplicateHttpName => "an http session name was supplied twice",
+        error.DuplicateParamName => "a parameter name was supplied more than once (across --secret/--secrets/--http)",
         else => "invalid arguments",
     };
     try w.print("error: {s}\n\n", .{reason});
@@ -1118,7 +1160,7 @@ fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sy
     var ws = try openWorkspace(io, dir, bys);
     defer ws.deinit(io, bys.alloc);
 
-    var out = try runBuild(bys, alloc, ws.source(), query, false, &.{}, &.{}, output, null, sqlite);
+    var out = try runBuild(bys, alloc, ws.source(), query, false, &.{}, output, null, sqlite);
     defer out.modcfg.deinit(alloc);
     // A query sees the whole built module: the original files overlaid with
     // the files the build produced (the two are disjoint).
@@ -1165,23 +1207,22 @@ fn isBuildFailure(err: anyerror) bool {
 /// JSON Lines event stream when `output.json` is set), and returns the build's
 /// Output.
 /// `query` selects the targets to build (empty selects the whole plan);
-/// `publish` makes the build run the plan's sinks once it is green; `secrets`
-/// are the named secret ports a publish build may grant to the files a WANT
-/// `.secrets` grant matches; `http` are the named HTTP sessions it may grant
-/// to the files a `.http` grant matches; `metadata` is the build's metadata
-/// namespace (null for a workspace build's empty namespace; `build-git` passes
-/// the source revision's GitInfo). Build failures the builder has already
-/// reported exit non-zero with the frozen tree left on screen; any other error
+/// `publish` makes the build run the plan's sinks once it is green; `params`
+/// are the combined named capabilities a publish build may grant to the files
+/// a WANT `.allow` grant matches; `metadata` is the build's metadata namespace
+/// (null for a workspace build's empty namespace; `build-git` passes the
+/// source revision's GitInfo). Build failures the builder has already reported
+/// exit non-zero with the frozen tree left on screen; any other error
 /// propagates to the caller. Outputs stay in the store; nothing is
 /// materialized on disk. When `sqlite` is set, job transitions are also
 /// recorded in its database.
-fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, secrets: []const secrets_cmd.NamedSecret, http: []const http_cmd.NamedHttp, output: OutputOpts, metadata: ?myccanon.NS, sqlite: ?*sqliteout.Exporter) !want.Output {
+fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, params: []const exec.want_exec.Param, output: OutputOpts, metadata: ?myccanon.NS, sqlite: ?*sqliteout.Exporter) !want.Output {
     const io = system.io;
     const rw = system.store.rw();
     const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
 
     const md = metadata orelse try myccanon.makeNS(io, rw.wo(), &.{});
-    const spawned = try want.launch(system, source.segment, query, publish, secrets, http, md);
+    const spawned = try want.launch(system, source.segment, query, publish, params, md);
     const job = spawned[1];
 
     const rep = if (output.json) null else startReporter(system, job, started_ms, output);
@@ -1456,7 +1497,7 @@ test "build-git imports a revision's tree and builds it" {
     }
     try std.testing.expect(found_tag);
     const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
-    const spawned = try want.launch(&system, git_src.source.segment, &.{}, false, &.{}, &.{}, metadata);
+    const spawned = try want.launch(&system, git_src.source.segment, &.{}, false, &.{}, metadata);
     const res = try spawned[1].await();
     const val = switch (res) {
         .ok => |v| v.value,
@@ -1676,7 +1717,7 @@ test "parseBuildArgs parses flags, secrets, and positionals" {
         "*.pb.go",
     };
     const parsed = try parseBuildArgs(alloc, &args);
-    defer alloc.free(parsed.secret_specs);
+    defer alloc.free(parsed.env_specs);
     defer alloc.free(parsed.positionals);
 
     try std.testing.expect(parsed.publish);
@@ -1685,13 +1726,15 @@ test "parseBuildArgs parses flags, secrets, and positionals" {
     try std.testing.expectEqualStrings("build/*", parsed.positionals[0]);
     try std.testing.expectEqualStrings("*.pb.go", parsed.positionals[1]);
 
-    try std.testing.expectEqual(@as(usize, 2), parsed.secret_specs.len);
-    try std.testing.expectEqualStrings("CLOUDFLARE_API_TOKEN", parsed.secret_specs[0].name);
-    try std.testing.expectEqualStrings("~/.cf/token", parsed.secret_specs[0].path);
-    try std.testing.expect(!parsed.secret_specs[0].map);
-    try std.testing.expectEqualStrings("cloudflare", parsed.secret_specs[1].name);
-    try std.testing.expectEqualStrings("/secrets/cloudflare.sp", parsed.secret_specs[1].path);
-    try std.testing.expect(parsed.secret_specs[1].map);
+    try std.testing.expectEqual(@as(usize, 2), parsed.env_specs.len);
+    const raw_secret = parsed.env_specs[0].secret;
+    try std.testing.expectEqualStrings("CLOUDFLARE_API_TOKEN", raw_secret.name);
+    try std.testing.expectEqualStrings("~/.cf/token", raw_secret.path);
+    try std.testing.expect(!raw_secret.map);
+    const map_secret = parsed.env_specs[1].secret;
+    try std.testing.expectEqualStrings("cloudflare", map_secret.name);
+    try std.testing.expectEqualStrings("/secrets/cloudflare.sp", map_secret.path);
+    try std.testing.expect(map_secret.map);
 }
 
 test "parseBuildArgs accepts --sqlite with a DSN in both forms" {
@@ -1717,7 +1760,7 @@ test "parseBuildArgs parses --no-tty and rejects it with --json" {
     const alloc = std.testing.allocator;
     const args = [_][:0]const u8{"--no-tty"};
     const parsed = try parseBuildArgs(alloc, &args);
-    defer alloc.free(parsed.secret_specs);
+    defer alloc.free(parsed.env_specs);
     defer alloc.free(parsed.positionals);
     try std.testing.expect(parsed.no_tty);
     try std.testing.expect(!parsed.json);
@@ -1740,6 +1783,37 @@ test "parseBuildArgs rejects a duplicate secret name" {
         "--secret", "TOKEN:/a", "--secrets", "TOKEN:/b",
     };
     try std.testing.expectError(error.DuplicateSecretName, parseBuildArgs(alloc, &args));
+}
+
+test "parseBuildArgs rejects a secret and http name collision" {
+    const alloc = std.testing.allocator;
+    const args = [_][:0]const u8{
+        "--secret", "api:/a", "--http", "api:/b",
+    };
+    try std.testing.expectError(error.DuplicateParamName, parseBuildArgs(alloc, &args));
+
+    const reverse = [_][:0]const u8{
+        "--http", "api:/b", "--secret", "api:/a",
+    };
+    try std.testing.expectError(error.DuplicateParamName, parseBuildArgs(alloc, &reverse));
+}
+
+test "parseBuildArgs keeps secrets and http in one ordered env" {
+    const alloc = std.testing.allocator;
+    const args = [_][:0]const u8{
+        "--secret", "TOKEN:/a",
+        "--http", "api:/http.sp",
+        "--secrets=map:/map.sp",
+    };
+    const parsed = try parseBuildArgs(alloc, &args);
+    defer alloc.free(parsed.env_specs);
+    defer alloc.free(parsed.positionals);
+    try std.testing.expectEqual(@as(usize, 3), parsed.env_specs.len);
+    try std.testing.expectEqualStrings("TOKEN", parsed.env_specs[0].name());
+    try std.testing.expectEqualStrings("api", parsed.env_specs[1].name());
+    try std.testing.expectEqualStrings("map", parsed.env_specs[2].name());
+    try std.testing.expect(parsed.env_specs[1] == .http);
+    try std.testing.expect(parsed.env_specs[2] == .secret);
 }
 
 test "parseGenerateArgs requires a pattern and parses flags" {
@@ -1906,7 +1980,7 @@ test "generate writes a built file into the worktree" {
     defer ws.deinit(sio, system.alloc);
 
     const query = try parseQuery(alloc, &.{"hello.txt"});
-    var out = try runBuild(&system, alloc, ws.source(), query, false, &.{}, &.{}, .{ .enabled = false, .color = false }, null, null);
+    var out = try runBuild(&system, alloc, ws.source(), query, false, &.{}, .{ .enabled = false, .color = false }, null, null);
     defer out.modcfg.deinit(alloc);
 
     const rw = system.store.rw();

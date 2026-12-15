@@ -1,5 +1,4 @@
 ns   = (#import "core:ns")
-http = (#import "http")
 
 /// Ctx is the build context: a Struct handed to every build task. A build is
 /// hermetic, so the context carries only the build's job port (`jobs`, used to
@@ -38,15 +37,15 @@ http = (#import "http")
 
 /// SinkCtx is the context handed to a unit wantfile's .sink proc: the job port
 /// it uses to spawn child jobs, the FS the .do proc produced, the internet
-/// capability port it may grant network-capable child jobs, the host-pinned
-/// HTTP ports it may request through (`http`, one per allowed base URL), the
-/// `secrets` granted to the unit file (empty unless the build publishes), and
-/// the build's metadata namespace. The field order mirrors build.SinkCtx.
+/// capability port it may grant network-capable child jobs, the `env`
+/// namespace of parameters granted to the unit file (empty unless the build
+/// publishes; keyed by `.allow` name, values are typed secret or HTTP client
+/// ports), and the build's metadata namespace. The field order mirrors
+/// build.SinkCtx.
 .SinkCtx = (#Struct {
 	.jobs     = JobCtx
 	.input    = FS
 	.internet = (#Port Unit Unit)
-	.http     = http.Clients
-	.secrets  = (#List (#Port Unit Unit))
+	.env      = ns.NS
 	.metadata = ns.NS
 })

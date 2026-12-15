@@ -36,20 +36,20 @@ const BudgetConfig = struct {
 /// without a budget, or one launch cannot read or compile, runs under the
 /// root budget alone; the build itself reports a broken WANT with the
 /// planner's diagnostics. `query` selects the targets to build (empty selects
-/// the whole plan), `publish` runs the plan's sinks, `secrets` are the named
-/// secret ports a publish build may grant, `http` are the named HTTP clients
-/// it may grant, and `metadata` is the build's metadata namespace.
+/// the whole plan), `publish` runs the plan's sinks, `params` are the named
+/// capabilities a publish build may grant, and `metadata` is the build's
+/// metadata namespace.
 pub fn launch(
     system: *sys.System,
     rootfs: wantfs.Segment,
     query: []const pathset.PathSet,
     publish: bool,
-    secrets: []const exec.want_exec.NamedSecret,
-    http: []const exec.want_exec.NamedHttp,
+    params: []const exec.want_exec.Param,
     metadata: myccanon.NS,
 ) !struct { sys.FQJobID, *sys.Job } {
     const io = system.io;
     const rw = system.store.rw();
+    try exec.want_exec.validateParams(params);
     const budget = rootBudget(system, rootfs);
     const task = sys.Task{
         .op_name = try myccanon.SmallString.init(exec.want_exec.OP_BUILD),
@@ -58,8 +58,7 @@ pub fn launch(
             .env = exec.want_exec.buildEnvID(io),
             .query = query,
             .publish = @intFromBool(publish),
-            .secrets = if (publish) secrets else &.{},
-            .http = if (publish) http else &.{},
+            .params = if (publish) params else &.{},
             .metadata = metadata,
         }),
     };
