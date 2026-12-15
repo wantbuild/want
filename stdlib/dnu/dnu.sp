@@ -34,7 +34,7 @@ str   = (#import "core:strings")
 // base offset by its in-page offset, which the device does not share.
 .httpOff     = (B32 3158016)
 .httpCfgLen  = (B32 2101248)
-.configMagic = (B32 1313961032) // "HDUN"
+.configMagic = (B32 1314210888) // "HDUN"
 .configVer   = (B32 1)
 
 // fsPrefix and httpPrefix are the service regions' guest addresses: the

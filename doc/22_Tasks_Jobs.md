@@ -20,7 +20,7 @@ The operation names one of a small number of built-in operators, for example:
 - `want.assemblefs`
 - `download.tree`
 - `vm.amd64`
-- `wasm.run`
+- `vm.amd64_u`
 - `mvm.apply`
 
 The input is the operator's argument value.  Both parts are part of the hash

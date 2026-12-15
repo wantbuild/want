@@ -430,6 +430,25 @@ Boots hardware virtual machines through the `vm.amd64` executor
 - `snapshotShare fs` shares a stored tree read-only.
 - `stdlib/vm/smoke.want` boots a downloaded kernel end to end (see DEV.md).
 
+## `vm/wasm`
+Runs an arbitrary WebAssembly program inside the dnu usermode guest
+(`stdlib/vm/wasm`). The host has no wasm executor dependency: the package is
+its own Zig package with a vendored `zwasm`, and its shim ELF is embedded in
+the want standard library by the root build. The guest is booted through the
+usermode VM executor with a dnu/user sandbox and captures its output files and
+exit code.
+
+- `WASI`: `(#Struct { .fs = build.FS .args = (#List String) .env = (#List String) .stdin = String })`
+  — the guest filesystem, WASI arguments, `KEY=VALUE` environment entries, and
+  standard input.
+- `wasi jc -> WASI`: an empty WASI environment (`build.emptyDir` fs, no args,
+  no env, empty stdin).
+- `Output`: `(#Struct { .fs = build.FS .exit_code = B64 })` — the writable
+  output tree (including `/stdout` and `/stderr`) and the wasm program's exit
+  code.
+- `run jc budget wasm wasi -> Output`: run the wasm module supplied as a
+  flat single-file `build.FS` and return its `Output`.
+
 ## `vm/crosvm`
 Builds the pinned crosvm, the VMM the vm executor runs (`stdlib/vm/crosvm`).
 crosvm is not pure Rust: minijail's C library (the `third_party/minijail`

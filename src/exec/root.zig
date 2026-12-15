@@ -8,7 +8,6 @@ const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 
 pub const linux = @import("linux/linux.zig");
-pub const wasm = @import("wasm/wasm.zig");
 pub const mvm = @import("mvm/mvm.zig");
 pub const io_exec = @import("io/io.zig");
 pub const spore = @import("spore/spore.zig");
@@ -61,17 +60,15 @@ pub fn sysPortAnyValue(io: std.Io, wo: stores.WO, token: myc.Port(void, void)) !
 }
 
 const Linux = linux;
-const Wasm = wasm;
 const Mvm = mvm;
 const Io = io_exec;
 const Spore = spore;
 const Vm = vm;
 
-const ExecutorKind = enum { linux, wasm, mvm, io, spore, want, vm };
+const ExecutorKind = enum { linux, mvm, io, spore, want, vm };
 
 const sub_executors = .{
     .{ .kind = .linux, .Exec = Linux.Executor },
-    .{ .kind = .wasm, .Exec = Wasm.Executor },
     .{ .kind = .mvm, .Exec = Mvm.Executor },
     .{ .kind = .io, .Exec = Io.Executor },
     .{ .kind = .spore, .Exec = Spore.Executor },
@@ -233,7 +230,6 @@ pub const Executor = struct {
     /// sub-executor gets its own directory beneath it.
     state_dir: std.Io.Dir = undefined,
     linux: Linux.Executor = undefined,
-    wasm: Wasm.Executor = undefined,
     mvm: Mvm.Executor = undefined,
     io_exec: Io.Executor = undefined,
     spore: Spore.Executor = undefined,
@@ -281,8 +277,6 @@ pub const Executor = struct {
         errdefer self.state_dir.close(io);
         self.linux = Linux.Executor.init(try subStateDir(io, state_dir, "linux"));
         errdefer self.linux.state_dir.close(io);
-        self.wasm = Wasm.Executor.init(try subStateDir(io, state_dir, "wasm"));
-        errdefer self.wasm.state_dir.close(io);
         self.mvm = Mvm.Executor.init(try subStateDir(io, state_dir, "mvm"), self.alloc);
         errdefer self.mvm.state_dir.close(io);
         const io_dir = try subStateDir(io, state_dir, "io");
@@ -308,7 +302,6 @@ pub const Executor = struct {
 
     fn deinitState(self: *Executor) void {
         self.linux.state_dir.close(self.io);
-        self.wasm.state_dir.close(self.io);
         self.mvm.deinit();
         self.mvm.state_dir.close(self.io);
         self.io_exec.deinit();
@@ -333,7 +326,6 @@ pub const Executor = struct {
             if (r.cid != cid) continue;
             const result = switch (r.kind) {
                 .linux => self.linux.exec(jc, task),
-                .wasm => self.wasm.exec(jc, task),
                 .mvm => self.mvm.exec(jc, task),
                 .io => self.io_exec.exec(system, jc, task),
                 .spore => self.spore.exec(jc, task),
@@ -383,7 +375,6 @@ fn taskUsesCache(jc: *sys.Ctx, op: []const u8, task: sys.Task) bool {
 
 test {
     _ = @import("linux/linux.zig");
-    _ = @import("wasm/wasm.zig");
     _ = @import("mvm/mvm.zig");
     _ = @import("io/io.zig");
     _ = @import("spore/spore.zig");

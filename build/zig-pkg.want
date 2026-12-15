@@ -24,7 +24,6 @@ pkgHash = (B256 @4a0963d279a2bd6e0482deee74a4763b78814a83f4077e578035d004ec5bcf7
 	(paths.unit "build.zig.zon"),
 	(paths.unit "vendor/lmdb/build.zig.zon"),
 	(paths.unit "vendor/sqlite/build.zig.zon"),
-	(paths.unit "vendor/zwasm/build.zig.zon"),
 ]
 .do    = \(ctx: build.Ctx) build.FS {
 	jc = ctx.jobs

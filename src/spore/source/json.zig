@@ -131,8 +131,37 @@ fn readFile(self: *const JSONSource, io: std.Io, alloc: std.mem.Allocator, path:
         else => return error.NotJSONObject,
     };
     const v = entries.get(path) orelse return error.ImportNotFound;
-    if (v != .string) return error.ImportNotFound;
-    return alloc.dupe(u8, v.string);
+    switch (v) {
+        .string => |str| return alloc.dupe(u8, str),
+        // Binary files are stored as {"base64": "..."} because JSON strings
+        // cannot carry arbitrary bytes. Decode it so #embedFile sees the raw
+        // file bytes.
+        .object => |obj| {
+            const b64_val = obj.get("base64") orelse return error.ImportNotFound;
+            if (b64_val != .string) return error.ImportNotFound;
+            const b64 = b64_val.string;
+            const size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidEmbedFile;
+            const out = try alloc.alloc(u8, size);
+            errdefer alloc.free(out);
+            std.base64.standard.Decoder.decode(out, b64) catch return error.InvalidEmbedFile;
+            return out;
+        },
+        // Legacy/alternate encoding: an array of byte values.
+        .array => |arr| {
+            const out = try alloc.alloc(u8, arr.items.len);
+            errdefer alloc.free(out);
+            for (arr.items, 0..) |item, i| {
+                const n = switch (item) {
+                    .integer => |x| x,
+                    else => return error.InvalidEmbedFile,
+                };
+                if (n < 0 or n > 255) return error.InvalidEmbedFile;
+                out[i] = @intCast(n);
+            }
+            return out;
+        },
+        else => return error.ImportNotFound,
+    }
 }
 
 fn jsonReadFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror![]u8 {

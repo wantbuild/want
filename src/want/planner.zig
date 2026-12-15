@@ -1476,7 +1476,44 @@ pub fn wantStdLibRoot(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO) !
     var writer = try wantfs.Writer.init(allocator, wo);
     defer writer.deinit();
     for (keys.items) |path| {
-        try writer.putFile(io, path, 0o100644, obj.get(path).?.string);
+        const value = obj.get(path).?;
+        const decoded = try stdlibValueBytes(allocator, value);
+        defer if (decoded.owned) allocator.free(decoded.bytes);
+        try writer.putFile(io, path, 0o100644, decoded.bytes);
     }
     return try (try writer.flush(io)).clone(allocator);
+}
+
+/// stdlibValueBytes decodes one embedded stdlib entry: text sources are JSON
+/// strings, while binary payloads (non-UTF-8, such as the wasm shim ELF) are
+/// JSON arrays of byte values. `owned` reports whether the caller must free
+/// the returned bytes.
+fn stdlibValueBytes(allocator: std.mem.Allocator, value: std.json.Value) !struct { bytes: []const u8, owned: bool } {
+    return switch (value) {
+        .string => |s| .{ .bytes = s, .owned = false },
+        .object => |obj| blk: {
+            const b64_val = obj.get("base64") orelse return error.InvalidStdlibValue;
+            if (b64_val != .string) return error.InvalidStdlibValue;
+            const b64 = b64_val.string;
+            const size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidStdlibValue;
+            const out = try allocator.alloc(u8, size);
+            errdefer allocator.free(out);
+            std.base64.standard.Decoder.decode(out, b64) catch return error.InvalidStdlibValue;
+            break :blk .{ .bytes = out, .owned = true };
+        },
+        .array => |arr| blk: {
+            const out = try allocator.alloc(u8, arr.items.len);
+            errdefer allocator.free(out);
+            for (arr.items, 0..) |item, i| {
+                const n = switch (item) {
+                    .integer => |x| x,
+                    else => return error.InvalidStdlibValue,
+                };
+                if (n < 0 or n > 255) return error.InvalidStdlibValue;
+                out[i] = @intCast(n);
+            }
+            break :blk .{ .bytes = out, .owned = true };
+        },
+        else => return error.InvalidStdlibValue,
+    };
 }

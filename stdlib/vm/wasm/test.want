@@ -1,0 +1,34 @@
+// Exercises stdlib/vm/wasm in a real build: a small self-contained WASI
+// module is embedded below, executed through wasm.run in the dnu/usermode
+// shim, and checked for a clean exit. The unit output is the captured stdout
+// file, so `want cat stdlib/vm/wasm/test` prints "hello from wasm".
+build = (#import "want:build")
+wasm  = (#import "want:vm/wasm")
+
+// helloWasm is a minimal wasm32-wasi module: _start writes "hello from wasm\n"
+// to fd 1 through wasi_snapshot_preview1.fd_write and calls proc_exit(0).
+helloWasm = (String "\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x10\x03\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\x60\x01\x7f\x00\x60\x00\x00\x02\x46\x02\x16\x77\x61\x73\x69\x5f\x73\x6e\x61\x70\x73\x68\x6f\x74\x5f\x70\x72\x65\x76\x69\x65\x77\x31\x08\x66\x64\x5f\x77\x72\x69\x74\x65\x00\x00\x16\x77\x61\x73\x69\x5f\x73\x6e\x61\x70\x73\x68\x6f\x74\x5f\x70\x72\x65\x76\x69\x65\x77\x31\x09\x70\x72\x6f\x63\x5f\x65\x78\x69\x74\x00\x01\x03\x02\x01\x02\x05\x03\x01\x00\x01\x07\x13\x02\x06\x6d\x65\x6d\x6f\x72\x79\x02\x00\x06\x5f\x73\x74\x61\x72\x74\x00\x02\x0a\x21\x01\x1f\x00\x41\x00\x41\x10\x36\x02\x00\x41\x04\x41\x10\x36\x02\x00\x41\x01\x41\x00\x41\x01\x41\x08\x10\x00\x1a\x41\x00\x10\x01\x0b\x0b\x16\x01\x00\x41\x10\x0b\x10\x68\x65\x6c\x6c\x6f\x20\x66\x72\x6f\x6d\x20\x77\x61\x73\x6d\x0a")
+
+// testBudget is the wasm guest's VM ceiling: the hello module needs only a
+// small machine, so it does not inherit the build's whole ceiling.
+testBudget = (build.Cost {
+	.memory  = 268435456
+	.cpu     = 1000000
+	.timeout = 600
+})
+
+.input = []
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc  = ctx.jobs
+	mod = (build.file jc helloWasm 0o100644)
+	w = (wasm.WASI {
+		.fs    = (build.emptyDir jc)
+		.args  = ["hello" "wasm"]
+		.env   = ["WASM_TEST=1"]
+		.stdin = ""
+	})
+	out = (wasm.run jc testBudget mod w)
+	_ = (#check (out 1) 0)
+	(build.fileAt jc (out 0) "stdout")
+}

@@ -68,8 +68,12 @@ The Linux executor is removed; Linux workloads run on the VM executor.
 `stdlib/linux` builds a `MachineTask` with a single filesystem device and
 boots it, so `linux.run` is a facade over `vm.amd64`.
 
-## Wasm Executor
-This executor runs WebAssembly programs.
+## Wasm
+There is no host WebAssembly executor. WebAssembly runs inside a dnu
+usermode guest through the `vm.amd64_u` executor: `stdlib/vm/wasm` is a
+Zig package carrying the vendored `zwasm` dependency and a minimal
+`dnu/user` shim ELF, and `wasm.sp` exposes `wasm.WASI`, `wasm.Output`, and
+`wasm.run` to build and boot that guest.
 
 ## MVM Executor
 This executor performs computations defined in the Mycelium format.

@@ -24,11 +24,6 @@ pub fn build(b: *std.Build) void {
     // BEGIN outside dependencies
     const ordered_dep = b.dependency("ordered", .{});
     const ordered_module = ordered_dep.module("ordered");
-    const zwasm_dep = b.dependency("zwasm", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const zwasm_module = zwasm_dep.module("zwasm");
     const lmdb_dep = b.dependency("lmdb", .{
         .target = target,
         .optimize = optimize,
@@ -115,25 +110,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "misc", .module = misc_mod },
         },
     });
-    // The wasm payloads import wantfs only for its pure filesystem code
-    // (importStream/materialize/Iter/Writer) and must stay libc-free. A second
-    // module of the same sources omits the LMDB import so its C library is not
-    // pulled into a wasm build; porting.zig's lmdb import is comptime-gated on
-    // the target and is never analyzed here.
-    const wantfs_wasm_mod = b.addModule("wantfs_wasm", .{
-        .root_source_file = b.path("src/wantfs/wantfs.zig"),
-        .target = b.resolveTargetQuery(.{
-            .cpu_arch = .wasm32,
-            .os_tag = .wasi,
-        }),
-        .link_libc = false,
-        .imports = &.{
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "ordered", .module = ordered_module },
-        },
-    });
     // Generate a Zig source containing the standard library as a JSON object of
     // package path -> contents, embedded into the spore module at compile time.
     const stdlib_json = embedDirJSON(b, "src/spore/stdlib") catch |err| {
@@ -189,7 +165,14 @@ pub fn build(b: *std.Build) void {
     // path -> contents embedded into the `want` module (not spore_stdlib) so
     // `run` can pass it to a spore Builder alongside the worktree source and
     // the spore stdlib.
-    const want_stdlib_json = embedDirJSON(b, "stdlib") catch |err| {
+    const wasm_shim_bin = buildWasmShim(b) catch |err| {
+        std.debug.print("failed to build the wasm shim: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    const want_stdlib_json = embedDirJSONExtra(b, "stdlib", .{
+        .path = "vm/wasm/shim",
+        .data = wasm_shim_bin,
+    }) catch |err| {
         std.debug.print("failed to generate the want standard library: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -326,7 +309,7 @@ pub fn build(b: *std.Build) void {
     });
 
     // `exec` is the executor module (src/exec/root.zig): the job executors
-    // System drives (linux, wasm, mvm, io, spore, want) plus the shared task
+    // System drives (linux, mvm, io, spore, want) plus the shared task
     // marshaller and single-flight/cache helpers. It imports `sys`
     // for System/Ctx and `want` for the want executor's Build state; `want`
     // imports it back for the task marshaller, so the two modules form a
@@ -347,7 +330,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mvm", .module = mvm_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "spore", .module = spore_mod },
-            .{ .name = "zwasm", .module = zwasm_module },
             .{ .name = "want", .module = want_mod },
             .{ .name = "embedded", .module = embedded_mod },
             .{ .name = "nnc", .module = nnc_mod },
@@ -489,50 +471,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    // `harness_mod` is the standalone WASM syscall bridge
-    // (src/exec/wasm/harness.zig). It is libc-free and pulls in nothing beyond
-    // std, stores, mycelium, and zigcelium, so a wasm payload importing only it
-    // can build without libc (which would otherwise force crt1's `_start` and
-    // preclude `export fn _start`). `link_libc = false` is explicit so any future
-    // import that touches `std.c.*` (e.g. zwasm's std.c.getenv) fails to compile
-    // rather than silently re-introducing the libc dependency.
-    const harness_mod = b.addModule("harness", .{
-        .root_source_file = b.path("src/exec/wasm/harness.zig"),
-        .target = b.resolveTargetQuery(.{
-            .cpu_arch = .wasm32,
-            .os_tag = .wasi,
-        }),
-        .link_libc = false,
-        .imports = &.{
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "wantfs", .module = wantfs_wasm_mod },
-        },
-    });
-
-    const wasm_payload_test_exe = b.addExecutable(.{
-        .name = "want-wasm-payload-test",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/exec/wasm/payload_test_main.zig"),
-            .target = b.resolveTargetQuery(.{
-                .cpu_arch = .wasm32,
-                .os_tag = .wasi,
-            }),
-            .optimize = optimize,
-            .link_libc = false,
-            .imports = &.{
-                .{ .name = "harness", .module = harness_mod },
-            },
-        }),
-    });
-
-    // The remaining wasm build is `want-wasm-payload-test`, the payload the
-    // host wasm executor runs in its tests.
     const embedded_bins = b.addUpdateSourceFiles();
     embedded_bins.addCopyFileToSource(shim_exe.getEmittedBin(), "src/embedded/want-shim");
     embedded_bins.addCopyFileToSource(payload_test_exe.getEmittedBin(), "src/embedded/want-payload-test");
-    embedded_bins.addCopyFileToSource(wasm_payload_test_exe.getEmittedBin(), "src/embedded/want-wasm-payload-test.wasm");
 
     const exe = b.addExecutable(.{
         .name = "want",
@@ -726,7 +667,6 @@ pub fn build(b: *std.Build) void {
         // "mvm.mvm." (not "mvm."), so the spore tests that mention mvm.apply
         // do not also match this group.
         .{ .step = "exec-mvm", .desc = "Build and test the mvm executor", .filters = &.{"mvm.mvm."} },
-        .{ .step = "exec-wasm", .desc = "Build and test the wasm executor", .filters = &.{"wasm."} },
         .{ .step = "exec-spore", .desc = "Build and test the spore executor", .filters = &.{"spore."} },
         .{ .step = "exec-want", .desc = "Build and test the want executor", .filters = &.{"want."} },
         .{ .step = "exec-vm", .desc = "Build and test the vm executor", .filters = &.{ "vm.root_test.", "vm.vhost_fs.", "vm.fs.", "vm.http." } },
@@ -769,7 +709,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "stdlib", .module = want_stdlib_mod },
             .{ .name = "want", .module = want_mod },
             .{ .name = "mvm", .module = mvm_mod },
-            .{ .name = "zwasm", .module = zwasm_module },
             .{ .name = "exec", .module = exec_mod },
         },
     });
@@ -1223,6 +1162,88 @@ fn ltFileEntry(_: void, a: FileEntry, b: FileEntry) bool {
     return std.mem.order(u8, a.path, b.path) == .lt;
 }
 
+/// buildWasmShim builds the dnu/usermode wasm shim from its own Zig package
+/// (stdlib/vm/wasm, which carries the zwasm dependency) and returns the ELF
+/// bytes. Running the package build here keeps the root package free of a
+/// wasm dependency while still shipping the shim inside the want stdlib.
+fn buildWasmShim(b: *std.Build) ![]u8 {
+    // Register every shim input so the configure phase reruns when the Zig
+    // package or its vendored zwasm changes.
+    {
+        const dir = try b.root.openDir(b.graph.io, "stdlib/vm/wasm", .{ .iterate = true });
+        defer dir.close(b.graph.io);
+        var walker = try dir.walk(b.allocator);
+        defer walker.deinit();
+        while (try walker.next(b.graph.io)) |entry| {
+            if (entry.kind != .file) continue;
+            b.dependOnFileContents(b.path(b.pathJoin(&.{ "stdlib/vm/wasm", entry.path })));
+        }
+    }
+    const build_file = try b.root.joinString(b.allocator, "stdlib/vm/wasm/build.zig");
+    const cache = try b.root.joinString(b.allocator, ".zig-cache/wasm-shim");
+    const prefix = b.pathJoin(&.{ cache, "out" });
+    try std.Io.Dir.cwd().createDirPath(b.graph.io, prefix);
+    const argv = [_][]const u8{
+        b.graph.zig_exe,
+        "build",
+        "--build-file",
+        build_file,
+        "--prefix",
+        prefix,
+        "--cache-dir",
+        b.pathJoin(&.{ cache, "cache" }),
+    };
+    const res = try std.process.run(b.allocator, b.graph.io, .{
+        .argv = &argv,
+    });
+    defer b.allocator.free(res.stdout);
+    defer b.allocator.free(res.stderr);
+    switch (res.term) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("wasm shim build failed ({d}): {s}\n", .{ code, res.stderr });
+            return error.WasmShimBuildFailed;
+        },
+        else => return error.WasmShimBuildFailed,
+    }
+    const bin_path = b.pathJoin(&.{ prefix, "bin", "wasm" });
+    return std.Io.Dir.cwd().readFileAlloc(b.graph.io, bin_path, b.allocator, .unlimited);
+}
+
+fn embedDirJSONExtra(b: *std.Build, dirpath: []const u8, extra: FileEntry) ![]const u8 {
+    const ents = try embedDir(b, dirpath);
+    var list: std.ArrayList(FileEntry) = .empty;
+    defer list.deinit(b.allocator);
+    try list.ensureTotalCapacity(b.allocator, ents.len + 1);
+    for (ents) |e| {
+        if (std.mem.eql(u8, e.path, extra.path)) continue;
+        try list.append(b.allocator, e);
+    }
+    try list.append(b.allocator, extra);
+    std.mem.sort(FileEntry, list.items, {}, ltFileEntry);
+    var out = std.Io.Writer.Allocating.init(b.allocator);
+    defer out.deinit();
+    var w = &out.writer;
+    try w.writeAll("{");
+    for (list.items, 0..) |entry, i| {
+        if (i != 0) try w.writeByte(',');
+        try std.json.Stringify.value(entry.path, .{}, w);
+        try w.writeByte(':');
+        if (std.unicode.utf8ValidateSlice(entry.data)) {
+            try std.json.Stringify.value(entry.data, .{}, w);
+        } else {
+            const enc_len = std.base64.standard.Encoder.calcSize(entry.data.len);
+            const b64 = try b.allocator.alloc(u8, enc_len);
+            defer b.allocator.free(b64);
+            _ = std.base64.standard.Encoder.encode(b64, entry.data);
+            try w.writeAll("{\"base64\":");
+            try std.json.Stringify.value(b64, .{}, w);
+            try w.writeByte('}');
+        }
+    }
+    try w.writeAll("}");
+    return out.toOwnedSlice();
+}
+
 fn embedDirJSON(b: *std.Build, dirpath: []const u8) ![]const u8 {
     const ents = try embedDir(b, dirpath);
     var out = std.Io.Writer.Allocating.init(b.allocator);
@@ -1245,6 +1266,11 @@ fn embedDirJSON(b: *std.Build, dirpath: []const u8) ![]const u8 {
 /// only); `#embedFile` and the rendered `LATEST` filesystem are how a package
 /// reaches them.
 fn isEmbeddedFile(path: []const u8) bool {
+    // stdlib/vm/wasm is a self-contained Zig package: only its Spore files
+    // belong in the embedded want stdlib. Its Zig sources and vendored zwasm
+    // are compiled by its own build.zig (the shim ELF is injected as the
+    // binary vm/wasm/shim entry below, addressed by wasm.sp via #embedFile).
+    if (std.mem.startsWith(u8, path, "vm/wasm/") and !std.mem.endsWith(u8, path, ".sp")) return false;
     const exts = [_][]const u8{ ".sp", ".zig", ".ld", ".S", ".zon" };
     for (exts) |ext| {
         if (std.mem.endsWith(u8, path, ext)) return true;
