@@ -127,13 +127,13 @@ pub const FS = union(enum) {
     /// TODO: make write and read have type FS
     /// need to implement recursive types for mycelium.
     pub const Overlay = struct {
-        write: u64 = 0, // same as scratch,
-        read: ?wantfs.Segment = null, // same as snapshot,
+        write: u64, // same as scratch,
+        read: wantfs.Segment, // same as snapshot,
     };
 
     pub const Cache = struct {
-        name: []const u8 = "",
-        max_size: u64 = 0,
+        name: []const u8,
+        max_size: u64,
     };
     const wantfs = @import("wantfs");
 };

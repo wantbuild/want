@@ -1,12 +1,12 @@
 build = (#import "build")
 host  = (#import "host")
 
-/// FSOverlay is a writable upper over an optional read-only lower, matching
-/// the host's `root.FS.Overlay`: `write` is the upper size and `read` its
-/// lower (Nothing for an empty base).
+/// FSOverlay is a writable upper over a read-only lower, matching the host's
+/// `root.FS.Overlay`: `write` is the upper size and `read` its lower. An
+/// overlay always has a lower; callers that have none use `FS.scratch`.
 .FSOverlay = (#Struct {
 	.write = B64
-	.read  = (#Sum Unit build.FS)
+	.read  = build.FS
 })
 
 /// FSCache is a persistent upper under the executor's state dir.
@@ -45,8 +45,8 @@ host  = (#import "host")
 	{.scratch = size}
 }
 
-/// overlayFS is a writable upper of `write` bytes over the optional `read`.
-.overlayFS = \(read: (#Sum Unit build.FS), write: B64) FS {
+/// overlayFS is a writable upper of `write` bytes over the `read` lower.
+.overlayFS = \(read: build.FS, write: B64) FS {
 	{.overlay = (FSOverlay {.write = write .read = read})}
 }
 
@@ -84,7 +84,7 @@ host  = (#import "host")
 /// a scratch when there is no lower, an overlay otherwise.
 .output = \(lower: (#Sum Unit build.FS), size: B64) FS {
 	(#match (#which lower) {
-		1 => (overlayFS lower size),
+		1 => (overlayFS (lower 1) size),
 		_ => (scratchFS size),
 	})
 }
@@ -92,7 +92,7 @@ host  = (#import "host")
 /// drive is a fresh scratch upper removed when the run ends.
 .drive = \(lower: (#Sum Unit build.FS), size: B64) FS {
 	(#match (#which lower) {
-		1 => (overlayFS lower size),
+		1 => (overlayFS (lower 1) size),
 		_ => (scratchFS size),
 	})
 }
