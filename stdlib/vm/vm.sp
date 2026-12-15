@@ -1,128 +1,31 @@
 build = (#import "build")
 host  = (#import "host")
 
-/// BlockSrc is the tagged union of block device sources, matching the host's
-/// BlockDev.Source: a stored image (raw or qcow2) or a fresh, empty output
-/// disk of `size` bytes, captured when the guest stops.
-.BlockSrc = (#TaggedUnion {
-	.raw    = build.FS
-	.qcow2  = build.FS
-	.output = B64
+/// FSOverlay is a writable upper over an optional read-only lower, matching
+/// the host's `root.FS.Overlay`: `write` is the upper size and `read` its
+/// lower (Nothing for an empty base).
+.FSOverlay = (#Struct {
+	.write = B64
+	.read  = (#Sum Unit build.FS)
 })
 
-/// BlockDev is one block device: the guest sees them as vda, vdb, ... in
-/// order. A read-write input device is a fresh copy per run, so guest writes
-/// to it are discarded; an output device is what a run produces.
-.BlockDev = (#Struct {
-	.read_only = #Bit
-	.source    = BlockSrc
+/// FSCache is a persistent upper under the executor's state dir.
+.FSCache = (#Struct {
+	.name     = String
+	.max_size = B64
 })
 
-/// FSSource is the backing for one filesystem mount, matching the host's
-/// FSSource: a read-only snapshot, an output whose upper is captured, a fresh
-/// scratch drive, a persistent cache, or a host directory (port). Every
-/// non-snapshot source is an overlay of `lower` and a local upper.
-.FSSource = (#TaggedUnion {
+/// FS is the unified filesystem spec, matching the host's `root.zig` `FS`: a
+/// tagged union of the modes a share can be backed by.
+.FS = (#TaggedUnion {
+	.scratch  = B64
 	.snapshot = build.FS
-	.output   = OverlaySrc
-	.drive    = OverlaySrc
-	.cache    = CacheSrc
-	.port     = PortSrc
+	.overlay  = FSOverlay
+	.port     = (#Port Unit Unit)
+	.cache    = FSCache
 })
 
-/// OverlaySrc is the lower (optional) plus the advisory size for output and
-/// drive mounts.
-.OverlaySrc = (#Struct {
-	.lower = (#Sum Unit build.FS)
-	.size  = B64
-})
-
-/// CacheSrc is a persistent cache: an optional lower plus a name shared across
-/// runs.
-.CacheSrc = (#Struct {
-	.lower = (#Sum Unit build.FS)
-	.name  = String
-})
-
-/// PortSrc is a host directory behind a capability port, served with
-/// permission mapping. The executor resolves the token to a host_ro or
-/// host_rw path.
-.PortSrc = (#Port Unit Unit)
-
-/// FSMount pins a guest-absolute path to a filesystem source.
-.FSMount = (#Struct {
-	.dst = String
-	.src = FSSource
-})
-
-/// FSBackend is the machine's filesystem: one virtio-fs device serving a mount
-/// table. The entry at "/" is the root.
-.FSBackend = (#Struct {
-	.mounts = (#List FSMount)
-})
-
-/// ShmRegion is a shared-memory region device.
-.ShmRegion = (#Struct {.size = B64})
-
-/// DeviceBackend is one kind of device attached to a machine.
-.DeviceBackend = (#TaggedUnion {
-	.fs    = FSBackend
-	.net   = NetworkConfig
-	.block = BlockDev
-	.shm   = ShmRegion
-})
-
-/// DeviceMount is one device in a machine's device list.
-.DeviceMount = (#Struct {.backend = DeviceBackend})
-
-/// NetworkConfig brings up one guest interface backed by a vhost-user-net
-/// device, mirroring linux's NetworkConfig: `name` is the guest interface
-/// name, `backend` selects what it is connected to (see host.NetBackend).
-.NetworkConfig = (#Struct {
-	.name    = String
-	.backend = host.NetBackend
-})
-
-/// StdioIn is where the guest process's stdin comes from.
-.StdioIn = (#TaggedUnion {
-	.closed = Unit
-	.empty  = Unit
-	.port   = (#Port Unit Unit)
-})
-
-/// StdioOut is where a guest process stream goes.
-.StdioOut = (#TaggedUnion {
-	.none = Unit
-	.log  = Unit
-	.port = (#Port Unit Unit)
-})
-
-/// Stdio wires the guest process's standard streams.
-.Stdio = (#Struct {
-	.stdin  = StdioIn
-	.stdout = StdioOut
-	.stderr = StdioOut
-})
-
-/// stdioLog is the default stdio: closed stdin, both outputs to the job log.
-.stdioLog = \() Stdio {
-	{.stdin = {.closed = {}} .stdout = {.log = {}} .stderr = {.log = {}}}
-}
-
-/// AMD64Task is the input to every vm.<arch> operator: the kernel to boot, its
-/// command line, an optional initrd, and the device list. The guest
-/// architecture is the op name; the task shape is the same for amd64, arm64,
-/// and riscv64. The field order mirrors the host's MachineTask exactly.
-.AMD64Task = (#Struct {
-	.kernel  = build.FS
-	.kargs   = (#List String)
-	.initrd  = (#Sum Unit build.FS)
-	.devices = (#List DeviceMount)
-	.stdio   = Stdio
-})
-
-/// some wraps an FS as an optional's Some case: optionals marshal as a
-/// two-variant sum, None (void) first and Some second.
+/// some builds the two-variant optional sum the FS helpers accept.
 .some = \(root: build.FS) (#Sum Unit build.FS) {
 	((#Sum Unit build.FS) 1: root)
 }
@@ -132,74 +35,156 @@ host  = (#import "host")
 	((#Sum Unit build.FS) 0: {})
 }
 
-/// mount pins a source to a guest path.
-.mount = \(dst: String, src: FSSource) FSMount {
-	{.dst = dst .src = src}
-}
-
-/// snapshot is a read-only stored tree.
-.snapshot = \(root: build.FS) FSSource {
+/// snapshotFS is a read-only snapshot of `root`.
+.snapshotFS = \(root: build.FS) FS {
 	{.snapshot = root}
 }
 
-/// output is a mount whose local upper is captured as the run's output; `lower`
-/// is its read-only base (use `none` for an empty base).
-.output = \(lower: (#Sum Unit build.FS), size: B64) FSSource {
-	{.output = {.lower = lower .size = size}}
+/// scratchFS is a fresh, discarded writable upper of `size` bytes.
+.scratchFS = \(size: B64) FS {
+	{.scratch = size}
 }
 
-/// drive is a fresh, host-disk-backed scratch upper removed when the run ends.
-.drive = \(lower: (#Sum Unit build.FS), size: B64) FSSource {
-	{.drive = {.lower = lower .size = size}}
+/// overlayFS is a writable upper of `write` bytes over the optional `read`.
+.overlayFS = \(read: (#Sum Unit build.FS), write: B64) FS {
+	{.overlay = (FSOverlay {.write = write .read = read})}
 }
 
-/// cache is a persistent upper under the executor's state dir, shared by name.
-.cache = \(lower: (#Sum Unit build.FS), name: String) FSSource {
-	{.cache = {.lower = lower .name = name}}
+/// cacheFS is a persistent upper shared by `name`.
+.cacheFS = \(name: String, max_size: B64) FS {
+	{.cache = (FSCache {.name = name .max_size = max_size})}
 }
 
-/// port serves the host directory behind `p` (read-only or writable).
-.port = \(p: (#Port Unit Unit)) FSSource {
+/// portFS serves the host directory behind `p`.
+.portFS = \(p: (#Port Unit Unit)) FS {
 	{.port = p}
 }
 
-/// fsDevice builds the filesystem device from a mount table.
-.fsDevice = \(mounts: (#List FSMount)) DeviceMount {
-	(#cast DeviceMount {.backend = (#cast DeviceBackend {.fs = (#cast FSBackend {.mounts = mounts})})})
+/// VirtioFS is one virtio-fs share: `name` is the guest path and `fs` its
+/// backing. It is the old FSMount under the new device model.
+.VirtioFS = (#Struct {
+	.name = String
+	.fs   = FS
+})
+
+/// FSMount is the name `linux` uses for one share.
+.FSMount = VirtioFS
+
+/// mount pins an FS to a guest path.
+.mount = \(dst: String, fs: FS) FSMount {
+	(VirtioFS {.name = dst .fs = fs})
 }
 
-/// netDevice wraps one network interface as a device.
-.netDevice = \(n: NetworkConfig) DeviceMount {
-	{.backend = {.net = n}}
+/// snapshot is a read-only stored tree.
+.snapshot = \(root: build.FS) FS {
+	(snapshotFS root)
 }
 
-/// blockDevice wraps one block device as a device.
-.blockDevice = \(b: BlockDev) DeviceMount {
-	{.backend = {.block = b}}
+/// output is a mount whose local upper is captured as the run's output. It is
+/// a scratch when there is no lower, an overlay otherwise.
+.output = \(lower: (#Sum Unit build.FS), size: B64) FS {
+	(#match (#which lower) {
+		1 => (overlayFS lower size),
+		_ => (scratchFS size),
+	})
 }
 
-/// Output is what a run produced, matching the host's Output: nothing, a disk
-/// image the guest wrote (a flat single-file FS), or a directory the guest
-/// wrote (a tree FS).
-.Output = (#TaggedUnion {
-	.none     = Unit
+/// drive is a fresh scratch upper removed when the run ends.
+.drive = \(lower: (#Sum Unit build.FS), size: B64) FS {
+	(#match (#which lower) {
+		1 => (overlayFS lower size),
+		_ => (scratchFS size),
+	})
+}
+
+/// cache is a persistent upper under the executor's state dir, shared by name.
+.cache = \(lower: (#Sum Unit build.FS), name: String) FS {
+	_ = lower
+	(cacheFS name (B64 0))
+}
+
+/// port serves the host directory behind `p`.
+.port = \(p: (#Port Unit Unit)) FS {
+	(portFS p)
+}
+
+/// Network brings up one guest interface backed by a vhost-user-net device.
+.Network = (#Struct {
+	.name    = String
+	.backend = host.NetBackend
+})
+
+/// CoW is a copy-on-write block device.
+.CoW = (#Struct {
+	.read  = build.FS
+	.write = B64
+})
+
+/// BlockBackend is the tagged union of block device sources.
+.BlockBackend = (#TaggedUnion {
+	.snapshot_raw   = build.FS
+	.snapshot_qcow2 = build.FS
+	.scratch        = B64
+	.cow            = CoW
+})
+
+/// Block is one block device: the guest sees them as vda, vdb, ... in order.
+.Block = (#Struct {
+	.name    = String
+	.backend = BlockBackend
+})
+
+/// ShmRegion is a shared-memory region device.
+.ShmRegion = (#Struct {.size = B64})
+
+/// Device is one kind of device attached to a machine.
+.Device = (#TaggedUnion {
+	.virtiofs = VirtioFS
+	.net      = Network
+	.block    = Block
+	.shm      = ShmRegion
+})
+
+/// DeviceMount is one device in a machine's device list.
+.DeviceMount = (#Struct {.backend = Device})
+
+/// LogSink is where one of QEMU's own log streams goes.
+.LogSink = (#TaggedUnion {
+	.discard = Unit
+	.port    = (#Port Unit Unit)
+	.log     = String
+})
+
+/// Output is one device the task asks the executor to capture.
+.Output = (#Struct {.index = B32})
+
+/// VmOutput is what a captured output device produced: a disk image (a flat
+/// Segment) or a share directory (a tree Segment).
+.VmOutput = (#TaggedUnion {
 	.block    = build.FS
 	.virtiofs = build.FS
 })
 
-/// VmResult is a successful run: the VMM's status and the output the task
-/// declared. The status is always zero: any other status is a failure, so the
-/// run faults instead of arriving here, and the build system never caches a
-/// failure.
-.VmResult = (#Struct {
-	.exit_code = B8
-	.output    = Output
+/// AMD64Task is the input to every vm.<arch> operator. The guest
+/// architecture is the op name; the task shape is the same for amd64, arm64,
+/// and riscv64. The field order mirrors the host's MachineTask exactly.
+.AMD64Task = (#Struct {
+	.kernel      = build.FS
+	.kargs       = (#List String)
+	.initrd      = (#Sum Unit build.FS)
+	.devices     = (#List DeviceMount)
+	.qemu_stdout = LogSink
+	.qemu_stderr = LogSink
+	.outputs     = (#List Output)
 })
 
-/// amd64 boots the VM described by task through the vm.amd64 executor and
-/// returns its VmResult. `budget` is the VM job's resource ceiling: the guest
-/// gets it directly, so a caller that knows its container needs less than the
-/// build's ceiling passes a smaller one instead of handing over the machine.
+/// VmResult is a successful run: the VMM's status and the outputs captured.
+.VmResult = (#Struct {
+	.exit_code = B8
+	.outputs   = (#List VmOutput)
+})
+
+/// amd64 boots the VM described by task through the vm.amd64 executor.
 .amd64 = \(jc: build.JobCtx, budget: build.Cost, task: AMD64Task) VmResult {
 	(#unwrap VmResult (build.await
 		jc
@@ -207,9 +192,7 @@ host  = (#import "host")
 		))
 }
 
-/// arm64 boots the VM described by task through the vm.arm64 executor. The
-/// kernel is an arm64 Image, and the guest runs under KVM on an arm64 host or
-/// QEMU's TCG emulation everywhere else.
+/// arm64 boots the VM described by task through the vm.arm64 executor.
 .arm64 = \(jc: build.JobCtx, budget: build.Cost, task: AMD64Task) VmResult {
 	(#unwrap VmResult (build.await
 		jc
@@ -217,9 +200,7 @@ host  = (#import "host")
 		))
 }
 
-/// riscv64 boots the VM described by task through the vm.riscv64 executor. The
-/// kernel is a riscv64 Image, and the guest runs under KVM on a riscv64 host
-/// or QEMU's TCG emulation everywhere else.
+/// riscv64 boots the VM described by task through the vm.riscv64 executor.
 .riscv64 = \(jc: build.JobCtx, budget: build.Cost, task: AMD64Task) VmResult {
 	(#unwrap VmResult (build.await
 		jc
@@ -227,17 +208,26 @@ host  = (#import "host")
 		))
 }
 
-/// netInternet builds a NetworkConfig backed by an internet capability port,
-/// so the guest's interface is proxied onto the host network.
-.netInternet = \(name: String, cap: (#Port Unit Unit)) NetworkConfig {
+/// netDevice wraps one network interface as a device.
+.netDevice = \(n: Network) DeviceMount {
+	(DeviceMount {.backend = (Device {.net = n})})
+}
+
+/// fsDevice builds the filesystem devices from a share list. Every share
+/// becomes one virtiofs device; the executor serves them from one backend.
+.fsDevice = \(mounts: (#List FSMount)) (#List DeviceMount) {
+	(#map mounts \(m: FSMount) DeviceMount {(DeviceMount {.backend = (Device {.virtiofs = m})})})
+}
+
+/// netInternet builds a Network backed by an internet capability port.
+.netInternet = \(name: String, cap: (#Port Unit Unit)) Network {
 	{.name = name .backend = {.internet = cap}}
 }
 
-/// outputTree unwraps a VmResult's virtio-fs output (the share the guest
-/// wrote). It faults for a run that produced nothing or a block device.
-/// VmResult is (exit_code, output), so field 1 is the Output union.
-.outputTree = \(r: VmResult) build.FS {
-	out = (r 1)
-
-	(out 2)
+/// outputTree unwraps the `i`th captured output as a virtio-fs tree. It
+/// faults for a run that produced nothing or a block device. VmResult is
+/// (exit_code, outputs), so field 1 is the output list; each VmOutput is
+/// (block, virtiofs), so variant 1 is the tree.
+.outputTree = \(r: VmResult, i: B32) build.FS {
+	(((r 1) i) 1)
 }

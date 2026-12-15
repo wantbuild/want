@@ -7,10 +7,9 @@ const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
+const qemu = @import("qemu");
 
-const mtasks = @import("mtasks.zig");
 const utasks = @import("utasks.zig");
-
 /// Mount, MemPrefix, and the usermode task shapes live in `utasks.zig`.
 pub const Mount = utasks.Mount;
 pub const MemPrefix = utasks.MemPrefix;
@@ -20,11 +19,17 @@ pub const MemPrefix = utasks.MemPrefix;
 pub const AMD64UTask = utasks.AMD64UTask;
 pub const RISCV64UTask = utasks.RISCV64UTask;
 pub const ARM64UTask = utasks.ARM64UTask;
-
 /// AMD64UOutcome and RISCV64UOutcome are what `vm.<arch>_u` returns: the final
 /// CPU state and the collected filesystems.
 pub const AMD64UOutcome = utasks.UOutcome(@FieldType(utasks.AMD64UTask, "thread"));
 pub const RISCV64UOutcome = utasks.UOutcome(@FieldType(utasks.RISCV64UTask, "thread"));
+/// OP_AMD64_U, OP_RISCV64_U, and OP_LOAD_ELF are the usermode ops: their task
+/// and result shapes live in `utasks.zig`.
+pub const OP_AMD64_U = utasks.OP_AMD64_U;
+pub const OP_RISCV64_U = utasks.OP_RISCV64_U;
+pub const OP_LOAD_ELF = utasks.OP_LOAD_ELF;
+pub const LoadElfTask = utasks.LoadElfTask;
+pub const LoadElfResult = utasks.LoadElfResult;
 
 /// The wire (mycelium) shape of each usermode task, derived from the data
 /// model in `utasks.zig`. These live at the boundary, not in the data model.
@@ -32,32 +37,28 @@ pub const MycAMD64UTask = zigcelium.typeOfMarshal(AMD64UTask);
 pub const MycRISCV64UTask = zigcelium.typeOfMarshal(RISCV64UTask);
 pub const MycARM64UTask = zigcelium.typeOfMarshal(ARM64UTask);
 
+const mtasks = @import("mtasks.zig");
 /// The machine-mode task API lives in `mtasks.zig`. `MachineTask` is the input
-/// to every vm.<arch> operator; the device, stdio, and result types it names
-/// are re-exported alongside it.
-pub const NetBackend = mtasks.NetBackend;
-pub const NetworkConfig = mtasks.NetworkConfig;
-pub const FSSource = mtasks.FSSource;
-pub const FSMount = mtasks.FSMount;
-pub const FSBackend = mtasks.FSBackend;
-pub const ShmRegion = mtasks.ShmRegion;
-pub const DeviceBackend = mtasks.DeviceBackend;
+/// to every vm.<arch> operator; the device and result types it names are
+/// re-exported alongside it. A device's variants carry their own backend types
+/// (`Device.Network`, `Device.Block`, ...); the aliases below are the handles
+/// callers reach for most often.
+pub const Device = mtasks.Device;
 pub const DeviceMount = mtasks.DeviceMount;
-pub const StdioIn = mtasks.StdioIn;
-pub const StdioOut = mtasks.StdioOut;
-pub const Stdio = mtasks.Stdio;
+pub const ShmRegion = mtasks.ShmRegion;
 pub const MachineTask = mtasks.MachineTask;
-pub const BlockDev = mtasks.BlockDev;
-pub const LoadElfTask = mtasks.LoadElfTask;
-pub const LoadElfResult = mtasks.LoadElfResult;
+/// NetBackend is the backend of one `Device.Network`, mirrored from
+/// `linux.cspawn`'s.
+pub const NetBackend = mtasks.Device.Network.Backend;
+pub const LogSink = mtasks.MachineTask.LogSink;
+pub const Output = mtasks.VmResult.Output;
+pub const VmResult = mtasks.VmResult;
 pub const OP_AMD64 = mtasks.OP_AMD64;
 pub const OP_ARM64 = mtasks.OP_ARM64;
 pub const OP_RISCV64 = mtasks.OP_RISCV64;
-pub const OP_AMD64_U = mtasks.OP_AMD64_U;
-pub const OP_RISCV64_U = mtasks.OP_RISCV64_U;
-pub const ENV_QEMU = mtasks.ENV_QEMU;
-pub const Output = mtasks.Output;
-pub const VmResult = mtasks.VmResult;
+
+/// ENV_QEMU names the directory holding the QEMU system emulators.
+pub const ENV_QEMU = qemu.ENV_QEMU;
 
 /// Executor is the QEMU-backed VM executor. Its implementation lives in
 /// `Executor.zig`; it is re-exported here so the module's public surface reads
@@ -92,7 +93,8 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
     switch (t) {
         .amd64, .arm64, .riscv64 => |vm_task| {
             for (vm_task.devices) |d| switch (d.backend) {
-                .fs => |f| for (f.mounts) |m| switch (m.src) {
+                // A persistent named cache is state shared across runs.
+                .virtiofs => |v| switch (v.fs) {
                     .cache => return true,
                     else => {},
                 },
@@ -107,6 +109,34 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
     }
     return false;
 }
+
+// FS is a spec for a filesystem to provide to a guest.
+pub const FS = union(enum) {
+    // scratch is the maximum size of a writable filesystem
+    scratch: u64,
+    // snapshot must be a full file segment, it must remain read-only
+    snapshot: wantfs.Segment,
+    overlay: Overlay,
+    /// port serves the host directory (read-only or writable) with
+    /// permission mapping, as one entry in the mount table.
+    /// If this port is not for an fs type object, then an error is returned.
+    port: sys.System.MycPort,
+
+    cache: Cache, // named cache provided by build system
+
+    /// TODO: make write and read have type FS
+    /// need to implement recursive types for mycelium.
+    pub const Overlay = struct {
+        write: u64 = 0, // same as scratch,
+        read: ?wantfs.Segment = null, // same as snapshot,
+    };
+
+    pub const Cache = struct {
+        name: []const u8 = "",
+        max_size: u64 = 0,
+    };
+    const wantfs = @import("wantfs");
+};
 
 test {
     _ = @import("root_test.zig");

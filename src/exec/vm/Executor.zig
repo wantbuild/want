@@ -30,37 +30,32 @@ const overlay_mod = @import("fs.zig");
 const boot_image = @import("boot_image");
 const boot_image_amd64 = @import("boot_image_amd64");
 
-// The machine-mode task API lives in `mtasks.zig`; the usermode task shapes in
-// `utasks.zig`. Alias them so the executor body reads unqualified. Unused
-// aliases are harmless (Zig allows unused container-level declarations).
-const mtasks = @import("mtasks.zig");
+/// ENV_QEMU names the directory holding the QEMU system emulators the vm
+/// executor runs, overriding the PATH lookup. `want config` reports the value.
+const ENV_QEMU = qemu.ENV_QEMU;
+
 const utasks = @import("utasks.zig");
 const AMD64UTask = utasks.AMD64UTask;
 const RISCV64UTask = utasks.RISCV64UTask;
 const ARM64UTask = utasks.ARM64UTask;
-const LoadElfTask = mtasks.LoadElfTask;
-const LoadElfResult = mtasks.LoadElfResult;
-const NetBackend = mtasks.NetBackend;
-const NetworkConfig = mtasks.NetworkConfig;
-const FSSource = mtasks.FSSource;
-const FSMount = mtasks.FSMount;
-const FSBackend = mtasks.FSBackend;
+const LoadElfTask = utasks.LoadElfTask;
+const LoadElfResult = utasks.LoadElfResult;
+
+// The machine-mode task API lives in `mtasks.zig`; the usermode task shapes in
+// `utasks.zig`. Alias them so the executor body reads unqualified. Unused
+// aliases are harmless (Zig allows unused container-level declarations).
+const mtasks = @import("mtasks.zig");
 const ShmRegion = mtasks.ShmRegion;
-const DeviceBackend = mtasks.DeviceBackend;
+const Device = mtasks.Device;
 const DeviceMount = mtasks.DeviceMount;
-const StdioIn = mtasks.StdioIn;
-const StdioOut = mtasks.StdioOut;
-const Stdio = mtasks.Stdio;
 const MachineTask = mtasks.MachineTask;
-const BlockDev = mtasks.BlockDev;
+const FS = @import("root.zig").FS;
 const OP_AMD64 = mtasks.OP_AMD64;
 const OP_ARM64 = mtasks.OP_ARM64;
 const OP_RISCV64 = mtasks.OP_RISCV64;
-const OP_AMD64_U = mtasks.OP_AMD64_U;
-const OP_RISCV64_U = mtasks.OP_RISCV64_U;
-const OP_LOAD_ELF = mtasks.OP_LOAD_ELF;
-const ENV_QEMU = mtasks.ENV_QEMU;
-const Output = mtasks.Output;
+const OP_AMD64_U = utasks.OP_AMD64_U;
+const OP_RISCV64_U = utasks.OP_RISCV64_U;
+const OP_LOAD_ELF = utasks.OP_LOAD_ELF;
 const VmResult = mtasks.VmResult;
 
 /// Executor runs guest VMs with QEMU (https://www.qemu.org): one VM per Task,
@@ -257,11 +252,7 @@ pub const Executor = struct {
                     const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{i});
                     const dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
                     try upper_dirs.append(alloc, dir);
-                    const lower: ?wantfs.Segment = switch (fs) {
-                        .scratch, .overlay => null,
-                        .snapshot => |seg| seg,
-                    };
-                    try overlays.append(alloc, try overlay_mod.Overlay.init(alloc, io, ro, lower, dir));
+                    try overlays.append(alloc, try overlay_mod.Overlay.init(alloc, io, ro, fsLower(fs), dir));
                     const len = virtiofs.Layout.total;
                     dev_phys = std.mem.alignForward(u64, dev_phys, boot.page_bytes);
                     try mounts.append(alloc, .{ .dst = dst, .len = @intCast(len / boot.page_bytes), .src = .{ .dev_virtio = .{ .phys = @intCast(dev_phys), .pages = @intCast(len / boot.page_bytes) } } });
@@ -404,9 +395,9 @@ pub const Executor = struct {
         try jc.claim(budget);
         defer jc.release(budget);
 
-        // Which device, if any, the run's output comes from. Validating here
-        // keeps a task that declares two outputs from booting a VM at all.
-        const out = try selectOutput(task);
+        // Validate the task's output selection before staging anything, so a
+        // malformed task fails the same way on every host (and never boots).
+        try validateOutputs(task);
 
         // Inputs are staged into the job dir as plain files and dirs: QEMU
         // opens paths, and the Segments are content addressed, so the staged
@@ -448,99 +439,50 @@ pub const Executor = struct {
         }
         sock_dir = try openSockDir(io, alloc, job_abs);
 
-        // The guest's stdout and stderr are virtio-serial ports whose chardevs
-        // write straight to these job logs; the kernel serial console writes
-        // to log/console, so boot and panic output does not interleave with
-        // the process logs. Opening the vmm log creates the log directory
-        // before QEMU does.
-        const vmm_log = jc.openLog(sys.logName("vmm")).file_writer.file;
-        var stdout_path: ?[]const u8 = try std.fs.path.join(alloc, &.{ job_abs, "log/stdout" });
-        var stderr_path: ?[]const u8 = try std.fs.path.join(alloc, &.{ job_abs, "log/stderr" });
+        // The kernel serial console writes to log/console, so boot and panic
+        // output does not interleave with the VMM's. Opening the vmm log
+        // creates the log directory before QEMU does.
+        // Opening the vmm log creates the log directory before QEMU does.
+        _ = jc.openLog(sys.logName("vmm"));
         const console_path = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
         // QEMU's QMP monitor classifies a stop: a guest shutdown is the success
         // signal, a reset or panic a failure. It is shorter than the longest
         // vhost-user socket name, so openSockDir's length check covers it too.
         const qmp_path = try std.fmt.allocPrint(alloc, "{s}/qmp.sock", .{sock_dir.?});
 
-        // Host stdio. A `.port` stream is forwarded over an inherited socket
-        // pair: QEMU gets one end as a virtio-serial chardev and the executor
-        // pumps the other end to/from the port's stream. `.log` keeps the job
-        // log file, and `.none` omits the port.
-        var stdin_fd: ?i32 = null;
-        var stdout_fd: ?i32 = null;
-        var stderr_fd: ?i32 = null;
-        var stdin_pump: ?Pump = null;
-        var stdout_pump: ?Pump = null;
-        var stderr_pump: ?Pump = null;
-        switch (task.stdio.stdin) {
-            .closed, .empty => {},
-            .port => |token| {
-                const port = jc.lookupPort(token) orelse return error.UnknownPort;
-                const reader = switch (port) {
-                    .bytes_in => |r| r,
-                    else => return error.InvalidStdinPort,
-                };
-                const pair = try makeSocketpair();
-                clearCloexec(pair[0]);
-                stdin_fd = pair[0];
-                stdin_pump = .{ .fd = pair[1], .reader = reader };
-            },
-        }
-        switch (task.stdio.stdout) {
-            .none => stdout_path = null,
-            .log => {},
-            .port => |token| {
-                const port = jc.lookupPort(token) orelse return error.UnknownPort;
-                const writer = switch (port) {
-                    .bytes_out => |w| w,
-                    else => return error.InvalidStdoutPort,
-                };
-                const pair = try makeSocketpair();
-                clearCloexec(pair[0]);
-                stdout_fd = pair[0];
-                stdout_pump = .{ .fd = pair[1], .writer = writer };
-                stdout_path = null;
-            },
-        }
-        switch (task.stdio.stderr) {
-            .none => stderr_path = null,
-            .log => {},
-            .port => |token| {
-                const port = jc.lookupPort(token) orelse return error.UnknownPort;
-                const writer = switch (port) {
-                    .bytes_out => |w| w,
-                    else => return error.InvalidStderrPort,
-                };
-                const pair = try makeSocketpair();
-                clearCloexec(pair[0]);
-                stderr_fd = pair[0];
-                stderr_pump = .{ .fd = pair[1], .writer = writer };
-                stderr_path = null;
-            },
-        }
+        // QEMU's own stdout and stderr are the task's chosen sinks. `.log`
+        // names a job log, `.discard` drops the stream, and `.port` forwards
+        // it over an inherited socket pair the executor pumps.
+        var qemu_stdout = try resolveLogSink(jc, io, task.qemu_stdout);
+        defer qemu_stdout.deinit(io);
+        var qemu_stderr = try resolveLogSink(jc, io, task.qemu_stderr);
+        defer qemu_stderr.deinit(io);
+        var qemu_pumps: std.ArrayList(std.Thread) = .empty;
+        defer for (qemu_pumps.items) |th| th.join();
+        if (qemu_stdout.pump) |p| try qemu_pumps.append(alloc, try std.Thread.spawn(.{}, pumpFdToWriter, .{ p.fd, p.writer.? }));
+        if (qemu_stderr.pump) |p| try qemu_pumps.append(alloc, try std.Thread.spawn(.{}, pumpFdToWriter, .{ p.fd, p.writer.? }));
 
-        // Partition the device list: exactly one fs device (the mount table),
-        // any number of block devices, and any number of network interfaces.
+        // Partition the device list: any number of virtio-fs shares (served by
+        // one vhost-user-fs backend whose mount table routes every guest path
+        // to its share), any number of block devices, and any number of
+        // network interfaces. A device's index is its identity: staged files
+        // and output selection are both keyed by it.
         var fs_mounts: std.ArrayList(vhost_fs.Mount) = .empty;
-        var block_devs: std.ArrayList(BlockDev) = .empty;
-        var net_devs: std.ArrayList(NetworkConfig) = .empty;
-        var have_fs = false;
-        var output_name: ?[]const u8 = null;
-        for (task.devices) |d| switch (d.backend) {
-            .fs => |f| {
-                if (have_fs) return error.MultipleFsDevices;
-                have_fs = true;
-                try appendFsMounts(jc, alloc, io, ro, self, job_dir, job_abs, f.mounts, &fs_mounts, &staged, &output_name);
-            },
-            .block => |b| try block_devs.append(alloc, b),
+        const BlockEntry = struct { index: usize, dev: Device.Block };
+        var block_devs: std.ArrayList(BlockEntry) = .empty;
+        var net_devs: std.ArrayList(Device.Network) = .empty;
+        for (task.devices, 0..) |d, i| switch (d.backend) {
+            .virtiofs => |v| try appendVirtioFs(jc, alloc, io, ro, self, job_dir, job_abs, i, v, &fs_mounts, &staged),
+            .block => |b| try block_devs.append(alloc, .{ .index = i, .dev = b }),
             .net => |n| try net_devs.append(alloc, n),
             .shm => return error.ShmNotSupported,
         };
 
-        // The single fs device is served by one in-process vhost-user-fs
-        // backend whose mount table routes every guest path to its mount.
+        // Every virtio-fs share is served by one in-process vhost-user-fs
+        // backend, so the guest mounts a single `root` tag and the backend
+        // routes each path to the share mounted there.
         var shares: std.ArrayList(qemu.Share) = .empty;
-        if (have_fs) {
+        if (fs_mounts.items.len > 0) {
             const sock_path = try std.fmt.allocPrint(alloc, "{s}/fs.sock", .{sock_dir.?});
             const listen_fd = try vhost_user.listenUnix(sock_path);
             try sock_listeners.append(alloc, listen_fd);
@@ -557,15 +499,20 @@ pub const Executor = struct {
             });
         }
 
-        // Block devices, staged in order; the guest sees them as vda, vdb, ...
+        // Block devices, staged in order; the guest sees them in task order as
+        // vda, vdb, ... A staged entry is named by the device's index so output
+        // selection can find it.
         var block_names: std.ArrayList([]const u8) = .empty;
-        for (block_devs.items, 0..) |dev, i| {
-            const name = try std.fmt.allocPrint(alloc, "blk-{d}", .{i});
-            switch (dev.source) {
-                .raw => |seg| try stageFile(jc, alloc, ro, seg, job_dir, name),
-                .qcow2 => |seg| try stageFile(jc, alloc, ro, seg, job_dir, name),
-                // The output disk starts empty; its holes cost nothing.
-                .output => |size| try createSparse(io, job_dir, name, size),
+        for (block_devs.items) |entry| {
+            const name = try std.fmt.allocPrint(alloc, "blk-{d}", .{entry.index});
+            switch (entry.dev.backend) {
+                .snapshot_raw => |seg| try stageFile(jc, alloc, ro, seg, job_dir, name),
+                .snapshot_qcow2 => |seg| try stageFile(jc, alloc, ro, seg, job_dir, name),
+                // An empty disk starts sparse; its holes cost nothing.
+                .scratch => |size| try createSparse(io, job_dir, name, size),
+                // A copy-on-write disk reads a stored image and writes into a
+                // fresh local copy; guest writes never touch the stored bytes.
+                .cow => |c| try stageFile(jc, alloc, ro, c.read, job_dir, name),
             }
             try staged.append(alloc, .{ .name = name });
             try block_names.append(alloc, name);
@@ -577,12 +524,18 @@ pub const Executor = struct {
         const cpus: u64 = if (budget.cpu == 0) 0 else @max(@as(u64, 1), budget.cpu / sys.cpu_per_core);
 
         var block_specs: std.ArrayList(qemu.Block) = .empty;
-        for (block_names.items, block_devs.items) |name, dev| {
-            const format: qemu.Format = switch (dev.source) {
-                .qcow2 => .qcow2,
+        for (block_names.items, block_devs.items) |name, entry| {
+            const backend = entry.dev.backend;
+            const format: qemu.Format = switch (backend) {
+                .snapshot_qcow2, .cow => .qcow2,
                 else => .raw,
             };
-            try block_specs.append(alloc, .{ .name = name, .read_only = dev.read_only, .format = format });
+            // Snapshot inputs are read-only; scratch and CoW disks are writable.
+            const read_only = switch (backend) {
+                .snapshot_raw, .snapshot_qcow2 => true,
+                else => false,
+            };
+            try block_specs.append(alloc, .{ .name = name, .read_only = read_only, .format = format });
         }
 
         // Network interfaces: one vhost-user-net backend per device. The
@@ -643,11 +596,6 @@ pub const Executor = struct {
             .blocks = block_specs.items,
             .shares = shares.items,
             .nets = net_socks.items,
-            .stdout_path = stdout_path,
-            .stderr_path = stderr_path,
-            .stdin_fd = stdin_fd,
-            .stdout_fd = stdout_fd,
-            .stderr_fd = stderr_fd,
             .console_path = console_path,
             .qmp_socket = qmp_path,
             .kargs = task.kargs,
@@ -655,30 +603,21 @@ pub const Executor = struct {
             .cpus = cpus,
         });
 
-        // stdin is /dev/null: there is no console to feed a build. The child
-        // leads a fresh process group, so the job's cancellation path
+        // The child leads a fresh process group, so the job's cancellation path
         // (kill_pgid below) kills the VM and everything QEMU spawned. QEMU's
-        // own stdout and stderr both go to the vmm log; the guest's serial
-        // console and process streams go to their own logs through the
-        // chardevs built above.
-        const child = proc.spawnChild(io, alloc, command.argv, vmm_log, vmm_log) catch |err| switch (err) {
+        // stdout and stderr go to the sinks resolved above; the guest's serial
+        // console goes to its own log.
+        const child = proc.spawnChild(io, alloc, command.argv, qemu_stdout.file, qemu_stderr.file) catch |err| switch (err) {
             // The binary resolved above, but it can disappear (or stop being
             // executable) before the fork.
             error.FileNotFound => return error.QemuNotFound,
             else => return err,
         };
 
-        // The parent no longer needs the QEMU ends of the stdio socket pairs:
-        // the child inherited them, so close them here. The pumps close their
-        // own ends when the streams end.
-        if (stdin_fd) |fd| _ = linux.close(fd);
-        if (stdout_fd) |fd| _ = linux.close(fd);
-        if (stderr_fd) |fd| _ = linux.close(fd);
-        var stdio_threads: std.ArrayList(std.Thread) = .empty;
-        defer for (stdio_threads.items) |th| th.join();
-        if (stdout_pump) |p| try stdio_threads.append(alloc, try std.Thread.spawn(.{}, pumpFdToWriter, .{ p.fd, p.writer.? }));
-        if (stderr_pump) |p| try stdio_threads.append(alloc, try std.Thread.spawn(.{}, pumpFdToWriter, .{ p.fd, p.writer.? }));
-        if (stdin_pump) |p| try stdio_threads.append(alloc, try std.Thread.spawn(.{}, pumpReaderToFd, .{ p.reader.?, p.fd }));
+        // The child inherited its copies of the log files; the parent only
+        // needs the socket ends for the port pumps, which the pumps own.
+        qemu_stdout.closeParent(io);
+        qemu_stderr.closeParent(io);
 
         // Register the VM's process group so cancellation (a cancelled job,
         // or the CLI's signal handler) can kill it. The wait is an async
@@ -720,23 +659,40 @@ pub const Executor = struct {
             return .{ .err = try exec_root.task_marshaller.makeAnyValue(u8, io, jc.store.wo(), exit_code) };
         }
 
-        // Capture the output device the task declared, if any. A block
-        // output is a disk image (flat file); a virtio-fs output is the
-        // share directory (tree).
+        // Capture the devices the task named as outputs, in order. A block
+        // output is a disk image (flat file); a virtio-fs output is the share
+        // directory (tree).
         const wo = jc.store.wo();
-        const output: Output = switch (out) {
-            .none => .none,
-            .block => |i| .{ .block = try importStaged(io, alloc, wo, job_abs, block_names.items[i]) },
-            .fs => .{ .virtiofs = try importStaged(io, alloc, wo, job_abs, output_name orelse return error.MissingOutputName) },
+        var captured: std.ArrayList(VmResult.Output) = .empty;
+        errdefer for (captured.items) |o| switch (o) {
+            .block, .virtiofs => |seg| seg.deinit(alloc),
         };
+        for (task.outputs) |sel| {
+            const seg = switch (task.devices[sel.index].backend) {
+                .block => |b| blk: {
+                    switch (b.backend) {
+                        .scratch, .cow => {},
+                        .snapshot_raw, .snapshot_qcow2 => return error.OutputNotWritable,
+                    }
+                    const name = try std.fmt.allocPrint(alloc, "blk-{d}", .{sel.index});
+                    break :blk VmResult.Output{ .block = try importStaged(io, alloc, wo, job_abs, name) };
+                },
+                .virtiofs => |v| blk: {
+                    if (!fsWritable(v.fs)) return error.OutputNotWritable;
+                    const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{sel.index});
+                    break :blk VmResult.Output{ .virtiofs = try importStaged(io, alloc, wo, job_abs, name) };
+                },
+                else => return error.OutputNotWritable,
+            };
+            try captured.append(alloc, seg);
+        }
 
-        const result = VmResult{ .exit_code = exit_code, .output = output };
+        const result = VmResult{ .exit_code = exit_code, .outputs = captured.items };
         const value = try exec_root.task_marshaller.makeAnyValue(VmResult, io, wo, result);
         // The output Segment's paths were only needed to marshal the result.
-        switch (output) {
-            .none => {},
+        for (captured.items) |o| switch (o) {
             .block, .virtiofs => |seg| seg.deinit(alloc),
-        }
+        };
         return .{ .ok = .{ .value = value } };
     }
 };
@@ -907,12 +863,12 @@ fn fsHostPath(io: std.Io, alloc: std.mem.Allocator, f: sys.Capability.FS) ![]con
     return alloc.dupe(u8, buf[0..n]);
 }
 
-/// appendFsMounts turns a filesystem mount table into vhost_fs mounts: it
-/// stages each writable upper under the job dir (or opens its persistent
-/// cache), records the run's output upper in `output_name`, and appends the
-/// mount for the single fs device. A snapshot has no upper; a port serves the
-/// host directory directly.
-fn appendFsMounts(
+/// appendVirtioFs turns one `Device.VirtioFS` into a vhost_fs mount. The
+/// device's `name` is the guest path; its `FS` describes the lower and upper:
+/// a `port` serves a host directory, a `cache` a persistent upper, and a
+/// `scratch`/`overlay` a fresh writable upper staged under the job dir. A
+/// plain snapshot is a read-only lower.
+fn appendVirtioFs(
     jc: *sys.Ctx,
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -920,52 +876,79 @@ fn appendFsMounts(
     self: *Executor,
     job_dir: std.Io.Dir,
     job_abs: []const u8,
-    mounts: []const FSMount,
+    index: usize,
+    v: Device.VirtioFS,
     out: *std.ArrayList(vhost_fs.Mount),
     staged: *std.ArrayList(Staged),
-    output_name: *?[]const u8,
 ) !void {
     _ = ro;
-    var upper_n: usize = 0;
-    for (mounts) |m| {
-        const sel: struct { lower: ?wantfs.Segment, upper: ?[]const u8, read_only: bool = false } = switch (m.src) {
-            .snapshot => |seg| .{ .lower = seg, .upper = null },
-            .output => |o| blk: {
-                const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{upper_n});
-                upper_n += 1;
-                var dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
-                dir.close(io);
-                try staged.append(alloc, .{ .name = name, .is_dir = true });
-                if (output_name.* != null) return error.TooManyOutputs;
-                output_name.* = name;
-                break :blk .{ .lower = o.lower, .upper = try std.fs.path.join(alloc, &.{ job_abs, name }) };
-            },
-            .drive => |d| blk: {
-                const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{upper_n});
-                upper_n += 1;
-                var dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
-                dir.close(io);
-                try staged.append(alloc, .{ .name = name, .is_dir = true });
-                break :blk .{ .lower = d.lower, .upper = try std.fs.path.join(alloc, &.{ job_abs, name }) };
-            },
-            .cache => |c| blk: {
-                var dir = try cache_dir.openCacheDir(io, self.state_dir, c.name);
-                const abs = try realDirPath(io, alloc, dir);
-                dir.close(io);
-                break :blk .{ .lower = c.lower, .upper = abs };
-            },
-            .port => |token| blk: {
-                const port = jc.lookupPort(token) orelse return error.UnknownPort;
-                const f = switch (port) {
-                    .fs => |f| f,
-                    else => return error.InvalidMountPort,
-                };
-                const path = try fsHostPath(io, alloc, f);
-                break :blk .{ .lower = null, .upper = path, .read_only = !f.flags.allow_write };
-            },
-        };
-        try out.append(alloc, .{ .dst = m.dst, .lower = sel.lower, .upper_path = sel.upper, .read_only = sel.read_only });
+    var lower: ?wantfs.Segment = null;
+    var upper: ?[]const u8 = null;
+    var read_only = false;
+
+    switch (v.fs) {
+        .snapshot => |seg| lower = seg,
+        .scratch => |size| {
+            _ = size;
+            upper = try stageUpper(io, alloc, job_dir, job_abs, index, staged);
+        },
+        .overlay => |o| {
+            lower = o.read;
+            upper = try stageUpper(io, alloc, job_dir, job_abs, index, staged);
+        },
+        .cache => |c| {
+            var dir = try cache_dir.openCacheDir(io, self.state_dir, c.name);
+            upper = try realDirPath(io, alloc, dir);
+            dir.close(io);
+        },
+        .port => |token| {
+            const port = jc.lookupPort(token) orelse return error.UnknownPort;
+            const f = switch (port) {
+                .fs => |f| f,
+                else => return error.InvalidMountPort,
+            };
+            upper = try fsHostPath(io, alloc, f);
+            read_only = !f.flags.allow_write;
+        },
     }
+    try out.append(alloc, .{ .dst = v.name, .lower = lower, .upper_path = upper, .read_only = read_only });
+}
+
+/// stageUpper creates the job-dir upper `fs-<index>` for a writable share and
+/// records it for cleanup, returning its absolute path. The two writable
+/// variants (scratch and overlay) share it; only the lower differs.
+fn stageUpper(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    job_dir: std.Io.Dir,
+    job_abs: []const u8,
+    index: usize,
+    staged: *std.ArrayList(Staged),
+) ![]const u8 {
+    const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{index});
+    var dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
+    dir.close(io);
+    try staged.append(alloc, .{ .name = name, .is_dir = true });
+    return std.fs.path.join(alloc, &.{ job_abs, name });
+}
+
+/// fsWritable reports whether an `FS` carries a writable upper the executor
+/// must stage: a scratch or an overlay.
+fn fsWritable(fs: FS) bool {
+    return switch (fs) {
+        .scratch, .overlay => true,
+        else => false,
+    };
+}
+
+/// fsLower is the read-only layer under an `FS`: an overlay's `read` or a
+/// snapshot's segment. Other variants have no lower.
+fn fsLower(fs: FS) ?wantfs.Segment {
+    return switch (fs) {
+        .snapshot => |seg| seg,
+        .overlay => |o| o.read,
+        else => null,
+    };
 }
 
 /// makeSocketpair creates a connected AF_UNIX socket pair.
@@ -980,13 +963,62 @@ fn makeSocketpair() ![2]i32 {
     }
 }
 
-/// Pump is one end of a stdio socket pair: `fd` is the executor's end, and
-/// exactly one of `writer`/`reader` is set.
+/// Pump is one end of a socket pair: `fd` is the executor's end, and exactly
+/// one of `writer`/`reader` is set.
 const Pump = struct {
     fd: i32,
     writer: ?*std.Io.Writer = null,
     reader: ?*std.Io.Reader = null,
 };
+
+/// ResolvedSink is one QEMU log stream after resolving the task's `LogSink`:
+/// the file QEMU writes to and, for a `.port` sink, the executor end of the
+/// socket pair to pump into the port. `owned` marks a file the executor opened
+/// and must close.
+const ResolvedSink = struct {
+    file: std.Io.File,
+    owned: bool,
+    pump: ?Pump = null,
+
+    /// closeParent closes the executor's copy of an owned file once the child
+    /// has inherited its own. It is a no-op for a job-owned log file.
+    fn closeParent(self: *ResolvedSink, io: std.Io) void {
+        if (self.owned) {
+            self.file.close(io);
+            self.owned = false;
+        }
+    }
+
+    fn deinit(self: *ResolvedSink, io: std.Io) void {
+        self.closeParent(io);
+    }
+};
+
+/// resolveLogSink turns a task's `LogSink` into a file QEMU writes to. `.log`
+/// names a job log, `.discard` drops the stream, and `.port` forwards it over
+/// a socket pair the caller pumps.
+fn resolveLogSink(jc: *sys.Ctx, io: std.Io, sink: mtasks.MachineTask.LogSink) !ResolvedSink {
+    switch (sink) {
+        .discard => return .{
+            .file = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .read_write }),
+            .owned = true,
+        },
+        .log => |name| {
+            const log_name = try myccanon.SmallString.init(name);
+            return .{ .file = jc.openLog(log_name).file_writer.file, .owned = false };
+        },
+        .port => |token| {
+            const port = jc.lookupPort(token) orelse return error.UnknownPort;
+            const writer = switch (port) {
+                .bytes_out => |w| w,
+                else => return error.InvalidLogPort,
+            };
+            const pair = try makeSocketpair();
+            clearCloexec(pair[0]);
+            return .{ .file = .{ .handle = pair[0], .flags = .{ .nonblocking = false } }, .owned = true, .pump = .{ .fd = pair[1], .writer = writer } };
+        },
+    }
+}
 
 /// clearCloexec makes `fd` survive the exec into QEMU.
 fn clearCloexec(fd: i32) void {
@@ -1134,50 +1166,22 @@ const Staged = struct {
     is_dir: bool = false,
 };
 
-/// OutputSel says which device the run's output comes from, if any: an index
-/// into the task's `block` or `fs` list.
-const OutputSel = union(enum) {
-    none,
-    block: usize,
-    fs: usize,
-};
-
-/// selectOutput reports the task's output device, enforcing the task's
-/// contract: at most one output, counting block devices and shares together;
-/// an output device is writable and nonzero-sized. A violation is an
-/// application error (never cached): it is a property of the task, not of
-/// the host.
-fn selectOutput(task: MachineTask) !OutputSel {
-    var out: OutputSel = .none;
-    var block_i: usize = 0;
-    for (task.devices) |d| switch (d.backend) {
-        .block => |dev| {
-            defer block_i += 1;
-            const size = switch (dev.source) {
-                .output => |size| size,
-                else => continue,
-            };
-            if (size == 0) return error.InvalidOutputSize;
-            if (dev.read_only) return error.OutputNotWritable;
-            switch (out) {
-                .none => out = .{ .block = block_i },
-                else => return error.TooManyOutputs,
-            }
-        },
-        .fs => |f| for (f.mounts, 0..) |m, i| {
-            const size = switch (m.src) {
-                .output => |o| o.size,
-                else => continue,
-            };
-            if (size == 0) return error.InvalidOutputSize;
-            switch (out) {
-                .none => out = .{ .fs = i },
-                else => return error.TooManyOutputs,
-            }
-        },
-        else => {},
-    };
-    return out;
+/// validateOutputs checks the task's output selection before a VM boots: each
+/// index names a device, and that device carries writable state (a scratch or
+/// CoW block, or a writable virtio-fs share). A violation is a property of the
+/// task, so it is an application error and is never cached.
+fn validateOutputs(task: MachineTask) !void {
+    for (task.outputs) |sel| {
+        if (sel.index >= task.devices.len) return error.OutputIndexOOB;
+        switch (task.devices[sel.index].backend) {
+            .block => |b| switch (b.backend) {
+                .scratch, .cow => {},
+                .snapshot_raw, .snapshot_qcow2 => return error.OutputNotWritable,
+            },
+            .virtiofs => |v| if (!fsWritable(v.fs)) return error.OutputNotWritable,
+            else => return error.OutputNotWritable,
+        }
+    }
 }
 
 /// importStaged captures the staged file or directory `name` under `job_abs`

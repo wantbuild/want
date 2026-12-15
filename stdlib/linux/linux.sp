@@ -675,8 +675,8 @@ vmDiskMounts = \(jc: build.JobCtx, mounts: (#List Mount)) (#List vm.FSMount) {
 	(#flatten (#map disk \(m: Mount) (#List vm.FSMount) {(fsMountOf jc m)}))
 }
 
-vmNet = \(n: NetworkConfig) vm.NetworkConfig {
-	(#cast vm.NetworkConfig n)
+vmNet = \(n: NetworkConfig) vm.Network {
+	(#cast vm.Network n)
 }
 
 vmNetDevices = \(net: (#List NetworkConfig)) (#List vm.DeviceMount) {
@@ -692,33 +692,42 @@ vmResultRoot = \(cspec: CSpec, vres: vm.VmResult) OutputRoot {
 
 	(#match (#listlen outs) {
 		0 => {.none = {}},
-		_ => {.root = (vm.outputTree vres)},
+		_ => {.root = (vm.outputTree vres 0)},
 	})
 }
 
-vmStdioIn = \(i: Input) vm.StdioIn {
-	(#match (#which i) {
-		0 => {.closed = {}},
-		1 => {.port = (i 1)},
-		2 => {.port = (i 2)},
-		3 => {.empty = {}},
+/// outputSelFrom scans the container's mounts, collecting the device index of
+/// every output mount. Device 0 is the merged root; each non-root,
+/// non-guest mount follows in order, so `dev` starts at 1 and counts only
+/// those.
+outputSelFrom = \(mounts: (#List Mount), i: B32, dev: B32, acc: (#List vm.Output)) (#List vm.Output) {
+	n = (#listlen mounts)
+	(#match i {
+		n => acc,
+		_ => {
+			m = (mounts i)
+			is_disk = (#match (isRootMount m) {
+				1 => (B32 0),
+				0 => (#match (isGuestMount m) {1 => (B32 0), 0 => (B32 1)}),
+			})
+			next = (#match is_disk {
+				1 => (#match (#which m.src) {
+					1 => (#concat acc (#list [(vm.Output {.index = dev})])),
+					_ => acc,
+				}),
+				_ => acc,
+			})
+			(#apply self ((#Product (#List Mount) B32 B32 (#List vm.Output)) {mounts, (#add i 1), (#add dev is_disk), next}))
+		},
 	})
 }
 
-vmStdioOut = \(o: Output) vm.StdioOut {
-	(#match (#which o) {
-		0 => {.none = {}},
-		1 => {.log = {}},
-		2 => {.port = (o 2)},
-	})
-}
-
-vmStdio = \(cspec: CSpec) vm.Stdio {
-	(#cast vm.Stdio {.stdin = (vmStdioIn cspec.stdin) .stdout = (vmStdioOut cspec.stdout) .stderr = (vmStdioOut cspec.stderr)})
+vmOutputs = \(mounts: (#List Mount)) (#List vm.Output) {
+	(outputSelFrom mounts 0 1 [])
 }
 
 vmTask = \(jc: build.JobCtx, cspec: CSpec) vm.AMD64Task {
-	{.kernel = (kernel jc) .kargs = [] .initrd = (vm.some (initrd jc (build.fsAssemble jc [(build.ent "init" (build.file jc vmPrelude 0o100755))]))) .devices = (#concat [(vm.fsDevice (#concat [(vm.mount "/" (vm.drive (vm.some (build.merge jc [(rootFS jc cspec), (specTree jc cspec)])) (B64 0)))] (vmDiskMounts jc cspec.mounts)))] (vmNetDevices cspec.network)) .stdio = (vmStdio cspec)}
+	{.kernel = (kernel jc) .kargs = [] .initrd = (vm.some (initrd jc (build.fsAssemble jc [(build.ent "init" (build.file jc vmPrelude 0o100755))]))) .devices = (#concat (vm.fsDevice (#concat [(vm.mount "/" (vm.drive (vm.some (build.merge jc [(rootFS jc cspec), (specTree jc cspec)])) (B64 0)))] (vmDiskMounts jc cspec.mounts))) (vmNetDevices cspec.network)) .qemu_stdout = {.log = "vmm"} .qemu_stderr = {.log = "vmm"} .outputs = (vmOutputs cspec.mounts)}
 }
 
 /// amd64_cspawn runs an amd64 container through the legacy linux.cspawn

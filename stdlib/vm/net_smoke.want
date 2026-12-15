@@ -94,17 +94,18 @@ fetch = \(dc: build.DownloadCtx, pin: AnyValue) build.FS {
 		.kernel  = p.kernel
 		.kargs   = []
 		.initrd  = (vm.some initrd)
-		.devices = [
+		.devices = (#concat
 			(vm.fsDevice [
 				(vm.mount "/in" (vm.snapshot p.url)),
 				(vm.mount "/out" (vm.output (vm.none) (B64 67108864))),
-			]),
-			(vm.netDevice (vm.netInternet "eth0" dc.internet)),
-		]
-		.stdio = (vm.stdioLog)
+			])
+			[(vm.netDevice (vm.netInternet "eth0" dc.internet))])
+		.qemu_stdout = {.log = "vmm"}
+		.qemu_stderr = {.log = "vmm"}
+		.outputs = [(vm.Output {.index = 1})]
 	})
 
-	(vm.outputTree vres)
+	(vm.outputTree vres 0)
 }
 
 // netSmokeHash pins the output tree: result.txt holding "ok\n".

@@ -3,6 +3,14 @@
 const mach = @import("dnu/mach");
 const myc = @import("mycelium");
 const wantfs = @import("wantfs");
+const FS = @import("root.zig").FS;
+
+/// OP_AMD64_U is the vm.amd64_u op name: run an amd64 usermode image as the dnu
+/// root process under QEMU, with the task's service queues served from want.
+pub const OP_AMD64_U = "vm.amd64_u";
+
+/// OP_RISCV64_U is the vm.riscv64_u op name: the riscv64 twin of vm.amd64_u.
+pub const OP_RISCV64_U = "vm.riscv64_u";
 
 pub const RISCV64UTask = UTask(mach.riscv64.UThread);
 pub const AMD64UTask = UTask(mach.amd64.UThread);
@@ -56,6 +64,8 @@ pub const Mount = struct {
         virtiofs: FS,
 
         file: wantfs.Segment,
+        /// port_http maps a dnu/dev.Pipe for http communication
+        /// with a set of allowed domains
         port_http: myc.Port(void, void),
 
         /// File is data which will be loaded into memory.
@@ -63,21 +73,6 @@ pub const Mount = struct {
             seg: wantfs.Segment,
             /// write controls whether the memory is writable.
             write: bool,
-        };
-    };
-
-    pub const FS = union(enum) {
-        // scratch is the maximum size of a writable filesystem
-        scratch: u64,
-        // snapshot must be a full file segment
-        snapshot: wantfs.Segment,
-        overlay: Overlay,
-
-        /// TODO: make write and read have type FS
-        /// need to implement recursive types for mycelium.
-        pub const Overlay = struct {
-            write: u64, // same as scratch,
-            read: wantfs.Segment,
         };
     };
 };
@@ -128,4 +123,23 @@ pub const Check = union(enum) {
     none: void,
     /// exitcode_in checks that the exit code is in this list
     exitcode_in: []const u8,
+};
+
+/// OP_LOAD_ELF is the vm.loadELF op name: it parses a static usermode ELF and
+/// returns the `utasks.Mount` image a `vm.<arch>_u` task runs, so a caller can
+/// describe a program without naming its segments itself.
+pub const OP_LOAD_ELF = "vm.loadELF";
+
+/// LoadElfTask is the input to vm.loadELF: a static usermode ELF.
+pub const LoadElfTask = struct {
+    elf: wantfs.Segment,
+};
+
+/// LoadElfResult is the parsed image: the entry point and the mounts that place
+/// the ELF's loadable segments in a usermode task. The thread is the caller's:
+/// it sets `thread.pc = result.entry` and its stack/arguments, then runs the
+/// task with `mounts`.
+pub const LoadElfResult = struct {
+    entry: u64,
+    mounts: []const Mount,
 };

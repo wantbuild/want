@@ -59,14 +59,14 @@ poweroff -f
 		.kernel  = kernel
 		.kargs   = []
 		.initrd  = (vm.some initrd)
-		.devices = [
-			(vm.fsDevice [
-				(vm.mount "/in" (vm.snapshot snapshot)),
-				(vm.mount "/out" (vm.output (vm.none) (B64 67108864))),
-			]),
-		]
-		.stdio = (vm.stdioLog)
+		.devices = (vm.fsDevice [
+			(vm.mount "/in" (vm.snapshot snapshot)),
+			(vm.mount "/out" (vm.output (vm.none) (B64 67108864))),
+		])
+		.qemu_stdout = {.log = "vmm"}
+		.qemu_stderr = {.log = "vmm"}
+		.outputs = [(vm.Output {.index = 1})]
 	})
 
-	(vm.outputTree res)
+	(vm.outputTree res 0)
 }

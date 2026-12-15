@@ -67,12 +67,12 @@ mkConfig = \(fs_off: B32, fs_len: B32, http_off: B32, http_len: B32) String {
 
 /// fsMount is one `.virtiofs` service region over the read-only `lower`.
 .fsMount = \(dst: vm.MemPrefix, lower: build.FS) vm.Mount {
-	(vm.Mount {.dst = dst .src = (vm.MountBackend {.virtiofs = (vm.MountFS {.snapshot = lower})})})
+	(vm.Mount {.dst = dst .src = (vm.MountBackend {.virtiofs = (vm.snapshotFS lower)})})
 }
 
 /// fsMountEmpty is a `.virtiofs` service region with a fresh scratch root.
 .fsMountEmpty = \(dst: vm.MemPrefix) vm.Mount {
-	(vm.Mount {.dst = dst .src = (vm.MountBackend {.virtiofs = (vm.MountFS {.scratch = (B64 67108864)})})})
+	(vm.Mount {.dst = dst .src = (vm.MountBackend {.virtiofs = (vm.scratchFS (B64 67108864))})})
 }
 
 /// httpMount is one `.port_http` service region, served through `cap`.

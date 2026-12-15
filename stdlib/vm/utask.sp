@@ -1,7 +1,7 @@
 // utask is the spore binding for the `vm.<arch>_u` usermode task shape: the
 // mirror of the host's `exec/vm/utasks.zig` (`UTask`, `Mount`, and their
-// nested types). It is separate from `vm.sp` while the callers migrate from
-// the old `program`/`config` task to the `thread`/`mounts` model.
+// nested types). The unified `FS` spec it shares with the machine side lives
+// in `vm.sp`, which is the same module.
 build = (#import "build")
 
 /// MemPrefix names a guest region by a power-of-two size and its 64-byte base,
@@ -11,26 +11,13 @@ build = (#import "build")
 	.addr     = (#Array #Bit 58)
 })
 
-/// Overlay is a writable upper over a read-only lower.
-.Overlay = (#Struct {
-	.write = B64
-	.read  = build.FS
-})
-
-/// MountFS is the filesystem behind a virtio-fs mount.
-.MountFS = (#TaggedUnion {
-	.scratch  = B64
-	.snapshot = build.FS
-	.overlay  = Overlay
-})
-
 /// MountBackend is what fills a guest region, matching the host's
-/// `utasks.Mount.Backend`.
+/// `utasks.Mount.Backend`. The virtiofs payload is the unified `FS`.
 .MountBackend = (#TaggedUnion {
 	.undef     = Unit
 	.memset    = B8
 	.bytes_ro  = String
-	.virtiofs  = MountFS
+	.virtiofs  = FS
 	.file      = build.FS
 	.port_http = (#Port Unit Unit)
 })
