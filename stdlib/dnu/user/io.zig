@@ -38,6 +38,8 @@ pub const max_fibers = 16;
 pub const max_watches = 32;
 /// fiber_stack_bytes is the stack each task runs on.
 pub const fiber_stack_bytes = 16 * 1024;
+/// default_futex_spin_ns is the default busy wait before a futex await ecall.
+pub const default_futex_spin_ns: u64 = user.default_futex_spin_ns;
 
 /// Start is the task body `async`/`concurrent` hand the scheduler: the caller's
 /// context (a copy the scheduler owns) and where to write the result.
@@ -125,6 +127,8 @@ pub const IO = struct {
     stderr_lock: std.Io.Mutex = .init,
     stderr_depth: usize = 0,
 
+    /// futex_spin_ns is how long a futex wait polls the word before trapping.
+    futex_spin_ns: u64 = default_futex_spin_ns,
     /// alloc backs fiber stacks and the per-task copies of arguments and
     /// results. Without one there is no concurrency: `concurrent` reports
     /// `ConcurrencyUnavailable` and `async` runs its function synchronously.
@@ -165,6 +169,9 @@ pub const IO = struct {
         /// entropy, when given, is the random service client the random
         /// methods draw from.
         entropy: ?*random_svc.Client256 = null,
+        /// futex_spin_ns is how long a futex wait busy-polls its word before
+        /// issuing the await ecall. Zero disables the spin.
+        futex_spin_ns: u64 = default_futex_spin_ns,
     };
 
     /// init returns the state an interface can be built on. Build it where it
@@ -176,6 +183,7 @@ pub const IO = struct {
             .console = options.console,
             .caps = options.caps,
             .entropy = options.entropy,
+            .futex_spin_ns = options.futex_spin_ns,
         };
     }
 
@@ -230,6 +238,7 @@ pub const IO = struct {
         // and the wait and then park on the already-advanced value forever.
         const word = wordAt(ptr);
         if (@as(u32, @truncate(word)) != expected) return; // already changed
+        if (self.spinOnFutex(ptr, expected)) return;
         // Inside a task the wait parks the task, not the hart, so the deadline
         // is another watch the task blocks on rather than something the root
         // waits out itself.
@@ -257,8 +266,36 @@ pub const IO = struct {
     pub fn futexWaitUncancelable(self: *IO, ptr: *const u32, expected: u32) void {
         const word = wordAt(ptr);
         if (@as(u32, @truncate(word)) != expected) return;
+        if (self.spinOnFutex(ptr, expected)) return;
         if (self.current != null) return self.futexWaitFiberUncancelable(ptr, expected);
         waitUnit(ptr, word);
+    }
+
+    /// spinOnFutex polls the user word for up to `futex_spin_ns`, returning
+    /// true when the low 32 bits move away from `expected`. It never traps, so
+    /// a fast wake avoids the await ecall entirely; after the budget expires
+    /// the caller falls back to the normal wait path.
+    fn spinOnFutex(self: *IO, ptr: *const u32, expected: u32) bool {
+        if (self.futex_spin_ns == 0) return false;
+        const p: *align(1) const volatile u64 = @ptrFromInt(@intFromPtr(ptr));
+        // arm64 EL0 cannot read cntvct_el0 in this guest, so use a bounded
+        // yield loop there instead of trapping.
+        if (builtin.cpu.arch == .aarch64) {
+            var remaining: u64 = @max(self.futex_spin_ns / 10, 1);
+            while (remaining > 0) : (remaining -= 1) {
+                if (@as(u32, @truncate(p.*)) != expected) return true;
+                std.atomic.spinLoopHint();
+            }
+            return @as(u32, @truncate(p.*)) != expected;
+        }
+        const budget = spinTicks(self.futex_spin_ns);
+        if (budget == 0) return false;
+        const start = archCounter();
+        while (archCounter() -% start < budget) {
+            if (@as(u32, @truncate(p.*)) != expected) return true;
+            std.atomic.spinLoopHint();
+        }
+        return @as(u32, @truncate(p.*)) != expected;
     }
 
     /// futexWake wakes at most `max_waiters` of the waiters on `ptr`; as in
@@ -884,6 +921,41 @@ const vtable: std.Io.VTable = blk: {
 
 fn stateOf(userdata: ?*anyopaque) *IO {
     return @ptrCast(@alignCast(userdata.?));
+}
+
+/// archCounter reads the cheapest monotonic counter available in user mode.
+fn archCounter() u64 {
+    return switch (builtin.cpu.arch) {
+        .x86_64 => asm volatile (
+            \\ rdtsc
+            \\ shlq $32, %%rdx
+            \\ orq %%rdx, %%rax
+            : [v] "={rax}" (-> u64),
+            :
+            : .{ .rdx = true }),
+        .riscv64 => asm volatile ("rdtime %[v]"
+            : [v] "=r" (-> u64),
+        ),
+        .aarch64 => asm volatile ("mrs %[v], cntvct_el0"
+            : [v] "=r" (-> u64),
+        ),
+        else => @compileError("no user counter for " ++ @tagName(builtin.cpu.arch)),
+    };
+}
+
+/// spinTicks converts nanoseconds into the architecture counter's ticks. The
+/// rates match the clocks the QEMU benches use: 4.5 GHz TSC on native x86,
+/// 10 MHz time on riscv64, and the 1 GHz virtual counter on arm64.
+fn spinTicks(ns: u64) u64 {
+    return switch (builtin.cpu.arch) {
+        .x86_64 => blk: {
+            const scaled = @as(u128, ns) * 9 / 2;
+            break :blk @intCast(@min(scaled, std.math.maxInt(u64)));
+        },
+        .riscv64 => ns / 100,
+        .aarch64 => ns,
+        else => @compileError("no spin ticks for " ++ @tagName(builtin.cpu.arch)),
+    };
 }
 
 /// wordAt reads the 64-bit word containing the futex `ptr`. The syscall ABI

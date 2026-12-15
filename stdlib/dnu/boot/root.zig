@@ -215,7 +215,12 @@ pub const BootImage = struct {
             try argv.append(a, "-object");
             try argv.append(a, try std.fmt.allocPrint(a, "memory-backend-file,id=dnurm,size={d},mem-path={s},share=on", .{ self.ram_bytes, path }));
         }
-        const accelerated = self.arch == .amd64 and builtin.cpu.arch == .x86_64 and kvmAvailable(io);
+        const native = switch (self.arch) {
+            .amd64 => builtin.cpu.arch == .x86_64,
+            .arm64 => builtin.cpu.arch == .aarch64,
+            .riscv64 => builtin.cpu.arch == .riscv64,
+        };
+        const accelerated = native and kvmAvailable(io);
         if (accelerated) {
             try argv.append(a, "-accel");
             try argv.append(a, "kvm");
@@ -228,9 +233,9 @@ pub const BootImage = struct {
         });
         try argv.append(a, "-cpu");
         try argv.append(a, switch (self.arch) {
-            .riscv64 => "rv64,zkr=on,d=on,f=on",
             .amd64 => if (accelerated) "host" else "max",
-            .arm64 => "cortex-a57",
+            .arm64 => if (accelerated) "host" else "cortex-a57",
+            .riscv64 => if (accelerated) "host" else "rv64,zkr=on,d=on,f=on",
         });
         if (self.arch == .riscv64) {
             try argv.append(a, "-bios");
@@ -319,7 +324,7 @@ pub fn userImage(a: std.mem.Allocator, arch: Arch, image: Image, cfg_va: u64) !I
 }
 
 /// kvmAvailable reports whether the host exposes /dev/kvm to this process.
-fn kvmAvailable(io: std.Io) bool {
+pub fn kvmAvailable(io: std.Io) bool {
     const f = std.Io.Dir.openFileAbsolute(io, "/dev/kvm", .{ .mode = .read_write }) catch return false;
     f.close(io);
     return true;

@@ -562,6 +562,25 @@ pub const Space = struct {
         self.walkPages(root, levels - 1, 0, ctx, visit);
     }
 
+    /// forEachTable calls `visit(ctx, hw, level)` for every intermediate
+    /// page-table page below the root, reporting its hardware address and
+    /// radix level.
+    pub fn forEachTable(self: *Self, ctx: anytype, comptime visit: fn (@TypeOf(ctx), u64, u4) void) void {
+        const root = self.root orelse return;
+        self.walkTables(root, levels - 1, ctx, visit);
+    }
+
+    fn walkTables(self: *Self, table: *const Table, level: usize, ctx: anytype, comptime visit: fn (@TypeOf(ctx), u64, u4) void) void {
+        if (level == 0) return;
+        for (table, 0..) |pte, i| {
+            if (level == levels - 1 and i >= 256) continue;
+            if (pte.present == 0 or pte.ps_or_pat == 1) continue;
+            const phys = pte.paddr();
+            visit(ctx, phys, @intCast(level - 1));
+            self.walkTables(@ptrFromInt(phys + kernel_base), level - 1, ctx, visit);
+        }
+    }
+
     /// walkPages visits the leaf entries of `table`, which covers virtual
     /// addresses starting at `base` at page-table `level`.
     fn walkPages(self: *Self, table: *const Table, level: usize, base: Addr, ctx: anytype, comptime visit: fn (@TypeOf(ctx), Addr, u64) void) void {

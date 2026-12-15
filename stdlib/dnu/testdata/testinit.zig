@@ -30,11 +30,9 @@ pub const std_options: std.Options = .{
 /// page_bytes is the page size the scenario segments are rounded to.
 const page_bytes: u64 = 4096;
 /// slot_bits is the schedule width `testinit` and its children share. The boot
-/// gives `testinit` slot 0, so it schedules child `i` at slot `i + 1`: eight
-/// slots, seven children.
-const slot_bits: u5 = 3;
-/// max_envs bounds the environments one scenario may run.
-const max_envs: usize = 7;
+/// gives `testinit` slot 0, so it schedules child `i` at slot `i + 1`; small
+/// scenarios use eight slots and larger ones sixteen.
+const max_envs: usize = 15;
 /// max_cores bounds the cores a scenario spreads across.
 const max_cores: usize = 8;
 /// scenario_va is where the boot maps the host's scenario blob. It is test
@@ -409,6 +407,7 @@ fn main(init: user.Init) !void {
     // capabilities the boot minted. Each `split_compute` peels an equal part
     // off a core's end, leaving us the front, so children keep a later phase
     // and are assigned to cores in turn.
+    const slot_bits: u5 = if (n <= 7) 3 else 4;
     const part_shift: u5 = @intCast(32 - @as(u6, slot_bits));
     const part_len: u32 = @as(u32, 1) << part_shift;
     // The compute run holds one capability per core. Core 0 is the one the

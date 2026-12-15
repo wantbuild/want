@@ -103,6 +103,10 @@ pub fn Watch(n: comptime_int) type {
     };
 }
 
+/// await_too_many is the out-of-range index returned by await when the watch set
+/// is larger than the environment can register.
+pub const await_too_many: u32 = std.math.maxInt(u32);
+
 /// WatchSize is the tag in the low bits of a watch address on the wire: it says how
 /// wide the watched value is, so the environment compares the right bytes.
 /// Every watched value must be at least 4-byte aligned for the tag to fit.

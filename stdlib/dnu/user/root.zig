@@ -36,9 +36,15 @@ pub const WatchSize = faayn.WatchSize;
 pub const exit = faayn.exit;
 pub const notify = faayn.notify;
 pub const awaitUnit = faayn.await1;
+/// await_too_many is the out-of-range index returned when await rejects a too-large watch set.
+pub const await_too_many = faayn.await_too_many;
 pub const await = faayn.await;
 pub const await2 = faayn.await2;
 pub const await3 = faayn.await3;
+
+/// default_futex_spin_ns is how long a futex wait busy-polls its word before
+/// issuing the await ecall when no explicit value is configured.
+pub const default_futex_spin_ns: u64 = 1_000;
 
 /// IO is the state a user-space `std.Io` is built on, and `initIO` fills one in
 /// and returns the interface over it. Nothing is global: the entry keeps one in
@@ -128,6 +134,9 @@ pub const Config = struct {
     fs_base: u64 = 0,
     /// console_queue is the queue memory of the console's bytestream lane.
     console_queue: ?[]const u8 = null,
+    /// futex_spin_ns is how long a futex wait polls the user word before the
+    /// await ecall. Zero disables the spin.
+    futex_spin_ns: u64 = default_futex_spin_ns,
 };
 
 /// entrypoint installs `main` as the program's `_start`, which exits for it:
@@ -219,6 +228,7 @@ const Services = struct {
             .console = if (config.console_queue != null) &self.console_sink else null,
             .caps = if (config.caps_queue != null) &self.caps_client else null,
             .entropy = if (config.random_queue != null) &self.random_client else null,
+            .futex_spin_ns = config.futex_spin_ns,
         });
 
         // Both service queues make a heap; anything less means no heap. The

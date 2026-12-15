@@ -2,7 +2,10 @@ const std = @import("std");
 const dev = @import("dnu/dev");
 const faayn = @import("dnu/faayn");
 const mach = @import("dnu/mach");
-const ordered = @import("dnu/ordered");
+const Map = @import("map.zig").Map;
+const RadixTable = @import("radix.zig").RadixTable;
+const pubsub = @import("pubsub.zig");
+const PubSub = pubsub.PubSub(pubsub.default_bucket_count, pubsub.default_ring_len);
 
 const cap = @import("dnu/svc").cap;
 const ecall = @import("dnu/svc").ecall;
@@ -28,6 +31,11 @@ const Route = struct {
 const Thread = @import("root.zig").Thread;
 const Space = @import("root.zig").Space;
 const CACHE_LINE_BYTES = 64;
+const EnvTable = RadixTable(*align(Space.PAGE_BYTES) VMEnv);
+/// ROOT_LEVEL is the top radix level of every supported machine page table.
+const ROOT_LEVEL: u4 = 3;
+const max_watchers: usize = 64;
+const AWAIT_TOO_MANY: u32 = faayn.await_too_many;
 
 /// Env is the environment that the kernel requires to run.
 pub const Env = struct {
@@ -111,14 +119,18 @@ pub const Kernel = struct {
     secret: *[32]u8,
 
     last_id: std.atomic.Value(ID) = .init(0),
-    /// envs maps every live identity to its environment.
-    envs: std.AutoHashMapUnmanaged(ID, *align(Space.PAGE_BYTES) VMEnv) = .empty,
-    /// locks indexes parked environments by the address they wait on.
-    locks: Locks,
+    /// envs maps every live identity to its environment. It is a sparse radix
+    /// table keyed by the dense u32 identities, so lookup is O(1) worst-case
+    /// and the kernel never pays for a hash collision or a full-table scan.
+    envs: EnvTable,
+    /// wake_pubsub logs notified hardware addresses for user futex/event waits.
+    wake_pubsub: *PubSub,
+    /// ecall_pubsub logs progress on handler VMEnvs for forwarded-ecall waits.
+    ecall_pubsub: *PubSub,
     /// irq_routes maps a machine IRQ number to the physical futex word a bound
     /// driver parks on. An interrupt on a routed line wakes that word; the
     /// driver never handles the interrupt itself.
-    irq_routes: std.AutoHashMapUnmanaged(u32, Route) = .empty,
+    irq_routes: IrqRoutes,
     /// refcounts counts the live mounts of each hardware page. Every `mount`
     /// takes a page reference and every `unmount` drops one, so `unmapAll` and
     /// `destroy` release exactly what an environment held. The kernel needs the
@@ -161,30 +173,46 @@ pub const Kernel = struct {
         const secret = try a.create([32]u8);
         errdefer a.destroy(secret);
         try env.random(secret);
+        const wake_pubsub = try a.create(PubSub);
+        errdefer a.destroy(wake_pubsub);
+        wake_pubsub.init();
+        const ecall_pubsub = try a.create(PubSub);
+        errdefer a.destroy(ecall_pubsub);
+        ecall_pubsub.init();
         const cores = try a.alloc(Core, num_cores);
-        for (cores) |*core| core.* = .{ .shared = .{ .mu = .{}, .sched = Schedule.init(a) }, .local = .{ .pos = 0 } };
+        for (cores) |*core| {
+            core.* = .{
+                .shared = .{ .mu = .{}, .sched = Schedule.init(a) },
+                .local = .{ .pos = 0 },
+            };
+        }
         return .{
             .env = env,
             .a = a,
             .secret = secret,
             .config = config,
             .cores = cores,
-            .locks = .init(a),
+            .envs = EnvTable.init(a),
+            .wake_pubsub = wake_pubsub,
+            .ecall_pubsub = ecall_pubsub,
             .refcounts = .init(a),
-            .irq_routes = .empty,
+            .irq_routes = IrqRoutes.init(a),
         };
     }
 
     pub fn deinit(self: *Kernel) void {
-        var it = self.envs.valueIterator();
-        while (it.next()) |env| {
-            if (env.*.cap_buf) |buf| self.a.free(buf);
-            env.*.vm.space.deinit();
-        }
+        const Cleanup = struct {
+            fn run(k: *Kernel, env: *VMEnv) void {
+                if (env.cap_buf) |buf| k.a.free(buf);
+                env.vm.space.deinit();
+            }
+        };
+        self.envs.forEach(self, Cleanup.run);
         self.refcounts.deinit();
-        self.irq_routes.deinit(self.a);
-        self.envs.deinit(self.a);
-        self.locks.deinit();
+        self.irq_routes.deinit();
+        self.envs.deinit();
+        self.a.destroy(self.wake_pubsub);
+        self.a.destroy(self.ecall_pubsub);
         for (self.cores) |*core| core.shared.sched.deinit();
         self.a.free(self.cores);
         std.crypto.secureZero(u8, self.secret);
@@ -198,59 +226,45 @@ pub const Kernel = struct {
     pub fn run(self: *Kernel, core_id: u32) !void {
         if (core_id >= self.cores.len) return error.CoreNotFound;
         const core = &self.cores[core_id];
-        var idle: usize = 0;
         while (!self.shutdown.load(.acquire)) {
+            core.wake_pending.store(false, .release);
             // The kernel runs with interrupts disabled, so a device line is
             // serviced by polling the controller on every pass. This is what
-            // wakes a driver parked on a bound futex even when the run loop
-            // never reaches its idle path.
+            // wakes a driver parked on a bound futex.
             _ = self.pollInterrupts(core_id);
-            const next = core.nextSlot(core.local.pos) orelse {
+            const slots = core.slotCount();
+            if (slots == 0) {
                 self.env.idle(core_id);
-                idle = 0;
-                continue;
-            };
-            const slot = next.slot;
-            const ent = next.ent;
-            core.local.pos = slot;
-            const env = self.lookup(ent.iden) orelse continue;
-            // A done environment leaves the schedule, so `run` ends when the
-            // last one does.
-            if (env.isDone()) {
-                core.unset(.{ .phase = slot, .len = ent.len }, ent.iden) catch {};
-                idle = 0;
                 continue;
             }
-            // The slot belongs to this environment: run it, or spend it on
-            // whatever blocks it. When the budget is gone the core moves on.
-            const budget = self.config.round_cycles * @as(u64, ent.len) / Schedule.round_units;
-            var worked = self.advance(core_id, core, self.env.runner, ent.iden, env, budget).progress;
-            // Serve one pending capability request, then wake whoever waits on
-            // the reply lane: `tryProduce` advances the cursor but does not
-            // itself wake a guest parked on it.
-            if (self.capServer(ent.iden)) |server| {
-                // Drain the request lane for this slot, not just one request.
-                // `serveOneNB` stops when the lane is empty or the reply lane is
-                // full, so the loop is bounded by the client's in-flight depth.
-                // It also returns true when it takes a request but holds it (a
-                // `waitFor` whose target is still running); only wake the reply
-                // lane when a reply actually advanced it.
-                const reply_head = server.pipe.lane(cap.ask_base + 1).head;
-                while (true) {
-                    const before = reply_head.*;
-                    if (!server.serveOneNB()) break;
-                    if (reply_head.* != before) {
-                        self.wake(self.resolveKernel(@intFromPtr(reply_head)), std.math.maxInt(u32));
-                    }
-                    worked = true;
+            var progressed = false;
+            var remaining = slots;
+            while (remaining > 0) : (remaining -= 1) {
+                const next = core.nextSlot(core.local.pos) orelse break;
+                const slot = next.slot;
+                const ent = next.ent;
+                core.local.pos = slot;
+                const env = self.lookup(ent.iden) orelse continue;
+                // A done environment leaves the schedule, so `run` ends when
+                // the last one does.
+                if (env.isDone()) {
+                    core.unset(.{ .phase = slot, .len = ent.len }, ent.iden) catch {};
+                    continue;
                 }
+                // The slot belongs to this environment: run it, or spend it on
+                // whatever blocks it. When the budget is gone the core moves on.
+                const budget = self.config.round_cycles * @as(u64, ent.len) / Schedule.round_units;
+                var worked = self.advance(core_id, core, self.env.runner, ent.iden, env, budget).progress;
+                if (self.serviceCap(ent.iden)) worked = true;
+                if (worked) progressed = true;
             }
-            if (worked) idle = 0 else idle += 1;
             // A full pass with no progress means every remaining environment is
-            // parked; sleep until another core wakes us.
-            if (idle > self.envCount()) {
-                self.env.idle(core_id);
-                idle = 0;
+            // parked. Sleep until another core wakes us; do not spin.
+            if (!progressed) {
+                _ = self.pollInterrupts(core_id);
+                if (!core.wake_pending.swap(false, .acquire)) {
+                    self.env.idle(core_id);
+                }
             }
         }
     }
@@ -289,7 +303,11 @@ pub const Kernel = struct {
     /// whole region is mapped there.
     pub fn create(self: *Kernel, caller: ID, block: HWAddr, root: ?cap.PttNode, config: ?ECallConfig) !ID {
         if ((block & (Space.PAGE_BYTES - 1)) != 0) return error.NotMapped;
-        try self.refcounts.takeKernel(block);
+        // claimControl accepts a free page or one the boot explicitly
+        // reserved, and rejects a page already serving as a control block or
+        // page-table node. That makes a repeated create with the same page a
+        // clean failure instead of overwriting a live environment.
+        try self.refcounts.claimControl(block);
         errdefer self.refcounts.cancelKernel(block);
         const kva = try self.env.mount(null, block, Space.PAGE_BYTES);
         const env: *align(Space.PAGE_BYTES) VMEnv = @ptrFromInt(kva);
@@ -301,7 +319,7 @@ pub const Kernel = struct {
     /// block page exists before any environment does and so is never mounted.
     pub fn reserve(self: *Kernel, block: HWAddr) !void {
         if ((block & (Space.PAGE_BYTES - 1)) != 0) return error.NotMapped;
-        try self.refcounts.takeKernel(block);
+        try self.refcounts.reserveKernel(block);
     }
 
     /// initEnv fills in `env` in place and records it under a fresh identity.
@@ -309,19 +327,21 @@ pub const Kernel = struct {
         const id = self.nextID();
         if (root) |r| {
             // Caller-built tree: take a reference on the root and never
-            // allocate a table for this environment.
+            // allocate a table for this environment. The root must be a live
+            // page-table node run at the top radix level.
+            if (r.level != ROOT_LEVEL or r.count == 0) return error.NotMapped;
             self.refcounts.refKernel(r.base) catch return error.NotMapped;
-            const root_kva = self.env.mount(null, r.base, Space.PAGE_BYTES) catch {
-                self.refcounts.unrefKernel(r.base);
-                return error.NotMapped;
-            };
+            errdefer self.refcounts.unrefKernel(r.base);
+            const root_kva = self.env.mount(null, r.base, Space.PAGE_BYTES) catch return error.NotMapped;
             env.* = .{
+                .id = id,
                 .parent = caller,
                 .ptnode_root = r,
                 .vm = .{ .thread = .{}, .space = Space.initRoot(root_kva, self.a) },
             };
         } else {
             env.* = .{
+                .id = id,
                 .parent = caller,
                 .vm = .{ .thread = .{}, .space = Space.init(self.a) },
             };
@@ -330,12 +350,16 @@ pub const Kernel = struct {
         if (config) |cfg| env.ecall = try self.attachEcall(caller, cfg);
         self.envs_mu.lock();
         defer self.envs_mu.unlock();
-        try self.envs.put(self.a, id, env);
+        try self.envs.put(id, env);
         return id;
     }
 
     fn nextID(self: *Kernel) ID {
-        return self.last_id.fetchAdd(1, .seq_cst) + 1;
+        while (true) {
+            const id = self.last_id.fetchAdd(1, .seq_cst) +% 1;
+            // Identity 0 is the kernel; skip it if the counter ever wraps.
+            if (id != 0) return id;
+        }
     }
 
     /// sched places `id` at the span `slice` names on its core. A slice whose
@@ -381,6 +405,30 @@ pub const Kernel = struct {
     pub fn mount(self: *Kernel, id: ID, at: u64, hw: HWAddr, bytes: u64) !void {
         const env = self.lookup(id) orelse return error.EnvNotFound;
         try env.mount(&self.refcounts, at, hw, bytes);
+        if (env.vm.space.external) self.registerSpaceTables(env);
+    }
+
+    fn registerSpaceTables(self: *Kernel, env: *VMEnv) void {
+        const TableCtx = struct {
+            refs: *Refcounts,
+            fn visit(ctx: *@This(), hw: u64, level: u4) void {
+                ctx.refs.registerSpaceNode(hw, level) catch {};
+            }
+        };
+        var ctx = TableCtx{ .refs = &self.refcounts };
+        env.vm.space.forEachTable(&ctx, TableCtx.visit);
+    }
+
+    fn forgetSpaceTables(self: *Kernel, env: *VMEnv) void {
+        const TableCtx = struct {
+            refs: *Refcounts,
+            fn visit(ctx: *@This(), hw: u64, level: u4) void {
+                _ = level;
+                ctx.refs.forgetSpaceNode(hw);
+            }
+        };
+        var ctx = TableCtx{ .refs = &self.refcounts };
+        env.vm.space.forEachTable(&ctx, TableCtx.visit);
     }
 
     /// unmount drops the mappings for `[at, at + len)` in `id`'s address space
@@ -394,22 +442,24 @@ pub const Kernel = struct {
     /// the hardware pages behind it. `svc.cap.span` is still typed against the
     /// emulator's `Space`, so the kernel cannot call it yet; nothing relies on
     /// minting.
-
     /// mintSpace resolves `[addr, addr + len)` in `caller_id`'s own space to
     /// the prefix of hardware pages behind it. A capability names one run, so
     /// the pages must be physically contiguous and the span a power of two.
     pub fn mintSpace(self: *Kernel, caller_id: ID, addr: u64, len: u64) cap.Error!cap.MemPrefix {
         if (len == 0) return error.CapDecryptFailed;
         const env = self.lookup(caller_id) orelse return error.NotMapped;
-        if (!env.mu.tryLock()) return error.NotMapped;
-        defer env.mu.unlock();
+        env.lock();
+        defer env.unlock();
         const space = &env.vm.space;
 
         const page_bytes: u64 = Space.PAGE_BYTES;
         const first = std.mem.alignBackward(u64, addr, page_bytes);
         const end = std.math.add(u64, addr, len) catch return error.NotMapped;
+        if (end > std.math.maxInt(u64) - (page_bytes - 1)) return error.NotMapped;
         const last = std.mem.alignForward(u64, end, page_bytes);
+        if (last <= first) return error.NotMapped;
         const count = (last - first) >> Space.PAGE_LOG_BYTES;
+        const bytes = std.math.mul(u64, count, page_bytes) catch return error.NotMapped;
 
         const head = space.resolve(first) catch return error.NotMapped;
         var i: u64 = 1;
@@ -420,7 +470,6 @@ pub const Kernel = struct {
             if (hw != head + i * page_bytes) return error.NotContiguous;
         }
 
-        const bytes = count * page_bytes;
         if (bytes & (bytes - 1) != 0) return error.NotContiguous;
         return .{
             .start = @intCast(head),
@@ -465,6 +514,24 @@ pub const Kernel = struct {
     /// is done with the identity after this returns.
     pub fn destroy(self: *Kernel, target: ID) cap.Error!cap.MemPrefix {
         const env = self.lookup(target) orelse return error.NotMapped;
+        // Claim the environment for teardown under its lock. This refuses a
+        // running environment even when its space is caller-built (where the
+        // page-table walk below is skipped), and makes concurrent destroys
+        // agree on one winner instead of double-freeing the control block.
+        env.lock();
+        switch (env.status) {
+            .running, .destroying => {
+                env.unlock();
+                return error.NotMapped;
+            },
+            else => {
+                self.clearWatchersLocked(env);
+                self.clearEcallWaitLocked(env);
+                env.status = .{ .destroying = .{} };
+            },
+        }
+        env.unlock();
+
         // A kernel-owned space releases its mounts by walking; a caller-built
         // space is the caller's to unwind, and walking it is not the kernel's
         // job. Leaked references are safe: a referenced page is never reused.
@@ -472,20 +539,24 @@ pub const Kernel = struct {
             env.unmapAll(&self.refcounts) catch return error.NotMapped;
         }
         self.unschedule(target);
-        if (env.cap_buf) |buf| self.a.free(buf);
-        env.vm.space.deinit();
+        // Remove from the identity table before tearing down the control
+        // block, so no new lookup can observe it mid-destroy.
         self.envs_mu.lock();
         _ = self.envs.remove(target);
         self.envs_mu.unlock();
+        if (env.cap_buf) |buf| self.a.free(buf);
+        if (env.vm.space.external) self.forgetSpaceTables(env);
+        env.vm.space.deinit();
         // The environment lives in its control block; translate its kernel
         // address back to the hardware page the capability names.
         if (env.ptnode_root) |r| self.refcounts.unrefKernel(r.base);
         const hw = self.env.resolve(null, @intFromPtr(env)) catch @intFromPtr(env);
-        self.refcounts.releaseKernel(hw) catch {};
-        // Zero the control page before handing it back.
-        const kva = self.env.mount(null, hw, Space.PAGE_BYTES) catch @intFromPtr(env);
-        const page: [*]u8 = @ptrFromInt(kva);
+        // Zero the control page while the kernel still owns it, then hand the
+        // page back. Clearing it before releasing avoids racing a concurrent
+        // claim of the same free page.
+        const page: [*]u8 = @ptrFromInt(@intFromPtr(env));
         @memset(page[0..@intCast(Space.PAGE_BYTES)], 0);
+        self.refcounts.releaseKernel(hw) catch return error.NotEmpty;
         return pagePrefix(hw);
     }
 
@@ -509,13 +580,15 @@ pub const Kernel = struct {
     /// setRoot installs `root` as `target`'s caller-provided page-table root.
     pub fn setRoot(self: *Kernel, target: ID, root: cap.PttNode) cap.Error!void {
         const env = self.lookup(target) orelse return error.NotMapped;
+        if (root.level != ROOT_LEVEL or root.count == 0) return error.BadIndex;
         env.lock();
         defer env.unlock();
         if (env.isRunningLocked()) return error.NotMapped;
-        const root_kva = self.env.mount(null, root.base, Space.PAGE_BYTES) catch return error.NotMapped;
         self.refcounts.refKernel(root.base) catch return error.NotMapped;
+        errdefer self.refcounts.unrefKernel(root.base);
+        const root_kva = self.env.mount(null, root.base, Space.PAGE_BYTES) catch return error.NotMapped;
         if (env.ptnode_root) |old| self.refcounts.unrefKernel(old.base);
-        if (!env.vm.space.external) env.vm.space.deinit();
+        env.vm.space.deinit();
         env.ptnode_root = root;
         env.vm.space = Space.initRoot(root_kva, self.a);
     }
@@ -525,14 +598,20 @@ pub const Kernel = struct {
     pub fn ptnodeCreate(self: *Kernel, caller: ID, mem: cap.MemPrefix, count: u16, level: u8) cap.Error!cap.NodeInfo {
         _ = caller;
         if (level > 3) return error.BadIndex;
-        if (count == 0) return error.BadIndex;
+        if (count == 0 or !std.math.isPowerOfTwo(count)) return error.BadIndex;
+        if (mem.log_size < Space.PAGE_LOG_BYTES) return error.BadIndex;
         const page_bytes: u64 = Space.PAGE_BYTES;
+        if ((@as(u64, mem.start) & (page_bytes - 1)) != 0) return error.BadIndex;
         if (mem.bytes() != @as(u64, count) * page_bytes) return error.BadIndex;
         const hw: u64 = mem.start;
         var i: u64 = 0;
         while (i < count) : (i += 1) {
-            self.refcounts.takeKernel(hw + i * page_bytes) catch return error.NotEmpty;
+            self.refcounts.claimNode(hw + i * page_bytes, @intCast(level)) catch {
+                self.releaseClaimedNodes(hw, i);
+                return error.NotEmpty;
+            };
         }
+        errdefer self.releaseClaimedNodes(hw, count);
         i = 0;
         while (i < count) : (i += 1) {
             const kva = self.env.mount(null, hw + i * page_bytes, page_bytes) catch return error.NotMapped;
@@ -542,18 +621,60 @@ pub const Kernel = struct {
         return .{ .base = hw, .count = count, .level = level };
     }
 
+    fn releaseClaimedNodes(self: *Kernel, hw: u64, count: u64) void {
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        var i: u64 = 0;
+        while (i < count) : (i += 1) self.refcounts.cancelKernel(hw + i * page_bytes);
+    }
+
     /// ptnodeDestroy turns a node run back into the frame prefix it was made
     /// from, failing while any node is still referenced.
     pub fn ptnodeDestroy(self: *Kernel, caller: ID, node: cap.PttNode) cap.Error!cap.MemPrefix {
         _ = caller;
         const page_bytes: u64 = Space.PAGE_BYTES;
+        if (node.count == 0 or !std.math.isPowerOfTwo(node.count)) return error.BadIndex;
+        if ((@as(u64, node.base) & (page_bytes - 1)) != 0) return error.BadIndex;
         const hw: u64 = node.base;
-        var i: u64 = 0;
-        while (i < node.count) : (i += 1) {
-            const page = hw + i * page_bytes;
-            self.refcounts.releaseKernel(page) catch return error.NotEmpty;
-        }
+        self.refcounts.destroyNodes(hw, node.count, node.level) catch |err| switch (err) {
+            error.NotEmpty => return error.NotEmpty,
+            else => return error.NotMapped,
+        };
         return .{ .start = @intCast(hw), .log_size = @intCast(std.math.log2_int(u64, @as(u64, node.count) * page_bytes)) };
+    }
+
+    /// nodePage validates that `node`'s `index`-th page is still a live node
+    /// page at `node.level`, then returns a pointer to its table entries.
+    fn nodePage(self: *Kernel, node: cap.PttNode, index: u16) cap.Error![*]Space.Entry {
+        if (index >= node.count) return error.BadIndex;
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        const page_hw = @as(u64, node.base) + @as(u64, index) * page_bytes;
+        self.refcounts.checkNode(page_hw, node.level) catch return error.NotMapped;
+        const kva = self.env.mount(null, page_hw, page_bytes) catch return error.NotMapped;
+        return @ptrFromInt(kva);
+    }
+
+    /// frameHw validates a page range inside a frame capability and returns
+    /// the hardware address of its first page.
+    fn frameHw(frame: cap.MemPrefix, frame_off: u32, pages: u64) cap.Error!u64 {
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        if (frame.log_size < Space.PAGE_LOG_BYTES) return error.BadIndex;
+        if ((@as(u64, frame.start) & (page_bytes - 1)) != 0) return error.BadIndex;
+        const total_pages = frame.bytes() >> Space.PAGE_LOG_BYTES;
+        const end_off = @as(u64, frame_off) + pages;
+        if (end_off < frame_off or end_off > total_pages) return error.BadIndex;
+        return @as(u64, frame.start) + @as(u64, frame_off) * page_bytes;
+    }
+
+    fn releaseEntry(self: *Kernel, level: u4, e: Space.Entry) void {
+        if (!Space.entryPresent(e)) return;
+        const phys = Space.entryPaddr(e);
+        if (level == 0) {
+            self.refcounts.release(phys);
+        } else if (Space.entryIsBlock(e, level)) {
+            self.refcounts.releaseBlock(phys, level);
+        } else {
+            self.refcounts.unrefKernel(phys);
+        }
     }
 
     /// ptnodePutEntry installs a leaf mapping in `node`, entry `slot`, backed
@@ -561,14 +682,13 @@ pub const Kernel = struct {
     pub fn ptnodePutEntry(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, prot: cap.Prot) cap.Error!void {
         _ = caller;
         if (slot >= 512) return error.BadIndex;
-        if (index >= node.count) return error.BadIndex;
         if (node.level != 0) return error.BadIndex;
-        const page_bytes: u64 = Space.PAGE_BYTES;
-        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
-        const t: [*]Space.Entry = @ptrFromInt(kva);
-        const frame_hw = @as(u64, frame.start) + @as(u64, frame_off) * page_bytes;
+        const frame_hw = try frameHw(frame, frame_off, 1);
+        const t = try self.nodePage(node, index);
         self.refcounts.acquire(frame_hw) catch return error.NotEmpty;
+        const old = t[slot];
         t[slot] = Space.encodeLeaf(frame_hw, .{ .read = prot.read, .write = prot.write, .execute = prot.execute });
+        self.releaseEntry(node.level, old);
     }
 
     /// ptnodePutRange installs `count` consecutive leaf mappings in `node`,
@@ -578,16 +698,25 @@ pub const Kernel = struct {
         _ = caller;
         if (count == 0) return;
         if (@as(u32, slot) + @as(u32, count) > 512) return error.BadIndex;
-        if (index >= node.count) return error.BadIndex;
         if (node.level != 0) return error.BadIndex;
+        const first_hw = try frameHw(frame, frame_off, count);
+        const t = try self.nodePage(node, index);
         const page_bytes: u64 = Space.PAGE_BYTES;
-        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
-        const t: [*]Space.Entry = @ptrFromInt(kva);
         var i: u64 = 0;
         while (i < count) : (i += 1) {
-            const frame_hw = @as(u64, frame.start) + (@as(u64, frame_off) + i) * page_bytes;
-            self.refcounts.acquire(frame_hw) catch return error.NotEmpty;
-            t[@as(usize, slot) + @as(usize, @intCast(i))] = Space.encodeLeaf(frame_hw, .{ .read = prot.read, .write = prot.write, .execute = prot.execute });
+            self.refcounts.acquire(first_hw + i * page_bytes) catch {
+                var j: u64 = 0;
+                while (j < i) : (j += 1) self.refcounts.release(first_hw + j * page_bytes);
+                return error.NotEmpty;
+            };
+        }
+        const enc = Space.encodeLeaf(first_hw, .{ .read = prot.read, .write = prot.write, .execute = prot.execute });
+        i = 0;
+        while (i < count) : (i += 1) {
+            const dst: usize = @as(usize, slot) + @as(usize, @intCast(i));
+            const old = t[dst];
+            t[dst] = if (i == 0) enc else Space.encodeLeaf(first_hw + i * page_bytes, .{ .read = prot.read, .write = prot.write, .execute = prot.execute });
+            self.releaseEntry(node.level, old);
         }
     }
 
@@ -598,16 +727,16 @@ pub const Kernel = struct {
         _ = caller;
         if (level == 0 or level > Space.max_block_level) return error.BadIndex;
         if (slot >= 512) return error.BadIndex;
-        if (index >= node.count) return error.BadIndex;
         if (node.level != level) return error.BadIndex;
-        const page_bytes: u64 = Space.PAGE_BYTES;
         const size = @as(u64, 1) << @intCast(12 + 9 * @as(u6, level));
-        const frame_hw = @as(u64, frame.start) + @as(u64, frame_off) * page_bytes;
+        const block_pages = size >> Space.PAGE_LOG_BYTES;
+        const frame_hw = try frameHw(frame, frame_off, block_pages);
         if (frame_hw & (size - 1) != 0) return error.BadIndex;
-        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
-        const t: [*]Space.Entry = @ptrFromInt(kva);
+        const t = try self.nodePage(node, index);
         self.refcounts.acquireBlock(frame_hw, level) catch return error.NotEmpty;
+        const old = t[slot];
         t[slot] = Space.encodeBlock(frame_hw, level, .{ .read = prot.read, .write = prot.write, .execute = prot.execute });
+        self.releaseEntry(node.level, old);
     }
 
     /// ptnodePutIndex installs an index entry in `node`, entry `slot`, pointing
@@ -615,14 +744,16 @@ pub const Kernel = struct {
     pub fn ptnodePutIndex(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, child: cap.PttNode, child_index: u16) cap.Error!void {
         _ = caller;
         if (slot >= 512) return error.BadIndex;
-        if (index >= node.count or child_index >= child.count) return error.BadIndex;
+        if (child.count == 0 or child_index >= child.count) return error.BadIndex;
         if (node.level == 0 or @as(u8, node.level) != @as(u8, child.level) + 1) return error.BadIndex;
         const page_bytes: u64 = Space.PAGE_BYTES;
-        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
-        const t: [*]Space.Entry = @ptrFromInt(kva);
         const child_page = @as(u64, child.base) + @as(u64, child_index) * page_bytes;
+        const t = try self.nodePage(node, index);
+        self.refcounts.checkNode(child_page, child.level) catch return error.NotMapped;
         self.refcounts.refKernel(child_page) catch return error.NotMapped;
+        const old = t[slot];
         t[slot] = Space.encodeIndex(child_page);
+        self.releaseEntry(node.level, old);
     }
 
     /// ptnodeGet reads `node`, entry `slot` and describes the capability it
@@ -630,10 +761,7 @@ pub const Kernel = struct {
     pub fn ptnodeGet(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16) cap.Error!cap.EntryInfo {
         _ = caller;
         if (slot >= 512) return error.BadIndex;
-        if (index >= node.count) return error.BadIndex;
-        const page_bytes: u64 = Space.PAGE_BYTES;
-        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
-        const t: [*]Space.Entry = @ptrFromInt(kva);
+        const t = try self.nodePage(node, index);
         const e: Space.Entry = t[slot];
         if (!Space.entryPresent(e)) return error.NotMounted;
         const phys = Space.entryPaddr(e);
@@ -647,12 +775,9 @@ pub const Kernel = struct {
     /// ptnodeList reads `count` raw entries from `node`, starting at `offset`.
     pub fn ptnodeList(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, offset: u16, count: u16) cap.Error!cap.ListResult {
         _ = caller;
-        if (index >= node.count) return error.BadIndex;
         if (count > cap.list_count) return error.BadIndex;
         if (@as(u32, offset) + @as(u32, count) > 512) return error.BadIndex;
-        const page_bytes: u64 = Space.PAGE_BYTES;
-        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
-        const t: [*]Space.Entry = @ptrFromInt(kva);
+        const t = try self.nodePage(node, index);
         var result: cap.ListResult = .{ .len = count };
         var i: u16 = 0;
         while (i < count) : (i += 1) result.entries[i] = t[offset + i];
@@ -663,21 +788,9 @@ pub const Kernel = struct {
     pub fn ptnodeDelete(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16) cap.Error!void {
         _ = caller;
         if (slot >= 512) return error.BadIndex;
-        if (index >= node.count) return error.BadIndex;
-        const page_bytes: u64 = Space.PAGE_BYTES;
-        const kva = self.env.mount(null, @as(u64, node.base) + @as(u64, index) * page_bytes, page_bytes) catch return error.NotMapped;
-        const t: [*]Space.Entry = @ptrFromInt(kva);
+        const t = try self.nodePage(node, index);
         const e: Space.Entry = t[slot];
-        if (Space.entryPresent(e)) {
-            const phys = Space.entryPaddr(e);
-            if (node.level == 0) {
-                self.refcounts.release(phys);
-            } else if (Space.entryIsBlock(e, node.level)) {
-                self.refcounts.releaseBlock(phys, node.level);
-            } else {
-                self.refcounts.unrefKernel(phys);
-            }
-        }
+        if (Space.entryPresent(e)) self.releaseEntry(node.level, e);
         t[slot] = 0;
     }
 
@@ -687,9 +800,7 @@ pub const Kernel = struct {
         for (self.cores) |*core| {
             core.lock();
             defer core.unlock();
-            while (core.shared.sched.sliceOf(id)) |ts| {
-                core.shared.sched.unset(ts, id) catch break;
-            }
+            _ = core.shared.sched.removeAll(id);
         }
     }
 
@@ -710,60 +821,105 @@ pub const Kernel = struct {
         return self.envs.count();
     }
 
-    /// await handles an AWAIT. The watch set lives in guest memory; the kernel
-    /// records it as the waiting status, registers it in the lock index, and
-    /// then re-checks it. A word that changed before the registration would
-    /// have missed its notify, so the env is woken for it. Either way the guest
-    /// resumes on its next scheduling, with `wake` having wired the changed
-    /// index into a0.
+    /// await handles an AWAIT. The watch array stays in guest memory only for
+    /// the duration of registration; resolved watcher slots live in the fixed
+    /// array in VMEnv, so a wait never allocates.
     pub fn await(self: *Kernel, caller: ID, len: u64, ptr: u64) void {
         const env = self.lookup(caller) orelse return;
+        const core = env.runningCore() orelse 0;
+        self.awaitOn(caller, len, ptr, core);
+    }
+
+    /// awaitOn registers watches on `core`, which is the core the trapping
+    /// caller is running on. The trap path passes its core directly instead of
+    /// re-deriving it from the environment status.
+    fn awaitOn(self: *Kernel, caller: ID, len: u64, ptr: u64, core: u32) void {
+        const env = self.lookup(caller) orelse return;
+        if (len == 0 or len > max_watchers) {
+            env.setStatus(.{ .preempted = .{} });
+            return;
+        }
+        const n: usize = @intCast(len);
+        const wait_mask = self.serviceMask(caller, core);
+        env.lock();
+        defer env.unlock();
+        self.clearWatchersLocked(env);
+        env.wait_mask = wait_mask;
+        env.wait_cause = 0;
+        env.watch_len = 0;
+        env.status = .{ .waiting = .{ .ptr = ptr, .len = @intCast(n) } };
         const space = &env.vm.space;
-        const n: u64 = @min(len, self.config.await_max);
 
-        // 1. Record the watch set, aliasing the guest's own bytes.
-        const watch_phys = space.resolve(ptr) catch return;
-        const watching = @as([*]const faayn.WatchAny, @ptrFromInt(watch_phys))[0..@intCast(n)];
-        env.setStatus(.{ .waiting = watching });
-
-        // 2. Register every watch in the lock index.
-        var i: u64 = 0;
+        // 1. Copy and resolve each watch into the fixed slots.
+        var i: usize = 0;
         while (i < n) : (i += 1) {
-            const watch = readWatch(space, ptr, i) catch continue;
-            const phys = space.resolve(watch.address()) catch watch.address();
-            self.park(caller, phys) catch {};
-            // Parking on a bound interrupt word re-arms its line, so the driver
-            // only has to acknowledge the device and sleep.
+            const watch = readWatch(space, ptr, i) catch {
+                env.status = .{ .preempted = .{} };
+                return;
+            };
+            const phys = space.resolve(watch.address()) catch {
+                env.status = .{ .preempted = .{} };
+                return;
+            };
+            env.watchers[i].addr = phys;
+            const src = self.wake_pubsub.lastSource(phys);
+            if (src != 0) env.wait_cause = src;
             self.unmaskRouted(phys);
         }
 
-        // 3. Re-check: a change that happened before we registered would have
-        // missed its notify, so wake on it now.
+        // 2. Subscribe the owning core in each bucket and snapshot cursors.
         i = 0;
         while (i < n) : (i += 1) {
-            const watch = readWatch(space, ptr, i) catch continue;
-            const cur = space.loadW(@intCast(watch.address())) catch continue;
-            if (watch.changed(cur)) {
-                // The env was never actually parked on the word (its change
-                // predates the registration), so drop every entry step 2 added
-                // before waking it. A stale entry would wake the env again on a
-                // later notify at an address it no longer watches.
-                self.locks.drop(self.a, caller);
-                env.wake();
-                break;
+            const addr = env.watchers[i].addr;
+            env.watch_seq[i] = self.wake_pubsub.seqOf(addr);
+            self.wake_pubsub.subscribe(&env.watchers[i], addr, env.wait_mask);
+        }
+        env.watch_len = @intCast(n);
+
+        // 3. Re-check: a change before registration must wake immediately.
+        i = 0;
+        while (i < n) : (i += 1) {
+            if (self.watchChangedLocked(env, i, ptr)) {
+                self.clearWatchersLocked(env);
+                env.vm.thread.setRet(@intCast(i));
+                env.vm.thread.incrPC();
+                env.status = .{ .preempted = .{} };
+                return;
             }
         }
+    }
 
-        // The environment is parked; return to the scheduler so another one
-        // can run. Do not busy-wait here: a blocked caller has already given
-        // up its slice, and spinning out `round_cycles` in the kernel is pure
-        // overhead (ruinous under QEMU's TCG, where PAUSE is very slow).
+    fn watchChangedLocked(self: *Kernel, env: *VMEnv, i: usize, ptr: u64) bool {
+        _ = self;
+        const watch = readWatch(&env.vm.space, ptr, i) catch return true;
+        const cur = loadWord(&env.vm.space, watch.address()) catch return true;
+        return watch.changed(cur);
+    }
+
+    /// clearWatchersLocked removes every active watcher subscription. The
+    /// caller must hold env.mu.
+    fn clearWatchersLocked(self: *Kernel, env: *VMEnv) void {
+        var i: usize = 0;
+        while (i < env.watch_len) : (i += 1) {
+            self.wake_pubsub.unsubscribe(&env.watchers[i]);
+        }
+        env.watch_len = 0;
+        env.wait_cause = 0;
+    }
+
+    /// clearEcallWaitLocked removes the handler dependency subscription. The
+    /// caller must hold env.mu.
+    fn clearEcallWaitLocked(self: *Kernel, env: *VMEnv) void {
+        if (!env.ecall_wait_active) return;
+        self.ecall_pubsub.unsubscribe(&env.ecall_waiter);
+        env.ecall_wait_active = false;
     }
 
     /// exit records that `caller` stopped with `status`.
     pub fn exit(self: *Kernel, caller: ID, status: u64) void {
         const env = self.lookup(caller) orelse return;
         env.finish(status);
+        self.publishEcallProgress(env);
         const ev_end: cap.Stop = .{ .kind = .exited, .code = status };
         // The creator is the one that calls `waitFor`, and its server holds the
         // pending request. Answer it directly. A waiter that is not the parent
@@ -772,7 +928,7 @@ pub const Kernel = struct {
         if (self.lookup(env.parent)) |parent| {
             if (parent.cap) |*server| {
                 if (server.halted(caller, ev_end)) {
-                    self.wake(self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32));
+                    self.publishWake(self.wake_pubsub, self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32), caller);
                 }
             }
         }
@@ -796,26 +952,19 @@ pub const Kernel = struct {
             return;
         };
         env.stop(s);
+        self.publishEcallProgress(env);
         if (server.halted(caller, s)) {
-            self.wake(self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32));
+            self.publishWake(self.wake_pubsub, self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32), caller);
         }
     }
 
-    /// notify wakes at most `num_waiter` waiters at the guest address `addr`.
+    /// notify publishes a hardware-address event for at most `num_waiter`
+    /// wakeups. Publishing does not schedule or context switch the caller.
     pub fn notify(self: *Kernel, caller: ID, addr: u64, num_waiter: u32) void {
         const env = self.lookup(caller) orelse return;
         const va = addr & ~@as(u64, 3);
-        const phys = env.vm.space.resolve(va) catch va;
-        self.wake(phys, num_waiter);
-    }
-
-    /// park records that `id` is waiting on the word at `addr`. The lock index
-    /// is by physical address, so a later wake reaches it without scanning. The
-    /// belief is not taken: it is read back from the guest's own watch set when
-    /// the env is woken, which is also what lets a 64-bit watch park without
-    /// narrowing its value.
-    fn park(self: *Kernel, id: ID, addr: HWAddr) !void {
-        try self.locks.add(self.a, id, addr);
+        const phys = env.vm.space.resolve(va) catch return;
+        self.publishWake(self.wake_pubsub, phys, num_waiter, caller);
     }
 
     /// currentOf returns the identity `core_id` is running, or 0 when it is
@@ -825,58 +974,231 @@ pub const Kernel = struct {
         return self.cores[core_id].local.ctx.identity;
     }
 
+    /// serviceCap drains the capability server attached to `id` and wakes the
+    /// reply-lane waiters whenever a response advances the lane. Nested
+    /// scheduling runs cause VMs outside their own slot, so their capability
+    /// servers must be driven here too, not only for the slot's owner.
+    fn serviceCap(self: *Kernel, id: ID) bool {
+        const server = self.capServer(id) orelse return false;
+        const request_tail = server.pipe.lane(cap.ask_base).tail;
+        const reply_head = server.pipe.lane(cap.ask_base + 1).head;
+        var worked = false;
+        while (true) {
+            const before_reply = reply_head.*;
+            const before_tail = request_tail.*;
+            if (!server.serveOneNB()) break;
+            // Consuming a request advances the request lane's tail, which may
+            // release a client parked in produce waiting for room. A held
+            // waitFor produces no reply, so the tail wake is the only wake it
+            // gets.
+            if (request_tail.* != before_tail) {
+                self.publishWake(self.wake_pubsub, self.resolveKernel(@intFromPtr(request_tail)), std.math.maxInt(u32), id);
+            }
+            if (reply_head.* != before_reply) {
+                self.publishWake(self.wake_pubsub, self.resolveKernel(@intFromPtr(reply_head)), std.math.maxInt(u32), id);
+            }
+            worked = true;
+        }
+        return worked;
+    }
+
     /// Advance is what one scheduling slot for an environment accomplished:
     /// the cycles it used and whether anything moved.
     const Advance = struct { used: u64 = 0, progress: bool = false };
 
-    /// advance spends up to `budget` cycles of `core_id`'s slot working for
-    /// `id`'s environment. A runnable environment is run; an environment
-    /// blocked on a forwarded ecall gets its queue serviced, and if the parent
-    /// that owes it an answer must run, the parent is run too -- recursively,
-    /// because the parent may itself be blocked on its own parent. The current
-    /// environment is the priority; when the budget is gone the caller moves on
-    /// to the next slot.
-    fn advance(self: *Kernel, core_id: u32, core: *Core, runner: Env.Runner, id: ID, env: *VMEnv, budget: u64) Advance {
-        if (budget == 0) return .{};
-        if (!env.isEcall()) {
-            if (self.runGuest(core_id, core, runner, id, env, budget)) |used| {
-                return .{ .used = used, .progress = true };
+    /// MaxVisited bounds the cause chain explored in one slot. A slot's
+    /// recursive cause walk never needs to visit the same identity twice, and
+    /// bounding it guarantees termination even if two blocked VMs reference
+    /// each other (for example a parent waiting on a child that forwards its
+    /// ecall back to the parent).
+    const MaxVisited = 32;
+
+    const Visited = struct {
+        ids: [MaxVisited]ID = @splat(0),
+        len: usize = 0,
+
+        fn contains(self: *const Visited, id: ID) bool {
+            var i: usize = 0;
+            while (i < self.len) : (i += 1) {
+                if (self.ids[i] == id) return true;
             }
-            return .{};
+            return false;
         }
 
+        fn add(self: *Visited, id: ID) bool {
+            if (id == 0 or self.len >= MaxVisited or self.contains(id)) return false;
+            self.ids[self.len] = id;
+            self.len += 1;
+            return true;
+        }
+    };
+
+    /// CausePicker picks the next candidate after `cursor` in identity order,
+    /// wrapping to the smallest candidate. It needs no temporary allocation and
+    /// gives every cause a bounded turn instead of probabilistic fairness.
+    const CausePicker = struct {
+        first: ID = 0,
+        next: ID = 0,
+        cursor: ID,
+        skip: ID,
+        visited: *const Visited,
+
+        fn offer(self: *CausePicker, cand: ID) void {
+            if (cand == 0 or cand == self.skip or self.visited.contains(cand)) return;
+            if (self.first == 0 or cand < self.first) self.first = cand;
+            if (cand > self.cursor and (self.next == 0 or cand < self.next)) self.next = cand;
+        }
+
+        fn result(self: *const CausePicker) ?ID {
+            if (self.next != 0) return self.next;
+            if (self.first != 0) return self.first;
+            return null;
+        }
+    };
+
+    /// advance spends up to `budget` cycles of `core_id`'s slot working for
+    /// `id`'s environment. A runnable environment is run. A blocked one is
+    /// serviced at its ecall queue and, if it still cannot run, the slot is
+    /// handed to one of the VMs that can unblock it, chosen at random, for the
+    /// rest of the slice. That walk recurses until the budget is spent or no
+    /// unvisited cause can make progress.
+    fn advance(self: *Kernel, core_id: u32, core: *Core, runner: Env.Runner, id: ID, env: *VMEnv, budget: u64) Advance {
+        var visited = Visited{};
+        _ = visited.add(id);
+        return self.advanceRec(core_id, core, runner, id, env, budget, &visited);
+    }
+
+    fn advanceRec(self: *Kernel, core_id: u32, core: *Core, runner: Env.Runner, id: ID, env: *VMEnv, budget: u64, visited: *Visited) Advance {
+        if (budget == 0 or id == 0) return .{};
+        if (self.lookup(id) == null) return .{};
+        if (env.isDone()) return .{};
+
+        var result = Advance{};
+
+        // A nested cause VM runs outside its own slot, so drive its capability
+        // server (notify/requests) as part of its slice.
+        if (self.serviceCap(id)) result.progress = true;
+        if (self.lookup(id) == null) return result;
+
+        // A blocked environment checks its own watches against the PubSub when
+        // its slot is serviced. Notify itself never walks environments.
+        if (self.serviceWait(env)) result.progress = true;
+        if (self.lookup(id) == null) return result;
+
         // Blocked on a forwarded ecall: put its request on the lane or take
-        // its reply.
-        var result = Advance{ .progress = self.serviceEcall(env) != .blocked };
-        // If that unblocked it, run it with what is left of the slot.
+        // its reply before deciding whether it can run.
+        if (env.isEcall()) {
+            if (self.serviceEcall(env) != .blocked) result.progress = true;
+        }
+
         if (self.runGuest(core_id, core, runner, id, env, budget)) |used| {
             result.used += used;
             result.progress = true;
-            return result;
+            if (self.serviceCap(id)) result.progress = true;
+            if (self.lookup(id) == null) return result;
+            if (env.isDone()) return result;
+            if (result.used >= budget) return result;
+            // A guest that returned while still runnable yielded its slot;
+            // do not spin in the kernel. If it blocked instead (await, fault,
+            // forwarded ecall), spend the rest of the slot on its causes.
+            if (env.isRunnable()) return result;
         }
-        // Otherwise run the parent that owes it an answer, on this slot.
-        const handler_id = env.ecallHandler() orelse return result;
-        const handler = self.lookup(handler_id) orelse return result;
-        if (handler.isDone()) return result;
-        const sub = self.advance(core_id, core, runner, handler_id, handler, budget - @min(budget, result.used));
-        result.used += sub.used;
-        result.progress = result.progress or sub.progress;
-        // The parent may have answered while it ran. This must run even when
-        // `result.progress` is already true, so it is not folded into the `or`.
-        const after = self.serviceEcall(env);
-        result.progress = result.progress or after != .blocked;
-        const rest = budget - @min(budget, result.used);
-        if (self.runGuest(core_id, core, runner, id, env, rest)) |used| {
-            result.used += used;
-            result.progress = true;
+
+        // The environment is blocked. Walk the VMs that can unblock it,
+        // carrying the remaining budget recursively. `visited` makes the walk
+        // terminating even when the cause graph has a cycle.
+        while (result.used < budget) {
+            if (self.lookup(id) == null) return result;
+            const cause_id = self.pickCause(core, id, env, visited) orelse break;
+            if (!visited.add(cause_id)) break;
+            const cause_env = self.lookup(cause_id) orelse continue;
+            if (cause_env.isDone()) continue;
+
+            const remaining = budget - result.used;
+            const sub = self.advanceRec(core_id, core, runner, cause_id, cause_env, remaining, visited);
+            result.used += sub.used;
+            result.progress = result.progress or sub.progress;
+            if (result.used >= budget) break;
+            if (self.lookup(id) == null) return result;
+
+            // The cause may have answered an ecall or notified a watched word.
+            // Claim any update, service the ecall again, then run this env
+            // with what is left of the slice.
+            if (self.serviceWait(env)) result.progress = true;
+            if (self.lookup(id) == null) return result;
+            if (env.isEcall()) {
+                if (self.serviceEcall(env) != .blocked) result.progress = true;
+            }
+            if (self.lookup(id) == null) return result;
+            const rest = budget - result.used;
+            if (self.runGuest(core_id, core, runner, id, env, rest)) |used| {
+                result.used += used;
+                result.progress = true;
+                if (result.used >= budget) break;
+                if (self.lookup(id) == null) return result;
+                if (env.isRunnable()) break;
+            }
         }
         return result;
+    }
+
+    fn pickCause(self: *Kernel, core: *Core, id: ID, env: *VMEnv, visited: *const Visited) ?ID {
+        var picker = CausePicker{
+            .cursor = core.local.cause_cursor,
+            .skip = id,
+            .visited = visited,
+        };
+
+        if (env.isEcall()) {
+            // The handler (creator) is the VM that owes the ecall a reply.
+            if (env.ecallHandler()) |handler| {
+                if (handler != 0 and handler != id and !visited.contains(handler)) {
+                    core.local.cause_cursor = handler;
+                    return handler;
+                }
+            }
+            return null;
+        }
+
+        // A futex-blocked VM is waiting on I/O supplied through shared memory.
+        // Prefer the last publisher of a watched address when PubSub knows one,
+        // then fall back to parent, held waitFor targets, and children.
+        const source = env.waitingCause();
+        if (source != 0) picker.offer(source);
+        if (env.parent != 0) picker.offer(env.parent);
+
+        // If this environment owns a capability server, its held waitFor
+        // targets are the precise causes of a wait on the reply lane. Only an
+        // environment without one falls back to scanning its children.
+        if (env.cap) |*server| {
+            while (!server.mu.tryLock()) std.atomic.spinLoopHint();
+            defer server.mu.unlock();
+            var i: usize = 0;
+            while (i < server.pending_wait_len) : (i += 1) {
+                picker.offer(server.pending_wait[i].target);
+            }
+        } else {
+            const Scan = struct {
+                picker: *CausePicker,
+                parent: ID,
+                fn visit(ctx: *@This(), child: *align(Space.PAGE_BYTES) VMEnv) void {
+                    if (child.parent == ctx.parent) ctx.picker.offer(child.id);
+                }
+            };
+            var scan = Scan{ .picker = &picker, .parent = id };
+            self.envs_mu.lock();
+            self.envs.forEach(&scan, Scan.visit);
+            self.envs_mu.unlock();
+        }
+
+        const chosen = picker.result();
+        if (chosen) |c| core.local.cause_cursor = c;
+        return chosen;
     }
 
     /// runGuest runs `id`'s environment for up to `budget` cycles, or returns
     /// null when it is not runnable. It is the one place a guest is entered.
     fn runGuest(self: *Kernel, core_id: u32, core: *Core, runner: Env.Runner, id: ID, env: *VMEnv, budget: u64) ?u64 {
-        _ = self;
         // A zero budget would arm the slice timer for "now", so it could fire
         // while the kernel is still entering the guest -- before `mscratch`
         // holds a kernel sp -- and fault the trap entry. Skip it; the
@@ -888,7 +1210,14 @@ pub const Kernel = struct {
         const used = runner(core.local.ctx, &env.vm, budget);
         env.cycles += used;
         env.release(core_id, .{ .preempted = .{} });
+        // A handler running may have answered or advanced an ecall dependency.
+        self.publishEcallProgress(env);
         return used;
+    }
+
+    fn publishEcallProgress(self: *Kernel, env: *VMEnv) void {
+        const key = self.resolveKernel(@intFromPtr(env));
+        self.publishWake(self.ecall_pubsub, key, std.math.maxInt(u32), env.id);
     }
 
     /// serviceEcall advances `env`'s side of its forwarded-ecall queue and, when
@@ -897,7 +1226,14 @@ pub const Kernel = struct {
     fn serviceEcall(self: *Kernel, env: *VMEnv) VMEnv.ECallProgress {
         const progress = env.serviceEcall();
         if (progress == .submitted) {
-            if (env.ecallRequestHead()) |head| self.wake(self.resolveKernel(@intFromPtr(head)), std.math.maxInt(u32));
+            if (env.ecallRequestHead()) |head| {
+                self.publishWake(self.wake_pubsub, self.resolveKernel(@intFromPtr(head)), std.math.maxInt(u32), env.id);
+            }
+        }
+        if (progress == .answered) {
+            env.lock();
+            self.clearEcallWaitLocked(env);
+            env.unlock();
         }
         return progress;
     }
@@ -913,7 +1249,24 @@ pub const Kernel = struct {
     /// put it on the queue. It does not advance the guest; the reply does.
     pub fn captureEcall(self: *Kernel, id: ID) void {
         const env = self.lookup(id) orelse return;
+        const handler_id = env.ecallHandler() orelse {
+            env.captureEcall();
+            return;
+        };
+        const core = env.runningCore() orelse 0;
         env.captureEcall();
+        const handler_env = self.lookup(handler_id) orelse return;
+        const key = self.resolveKernel(@intFromPtr(handler_env));
+        const seq = self.ecall_pubsub.seqOf(key);
+        const wait_mask = self.serviceMask(id, core);
+        env.lock();
+        self.clearEcallWaitLocked(env);
+        env.ecall_wait_active = true;
+        env.ecall_wait_mask = wait_mask;
+        env.ecall_wait_key = key;
+        env.ecall_wait_seq = seq;
+        self.ecall_pubsub.subscribe(&env.ecall_waiter, key, env.ecall_wait_mask);
+        env.unlock();
     }
 
     /// trap decodes a trap from user mode and either advances the guest or ends
@@ -945,16 +1298,35 @@ pub const Kernel = struct {
         if (raw == 0) {
             self.exit(caller, thread.arg(0));
         } else if (raw < 0) {
-            self.notify(caller, thread.arg(0), @intCast(-raw));
+            // Clamp the magnitude to u32 before casting: the most negative
+            // i64 has no positive i64 negation, and a guest-supplied count
+            // must never be able to trap the kernel.
+            const mag: u64 = if (raw == std.math.minInt(i64))
+                @as(u64, 1) << 63
+            else
+                @intCast(-raw);
+            const waiters: u32 = @intCast(@min(mag, std.math.maxInt(u32)));
+            self.notify(caller, thread.arg(0), waiters);
             thread.incrPC();
         } else {
-            self.await(caller, @intCast(raw), thread.arg(0));
+            const len: u64 = @intCast(raw);
+            if (len > max_watchers) {
+                // Invalid wait size: report an out-of-range watch index and
+                // advance past the ecall without parking the environment.
+                thread.setRet(AWAIT_TOO_MANY);
+                thread.incrPC();
+            } else {
+                self.awaitOn(caller, len, thread.arg(0), core_id);
+            }
         }
     }
 
-    /// isWaiting reports whether `id` is parked on any address.
+    /// isWaiting reports whether `id` has active watcher slots.
     pub fn isWaiting(self: *Kernel, id: ID) bool {
-        return self.locks.containsIden(id);
+        const env = self.lookup(id) orelse return false;
+        env.lock();
+        defer env.unlock();
+        return env.watch_len != 0;
     }
 
     /// pollInterrupts services every pending device interrupt on `core`: claim
@@ -967,7 +1339,9 @@ pub const Kernel = struct {
         var n: u32 = 0;
         while (n < 64) {
             const irq = mach.interruptClaim(core_id) orelse break;
-            if (self.irq_routes.get(irq)) |route| self.wake(route.addr, std.math.maxInt(u32));
+            if (self.irq_routes.get(irq)) |route| {
+                self.publishWake(self.wake_pubsub, route.addr, std.math.maxInt(u32), route.owner);
+            }
             mach.interruptMask(core_id, irq, true);
             mach.interruptComplete(core_id, irq);
             n += 1;
@@ -983,7 +1357,7 @@ pub const Kernel = struct {
     pub fn bindIrq(self: *Kernel, caller: ID, irq: u32, word: u64) !void {
         const env = self.lookup(caller) orelse return error.EnvNotFound;
         const phys = env.vm.space.resolve(word & ~@as(u64, 3)) catch return error.NotMapped;
-        self.irq_routes.put(self.a, irq, .{ .addr = phys, .owner = caller }) catch
+        self.irq_routes.put(irq, .{ .addr = phys, .owner = caller }) catch
             return error.OutOfMemory;
         var core: u32 = 0;
         while (core < self.cores.len) : (core += 1) mach.interruptMask(core, irq, false);
@@ -993,11 +1367,11 @@ pub const Kernel = struct {
     /// about to park on a bound word calls it, so a driver that has just
     /// acknowledged its device lets the line fire again.
     fn unmaskRouted(self: *Kernel, phys: HWAddr) void {
-        var it = self.irq_routes.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.addr != phys) continue;
+        var node = self.irq_routes.firstNode();
+        while (node) |n| : (node = IrqRoutes.nextNode(n)) {
+            if (n.value.addr != phys) continue;
             var core: u32 = 0;
-            while (core < self.cores.len) : (core += 1) mach.interruptMask(core, e.key_ptr.*, false);
+            while (core < self.cores.len) : (core += 1) mach.interruptMask(core, n.key, false);
         }
     }
 
@@ -1016,30 +1390,114 @@ pub const Kernel = struct {
         return self.env.resolve(null, ptr) catch ptr;
     }
 
-    /// wake resumes at most `at_most` environments parked on `addr`. The lock
-    /// index is ordered by `(addr, id)`, so the waiters at `addr` are found
-    /// without walking every `Env`. The address is physical, so a wake that
-    /// names a shared page reaches a guest that parked on its virtual alias.
-    fn wake(self: *Kernel, addr: HWAddr, at_most: u32) void {
-        self.envs_mu.lock();
-        self.wakeLocked(addr, at_most);
-        self.envs_mu.unlock();
-        // The woken environments may be parked on a sleeping core.
-        self.wakeAll();
+    /// publishWake records an event and interrupts the exact cores that have a
+    /// waiter on `addr`. It never walks environments or claims wakeups: a
+    /// blocked environment claims updates when the scheduler services it.
+    fn publishWake(self: *Kernel, ps: *PubSub, addr: HWAddr, max_wake: u32, source: ID) void {
+        const res = ps.publish(addr, max_wake, source);
+        var mask = res.wake_mask;
+        while (mask != 0) {
+            const bit: u6 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const core: u32 = bit;
+            if (core < self.cores.len) self.wakeCore(core);
+        }
     }
 
-    /// wakeLocked is `wake` with the envs lock already held.
-    fn wakeLocked(self: *Kernel, addr: HWAddr, at_most: u32) void {
-        var remaining = at_most;
-        while (remaining > 0) : (remaining -= 1) {
-            const waiter = self.locks.popAt(addr) orelse break;
-            if (self.envs.get(waiter)) |env| env.wake();
+    /// serviceWait checks a blocked environment's fixed watcher slots and its
+    /// forwarded-ecall dependency against their PubSubs. When a watched value
+    /// changed it claims one wakeup from the event, records the publisher as a
+    /// donation cause, and wakes the environment. Returns whether it woke.
+    fn serviceWait(self: *Kernel, env: *VMEnv) bool {
+        var wake_index: ?usize = null;
+        env.lock();
+        var wait_ptr: u64 = 0;
+        const waiting = switch (env.status) {
+            .waiting, .waiting_notified => |ws| blk: {
+                wait_ptr = ws.ptr;
+                break :blk true;
+            },
+            else => false,
+        };
+        if (waiting and env.watch_len != 0) {
+            var overflow = false;
+            var i: usize = 0;
+            while (i < env.watch_len) : (i += 1) {
+                var source: u32 = 0;
+                switch (self.wake_pubsub.claimNode(&env.watchers[i], &env.watch_seq[i], &source)) {
+                    .none => {},
+                    .hit => {
+                        if (source != 0) env.wait_cause = source;
+                        if (self.watchChangedLocked(env, i, wait_ptr)) {
+                            wake_index = i;
+                            break;
+                        }
+                    },
+                    .overflow => {
+                        overflow = true;
+                        break;
+                    },
+                }
+            }
+            if (overflow) {
+                // Retrack every cursor, then recheck the actual values.
+                i = 0;
+                while (i < env.watch_len) : (i += 1) {
+                    self.wake_pubsub.syncCursor(env.watchers[i].addr, &env.watch_seq[i]);
+                }
+                i = 0;
+                while (i < env.watch_len) : (i += 1) {
+                    if (self.watchChangedLocked(env, i, wait_ptr)) {
+                        const src = self.wake_pubsub.lastSource(env.watchers[i].addr);
+                        if (src != 0) env.wait_cause = src;
+                        wake_index = i;
+                        break;
+                    }
+                }
+            }
+            if (wake_index) |idx| {
+                self.clearWatchersLocked(env);
+                env.vm.thread.setRet(@intCast(idx));
+                env.vm.thread.incrPC();
+                env.status = .{ .preempted = .{} };
+            }
         }
+        // Claim any handler-progress event on an ecall dependency. The ecall
+        // queue itself is driven by advanceRec's serviceEcall pass.
+        if (env.ecall_wait_active) {
+            var source: u32 = 0;
+            switch (self.ecall_pubsub.claimNode(&env.ecall_waiter, &env.ecall_wait_seq, &source)) {
+                .none, .hit, .overflow => {},
+            }
+        }
+        env.unlock();
+        return wake_index != null;
+    }
+
+    /// serviceMask returns the cores that can service `id`: every core with a
+    /// schedule slot for it, plus the core it is currently running on. A
+    /// waiting environment can have been parked while running as a cause on a
+    /// core other than its scheduled one, so both must be woken.
+    fn serviceMask(self: *Kernel, id: ID, current_core: u32) u16 {
+        var scheduled: u16 = 0;
+        for (self.cores, 0..) |*c, i| {
+            if (i >= pubsub.max_cores) break;
+            c.lock();
+            const has = c.shared.sched.sliceOf(id) != null;
+            c.unlock();
+            if (has) scheduled |= @as(u16, 1) << @intCast(i);
+        }
+        if (scheduled != 0) return scheduled;
+        if (current_core < pubsub.max_cores) return @as(u16, 1) << @intCast(current_core);
+        return 0;
     }
 
     /// wakeCore interrupts `core_id`; a boot with no IPI makes it a no-op.
     fn wakeCore(self: *Kernel, core_id: u32) void {
-        self.env.wake_core(core_id);
+        if (core_id < self.cores.len) {
+            self.cores[core_id].wake_pending.store(true, .release);
+            self.env.wake_core(core_id);
+        }
     }
 
     /// wakeAll interrupts every core. A waiter woken here may be scheduled on
@@ -1076,6 +1534,7 @@ pub const Kernel = struct {
             }
             return e;
         };
+        if (env.vm.space.external) self.registerSpaceTables(env);
         const server = try CapServer.init(self.secret, id, buf[0..size], CapHandler.service(self));
         env.cap = server;
         env.cap_buf = buf;
@@ -1101,7 +1560,8 @@ pub const Kernel = struct {
         const head = space.resolve(config.addr) catch return error.NotMapped;
         var off: u64 = page_bytes;
         while (off < size) : (off += page_bytes) {
-            const hw = space.resolve(config.addr + off) catch return error.NotMapped;
+            const va = std.math.add(u64, config.addr, off) catch return error.NotMapped;
+            const hw = space.resolve(va) catch return error.NotMapped;
             if (hw != head + off) return error.NotMapped;
         }
         const phys: [*]u8 = @ptrFromInt(try self.env.mount(null, head, size));
@@ -1136,6 +1596,10 @@ const CoreID = u32;
 
 /// Core is per-core state.
 const Core = struct {
+    /// wake_pending is set by any core that makes work for this core. It closes
+    /// the race between finishing a no-progress pass and entering idle sleep.
+    wake_pending: std.atomic.Value(bool) = .init(false),
+
     shared: struct {
         /// mu guards the whole shared state.
         mu: Spin,
@@ -1150,6 +1614,8 @@ const Core = struct {
         /// ctx is the context of the environment this core put in user mode,
         /// used to reenter the kernel during ecalls as the correct caller.
         ctx: Ctx = .{ .identity = 0, .core = 0 },
+        /// cause_cursor is the last donation cause chosen, for round-robin.
+        cause_cursor: ID = 0,
     },
 
     /// nextSlot returns the next scheduled span after `last` together with its
@@ -1163,6 +1629,13 @@ const Core = struct {
         const slot = self.shared.sched.next(last) catch return null;
         const ent = self.shared.sched.get(slot) orelse return null;
         return .{ .slot = slot, .ent = ent };
+    }
+
+    /// slotCount returns how many schedule segments the core currently holds.
+    pub fn slotCount(self: *Core) usize {
+        self.lock();
+        defer self.unlock();
+        return self.shared.sched.len();
     }
 
     fn lock(self: *Core) void {
@@ -1195,16 +1668,19 @@ const Core = struct {
     }
 };
 
-const WatchAny = @import("dnu/faayn").WatchAny;
-
 /// VMEnv is one running environment: a guest and the bookkeeping around it.
 const VMEnv = struct {
     // The control block is a single page by construction; the kernel stores
     // the whole environment in it, so it must fit.
     comptime {
         if (@sizeOf(@This()) > Space.PAGE_BYTES) @compileError("VMEnv must fit in a control block page");
+        // max_watchers is the largest power of two that fits: doubling it adds
+        // another 32 bytes per watcher and must not fit in the remaining page.
+        if (@sizeOf(@This()) + 4 * max_watchers * @sizeOf(u64) <= Space.PAGE_BYTES)
+            @compileError("max_watchers is smaller than the control page allows");
     }
 
+    id: ID = 0,
     parent: ID,
     mu: Spin = .{},
     vm: VM,
@@ -1226,6 +1702,26 @@ const VMEnv = struct {
     /// ecall is the environment's forwarded-ecall transport, or null when its
     /// ecalls are handled as faayn calls instead of by a parent.
     ecall: ?ECallState = null,
+    /// wait_mask names the cores that can service this parked environment:
+    /// the core holding its schedule slot(s) and the core it parked on.
+    wait_mask: u16 = 0,
+    /// watch_len is how many entries of the fixed watcher arrays are active.
+    watch_len: u16 = 0,
+    /// wait_cause is the last identity known to have published one of the
+    /// watched addresses. The scheduler prefers it when donating a slot.
+    wait_cause: ID = 0,
+    /// ecall_wait_* tracks the forwarded-ecall handler this environment is
+    /// blocked on, keyed by the handler VMEnv's hardware address.
+    ecall_wait_active: bool = false,
+    ecall_wait_mask: u16 = 0,
+    ecall_wait_key: HWAddr = 0,
+    ecall_wait_seq: u64 = 0,
+    ecall_waiter: PubSub.Waiter = .{},
+    /// Fixed watcher storage: each slot carries its intrusive PubSub waiter
+    /// node, placed at the tail of the control page. The guest watch descriptor
+    /// is re-read from the wait array when a claimed event is resolved.
+    watchers: [max_watchers]PubSub.Waiter = @splat(.{}),
+    watch_seq: [max_watchers]u64 = @splat(0),
 
     /// ECallState is the kernel's client side of one environment's forwarded
     /// ecalls: `handler` is the parent that serves the queue, `base`/`lanes`
@@ -1262,19 +1758,30 @@ const VMEnv = struct {
         args: [ecall.max_args]u64,
     };
 
+    /// WaitSet names a guest watch array by address and length. The kernel
+    /// never stores a slice pointer into guest memory; it reads each watch
+    /// through the environment's Space when it needs it.
+    pub const WaitSet = struct {
+        ptr: u64,
+        len: u32,
+    };
+
     pub const Status = union(enum) {
         /// running means the guest is running on a particular core.
         running: CoreID,
         /// preempted means the guest is not blocked on an await ecall
         /// and was preempted, or has not yet started.
         preempted: struct {},
+        /// destroying means destroy has claimed the environment and is tearing
+        /// it down; no core may claim it for user mode.
+        destroying: struct {},
         done: struct {},
         stopped: cap.Stop,
 
         /// waiting is kernel visible memory that the guest has blocked on.
         /// this memory is mounted in the guest.
-        waiting: []const WatchAny,
-        waiting_notified: []const WatchAny,
+        waiting: WaitSet,
+        waiting_notified: WaitSet,
 
         /// ecall_request is a captured forwarded ecall that is not on the
         /// request lane yet, because the lane can be full.
@@ -1292,6 +1799,17 @@ const VMEnv = struct {
         self.mu.unlock();
     }
 
+    /// runningCore reports the core currently running this environment, or
+    /// null when it is not in user mode.
+    fn runningCore(self: *VMEnv) ?CoreID {
+        self.lock();
+        defer self.unlock();
+        return switch (self.status) {
+            .running => |core| core,
+            else => null,
+        };
+    }
+
     /// parent is the identity that called create.
     /// 0 is the kernel, considered the parent of the root.
     pub fn init(a: std.mem.Allocator, parent: ID) !VMEnv {
@@ -1306,11 +1824,11 @@ const VMEnv = struct {
         self.lock();
         defer self.unlock();
         switch (self.status) {
-            .running => return false,
-            else => {
+            .preempted, .waiting_notified => {
                 self.status = .{ .running = core };
                 return true;
             },
+            else => return false,
         }
     }
 
@@ -1340,8 +1858,8 @@ const VMEnv = struct {
         self.lock();
         defer self.unlock();
         return switch (self.status) {
-            .waiting, .done, .stopped, .running, .ecall_request, .ecall_resp => false,
             .preempted, .waiting_notified => true,
+            else => false,
         };
     }
 
@@ -1365,6 +1883,10 @@ const VMEnv = struct {
     pub fn finish(self: *VMEnv, status: u64) void {
         self.lock();
         defer self.unlock();
+        switch (self.status) {
+            .destroying => return,
+            else => {},
+        }
         self.status = .{ .done = .{} };
         self.vm.thread.setRet(status);
     }
@@ -1422,6 +1944,17 @@ const VMEnv = struct {
         };
     }
 
+    /// waitingCause returns the recorded donation cause when the environment
+    /// is parked on an await, or zero otherwise.
+    fn waitingCause(self: *VMEnv) ID {
+        self.lock();
+        defer self.unlock();
+        return switch (self.status) {
+            .waiting, .waiting_notified => self.wait_cause,
+            else => 0,
+        };
+    }
+
     /// captureEcall records the ecall the guest just trapped on. The call
     /// number and arguments come from the machine's ecall ABI; the guest is
     /// left on the ecall so the reply can advance it.
@@ -1462,7 +1995,11 @@ const VMEnv = struct {
                 if (st.lane(ecall.response_index).tryConsume(std.mem.asBytes(&response)) == null)
                     return .blocked;
                 if (response.req_id != req_id) return .blocked;
-                const vals = response.body.slice();
+                // The reply is written by another guest through shared memory,
+                // so its length is untrusted. Reject an out-of-range body
+                // instead of letting slice() index past vals.
+                if (response.body.len > ecall.max_returns) return .blocked;
+                const vals = response.body.vals[0..@intCast(response.body.len)];
                 for (vals, 0..) |v, i| {
                     if (i >= ecall.max_args) break;
                     // The first value is the trap's result (`a0`/`rax`); the
@@ -1494,37 +2031,6 @@ const VMEnv = struct {
         return if (self.ecall) |*st| st.lane(ecall.request_lane).head else null;
     }
 
-    pub fn wake(self: *VMEnv) void {
-        self.lock();
-        defer self.unlock();
-        const watching = switch (self.status) {
-            .waiting => |w| w,
-            .waiting_notified => |w| w,
-            else => return,
-        };
-        for (watching, 0..) |watch, i| {
-            const cur = self.vm.space.loadW(@intCast(watch.address())) catch continue;
-            if (watch.changed(cur)) {
-                self.vm.thread.setRet(@intCast(i));
-                self.vm.thread.incrPC();
-                break;
-            }
-        }
-        self.status = .{ .preempted = .{} };
-    }
-
-    /// notify tells the VMEnv that a hardware address has changed.
-    /// the VMEnv marks itself notified so that the scheduler visits it.
-    pub fn notify(self: *VMEnv, addr: HWAddr) void {
-        self.lock();
-        defer self.unlock();
-        _ = addr;
-        switch (self.status) {
-            .waiting => |watching| self.status = .{ .waiting_notified = watching },
-            else => {},
-        }
-    }
-
     /// setState installs the hart's register file, resuming an environment that
     /// was parked on a fault.
     pub fn setState(self: *VMEnv, state: Thread) void {
@@ -1554,6 +2060,7 @@ const VMEnv = struct {
         self.lock();
         defer self.unlock();
         if (self.isRunningLocked()) return error.Busy;
+        if (bytes == 0 or (bytes & (Space.PAGE_BYTES - 1)) != 0) return error.NotMapped;
         const count = bytes >> Space.PAGE_LOG_BYTES;
         var acquired: u64 = 0;
         errdefer {
@@ -1576,6 +2083,8 @@ const VMEnv = struct {
         self.lock();
         defer self.unlock();
         if (self.isRunningLocked()) return error.Busy;
+        if (len == 0) return;
+        if ((len & (Space.PAGE_BYTES - 1)) != 0) return error.NotMapped;
         const count = len >> Space.PAGE_LOG_BYTES;
         var i: u64 = 0;
         while (i < count) : (i += 1) {
@@ -1609,34 +2118,56 @@ const VMEnv = struct {
 
 pub const VM = struct { thread: Thread, space: Space };
 
-/// Refcounts counts the references to each hardware page. The key is the
-/// page's `MemPrefix`: a start address and a page-sized span, so any two
-/// references to the same page share an entry no matter which capability or
-/// index named it.
+/// EnvTable is a sparse 4-level radix table keyed by the u32 environment ID.
+/// Lookup and deletion are bounded by four array accesses, and memory grows
+/// only along the live IDs' path, never with hash buckets or tombstones.
+/// Refcounts counts the references to each hardware page.
 ///
-/// The sign says which side owns the page. A positive count is the number of
-/// userspace mappings (a data frame); a negative count is the number of kernel
-/// references (a page-table node pointed at by index entries, or a VMEnv
-/// control page). A page is never both: the move operations refuse a page whose
-/// count is non-zero, so a page cannot cross between userspace and the kernel
-/// while it is still in use. An absent page is free.
+/// Userspace references are positive and live in `users`, keyed by a
+/// `MemPrefix` so a page mapping or a huge-page block mapping each have an
+/// entry. Kernel ownership is negative and lives in `kernel`, keyed by the
+/// page's hardware address and recording its role (reserved, control block, or
+/// page-table node). Keeping the two sets separate makes every operation
+/// O(log n): a block mapping can reject a kernel-owned page anywhere in its
+/// span with one lowerBound, and page/control/node claims are exact lookups.
+/// A page is never both userspace-referenced and kernel-owned.
 const Refcounts = struct {
-    /// mu guards the whole count table.
+    /// mu guards both tables.
     mu: Spin = .{},
-    /// counts maps each referenced hardware page to its signed reference count.
-    counts: Tree,
+    /// users maps each referenced page/block run to its positive mount count.
+    users: UserTree,
+    /// kernel maps each kernel-owned page to its owner role and reference
+    /// count (always <= -1: -1 for the owner's reference, one more per index
+    /// entry pointing at it).
+    kernel: KernelTree,
 
-    const Tree = ordered.BTreeMap(cap.MemPrefix, i64, prefixLess, 8);
+    const UserTree = Map(cap.MemPrefix, i64, prefixLess);
+    const KernelTree = Map(HWAddr, KernelPage, addrLess);
+
+    const Owner = enum(u8) { reserved, control, node, space_node };
+
+    const KernelPage = struct {
+        refs: i64 = -1,
+        owner: Owner,
+        level: u4 = 0,
+    };
 
     /// init returns an empty count table backed by `a`.
     pub fn init(a: std.mem.Allocator) Refcounts {
-        return .{ .counts = Tree.init(a) };
+        return .{
+            .users = UserTree.init(a),
+            .kernel = KernelTree.init(a),
+        };
     }
 
     /// prefixLess orders prefixes by their packed word, which orders by start
     /// address first and span second.
     fn prefixLess(a: cap.MemPrefix, b: cap.MemPrefix) std.math.Order {
         return std.math.order(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
+    }
+
+    fn addrLess(a: HWAddr, b: HWAddr) std.math.Order {
+        return std.math.order(a, b);
     }
 
     /// blockBytes is the size a block entry at `level` maps.
@@ -1649,44 +2180,25 @@ const Refcounts = struct {
         return .{ .start = @intCast(hw), .log_size = @intCast(12 + 9 * @as(u6, level)) };
     }
 
-    /// acquireBlock takes one userspace reference on the block at `level` whose
-    /// base is `hw`, which must be aligned to the block's size.
-    pub fn acquireBlock(self: *Refcounts, hw: HWAddr, level: u4) !void {
-        self.mu.lock();
-        defer self.mu.unlock();
-        const key = runPrefix(hw, level);
-        if (self.counts.getPtr(key)) |count| {
-            if (count.* < 0) return error.NotMapped;
-            count.* +%= 1;
-            return;
-        }
-        try self.counts.put(key, 1);
-    }
-
-    /// releaseBlock drops one userspace reference on a block at `level`.
-    pub fn releaseBlock(self: *Refcounts, hw: HWAddr, level: u4) void {
-        self.mu.lock();
-        defer self.mu.unlock();
-        const key = runPrefix(hw, level);
-        const count = self.counts.getPtr(key) orelse return;
-        if (count.* <= 0) return;
-        if (count.* > 1) {
-            count.* -= 1;
-        } else {
-            _ = self.counts.remove(key);
-        }
-    }
-
-    /// coveringLocked sums the references covering the page at `hw`: the
-    /// per-page entry plus any aligned block entry that spans it. The caller
-    /// must hold the lock.
-    fn coveringLocked(self: *Refcounts, hw: HWAddr) i64 {
+    /// coveringUsersLocked sums the userspace references covering the page at
+    /// `hw`: the per-page entry plus any aligned block entry that spans it.
+    /// The caller must hold the lock.
+    fn coveringUsersLocked(self: *Refcounts, hw: HWAddr) i64 {
         var total: i64 = 0;
         var level: u4 = 0;
-        while (level <= 3) : (level += 1) {
+        while (level <= Space.max_block_level) : (level += 1) {
             const key = runPrefix(std.mem.alignBackward(u64, hw, blockBytes(level)), level);
-            if (self.counts.get(key)) |count| total += count.*;
+            if (self.users.get(key)) |count| total += count.*;
         }
+        return total;
+    }
+
+    /// coveringLocked is coveringUsersLocked plus the kernel reference count,
+    /// if any, on the page. The caller must hold the lock.
+    fn coveringLocked(self: *Refcounts, hw: HWAddr) i64 {
+        const page = std.mem.alignBackward(u64, hw, Space.PAGE_BYTES);
+        var total = self.coveringUsersLocked(page);
+        if (self.kernel.get(page)) |kp| total += kp.refs;
         return total;
     }
 
@@ -1698,18 +2210,54 @@ const Refcounts = struct {
         return self.coveringLocked(hw);
     }
 
+    /// acquireBlock takes one userspace reference on the block at `level` whose
+    /// base is `hw`, which must be aligned to the block's size. No page in the
+    /// run may be kernel-owned.
+    pub fn acquireBlock(self: *Refcounts, hw: HWAddr, level: u4) !void {
+        const size = blockBytes(level);
+        if (hw & (size - 1) != 0) return error.NotMapped;
+        const end = std.math.add(u64, hw, size) catch return error.NotMapped;
+        self.mu.lock();
+        defer self.mu.unlock();
+        // Kernel-owned pages are sparse, so one ordered range probe proves
+        // none of the pages in the block is kernel-owned.
+        if (self.kernel.lowerBound(hw)) |first| {
+            if (first.key < end) return error.NotMapped;
+        }
+        const key = runPrefix(hw, level);
+        if (self.users.getPtr(key)) |count| {
+            count.* +%= 1;
+            return;
+        }
+        try self.users.put(key, 1);
+    }
+
+    /// releaseBlock drops one userspace reference on a block at `level`.
+    pub fn releaseBlock(self: *Refcounts, hw: HWAddr, level: u4) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = runPrefix(hw, level);
+        const count = self.users.getPtr(key) orelse return;
+        if (count.* <= 0) return;
+        if (count.* > 1) {
+            count.* -= 1;
+        } else {
+            _ = self.users.remove(key);
+        }
+    }
+
     /// acquire takes one userspace reference on `hw`. A page the kernel owns
     /// cannot also be a data frame, so it is refused.
     pub fn acquire(self: *Refcounts, hw: HWAddr) !void {
         self.mu.lock();
         defer self.mu.unlock();
+        if (self.kernel.contains(hw)) return error.NotMapped;
         const key = pagePrefix(hw);
-        if (self.counts.getPtr(key)) |count| {
-            if (count.* < 0) return error.NotMapped;
+        if (self.users.getPtr(key)) |count| {
             count.* +%= 1;
             return;
         }
-        try self.counts.put(key, 1);
+        try self.users.put(key, 1);
     }
 
     /// release drops one userspace reference on `hw`, forgetting the page once
@@ -1718,39 +2266,123 @@ const Refcounts = struct {
         self.mu.lock();
         defer self.mu.unlock();
         const key = pagePrefix(hw);
-        const count = self.counts.getPtr(key) orelse return;
+        const count = self.users.getPtr(key) orelse return;
         if (count.* <= 0) return;
         if (count.* > 1) {
             count.* -= 1;
         } else {
-            _ = self.counts.remove(key);
+            _ = self.users.remove(key);
         }
     }
 
-    /// takeKernel claims a free page for the kernel. The page must be
-    /// unreferenced (count 0). A page already the kernel's is left as it is, so
-    /// a caller that reserved it first still succeeds.
+    /// reserveKernel reserves a free page for the kernel before `create`.
+    pub fn reserveKernel(self: *Refcounts, hw: HWAddr) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.kernel.getPtr(hw)) |kp| {
+            if (kp.owner == .reserved and kp.refs == -1) return;
+            return error.NotEmpty;
+        }
+        if (self.coveringUsersLocked(hw) != 0) return error.NotEmpty;
+        try self.kernel.put(hw, .{ .owner = .reserved });
+    }
+
+    /// claimControl claims `hw` as an environment control block. It accepts a
+    /// free page or one explicitly reserved by the boot, and refuses any page
+    /// already owned or mapped.
+    pub fn claimControl(self: *Refcounts, hw: HWAddr) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.kernel.getPtr(hw)) |kp| {
+            if (kp.owner == .reserved and kp.refs == -1) {
+                kp.owner = .control;
+                return;
+            }
+            return error.NotEmpty;
+        }
+        if (self.coveringUsersLocked(hw) != 0) return error.NotEmpty;
+        try self.kernel.put(hw, .{ .owner = .control });
+    }
+
+    /// claimNode claims a free page as a page-table node at `level`.
+    pub fn claimNode(self: *Refcounts, hw: HWAddr, level: u4) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.kernel.contains(hw)) return error.NotEmpty;
+        if (self.coveringUsersLocked(hw) != 0) return error.NotEmpty;
+        try self.kernel.put(hw, .{ .owner = .node, .level = level });
+    }
+
+    /// takeKernel claims a free page for the kernel. Kept as the strict
+    /// free-page primitive used by the kernel tests.
     pub fn takeKernel(self: *Refcounts, hw: HWAddr) !void {
         self.mu.lock();
         defer self.mu.unlock();
-        const key = pagePrefix(hw);
-        const covered = self.coveringLocked(hw);
-        if (covered == 0) {
-            try self.counts.put(key, -1);
-            return;
-        }
-        // Already the kernel's: a caller that reserved it first still succeeds.
-        if (covered == -1 and self.counts.getPtr(key) != null) return;
-        return error.NotEmpty;
+        if (self.kernel.contains(hw)) return error.NotEmpty;
+        if (self.coveringUsersLocked(hw) != 0) return error.NotEmpty;
+        try self.kernel.put(hw, .{ .owner = .reserved });
     }
 
-    /// cancelKernel undoes a failed `takeKernel`, returning the page to free.
+    /// cancelKernel undoes a failed claim, returning the page to free.
     pub fn cancelKernel(self: *Refcounts, hw: HWAddr) void {
         self.mu.lock();
         defer self.mu.unlock();
-        const key = pagePrefix(hw);
-        const count = self.counts.getPtr(key) orelse return;
-        if (count.* == -1) _ = self.counts.remove(key);
+        const kp = self.kernel.getPtr(hw) orelse return;
+        if (kp.refs == -1) _ = self.kernel.remove(hw);
+    }
+
+    /// registerSpaceNode records a page-table page the kernel allocated for
+    /// an environment's external root through Space. Such a page is editable
+    /// through ptnode capabilities just like one made by ptnodeCreate, but it
+    /// belongs to the kernel's Space arena rather than to a ptnode capability.
+    pub fn registerSpaceNode(self: *Refcounts, hw: HWAddr, level: u4) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if ((hw & (Space.PAGE_BYTES - 1)) != 0) return error.NotMapped;
+        if (self.kernel.getPtr(hw)) |kp| {
+            if (kp.owner == .node or kp.owner == .space_node) return;
+            return error.NotEmpty;
+        }
+        if (self.coveringUsersLocked(hw) != 0) return error.NotEmpty;
+        try self.kernel.put(hw, .{ .owner = .space_node, .level = level });
+    }
+
+    /// forgetSpaceNode removes a kernel Space table page from the count table
+    /// when it has no extra references. It is used when an external-root
+    /// environment is destroyed and its Space arena is released.
+    pub fn forgetSpaceNode(self: *Refcounts, hw: HWAddr) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const kp = self.kernel.getPtr(hw) orelse return;
+        if (kp.owner == .space_node and kp.refs == -1) _ = self.kernel.remove(hw);
+    }
+
+    /// checkNode validates that `hw` is a live page-table node at `level`.
+    pub fn checkNode(self: *Refcounts, hw: HWAddr, level: u4) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const kp = self.kernel.get(hw) orelse return error.NotMapped;
+        if ((kp.owner != .node and kp.owner != .space_node) or kp.level != level) return error.NotMapped;
+    }
+
+    /// destroyNodes atomically validates every page in a node run, then
+    /// releases them all. A failure leaves every page untouched.
+    pub fn destroyNodes(self: *Refcounts, hw: HWAddr, count: u16, level: u4) !void {
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        if ((hw & (page_bytes - 1)) != 0) return error.NotMapped;
+        self.mu.lock();
+        defer self.mu.unlock();
+        var i: u64 = 0;
+        while (i < count) : (i += 1) {
+            const page = hw + i * page_bytes;
+            const kp = self.kernel.get(page) orelse return error.NotMapped;
+            if (kp.owner != .node or kp.level != level or kp.refs != -1) return error.NotEmpty;
+        }
+        i = 0;
+        while (i < count) : (i += 1) {
+            const page = hw + i * page_bytes;
+            _ = self.kernel.remove(page);
+        }
     }
 
     /// releaseKernel returns a kernel page with no extra references to free,
@@ -1758,30 +2390,27 @@ const Refcounts = struct {
     pub fn releaseKernel(self: *Refcounts, hw: HWAddr) !void {
         self.mu.lock();
         defer self.mu.unlock();
-        const key = pagePrefix(hw);
-        const count = self.counts.getPtr(key) orelse return error.NotMapped;
-        if (count.* != -1) return error.NotEmpty;
-        _ = self.counts.remove(key);
+        const kp = self.kernel.getPtr(hw) orelse return error.NotMapped;
+        if (kp.refs != -1) return error.NotEmpty;
+        _ = self.kernel.remove(hw);
     }
 
     /// refKernel adds one kernel reference to `hw` (an index entry points at
-    /// it).
+    /// it). Only a live page-table node page can be referenced this way.
     pub fn refKernel(self: *Refcounts, hw: HWAddr) !void {
         self.mu.lock();
         defer self.mu.unlock();
-        const key = pagePrefix(hw);
-        const count = self.counts.getPtr(key) orelse return error.NotMapped;
-        if (count.* >= 0) return error.NotMapped;
-        count.* -= 1;
+        const kp = self.kernel.getPtr(hw) orelse return error.NotMapped;
+        if (kp.owner != .node and kp.owner != .space_node) return error.NotMapped;
+        kp.refs -= 1;
     }
 
     /// unrefKernel drops one kernel reference from `hw`.
     pub fn unrefKernel(self: *Refcounts, hw: HWAddr) void {
         self.mu.lock();
         defer self.mu.unlock();
-        const key = pagePrefix(hw);
-        const count = self.counts.getPtr(key) orelse return;
-        if (count.* < -1) count.* += 1;
+        const kp = self.kernel.getPtr(hw) orelse return;
+        if (kp.refs < -1) kp.refs += 1;
     }
 
     /// countOf reports the raw signed count of the hardware page at `hw`. A
@@ -1794,7 +2423,8 @@ const Refcounts = struct {
     }
 
     pub fn deinit(self: *Refcounts) void {
-        self.counts.deinit();
+        self.users.deinit();
+        self.kernel.deinit();
     }
 };
 
@@ -1810,110 +2440,27 @@ fn releaseRef(refs: *Refcounts, _: u64, hw: u64) void {
     refs.release(hw);
 }
 
-const Locks = struct {
-    /// mu guards the whole park index.
-    mu: Spin = .{},
-    /// locked holds every parked `(addr, id)`. The belief is not stored: it is
-    /// read back from the guest's own watch set when the env is woken.
-    locked: Tree,
+const IrqRoutes = Map(u32, Route, irqLess);
 
-    const Tree = ordered.BTreeMap(Key, void, lockLess, 8);
+fn irqLess(a: u32, b: u32) std.math.Order {
+    return std.math.order(a, b);
+}
 
-    pub fn init(a: std.mem.Allocator) Locks {
-        return .{
-            .locked = .init(a),
-        };
-    }
-
-    /// add parks `id` on the word at `addr`.
-    pub fn add(self: *Locks, a: std.mem.Allocator, id: ID, addr: HWAddr) !void {
-        _ = a;
-        self.mu.lock();
-        defer self.mu.unlock();
-        try self.locked.put(.{ .addr = addr, .id = id }, {});
-    }
-
-    /// Locks indexes parked environments by the physical address they watch, so a
-    /// wake finds its waiters directly instead of scanning every `Env`.
-    /// LockKey names one parked waiter: the physical word it watches and the
-    /// environment parked on it. Ordering by `(addr, id)` makes the waiters on one
-    /// word a contiguous run, so a wake can stop as soon as the address changes.
-    const Key = extern struct {
-        addr: HWAddr align(4),
-        id: ID align(4),
-    };
-
-    fn lockLess(a: Key, b: Key) std.math.Order {
-        if (a.addr != b.addr) return if (a.addr < b.addr) .lt else .gt;
-        if (a.id != b.id) return if (a.id < b.id) .lt else .gt;
-        return .eq;
-    }
-
-    /// drop removes `id` from every address it is parked on.
-    pub fn drop(self: *Locks, a: std.mem.Allocator, id: ID) void {
-        self.mu.lock();
-        defer self.mu.unlock();
-        var doomed: std.ArrayListUnmanaged(Key) = .empty;
-        defer doomed.deinit(a);
-        var it = self.locked.iterator() catch return;
-        defer it.deinit();
-        while (true) {
-            const entry = (it.next() catch break) orelse break;
-            if (entry.key.id == id) doomed.append(a, entry.key) catch {};
-        }
-        for (doomed.items) |key| _ = self.locked.remove(key);
-    }
-
-    /// popAt removes and returns one waiter parked at `addr`, or null when none
-    /// is. The tree is ordered by address, so the scan stops at the first
-    /// address past `addr`.
-    pub fn popAt(self: *Locks, addr: HWAddr) ?ID {
-        self.mu.lock();
-        defer self.mu.unlock();
-        var found: ?Key = null;
-        var it = self.locked.iterator() catch return null;
-        defer it.deinit();
-        while (true) {
-            const entry = (it.next() catch break) orelse break;
-            if (entry.key.addr == addr) {
-                found = entry.key;
-                break;
-            }
-            if (entry.key.addr > addr) break;
-        }
-        if (found) |key| {
-            _ = self.locked.remove(key);
-            return key.id;
-        }
-        return null;
-    }
-
-    /// containsIden reports whether `id` is parked anywhere.
-    pub fn containsIden(self: *Locks, id: ID) bool {
-        self.mu.lock();
-        defer self.mu.unlock();
-        var it = self.locked.iterator() catch return false;
-        defer it.deinit();
-        while (true) {
-            const entry = (it.next() catch break) orelse break;
-            if (entry.key.id == id) return true;
-        }
-        return false;
-    }
-
-    pub fn deinit(self: *Locks) void {
-        self.locked.deinit();
-    }
-};
-
-/// readWatch decodes watch `i` of the set at guest address `ptr`. The watch
-/// layout is fixed and mirrors `faayn.WatchAny`: a tagged address then the
-/// belief, so the kernel never needs the whole set in its own memory.
+/// readWatch decodes watch `i` of the set at guest address `ptr`. Every
+/// address calculation is checked, and the words are read through the guest
+/// Space, so malformed watches cannot overflow the kernel's address math.
 fn readWatch(space: *Space, ptr: u64, i: u64) !faayn.WatchAny {
-    const base = ptr + i * @sizeOf(faayn.WatchAny);
-    const wire_addr = try space.loadW(base);
-    const wire_belief = try space.loadW(base + 8);
+    const off = std.math.mul(u64, i, @sizeOf(faayn.WatchAny)) catch return error.OutOfBounds;
+    const base = std.math.add(u64, ptr, off) catch return error.OutOfBounds;
+    const wire_addr = try loadWord(space, base);
+    const wire_belief = try loadWord(space, base + 8);
     return faayn.WatchAny.fromWire(@intCast(wire_addr), wire_belief);
+}
+
+/// loadWord reads a guest word with an overflow check on the address math.
+fn loadWord(space: *Space, addr: u64) !u64 {
+    if (addr > std.math.maxInt(u64) - 8) return error.OutOfBounds;
+    return space.loadW(addr);
 }
 
 /// roundUp rounds `n` up to a whole `page`.

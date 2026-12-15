@@ -119,20 +119,21 @@ fn sleep(cycles: u64) void {
     while (i < cycles) : (i += 1) std.atomic.spinLoopHint();
 }
 
-/// idle parks a core with nothing to do until another core wakes it. It polls
-/// rather than `wfe`: no interrupt wakes a sleeping core yet.
+/// idle parks a core with nothing to do until another core wakes it. WFE
+/// sleeps until an event (SEV from the waking core) or a pending interrupt.
 fn idle(core_id: u32) void {
     while (!core_wake[core_id].swap(false, .acquire)) {
-        // The kernel runs with IRQs masked, so a device line is serviced by
-        // polling the GIC while there is nothing to run.
+        asm volatile ("wfe");
         _ = kernel.pollInterrupts(core_id);
-        asm volatile ("yield");
     }
 }
 
-/// wakeCore posts a wake for `core_id`, so its idle loop rechecks for work.
+/// wakeCore posts a wake for `core_id` and broadcasts an event to release WFE.
 fn wakeCore(core_id: u32) void {
-    if (core_id < max_cores) core_wake[core_id].store(true, .release);
+    if (core_id < max_cores) {
+        core_wake[core_id].store(true, .release);
+        asm volatile ("sev");
+    }
 }
 
 /// cpuOn asks PSCI to start `target` at the physical `entry` with `context`.

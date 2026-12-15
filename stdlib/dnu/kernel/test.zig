@@ -7,6 +7,7 @@ const std = @import("std");
 const kernel = @import("dnu/kernel");
 const svc = @import("dnu/svc");
 const dev = @import("dnu/dev");
+const mach = @import("dnu/mach");
 const faayn = @import("dnu/faayn");
 
 const Kernel = kernel.Kernel;
@@ -63,6 +64,13 @@ fn testCreate(k: *Kernel, parent: kernel.ID, config: ?svc.cap.ECallConfig) !kern
     const block = try testBlock();
     try k.reserve(block);
     return k.create(parent, block, null, config);
+}
+
+/// serviceOnce schedules `id` on core 0 and services one slot, which is where
+/// a blocked environment claims PubSub updates.
+fn serviceOnce(k: *Kernel, id: kernel.ID) !void {
+    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } }, id);
+    try k.runOnce(0, testEcallRunner);
 }
 
 /// testKernelN is `testKernel` with a chosen core count, for the concurrency
@@ -361,9 +369,11 @@ test "await parks on a watched word and notify wakes it" {
     k.await(id, 1, base + 16);
     try testing.expect(k.isWaiting(id));
 
-    // Move the word and wake the waiter; the page is the host backing store.
+    // Move the word and notify; the waiter wakes when its slot is serviced.
     std.mem.writeInt(u32, page[0..4], 0xfeed, .little);
     k.notify(id, base, 1);
+    try testing.expect(k.isWaiting(id));
+    try serviceOnce(&k, id);
     try testing.expect(!k.isWaiting(id));
 }
 
@@ -395,6 +405,7 @@ test "await re-parks on the same word after a notify" {
     const base: u64 = 0x1_0000_5000;
     try k.mount(id, base, @intFromPtr(&page), Space.PAGE_BYTES);
 
+    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } }, id);
     var i: u32 = 1;
     while (i <= 4) : (i += 1) {
         const belief: u32 = i - 1;
@@ -405,8 +416,43 @@ test "await re-parks on the same word after a notify" {
 
         std.mem.writeInt(u32, page[0..4], i, .little);
         k.notify(id, base, 1);
+        try testing.expect(k.isWaiting(id));
+        try k.runOnce(0, testEcallRunner);
         try testing.expect(!k.isWaiting(id));
     }
+}
+
+test "notify claim wakes only the requested number of waiters" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+    const a = try testCreate(&k, ctx(), null);
+    const b = try testCreate(&k, ctx(), null);
+
+    const base: u64 = 0x1_0000_8000;
+    var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    try k.mount(a, base, @intFromPtr(&page), Space.PAGE_BYTES);
+    try k.mount(b, base, @intFromPtr(&page), Space.PAGE_BYTES);
+    const watch = faayn.Watch32.init(@ptrFromInt(base), 0).any();
+    @memcpy(page[16..32], std.mem.asBytes(&watch));
+    k.await(a, 1, base + 16);
+    k.await(b, 1, base + 16);
+    try testing.expect(k.isWaiting(a));
+    try testing.expect(k.isWaiting(b));
+
+    std.mem.writeInt(u32, page[0..4], 9, .little);
+    k.notify(a, base, 1);
+    try serviceOnce(&k, a);
+    try serviceOnce(&k, b);
+    // One wakeup was available; only one waiter may claim it.
+    try testing.expect(!k.isWaiting(a) or !k.isWaiting(b));
+    try testing.expect(k.isWaiting(a) or k.isWaiting(b));
+
+    // A fresh notify lets the remaining waiter wake.
+    k.notify(a, base, 1);
+    if (k.isWaiting(a)) try serviceOnce(&k, a);
+    if (k.isWaiting(b)) try serviceOnce(&k, b);
+    try testing.expect(!k.isWaiting(a));
+    try testing.expect(!k.isWaiting(b));
 }
 
 test "getState/setState round-trip through the env mutex" {
@@ -675,4 +721,267 @@ test "ptnode block mapping covers a run and refcounts it once" {
     try k.ptnodeDelete(ctx(), node, 0, 5);
     try testing.expectEqual(@as(i64, 0), k.refcounts.coveringCount(frame_hw));
     _ = try k.ptnodeDestroy(ctx(), node);
+}
+
+test "create refuses to reuse a live control block" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    var block: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    const id = try k.create(ctx(), @intFromPtr(&block), null, null);
+    try testing.expectError(error.NotEmpty, k.create(ctx(), @intFromPtr(&block), null, null));
+    _ = try k.destroy(id);
+    try testing.expectEqual(@as(i64, 0), k.refcounts.countOf(@intFromPtr(&block)));
+}
+
+test "ptnodeCreate refuses to recycle a live node page" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    var node_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    const node_mem: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&node_buf)), .log_size = Space.PAGE_LOG_BYTES };
+    _ = try k.ptnodeCreate(ctx(), node_mem, 1, 0);
+    try testing.expectError(error.NotEmpty, k.ptnodeCreate(ctx(), node_mem, 1, 3));
+}
+
+test "ptnodePut validates frame ranges and overwrites release old refs" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    var node_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    var frame_a: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    var frame_b: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    const node_mem: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&node_buf)), .log_size = Space.PAGE_LOG_BYTES };
+    const info = try k.ptnodeCreate(ctx(), node_mem, 1, 0);
+    const node: svc.cap.PttNode = .{ .base = @intCast(info.base), .count = 1, .level = 0 };
+    const fa: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&frame_a)), .log_size = Space.PAGE_LOG_BYTES };
+    const fb: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&frame_b)), .log_size = Space.PAGE_LOG_BYTES };
+    const prot: svc.cap.Prot = .{ .read = true, .write = true, .execute = false };
+
+    // Out-of-range offsets and runs are rejected before touching the node.
+    try testing.expectError(error.BadIndex, k.ptnodePutEntry(ctx(), node, 0, 0, fa, 1, prot));
+    try testing.expectError(error.BadIndex, k.ptnodePutRange(ctx(), node, 0, 0, fa, 0, 2, prot));
+    try testing.expectError(error.BadIndex, k.ptnodePutBlock(ctx(), .{ .base = node.base, .count = 1, .level = 1 }, 0, 0, fa, 0, 1, prot));
+    try testing.expectError(error.NotMounted, k.ptnodeGet(ctx(), node, 0, 0));
+
+    try k.ptnodePutEntry(ctx(), node, 0, 0, fa, 0, prot);
+    try testing.expectEqual(@as(i64, 1), k.refcounts.countOf(@intFromPtr(&frame_a)));
+    // Replacing the leaf drops the old frame's reference.
+    try k.ptnodePutEntry(ctx(), node, 0, 0, fb, 0, prot);
+    try testing.expectEqual(@as(i64, 0), k.refcounts.countOf(@intFromPtr(&frame_a)));
+    try testing.expectEqual(@as(i64, 1), k.refcounts.countOf(@intFromPtr(&frame_b)));
+    try k.ptnodeDelete(ctx(), node, 0, 0);
+    try testing.expectEqual(@as(i64, 0), k.refcounts.countOf(@intFromPtr(&frame_b)));
+    _ = try k.ptnodeDestroy(ctx(), node);
+}
+
+test "ptnodePutRange rolls back when one page is kernel-owned" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    var node_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    var frame_buf: [2 * Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    const frame_hw = @intFromPtr(&frame_buf);
+    const block_hw = frame_hw + Space.PAGE_BYTES;
+
+    const child = try k.create(ctx(), block_hw, null, null);
+    const node_mem: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&node_buf)), .log_size = Space.PAGE_LOG_BYTES };
+    const info = try k.ptnodeCreate(ctx(), node_mem, 1, 0);
+    const node: svc.cap.PttNode = .{ .base = @intCast(info.base), .count = 1, .level = 0 };
+    const frame: svc.cap.MemPrefix = .{ .start = @intCast(frame_hw), .log_size = Space.PAGE_LOG_BYTES + 1 };
+
+    try testing.expectError(error.NotEmpty, k.ptnodePutRange(ctx(), node, 0, 0, frame, 0, 2, .{ .read = true, .write = true, .execute = false }));
+    try testing.expectEqual(@as(i64, 0), k.refcounts.countOf(frame_hw));
+    try testing.expectError(error.NotMounted, k.ptnodeGet(ctx(), node, 0, 0));
+
+    _ = try k.destroy(child);
+    _ = try k.ptnodeDestroy(ctx(), node);
+}
+
+test "ptnodePutBlock refuses a run covering a kernel page" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    const two_mb = 2 * 1024 * 1024;
+    var frame_buf: [two_mb]u8 align(two_mb) = @splat(0);
+    const frame_hw = @intFromPtr(&frame_buf);
+    const block_hw = frame_hw + 2 * Space.PAGE_BYTES;
+    const child = try k.create(ctx(), block_hw, null, null);
+
+    var node_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    const node_mem: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&node_buf)), .log_size = Space.PAGE_LOG_BYTES };
+    const info = try k.ptnodeCreate(ctx(), node_mem, 1, 1);
+    const node: svc.cap.PttNode = .{ .base = @intCast(info.base), .count = 1, .level = 1 };
+    const frame: svc.cap.MemPrefix = .{ .start = @intCast(frame_hw), .log_size = 21 };
+    const prot: svc.cap.Prot = .{ .read = true, .write = true, .execute = false };
+
+    try testing.expectError(error.NotEmpty, k.ptnodePutBlock(ctx(), node, 0, 0, frame, 0, 1, prot));
+    try testing.expectEqual(@as(i64, 0), k.refcounts.coveringCount(frame_hw));
+
+    _ = try k.destroy(child);
+    try k.ptnodePutBlock(ctx(), node, 0, 0, frame, 0, 1, prot);
+    try testing.expectEqual(@as(i64, 1), k.refcounts.coveringCount(frame_hw + 1024 * 1024));
+    try k.ptnodeDelete(ctx(), node, 0, 0);
+    _ = try k.ptnodeDestroy(ctx(), node);
+}
+
+test "a destroyed node capability cannot be used again" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    var node_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = undefined;
+    const node_mem: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&node_buf)), .log_size = Space.PAGE_LOG_BYTES };
+    const info = try k.ptnodeCreate(ctx(), node_mem, 1, 0);
+    const node: svc.cap.PttNode = .{ .base = @intCast(info.base), .count = 1, .level = 0 };
+    _ = try k.ptnodeDestroy(ctx(), node);
+    try testing.expectError(error.NotMapped, k.ptnodeGet(ctx(), node, 0, 0));
+    try testing.expectError(error.NotMapped, k.ptnodeDelete(ctx(), node, 0, 0));
+}
+
+test "notify wakes one waiter and drops all of its watch registrations" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+    const id = try testCreate(&k, ctx(), null);
+
+    var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    const base: u64 = 0x1_0000_6000;
+    try k.mount(id, base, @intFromPtr(&page), Space.PAGE_BYTES);
+
+    const watch0 = faayn.Watch32.init(@ptrFromInt(base), 0).any();
+    const watch1 = faayn.Watch32.init(@ptrFromInt(base + 4), 0).any();
+    @memcpy(page[64..80], std.mem.asBytes(&watch0));
+    @memcpy(page[80..96], std.mem.asBytes(&watch1));
+
+    k.await(id, 2, base + 64);
+    try testing.expect(k.isWaiting(id));
+
+    std.mem.writeInt(u32, page[0..4], 7, .little);
+    k.notify(id, base, 1);
+    try testing.expect(k.isWaiting(id));
+    try serviceOnce(&k, id);
+    try testing.expect(!k.isWaiting(id));
+    // No stale registration remains at the second address.
+    k.notify(id, base + 4, 1);
+    try serviceOnce(&k, id);
+    try testing.expect(!k.isWaiting(id));
+}
+
+var cause_runner_counts: [8]u32 = @splat(0);
+var cause_runner_budget: u64 = 0;
+
+fn causeRunner(context: kernel.Ctx, vm: *VM, max_cycles: u64) u64 {
+    _ = vm;
+    if (context.identity < cause_runner_counts.len) {
+        cause_runner_counts[context.identity] += 1;
+    }
+    cause_runner_budget = max_cycles;
+    return max_cycles;
+}
+
+fn parkEnvOnWord(k: *Kernel, id: kernel.ID, base: u64, page: *[Space.PAGE_BYTES]u8) !void {
+    @memset(page, 0);
+    const watch = faayn.Watch32.init(@ptrFromInt(base), 0).any();
+    @memcpy(page[16..32], std.mem.asBytes(&watch));
+    try k.mount(id, base, @intFromPtr(page), Space.PAGE_BYTES);
+    k.await(id, 1, base + 16);
+    try testing.expect(k.isWaiting(id));
+}
+
+test "a blocked slot round-robins across child causes and spends the slice there" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    const parent = try testCreate(&k, ctx(), null);
+    const child_a = try testCreate(&k, parent, null);
+    const child_b = try testCreate(&k, parent, null);
+
+    const base: u64 = 0x1_0000_7000;
+    var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    try parkEnvOnWord(&k, parent, base, &page);
+
+    // Only the parent is scheduled. Its slot must be handed to one of the
+    // children that can make its I/O watch change.
+    const slice: svc.cap.ComputeSlice = .{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } };
+    try k.schedSet(slice, parent);
+
+    var a_runs: u32 = 0;
+    var b_runs: u32 = 0;
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        cause_runner_counts = @splat(0);
+        try k.runOnce(0, causeRunner);
+        a_runs += cause_runner_counts[child_a];
+        b_runs += cause_runner_counts[child_b];
+        try testing.expectEqual(@as(u32, 0), cause_runner_counts[parent]);
+    }
+    try testing.expect(a_runs > 0);
+    try testing.expect(b_runs > 0);
+    try testing.expectEqual(@as(u32, 64), a_runs + b_runs);
+}
+
+test "blocked cause recursion carries the remaining slice to a runnable descendant" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    const parent = try testCreate(&k, ctx(), null);
+    const child = try testCreate(&k, parent, null);
+    const grandchild = try testCreate(&k, child, null);
+
+    var page_p: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    var page_c: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    try parkEnvOnWord(&k, parent, 0x1_0000_8000, &page_p);
+    try parkEnvOnWord(&k, child, 0x1_0000_9000, &page_c);
+
+    const slice: svc.cap.ComputeSlice = .{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } };
+    try k.schedSet(slice, parent);
+
+    cause_runner_counts = @splat(0);
+    cause_runner_budget = 0;
+    try k.runOnce(0, causeRunner);
+
+    try testing.expectEqual(@as(u32, 0), cause_runner_counts[parent]);
+    try testing.expectEqual(@as(u32, 0), cause_runner_counts[child]);
+    try testing.expectEqual(@as(u32, 1), cause_runner_counts[grandchild]);
+    // The full remaining slot reaches the runnable descendant.
+    try testing.expectEqual(@as(u64, 100_000 * (@as(u64, 1) << 29) / (1 << 32)), cause_runner_budget);
+}
+
+test "a blocked cause cycle terminates without running either VM" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    const parent = try testCreate(&k, ctx(), null);
+    const child = try testCreate(&k, parent, null);
+
+    var page_p: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    var page_c: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    try parkEnvOnWord(&k, parent, 0x1_0000_a000, &page_p);
+    try parkEnvOnWord(&k, child, 0x1_0000_b000, &page_c);
+
+    const slice: svc.cap.ComputeSlice = .{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } };
+    try k.schedSet(slice, parent);
+
+    cause_runner_counts = @splat(0);
+    try k.runOnce(0, causeRunner);
+    try testing.expectEqual(@as(u32, 0), cause_runner_counts[parent]);
+    try testing.expectEqual(@as(u32, 0), cause_runner_counts[child]);
+}
+
+test "await rejects a watch set larger than the fixed watcher array" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+    const id = try testCreate(&k, ctx(), null);
+
+    // Make the trap path see `id` as the current environment on core 0.
+    k.cores[0].local.ctx = .{ .identity = id, .core = 0 };
+
+    var state: Thread = .{};
+    state.setPC(0x1000);
+    state.setEcallNo(65);
+    state.setArg(0, 0x1234);
+    k.trap(0, &state, mach.ecall_cause, 0);
+
+    try testing.expectEqual(@as(u64, faayn.await_too_many), state.ret());
+    try testing.expectEqual(@as(u64, 0x1000 + Thread.ecall_len), state.getPC());
+    try testing.expect(!k.isWaiting(id));
 }

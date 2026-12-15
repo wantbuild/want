@@ -72,10 +72,12 @@ var alive: [max_cores]std.atomic.Value(bool) = @splat(.init(false));
 /// settle_cycles bounds the wait for every started hart to check in.
 const settle_cycles: usize = 1 << 20;
 
-/// core_wake is set by `wakeCore` for a core with nothing to do. `idle` polls
-/// it instead of using `wfi`: the trap vector assumes user-mode traps, so a
-/// machine interrupt during kernel idle would corrupt the parked context.
+/// core_wake is set by `wakeCore` for a core with nothing to do. `idle` parks
+/// in WFI; a sleeping core receives a machine software interrupt for the wake.
 var core_wake: [max_cores]std.atomic.Value(bool) = @splat(.init(false));
+/// core_sleeping records that a core is parked, so `wakeCore` knows to send it
+/// the software-interrupt IPI instead of only setting the flag.
+var core_sleeping: [max_cores]std.atomic.Value(bool) = @splat(.init(false));
 
 /// kernel is the one kernel this boot runs.
 var kernel: kernel_mod.Kernel = undefined;
@@ -133,19 +135,37 @@ fn sleep(cycles: u64) void {
 }
 
 /// idle parks a core with nothing to do until another core or a device wakes
-/// it. It spins rather than halting (a halted core is not reliably woken on
-/// this machine), polling the interrupt controller each pass so a device line
-/// is still routed to the bound futex.
+/// it. WFI sleeps the hart; a pending locally enabled interrupt wakes it, and
+/// an IPI or device line is handled before checking for work again.
 fn idle(core_id: u32) void {
-    while (!core_wake[core_id].swap(false, .acquire)) {
+    while (true) {
+        if (core_wake[core_id].swap(false, .acquire)) return;
+        core_sleeping[core_id].store(true, .release);
+        if (core_wake[core_id].load(.acquire)) {
+            core_sleeping[core_id].store(false, .release);
+            return;
+        }
+        asm volatile (
+            \\ csrw mscratch, sp
+            \\ csrsi mstatus, 8
+            \\ wfi
+            \\ csrci mstatus, 8
+        );
+        core_sleeping[core_id].store(false, .release);
+        mach.riscv64.setSoftwareInterrupt(core_id, false);
         _ = kernel.pollInterrupts(core_id);
-        std.atomic.spinLoopHint();
     }
 }
 
-/// wakeCore posts a wake for `core_id`, so its idle loop rechecks for work.
+/// wakeCore posts a wake for `core_id`, raising its software interrupt when it
+/// is asleep so WFI returns.
 fn wakeCore(core_id: u32) void {
-    if (core_id < max_cores) core_wake[core_id].store(true, .release);
+    if (core_id < max_cores) {
+        core_wake[core_id].store(true, .release);
+        if (core_sleeping[core_id].load(.acquire)) {
+            mach.riscv64.setSoftwareInterrupt(core_id, true);
+        }
+    }
 }
 
 /// VM is the kernel's guest type, derived from its public `Runner` so the

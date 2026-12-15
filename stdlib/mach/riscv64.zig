@@ -389,9 +389,9 @@ pub fn Space(comptime mode: Mode) type {
         /// alloc backs the page tables. It is an arena because unmapping never
         /// frees a table a later mapping could need again.
         alloc: ?std.heap.ArenaAllocator = null,
-    /// external marks a space whose page tables are caller-provided; the
-    /// kernel never allocates tables for it.
-    external: bool = false,
+        /// external marks a space whose page tables are caller-provided; the
+        /// kernel never allocates tables for it.
+        external: bool = false,
 
         const Self = @This();
         const table_levels = mode.levels();
@@ -498,6 +498,27 @@ pub fn Space(comptime mode: Mode) type {
         pub fn forEachPage(self: *Self, ctx: anytype, comptime visit: fn (@TypeOf(ctx), Addr, u64) void) void {
             const root = self.root orelse return;
             self.walkPages(root, table_levels - 1, 0, ctx, visit);
+        }
+
+        /// forEachTable calls `visit(ctx, hw, level)` for every intermediate
+        /// page-table page below the root, reporting the page's hardware
+        /// address and its radix level.
+        pub fn forEachTable(self: *Self, ctx: anytype, comptime visit: fn (@TypeOf(ctx), u64, u4) void) void {
+            const root = self.root orelse return;
+            self.walkTables(root, table_levels - 1, ctx, visit);
+        }
+
+        fn walkTables(self: *Self, table: *const Table, level: usize, ctx: anytype, comptime visit: fn (@TypeOf(ctx), u64, u4) void) void {
+            if (level == 0) return;
+            for (table, 0..) |pte, i| {
+                // The top-level entries above 255 are the kernel half of the
+                // address space, not the user tree the caller owns.
+                if (level == table_levels - 1 and i >= 256) continue;
+                if (pte.v == 0 or pte.leaf()) continue;
+                const phys = pte.paddr();
+                visit(ctx, phys, @intCast(level - 1));
+                self.walkTables(@ptrFromInt(phys), level - 1, ctx, visit);
+            }
         }
 
         /// walkPages visits the leaf entries of `table`, which covers virtual
@@ -877,6 +898,17 @@ pub fn install(hart: *Hart, handler: ?TrapHandler) void {
         :
         : [v] "r" (@intFromPtr(&trapEntry)),
     );
+    // Locally enable machine software and external interrupts so a core in
+    // WFI wakes on an inter-processor wake or a device line even with the
+    // global MIE bit clear (WFI wakes on any locally enabled pending source).
+    asm volatile ("csrrs x0, mie, %[bits]"
+        :
+        : [bits] "r" (@as(u64, (1 << 3) | (1 << 11))),
+        : .{ .memory = true });
+    // The trap entry swaps sp with mscratch before saving the kernel frame, so
+    // a core must have a valid kernel stack pointer there even before its first
+    // user-mode entry (for an interrupt taken while it idles).
+    asm volatile ("csrw mscratch, sp");
     asm volatile (
         \\ li t0, -1
         \\ csrw pmpaddr0, t0
@@ -1118,6 +1150,11 @@ fn trapMain(hart: *Hart, frame: *[32]u64, cause: u64, epc: u64, cycle: u64, inst
             const handler: TrapHandler = @ptrFromInt(hart.handler);
             handler(hart, thread, cause, hart.tval);
         }
+        // If the interrupt landed on a WFI in the kernel's idle path, resume
+        // after it so the wake is not lost while the idle loop is still
+        // waiting on the halted instruction.
+        var ret_epc = epc;
+        if (@as(*const u32, @ptrFromInt(ret_epc)).* == 0x10500073) ret_epc += 4;
         // Restore the interrupted kernel frame and resume it.
         asm volatile (
             \\ mv t6, %[f]
@@ -1160,7 +1197,7 @@ fn trapMain(hart: *Hart, frame: *[32]u64, cause: u64, epc: u64, cycle: u64, inst
             \\ mret
             :
             : [f] "r" (frame),
-              [e] "r" (epc),
+              [e] "r" (ret_epc),
             : .{ .memory = true });
         unreachable;
     }

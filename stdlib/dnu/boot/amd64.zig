@@ -114,10 +114,27 @@ fn sleep(cycles: u64) void {
     while (i < cycles) : (i += 1) std.atomic.spinLoopHint();
 }
 
-/// idle parks a core with nothing to do until another core wakes it. It polls
-/// rather than `hlt`: no interrupt wakes a halted core yet.
+/// idle parks a core with nothing to do until another core wakes it. MONITOR/
+/// MWAIT sleeps on the core's wake flag until another core writes it.
 fn idle(core_id: u32) void {
-    while (!core_wake[core_id].swap(false, .acquire)) asm volatile ("pause");
+    while (!core_wake[core_id].swap(false, .acquire)) {
+        const addr: u64 = @intFromPtr(&core_wake[core_id]);
+        asm volatile ("monitor"
+            :
+            : [p] "{rax}" (addr),
+              [hints] "{rcx}" (@as(u64, 0)),
+              [ext] "{rdx}" (@as(u64, 0)),
+            : .{ .memory = true });
+        // Close the gap between the flag swap and MONITOR: a wake set before
+        // the address was monitored would otherwise sleep forever.
+        if (core_wake[core_id].load(.acquire)) continue;
+        asm volatile ("mwait"
+            :
+            : [hints] "{rax}" (@as(u64, 0)),
+              [ext] "{rcx}" (@as(u64, 0)),
+            : .{ .memory = true });
+        _ = kernel.pollInterrupts(core_id);
+    }
 }
 
 /// wakeCore posts a wake for `core_id`, so its idle loop rechecks for work.
