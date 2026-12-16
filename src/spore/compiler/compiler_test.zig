@@ -1013,6 +1013,71 @@ test "compiled interact dispatches through the registered handler" {
     try expectValue(&r, result, u8, @as(u8, 8));
 }
 
+const SeqHandler = struct {
+    count: usize = 0,
+    reqs: [8]u32 = undefined,
+
+    fn ask(ctx: *anyopaque, x: u32) anyerror!u32 {
+        const h: *SeqHandler = @ptrCast(@alignCast(ctx));
+        if (h.count < h.reqs.len) h.reqs[h.count] = x;
+        h.count += 1;
+        return x + 10;
+    }
+};
+
+test "a repeated local binding is evaluated once" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // x's binding performs an effect and is read twice by the result. A lazy
+    // binding runs when first used, but only once: both reads must reuse the
+    // cached value (old substitution re-ran the binding once per use).
+    const proc_value = try r.compileSymbol(
+        \\.f = \(port: (#Port B32 B32)) B32 {
+        \\  x = (#interact port (B32 1))
+        \\  (#add x x)
+        \\}
+        \\
+    , "f");
+    const args = try myc.AnyValue.init(myc.Port(u32, u32), r.io(), r.wo(), myc.Port(u32, u32){ .token = 0x55 });
+    var handler = SeqHandler{};
+    const result = try r.runProcWith(proc_value, args, u32, u32, .{ .userdata = &handler, .ask = SeqHandler.ask });
+    try std.testing.expectEqual(@as(usize, 1), handler.count);
+    try std.testing.expectEqual(@as(u32, 1), handler.reqs[0]);
+    // 1 -> 11; add 11 + 11 = 22.
+    try expectValue(&r, result, u32, @as(u32, 22));
+}
+
+test "a lazy local binding is not evaluated on paths that do not use it" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(
+        \\.f = \(port: (#Port B32 B32), choose: B32) B32 {
+        \\  x = (#interact port (B32 1))
+        \\  (#match choose {
+        \\    0 => x,
+        \\    _ => (B32 0),
+        \\  })
+        \\}
+        \\
+    , "f");
+    const PT = myc.Product(&.{ myc.Port(u32, u32), u32 });
+    const port_tok = myc.Port(u32, u32){ .token = 0x77 };
+    const args_skip = try myc.AnyValue.init(PT, r.io(), r.wo(), PT{ .data = .{ .@"0" = port_tok, .@"1" = 1 } });
+    var handler = SeqHandler{};
+    const skipped = try r.runProcWith(proc_value, args_skip, u32, u32, .{ .userdata = &handler, .ask = SeqHandler.ask });
+    try std.testing.expectEqual(@as(usize, 0), handler.count);
+    try expectValue(&r, skipped, u32, @as(u32, 0));
+
+    // Taking the branch that reads x evaluates it once.
+    const args_use = try myc.AnyValue.init(PT, r.io(), r.wo(), PT{ .data = .{ .@"0" = port_tok, .@"1" = 0 } });
+    var handler2 = SeqHandler{};
+    const used = try r.runProcWith(proc_value, args_use, u32, u32, .{ .userdata = &handler2, .ask = SeqHandler.ask });
+    try std.testing.expectEqual(@as(usize, 1), handler2.count);
+    try expectValue(&r, used, u32, @as(u32, 11));
+}
+
 test "unwrap derefs an AnyValue-wrapped port that interact dispatches" {
     var r = Runner.init();
     defer r.deinit();

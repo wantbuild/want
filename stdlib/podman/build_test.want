@@ -1,0 +1,51 @@
+// Exercises stdlib/podman.buildImage: build a tiny Dockerfile over the pinned
+// Debian base inside the Alpine podman VM, then run the built image and capture
+// a file it writes. The unit output is the output tree;
+// `want cat stdlib/podman/build_test/marker.txt` prints "build-ok".
+build  = (#import "want:build")
+podman = (#import "want:podman")
+docker = (#import "want:com/docker")
+
+debianDigest = \() B256 {@5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2b867}
+dockerfile   = "FROM localhost/base:latest\nRUN echo build-ok > /marker\n"
+
+vmBudget = (build.Cost {
+	.memory  = 2147483648
+	.cpu     = 1000000
+	.timeout = 1200
+})
+
+finish = \(res: podman.RunResult) build.FS {
+	(#match res.exit_code {
+		0 => res.output,
+		_ => (#apply podman.failFs (#anyValue res.exit_code)),
+	})
+}
+
+.input = []
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc  = ctx.jobs
+	img = (docker.pull jc {
+		.url  = "https://ghcr.io/v2/"
+		.repo = "rblaine95/debian"
+		.algo = "sha256"
+		.hash = (debianDigest)
+	})
+	context = (build.fsAssemble jc [
+		(build.ent "Dockerfile" (build.file jc dockerfile 0o100644))
+	])
+	built = (podman.buildImageWith jc vmBudget {
+		.context    = context
+		.dockerfile = "Dockerfile"
+		.base       = img
+	})
+	(finish (podman.runWith jc vmBudget {
+		.image  = built
+		.args   = ["/bin/sh", "-c", "cat /marker > /out/marker.txt"]
+		.env    = []
+		.wd     = "/"
+		.mounts = []
+		.output = "/out"
+	}))
+}

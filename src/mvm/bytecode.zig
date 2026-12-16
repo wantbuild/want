@@ -209,6 +209,20 @@ pub const OpCode = enum(u8) {
     /// VM with the offending value as an AnyValue, so an enclosing
     /// BRACE_APPLY catches it like a PANIC.
     check,
+    /// params: count
+    /// pushes `count` frame-local slots, each a (initialized flag, value)
+    /// pair of zero words. Shared nodes use these to evaluate once and copy
+    /// their value at each use.
+    alloc_locals,
+    /// params: slot, code
+    /// pushes a copy of frame local `slot` (bumping its pool reference).
+    local_get,
+    /// params: slot, code
+    /// pops a value into frame local `slot`, releasing any prior value.
+    local_set,
+    /// params: slot
+    /// pushes the local slot's initialized flag (0 or 1).
+    local_isset,
 };
 
 /// IX is the instruction format: a u64 payload plus the opcode, packed into
@@ -287,6 +301,11 @@ pub const IX = packed struct(u72) {
     pub const Ask = packed struct(u64) { motor_bits: u32, sensor_bits: u32 };
     /// check: typeidx indexes the Func's type table and names the target T.
     pub const Check = packed struct(u64) { typeidx: u32, _reserved: u32 = 0 };
+    /// alloc_locals: count is the number of (flag, value) local slot pairs.
+    pub const AllocLocals = packed struct(u64) { count: u24, _reserved: u40 = 0 };
+    /// local_get/local_set: slot indexes Func.local_codes; code is the value's
+    /// pool representation for reference counting.
+    pub const Local = packed struct(u64) { slot: u16, code: Pool.Code, _reserved: u40 = 0 };
 
     /// A Span of bits or bytes, at most 2^24-1 units.
     pub const Span = packed struct(u48) { beg: u24, end: u24 };
@@ -380,6 +399,14 @@ pub const IX = packed struct(u72) {
                 vm.values.incrRC(Pool.Index(.ANYVALUE){ .data = raw }, -1);
                 vm.status = .FAULT;
             },
+            .alloc_locals => {
+                const a: AllocLocals = @bitCast(ix.data);
+                var k: u32 = 0;
+                while (k < a.count * 2) : (k += 1) try vm.push(0);
+            },
+            .local_get => try doLocalGet(vm, func, base, @bitCast(ix.data)),
+            .local_set => try doLocalSet(vm, func, base, @bitCast(ix.data)),
+            .local_isset => try doLocalIsSet(vm, func, base, @bitCast(ix.data)),
             .brace_apply => try doBraceApply(vm, func, pc, base, @bitCast(ix.data)),
             .check => try doCheck(vm, func, @bitCast(ix.data)),
             .ask => {
@@ -539,6 +566,56 @@ pub const IX = packed struct(u72) {
             }
         }
         try vm.push(w);
+    }
+
+    /// localIndex resolves frame local `slot`'s flag word on the data stack.
+    /// A proc's input sits at base and its locals begin at base + 1; a lazy
+    /// has no input, so its locals begin at base.
+    fn localIndex(func: *const Func, base: usize, slot: u16) usize {
+        const start = base + @as(usize, if (func.has_input) 1 else 0);
+        return start + @as(usize, slot) * 2;
+    }
+
+    /// copyLocalValue pushes a copy of the local value `raw`, bumping its
+    /// pool reference when it is pooled.
+    fn copyLocalValue(vm: *VM, code: Pool.Code, raw: u32) !void {
+        switch (code) {
+            .NO_POOL => {},
+            .MISC => vm.values.incrRC(Pool.Index(.MISC){ .data = raw }, 1),
+            .REF => vm.values.incrRC(Pool.Index(.REF){ .data = raw }, 1),
+            .LIST => vm.values.incrRC(Pool.Index(.LIST){ .data = raw }, 1),
+            .ANYPROG => vm.values.incrRC(Pool.Index(.ANYPROG){ .data = raw }, 1),
+            .ANYVALUE => vm.values.incrRC(Pool.Index(.ANYVALUE){ .data = raw }, 1),
+            .ANYTYPE => vm.values.incrRC(Pool.Index(.ANYTYPE){ .data = raw }, 1),
+            .ANYLAZY => vm.values.incrRC(Pool.Index(.ANYLAZY){ .data = raw }, 1),
+            else => return error.NotImplemented,
+        }
+        try vm.push(raw);
+    }
+
+    fn doLocalGet(vm: *VM, func: *const Func, base: usize, data: Local) !void {
+        const idx = localIndex(func, base, data.slot);
+        if (idx + 1 >= vm.stack.items.len) return error.BadInstruction;
+        if (vm.stack.items[idx] == 0) return error.UninitializedLocal;
+        try copyLocalValue(vm, data.code, vm.stack.items[idx + 1]);
+    }
+
+    fn doLocalIsSet(vm: *VM, func: *const Func, base: usize, data: Local) !void {
+        const idx = localIndex(func, base, data.slot);
+        if (idx + 1 >= vm.stack.items.len) return error.BadInstruction;
+        try vm.push(vm.stack.items[idx]);
+    }
+
+    fn doLocalSet(vm: *VM, func: *const Func, base: usize, data: Local) !void {
+        const raw = try vm.pop();
+        const idx = localIndex(func, base, data.slot);
+        if (idx + 1 >= vm.stack.items.len) {
+            dropRaw(vm, data.code, raw);
+            return error.BadInstruction;
+        }
+        if (vm.stack.items[idx] != 0) dropRaw(vm, data.code, vm.stack.items[idx + 1]);
+        vm.stack.items[idx] = 1;
+        vm.stack.items[idx + 1] = raw;
     }
 
     /// doData pushes the running function's data-section value. A pooled data
@@ -2025,6 +2102,9 @@ pub const Func = struct {
     types: []const myc.AnyType = &.{},
     /// metas is the precomputed runtime metadata for `types`, parallel to it.
     metas: []const TypeMeta = &.{},
+    /// local_codes names the representation of each frame local slot, for
+    /// releasing its pooled value when the frame finishes.
+    local_codes: []const Pool.Code = &.{},
     /// ixs are compiled instructions from the nodes of the myc.AnyProg
     /// they do not correspond 1:1, and as much information is discarded
     /// as possible.
@@ -2057,19 +2137,28 @@ pub const Func = struct {
         self.finish(vm, base);
     }
 
-    /// finish retires the frame: the input at `base` is released and the
-    /// result is moved down over it. Every completion (inline through apply,
-    /// or resumed by run) therefore leaves the caller one result in place of
-    /// the input it supplied.
+    /// finish retires the frame: the input at `base` (for a proc) and any
+    /// frame locals are released, and the result is moved down over the
+    /// input. Every completion (inline through apply, or resumed by run)
+    /// therefore leaves the caller one result in place of the input it
+    /// supplied.
     fn finish(self: *const Func, vm: *VM, base: usize) void {
-        if (!self.has_input) return;
-        // A malformed program can end an empty frame; leave the stack alone
-        // rather than corrupting it.
-        if (vm.stack.items.len <= base) return;
+        if (self.has_input) {
+            // A malformed program can end an empty frame; leave the stack
+            // alone rather than corrupting it.
+            if (vm.stack.items.len <= base) return;
+            const input = vm.stack.items[base];
+            dropRaw(vm, self.input_code, input);
+        }
+        if (vm.stack.items.len == 0) return;
         const result = vm.stack.items[vm.stack.items.len - 1];
-        const input = vm.stack.items[base];
-        dropRaw(vm, self.input_code, input);
-        vm.stack.items[base] = result;
+        const local_start = base + @as(usize, if (self.has_input) 1 else 0);
+        for (self.local_codes, 0..) |code, s| {
+            const idx = local_start + s * 2;
+            if (idx + 1 >= vm.stack.items.len) break;
+            if (vm.stack.items[idx] != 0) dropRaw(vm, code, vm.stack.items[idx + 1]);
+        }
+        if (base < vm.stack.items.len) vm.stack.items[base] = result;
         vm.stack.items.len = base + 1;
     }
 };

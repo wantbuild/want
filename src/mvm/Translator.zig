@@ -432,6 +432,8 @@ fn compileMiss(self: *Self, key: myc.ProgKey, ctx: myc.ProgCtx, prog: myc.AnyPro
     errdefer self.allocator.free(ixs);
     const types = lowered.types;
     errdefer if (types.len > 0) self.allocator.free(types);
+    const local_codes = lowered.local_codes;
+    errdefer if (local_codes.len > 0) self.allocator.free(local_codes);
 
     // Precompute the per-type runtime metadata once, so the interpreter never
     // resolves a type against a store while running.
@@ -455,6 +457,7 @@ fn compileMiss(self: *Self, key: myc.ProgKey, ctx: myc.ProgCtx, prog: myc.AnyPro
         .input_code = input_code,
         .types = types,
         .metas = metas,
+        .local_codes = local_codes,
         .ixs = ixs,
     };
 
@@ -523,6 +526,7 @@ fn freeCompiled(self: *Self, compiled: Compiled) void {
     const func: *bc.Func = @ptrCast(@alignCast(@constCast(compiled.userdata)));
     if (func.data.len > 0) self.allocator.free(func.data);
     if (func.types.len > 0) self.allocator.free(func.types);
+    if (func.local_codes.len > 0) self.allocator.free(func.local_codes);
     freeMetas(self.allocator, func.metas);
     self.allocator.free(func.ixs);
     self.allocator.destroy(func);
@@ -532,10 +536,11 @@ fn freeCompiled(self: *Self, compiled: Compiled) void {
 ///
 /// The VM is a stack machine, so operand order is encoded in the instruction
 /// order: a node's lowering evaluates its operands first (in the order the op
-/// pops them), then emits the op. Nodes with multiple uses are lowered again
-/// at each use; that is only sound for nodes without effects, so effectful
-/// nodes with more than one use are rejected until a duplication strategy
-/// exists.
+/// pops them), then emits the op. Nodes with multiple uses are cached in
+/// frame-local slots: the first use on an execution path evaluates the node,
+/// stores its value, and later uses copy it out, so computation and effects
+/// are not duplicated. Map-scoped nodes (whose value depends on the current
+/// element) are not cached across iterations.
 const Lowerer = struct {
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -556,15 +561,29 @@ const Lowerer = struct {
     /// MAP_CURRENT for the corresponding map state (the stack depth is the
     /// distance from the innermost loop).
     map_stack: std.ArrayListUnmanaged(u32) = .empty,
+    /// memo_slots maps a shared node to its frame-local slot. A shared node is
+    /// evaluated lazily on first use and cached in the slot; later uses load
+    /// the cached value instead of re-lowering the node (and re-running any
+    /// effects inside it).
+    memo_slots: []?MemoSlot = &.{},
+    /// local_codes is parallel to the frame's local slots: the representation
+    /// of the value each slot holds, for reference counting.
+    local_codes: std.ArrayListUnmanaged(Pool.Code) = .empty,
 
     const Known = struct {
         gate: usize,
         value: bool,
     };
 
+    const MemoSlot = struct {
+        slot: u16,
+        code: Pool.Code,
+    };
+
     const Lowered = struct {
         ixs: []const bc.IX,
         types: []const myc.AnyType,
+        local_codes: []const Pool.Code,
     };
 
     fn run(self: *Lowerer) !Lowered {
@@ -581,15 +600,33 @@ const Lowerer = struct {
         defer self.alloc.free(self.uses);
         @memset(self.computed, false);
         @memset(self.uses, false);
+        const memo_slots = try self.alloc.alloc(?MemoSlot, nodes.len);
+        defer self.alloc.free(memo_slots);
+        @memset(memo_slots, null);
+        self.memo_slots = memo_slots;
+        defer self.local_codes.deinit(self.alloc);
 
+        // Reserve the frame-local allocation instruction at pc 0; its slot
+        // count is patched once lowering discovers every shared node.
+        const alloc_ix = self.ixs.items.len;
+        try self.emit(.{ .opcode = .alloc_locals, .data = 0 });
         try self.node(nodes.len - 1);
+        if (self.local_codes.items.len == 0) {
+            _ = self.ixs.orderedRemove(alloc_ix);
+        } else {
+            self.ixs.items[alloc_ix].data = @bitCast(bc.IX.AllocLocals{
+                .count = std.math.cast(u24, self.local_codes.items.len) orelse return error.NotImplemented,
+            });
+        }
         const ixs = try self.ixs.toOwnedSlice(self.alloc);
         errdefer self.alloc.free(ixs);
         const types: []const myc.AnyType = if (self.types.items.len == 0)
             &.{}
         else
             try self.types.toOwnedSlice(self.alloc);
-        return .{ .ixs = ixs, .types = types };
+        errdefer if (types.len > 0) self.alloc.free(types);
+        const local_codes = try self.local_codes.toOwnedSlice(self.alloc);
+        return .{ .ixs = ixs, .types = types, .local_codes = local_codes };
     }
 
     /// internType adds dt to the compiled function's type table and returns
@@ -744,11 +781,51 @@ const Lowerer = struct {
         return false;
     }
 
-    /// node lowers `abs`, leaving its value on top of the VM stack.
+    /// emitMemoUse lowers one use of a shared node through its frame-local
+    /// slot: if the slot is unset, evaluate the node and store it; then copy
+    /// the cached value onto the stack. This is call-by-need: the node runs
+    /// at most once per frame execution, and only if a use is reached.
+    fn emitMemoUse(self: *Lowerer, abs: usize, slot: MemoSlot) !void {
+        const local = bc.IX.Local{ .slot = slot.slot, .code = slot.code };
+        try self.emit(.{ .opcode = .local_isset, .data = @bitCast(local) });
+        try self.emit(imm(0));
+        const br = try self.emitBranchEq();
+        const j = try self.emitJump();
+        self.patch(br, self.ixs.items.len);
+        try self.lowerNode(abs, self.info.nodes[abs]);
+        try self.emit(.{ .opcode = .local_set, .data = @bitCast(local) });
+        self.patch(j, self.ixs.items.len);
+        try self.emit(.{ .opcode = .local_get, .data = @bitCast(local) });
+    }
+
+    /// node lowers `abs`, leaving its value on top of the VM stack. A node
+    /// with multiple uses is evaluated at most once per frame execution and
+    /// cached in a frame local slot: re-lowering it at each use would
+    /// duplicate the computation and any effects it performs (including
+    /// effects inside an applied procedure).
     fn node(self: *Lowerer, abs: usize) anyerror!void {
         const ninfo = self.info.nodes[abs];
         if (ninfo.loop != null) return error.NotImplemented;
+        if (ninfo.out_degree > 1 and ninfo.map == null) {
+            if (self.memo_slots[abs]) |slot| {
+                try self.emitMemoUse(abs, slot);
+                return;
+            }
+            const bits = try self.sizeOfType(ninfo.type_);
+            const code = bc.codeFor(ninfo.type_, bits);
+            if (self.local_codes.items.len > std.math.maxInt(u16)) return error.NotImplemented;
+            const slot: u16 = @intCast(self.local_codes.items.len);
+            try self.local_codes.append(self.alloc, code);
+            const m = MemoSlot{ .slot = slot, .code = code };
+            self.memo_slots[abs] = m;
+            try self.emitMemoUse(abs, m);
+            return;
+        }
         if (ninfo.out_degree > 1 and ninfo.effects.len != 0) return error.NotImplemented;
+        try self.lowerNode(abs, ninfo);
+    }
+
+    fn lowerNode(self: *Lowerer, abs: usize, ninfo: myc.NodeInfo) anyerror!void {
         switch (self.info.input.nodes[abs]) {
             .i0 => |ix| try self.lowerI0(abs, ix),
             .i1 => |ix| try self.lowerI1(abs, ninfo, ix),

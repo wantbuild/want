@@ -77,12 +77,13 @@ ns = (#import "core:ns")
 
 /// ArchiveFormat names the archive container download.tree expands. It
 /// mirrors the host's download.ArchiveFormat enum: the same names in the
-/// same positions (ZIP = 0, TAR = 1, DEB = 2). A DEB is a Debian binary
-/// package (an ar archive around data.tar.*). The names are part of the
-/// enum's content-addressed mark, so the Spore and host spellings must match
-/// exactly. An Enum serializes as its base value in the declared width, so it
-/// is two bits here.
-.ArchiveFormat = (#Enum 2 {ZIP, TAR, DEB})
+/// same positions (ZIP = 0, TAR = 1, DEB = 2, APK = 3). A DEB is a Debian
+/// binary package (an ar archive around data.tar.*); an APK is an Alpine
+/// package (concatenated gzip tar segments whose root control metadata is
+/// skipped). The names are part of the enum's content-addressed mark, so the
+/// Spore and host spellings must match exactly. An Enum serializes as its base
+/// value in the declared width, so it is two bits here.
+.ArchiveFormat = (#Enum 2 {ZIP, TAR, DEB, APK})
 
 /// TreeTask is the input to the download.tree operator: a set of URLs to try
 /// in order, the content-address hash the downloaded bytes must match, the

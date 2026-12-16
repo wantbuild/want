@@ -76,6 +76,10 @@ pub const HashAlgo = enum {
 
 /// ArchiveFormat is the archive container used by a tree payload. `DEB` is a
 /// Debian binary package: an ar archive wrapping a `data.tar.*` member.
+/// `APK` is an Alpine package: concatenated gzip streams, each wrapping a tar
+/// segment (signature, control metadata, and payload). The control metadata
+/// entries at the archive root (`.PKGINFO`, `.SIGN.*`, scripts) are not part
+/// of the installed tree and are skipped.
 ///
 /// The variant names are part of the enum's content-addressed mark, so they
 /// must match the Spore stdlib's build.ArchiveFormat spellings exactly.
@@ -83,6 +87,7 @@ pub const ArchiveFormat = enum {
     ZIP,
     TAR,
     DEB,
+    APK,
 };
 
 /// CompressionFormat is the compression applied to a downloaded payload.
@@ -805,6 +810,7 @@ fn treeResult(jc: *sys.Ctx, archive: []const u8, format: ArchiveFormat, compress
         .TAR => try extractTar(jc, archive, compression),
         .ZIP => try extractZip(jc, archive, compression),
         .DEB => try extractDeb(jc, archive, compression),
+        .APK => try extractApk(jc, archive),
     };
     // makeAnyValue marshals the segment's index into the store, so its cloned
     // path buffers are not needed once the value exists.
@@ -941,7 +947,12 @@ pub fn extractTar(jc: *sys.Ctx, archive: []const u8, compression: CompressionFor
     var inflater: Inflater = undefined;
     try inflater.start(jc.allocator, &in, compression);
     defer inflater.deinit();
-    return expandTar(jc, inflater.reader());
+    var w = wantfs.UnorderedWriter.init(jc.allocator, jc.store.wo());
+    defer w.deinit();
+    var names = std.heap.ArenaAllocator.init(jc.allocator);
+    defer names.deinit();
+    try expandTarInto(jc, inflater.reader(), &w, names.allocator(), false);
+    return try w.flush(jc.io);
 }
 
 // expandTar iterates the tar stream on `reader` into an UnorderedWriter and
@@ -958,6 +969,20 @@ fn expandTar(jc: *sys.Ctx, reader: *std.Io.Reader) !wantfs.Segment {
     var names = std.heap.ArenaAllocator.init(jc.allocator);
     defer names.deinit();
 
+    try expandTarInto(jc, reader, &w, names.allocator(), false);
+    return try w.flush(jc.io);
+}
+
+// expandTarInto adds one tar stream's entries to `w`. When skip_root_dot is
+// set, entries at the archive root whose names begin with '.' (Alpine's apk
+// control metadata: .PKGINFO, signatures, install scripts) are skipped.
+fn expandTarInto(
+    jc: *sys.Ctx,
+    reader: *std.Io.Reader,
+    w: *wantfs.UnorderedWriter,
+    names: std.mem.Allocator,
+    skip_root_dot: bool,
+) !void {
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     var link_buf: [std.fs.max_path_bytes]u8 = undefined;
     var it = std.tar.Iterator.init(reader, .{
@@ -975,9 +1000,11 @@ fn expandTar(jc: *sys.Ctx, reader: *std.Io.Reader) !wantfs.Segment {
         var trimmed = file.name;
         while (std.mem.startsWith(u8, trimmed, "./")) trimmed = trimmed[2..];
         if (trimmed.len == 0 or std.mem.trim(u8, trimmed, "/").len == 0) continue;
+        if (skip_root_dot and trimmed[0] == '.' and
+            std.mem.indexOfScalar(u8, trimmed, '/') == null) continue;
         switch (file.kind) {
             .file => {
-                const name = try names.allocator().dupe(u8, trimmed);
+                const name = try names.dupe(u8, trimmed);
                 var fbuf = std.Io.Writer.Allocating.init(jc.allocator);
                 defer fbuf.deinit();
                 try it.streamRemaining(file, &fbuf.writer);
@@ -991,9 +1018,9 @@ fn expandTar(jc: *sys.Ctx, reader: *std.Io.Reader) !wantfs.Segment {
             // trailing slash, so add it when missing.
             .directory => {
                 const name = if (std.mem.endsWith(u8, trimmed, "/"))
-                    try names.allocator().dupe(u8, trimmed)
+                    try names.dupe(u8, trimmed)
                 else
-                    try std.fmt.allocPrint(names.allocator(), "{s}/", .{trimmed});
+                    try std.fmt.allocPrint(names, "{s}/", .{trimmed});
                 try w.startFile(jc.io, name, 0o040000 | (file.mode & 0o7777));
             },
             // A symlink is stored as a regular file with the symlink type bits
@@ -1002,13 +1029,47 @@ fn expandTar(jc: *sys.Ctx, reader: *std.Io.Reader) !wantfs.Segment {
             // musl loader) materialize with their symlinks intact. The target
             // is duped into the names arena, which outlives the flush.
             .sym_link => {
-                const name = try names.allocator().dupe(u8, trimmed);
-                const target = try names.allocator().dupe(u8, file.link_name);
+                const name = try names.dupe(u8, trimmed);
+                const target = try names.dupe(u8, file.link_name);
                 try w.putFile(jc.io, name, 0o120000 | (file.mode & 0o777), target);
             },
         }
     }
+}
 
+// extractApk expands an Alpine .apk package. An apk is a sequence of
+// concatenated gzip members, each wrapping a tar segment (signature, control
+// metadata, payload), with POSIX PAX headers carrying per-entry attributes.
+// The root control metadata entries are not installed into the tree. The
+// members are decompressed in order into one UnorderedWriter; the gzip
+// decompressor stops at each member's footer, leaving the fixed reader
+// positioned at the next member.
+pub fn extractApk(jc: *sys.Ctx, archive: []const u8) !wantfs.Segment {
+    var w = wantfs.UnorderedWriter.init(jc.allocator, jc.store.wo());
+    defer w.deinit();
+
+    var names = std.heap.ArenaAllocator.init(jc.allocator);
+    defer names.deinit();
+
+    var in = std.Io.Reader.fixed(archive);
+    var scratch: [512]u8 = undefined;
+    var member: usize = 0;
+    while (in.seek < archive.len) {
+        // Each member is an independent gzip stream. A non-gzip tail is a
+        // malformed package, not another empty member.
+        const head = try in.peek(2);
+        if (head.len < 2 or head[0] != 0x1f or head[1] != 0x8b) return error.BadApkMember;
+        var flate_buf: [64 * 1024]u8 = undefined;
+        var dec = std.compress.flate.Decompress.init(&in, .gzip, &flate_buf);
+        try expandTarInto(jc, &dec.reader, &w, names.allocator(), true);
+        // Drain the rest of the decompressed member (tar end padding) so the
+        // gzip footer is consumed and `in.seek` lands on the next member.
+        var disc = std.Io.Writer.Discarding.init(&scratch);
+        _ = try dec.reader.streamRemaining(&disc.writer);
+        member += 1;
+        if (in.seek >= archive.len) break;
+    }
+    if (member == 0) return error.EmptyApk;
     return try w.flush(jc.io);
 }
 
