@@ -7,7 +7,7 @@ paths = (#import "want:build/paths")
 .budget = {
 	.cpu     = 16_000_000 // 16s/s
 	.memory  = 16_000_000_000 // 16GB
-	.timeout = 2400
+	.timeout = 600
 }
 
 // The docs and www sinks publish to Cloudflare Pages, so build/doc.want and
