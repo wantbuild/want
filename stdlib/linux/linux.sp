@@ -4,18 +4,29 @@ host  = (#import "host")
 vm    = (#import "vm")
 str   = (#import "core:strings")
 
-/// Pinned Alpine 3.23.2 netboot inputs, audited against the bytes fetched.
+/// Pinned Alpine 3.23.2 netboot initramfs, audited against the bytes fetched.
 /// The versioned netboot-3.23.2/ directory is immutable; the unversioned
-/// netboot/ path moves with each point release and must not be pinned. The
-/// kernel and initramfs are the same release, so the initramfs's kernel
-/// modules match the kernel. Both are used to boot a guest whose /init is
-/// supplied by the caller (see initrd).
-kernelURL     = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/netboot-3.23.2/vmlinuz-virt"
-kernelHash    = (B256 @ce9459a6b89faa1030ddd7e364c9d4d4a8cbe3a113e832538defad9bcf82eec8)
-initramfsURL  = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/netboot-3.23.2/initramfs-virt"
-initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc28727adf9c2)
+/// netboot/ path moves with each point release and must not be pinned. initrd
+/// keeps using this base for callers that pin their own Alpine kernel (for
+/// example the network smoke); machine-mode tasks boot the tuned kernel below
+/// with the much smaller minimalInitrd.
+alpineInitramfsURL  = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/netboot-3.23.2/initramfs-virt"
+alpineInitramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc28727adf9c2)
 
-/// kernel downloads the pinned Alpine netboot kernel.
+/// Tuned amd64 guest kernel: Cloud Hypervisor's released x86_64 vmlinux, a
+/// Linux kernel built specifically for virtualization with virtio-pci,
+/// virtio-fs (FUSE), virtio-blk, virtio-net, virtio-console, ext4, tmpfs, and
+/// the 8250 serial console built in. Booting this kernel with a tiny busybox
+/// initramfs reaches /init in about a second under KVM, versus roughly five
+/// seconds for Alpine's generic netboot kernel and full initramfs. The ELF
+/// image is pinned by hash and fetched by download.file; no host container is
+/// involved. (The upstream project publishes this artifact at
+/// https://github.com/cloud-hypervisor/linux.)
+kernelURL  = "https://github.com/cloud-hypervisor/linux/releases/download/ch-release-v7.2.8-20261209/vmlinux-x86_64"
+kernelHash = (B256 @d85f99f955785774eb3630523011ea625e12f07f90bffa0cdbf2fe14f3bbd090)
+
+/// kernel downloads the pinned tuned amd64 guest kernel as a flat single-file
+/// FS.
 .kernel = \(jc: build.JobCtx) build.FS {
 	(build.downloadFile jc {
 		.urls        = [kernelURL]
@@ -23,6 +34,50 @@ initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc2872
 		.algo        = build.HashAlgo.SHA256
 		.compression = build.CompressionFormat.NONE
 	})
+}
+
+/// busyboxStaticURL/busyboxStaticHash pin the statically linked Alpine
+/// busybox package used for both the guest initramfs and the minimal guest
+/// root. busybox supplies sh and the utilities an init script needs without a
+/// libc or the rest of a distribution rootfs.
+busyboxStaticURL  = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/busybox-static-1.37.0-r33.apk"
+busyboxStaticHash = (B256 @f853c33a50f117a2f60ea40eb5cb3c9b55b2e85e2cb415202deeec953bd26be2)
+
+/// busybox returns the static busybox executable as a flat single-file FS.
+.busybox = \(jc: build.JobCtx) build.FS {
+	pkg = (build.downloadTree jc {
+		.urls        = [busyboxStaticURL]
+		.hash        = busyboxStaticHash
+		.algo        = build.HashAlgo.SHA256
+		.format      = build.ArchiveFormat.APK
+		.compression = build.CompressionFormat.NONE
+	})
+
+	(build.fileAt jc pkg "bin/busybox.static")
+}
+
+/// busyboxTree is the minimal shell tree shared by every machine-mode guest:
+/// /bin/busybox and /bin/sh both carry the static busybox binary. Lay this
+/// under a per-task /init or /run.sh tree, or mount it as the root's lower.
+.busyboxTree = \(jc: build.JobCtx) build.FS {
+	bb = (busybox jc)
+
+	(build.fsAssemble jc [
+		(build.ent "bin/busybox" bb),
+		(build.ent "bin/sh" bb),
+	])
+}
+
+/// minimalInitrd assembles a minimal guest initramfs for the tuned kernel: the
+/// static busybox tree with `overlay` merged over it (later wins), typically
+/// holding /init and any script it runs, serialized as an uncompressed newc
+/// CPIO archive. The tuned kernel has its drivers built in, so no modules are
+/// needed. No host container is involved.
+.minimalInitrd = \(jc: build.JobCtx, overlay: build.FS) build.FS {
+	base = (busyboxTree jc)
+	tree = (build.merge jc [base, overlay])
+
+	(build.cpio jc tree)
 }
 
 /// initrd assembles the guest initramfs from the pinned Alpine netboot image:
@@ -34,8 +89,8 @@ initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc2872
 /// involved.
 .initrd = \(jc: build.JobCtx, overlay: build.FS) build.FS {
 	initram = (build.downloadFile jc {
-		.urls        = [initramfsURL]
-		.hash        = initramfsHash
+		.urls        = [alpineInitramfsURL]
+		.hash        = alpineInitramfsHash
 		.algo        = build.HashAlgo.SHA256
 		.compression = build.CompressionFormat.GZIP
 	})
@@ -49,8 +104,8 @@ initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc2872
 /// minimal busybox userland a task with no root mount falls back on.
 .initramfsTree = \(jc: build.JobCtx) build.FS {
 	initram = (build.downloadFile jc {
-		.urls        = [initramfsURL]
-		.hash        = initramfsHash
+		.urls        = [alpineInitramfsURL]
+		.hash        = alpineInitramfsHash
 		.algo        = build.HashAlgo.SHA256
 		.compression = build.CompressionFormat.GZIP
 	})
@@ -59,7 +114,7 @@ initramfsHash = (B256 @009d84748e9b52d58da2707b0157c6d4214089d7cd44af54407fc2872
 }
 
 /// arm64KernelURL/arm64InitramfsURL pin the aarch64 Alpine netboot input, the
-/// arm64 counterpart of kernelURL/initramfsURL. They are the same release, so
+/// arm64 counterpart of the x86 netboot inputs. They are the same release, so
 /// the initramfs's modules match the kernel.
 arm64KernelURL     = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/aarch64/netboot-3.23.2/vmlinuz-virt"
 arm64KernelHash    = (B256 @7bb44b5d23d22f371564a7cf97726748a38290f5dae18cc8f97045b09405081e)
@@ -727,7 +782,7 @@ vmOutputs = \(mounts: (#List Mount)) (#List vm.Output) {
 }
 
 vmTask = \(jc: build.JobCtx, cspec: CSpec) vm.AMD64Task {
-	{.kernel = (kernel jc) .kargs = [] .initrd = (vm.some (initrd jc (build.fsAssemble jc [(build.ent "init" (build.file jc vmPrelude 0o100755))]))) .devices = (#concat (vm.fsDevice (#concat [(vm.mount "/" (vm.drive (vm.some (build.merge jc [(rootFS jc cspec), (specTree jc cspec)])) (B64 0)))] (vmDiskMounts jc cspec.mounts))) (vmNetDevices cspec.network)) .qemu_stdout = {.log = "vmm"} .qemu_stderr = {.log = "vmm"} .outputs = (vmOutputs cspec.mounts)}
+	{.kernel = (kernel jc) .kargs = [] .initrd = (vm.some (minimalInitrd jc (build.fsAssemble jc [(build.ent "init" (build.file jc vmPrelude 0o100755))]))) .devices = (#concat (vm.fsDevice (#concat [(vm.mount "/" (vm.drive (vm.some (build.merge jc [(rootFS jc cspec), (specTree jc cspec)])) (B64 0)))] (vmDiskMounts jc cspec.mounts))) (vmNetDevices cspec.network)) .qemu_stdout = {.log = "vmm"} .qemu_stderr = {.log = "vmm"} .outputs = (vmOutputs cspec.mounts)}
 }
 
 /// amd64_cspawn runs an amd64 container through the legacy linux.cspawn

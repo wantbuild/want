@@ -11,10 +11,16 @@ b = (#import "build")
 })
 
 /// LATEST is the latest release tracked by this module.
-.LATEST = v1_27_1
+.LATEST = v1_27_5
 
-/// v1_27_1 pins go1.27.1. The hash is for the linux-amd64 tarball, the
+/// v1_27_5 pins go1.27.5. The hash is for the linux-amd64 tarball, the
 /// platform linux_amd64 names.
+.v1_27_5 = (Version {
+	.tag  = "go1.27.5"
+	.hash = @174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+})
+
+/// v1_27_1 pins go1.27.1, kept for callers that need the older release.
 .v1_27_1 = (Version {
 	.tag  = "go1.27.1"
 	.hash = @63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445
@@ -40,7 +46,7 @@ b = (#import "build")
 topDir = (String "go")
 
 /// tarballName is the distribution archive's file name for `platform` and
-/// `ver`, e.g. "go1.27.1.linux-amd64.tar.gz", shared by every mirror.
+/// `ver`, e.g. "go1.27.5.linux-amd64.tar.gz", shared by every mirror.
 tarballName = \(platform: Platform, ver: Version) String {
 	(#flatten (#list [ver.tag, ".", platform.os, "-", platform.arch, ".tar.gz"]))
 }

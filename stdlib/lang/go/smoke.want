@@ -1,6 +1,7 @@
 // Exercises stdlib/lang/go in a real build, so CI gates on the whole toolchain
 // path: go.pkg fetches the module cache for the fixture module under
-// testdata/hello (audited against pkgHash), go.test runs the module's tests,
+// testdata/hello (audited against pkgHash), go.modDownload fetches it, go.test
+// runs the module's tests,
 // and go.build produces the hello binary. The unit output is the binary
 // itself (the derived output name "smoke"), so `want cat stdlib/lang/go/smoke`
 // materializes it.
@@ -39,7 +40,7 @@ smokeBudget = (build.Cost {
 	// One Ctx for the whole pipeline: new selects the toolchain and starts
 	// with an empty module cache; pkg replaces it with the fetched one.
 	gctx = (go.new jc smokeBudget go.linux_amd64 go.LATEST)
-	mods = (go.pkg gctx src pkgHash)
+	mods = (go.modDownload gctx src pkgHash)
 	gctx = (go.withModcache gctx mods)
 	// Run the fixture's tests; a failure faults the target.
 	res = (go.test gctx src)
