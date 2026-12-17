@@ -361,7 +361,7 @@ mount -t devtmpfs dev /dev 2>/dev/null
 mkdir -p /dev/pts /dev/shm /sys/fs/cgroup
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true
-for m in virtio virtio_ring virtio_pci virtiofs fuse overlay veth bridge br_netfilter nf_tables nf_conntrack nf_nat ip_tables iptable_filter iptable_nat loop dm_mod; do
+for m in virtio virtio_ring virtio_pci virtiofs fuse overlay veth bridge br_netfilter nf_tables nf_conntrack nf_nat ip_tables iptable_filter iptable_nat loop dm_mod squashfs; do
 	modprobe $m 2>/dev/null || true
 done
 mkdir -p /newroot
@@ -382,12 +382,7 @@ mount -t tmpfs tmpfs /newroot/tmp 2>/dev/null || true
 mount -t tmpfs tmpfs /newroot/var/tmp 2>/dev/null || true
 mount -t tmpfs tmpfs /newroot/var/lib/containers 2>/dev/null || true
 mkdir -p /newroot/var/lib/containers/storage /newroot/run/containers/storage
-cd /newroot
-chroot . /bin/sh /want-podman.sh
-status=$?
-echo "PODMAN-INIT: launcher exited $status" > /dev/console
-sync
-poweroff -f
+exec switch_root /newroot /bin/sh -c '/bin/sh /want-podman.sh; status=$?; echo "PODMAN-INIT: launcher exited $status" > /dev/console; sync; poweroff -f'
 `)
 
 // ---- VM tasks --------------------------------------------------------------
