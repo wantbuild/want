@@ -60,6 +60,27 @@ pub const irqInit = Mach.irqInit;
 pub const irqEnable = Mach.irqEnable;
 /// setEntry installs the boot handoff registers for the target machine.
 pub const setEntry = Mach.setEntry;
+/// flushTlb invalidates the current core's non-global TLB entries.
+pub const flushTlb = Mach.flushTlb;
+/// isTlbIpi reports whether a trap cause is a TLB shootdown IPI.
+pub const isTlbIpi = Mach.isTlbIpi;
+/// sendTlbIpi sends a TLB shootdown IPI to all other cores.
+pub const sendTlbIpi = Mach.sendTlbIpi;
+/// currentCore returns the calling core's logical index.
+pub const currentCore = Mach.currentCore;
+
+/// tlb_service_hook is installed by the kernel so contended spinlocks can
+/// service an in-flight cross-core TLB shootdown and break lock-order cycles.
+var tlb_service_hook: ?*const fn () void = null;
+pub fn setTlbServiceHook(hook: ?*const fn () void) void {
+    tlb_service_hook = hook;
+}
+pub fn serviceTlbShootdown() void {
+    if (tlb_service_hook) |hook| hook();
+}
+
+/// invalidateRange invalidates translations for `[va, va + len)`.
+pub const invalidateRange = Mach.invalidateRange;
 
 /// elf loads a static riscv64 userspace image into a `Space`.
 pub const elf = @import("elf.zig");

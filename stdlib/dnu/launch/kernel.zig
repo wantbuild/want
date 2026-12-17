@@ -201,7 +201,7 @@ pub const Client = struct {
         const block = try self.client.mint_space(self.io, control_block, mach.Space.PAGE_BYTES);
         // The kernel owns the control block after create, so drop our mapping.
         var own = try self.ownTable();
-        own.unmapRange(control_block, mach.Space.PAGE_BYTES) catch {};
+        own.unmapLeavesRange(control_block, mach.Space.PAGE_BYTES) catch {};
         const child = try self.client.create(self.io, block, root_tok orelse return error.UnknownIdentity, config);
         self.child = child;
         var t = cap.PageTable.init(self.client, self.io, root_tok.?, 4);
@@ -217,7 +217,7 @@ pub const Client = struct {
         const bytes = @as(u64, pages) * mach.Space.PAGE_BYTES;
         const mem_cap = try self.client.mint_space(self.io, mem, bytes);
         var own = try self.ownTable();
-        own.unmapRange(mem, bytes) catch {};
+        own.unmapLeavesRange(mem, bytes) catch {};
         const tok = try self.client.ptnodeCreate(self.io, mem_cap, pages, level);
         if (level < self.pools.len) self.pools[level] = .{ .tok = tok, .count = pages };
         return tok;

@@ -10,6 +10,7 @@ const dev = @import("dnu/dev");
 const mach = @import("dnu/mach");
 const kernel_mod = @import("dnu/kernel");
 
+const boot_mod = @import("dnu/boot");
 const launch = @import("launch.zig").launch;
 const launch_mod = @import("dnu/launch");
 const Config = launch_mod.Config;
@@ -34,7 +35,7 @@ const plan_addr: u64 = 0x8100_0000;
 const arena_start: u64 = 0x8190_0000;
 
 /// arena_bytes is the arena size; it must match `boot.default_scratch`.
-const arena_bytes: u64 = 48 << 20;
+const arena_bytes: u64 = 64 << 20;
 
 /// pool backs the kernel's allocator, including its page tables, the pipe, and
 /// the userspace pages.
@@ -95,7 +96,30 @@ inline fn readSeed() u32 {
 /// randomFill fills `buf` from the machine's `seed` CSR. It is the kernel's
 /// randomness, so if the source is dead — or never becomes ready — it reports
 /// no entropy and the kernel refuses to start rather than derive a weak secret.
+var entropy_seed: u64 = 0;
+var random_calls: u64 = 0;
+
+fn mixSeed(input: u64) u64 {
+    var z = input;
+    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb;
+    return z ^ (z >> 31);
+}
+
+fn fillPseudo(buf: []u8, seed: u64) void {
+    var x = seed;
+    for (buf) |*b| {
+        x = mixSeed(x +% 0x9e37_79b9_7f4a_7c15);
+        b.* = @truncate(x);
+    }
+}
+
 fn randomFill(buf: []u8) error{NoEntropy}!void {
+    if (entropy_seed != 0) {
+        random_calls +%= 1;
+        fillPseudo(buf, entropy_seed ^ (random_calls *% 0x9e37_79b9_7f4a_7c15));
+        return;
+    }
     const opst_es16: u32 = 2;
     var i: usize = 0;
     while (i < buf.len) {
@@ -261,16 +285,21 @@ export fn bootMain(hartid: u64) callconv(.c) noreturn {
         if (a.load(.acquire)) ncores += 1;
     }
 
-    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..arena_bytes];
+    const default_arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..arena_bytes];
 
     // Decode the image against the arena; the launcher carves its spans from
     // where the decode left off, so nothing the image's mount array, tags, or
     // pipe lanes live on is reused.
-    var decode_fba = std.heap.FixedBufferAllocator.init(arena);
+    var decode_fba = std.heap.FixedBufferAllocator.init(default_arena);
     const dalloc = decode_fba.allocator();
     const mounts = dalloc.alloc(launch_mod.Mount, launch_mod.headerNumMounts(plan)) catch |err| launchFail(err);
-    const image = launch_mod.decode(dalloc, plan_slice, mounts) catch |err| launchFail(err);
+    var image = launch_mod.decode(dalloc, plan_slice, mounts) catch |err| launchFail(err);
+    const taken = boot_mod.takeBootConfig(mounts);
+    entropy_seed = taken.config.entropy;
+    image.mounts = mounts[0..taken.mounts_len];
     const arena_used = std.mem.alignForward(usize, decode_fba.end_index, 4096);
+    const scratch_bytes: u64 = if (taken.config.scratch_bytes >= arena_used and taken.config.scratch_bytes != 0) taken.config.scratch_bytes else arena_bytes;
+    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..@intCast(scratch_bytes)];
 
     const devices = [_]launch_mod.Device{
         .{ .kind = .pipe, .data = .{ .pipe = .{ .phys = 0x1_0000_8000, .config = launch_mod.Slice(dev.LaneSpec).empty(), .side = .left } } },

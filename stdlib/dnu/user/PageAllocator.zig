@@ -292,7 +292,7 @@ fn relocate(self: *PageAllocator, slot: usize, extra: u64, alignment: u64) ?u64 
 /// whether it worked. The region names the whole chunk, so one request releases
 /// every page of it.
 fn unmount(self: *PageAllocator, addr: u64, pages: u64) bool {
-    self.pt.unmapRange(addr, pages * page_size) catch return false;
+    self.pt.unmapLeavesRange(addr, pages * page_size) catch return false;
     return true;
 }
 

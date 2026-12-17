@@ -1434,7 +1434,7 @@ fn freeSpecs(alloc: std.mem.Allocator, specs: []const pathset.PathSet) void {
 /// paths relative to the top-level stdlib/ (e.g. "build/build.sp") and whose
 /// values are the package sources. It is embedded in the want module so a
 /// Planner can hand it to its spore Session (and render it into a store).
-pub const StdLib = spore.JSONSource.init(@import("stdlib").json);
+pub const StdLib = @import("stdlib_source.zig");
 
 /// stdLibSource returns the embedded want standard library as a spore Source
 /// namespaced under "want:", so callers import its packages as "want:build",
@@ -1461,13 +1461,18 @@ pub fn wantStdLibRoot(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO) !
     // linker sources a package builds its guest programs from. Render both:
     // `LATEST` is a filesystem, so a proc that takes it can hand the guest
     // sources to `zig.build` as well as import the packages.
-    var keys = std.ArrayList([]const u8).empty;
-    defer keys.deinit(allocator);
+    const Entry = struct { path: []const u8, mode: u32 };
+    var entries = std.ArrayList(Entry).empty;
+    defer entries.deinit(allocator);
     var it = obj.iterator();
-    while (it.next()) |kv| try keys.append(allocator, kv.key_ptr.*);
-    std.mem.sort([]const u8, keys.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, StdLib.extra_path)) continue;
+        try entries.append(allocator, .{ .path = kv.key_ptr.*, .mode = 0o100644 });
+    }
+    try entries.append(allocator, .{ .path = StdLib.extra_path, .mode = 0o100755 });
+    std.mem.sort(Entry, entries.items, {}, struct {
+        fn lt(_: void, a: Entry, b: Entry) bool {
+            return std.mem.order(u8, a.path, b.path) == .lt;
         }
     }.lt);
 
@@ -1475,11 +1480,15 @@ pub fn wantStdLibRoot(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO) !
     // sorted key list is written in order.
     var writer = try wantfs.Writer.init(allocator, wo);
     defer writer.deinit();
-    for (keys.items) |path| {
-        const value = obj.get(path).?;
+    for (entries.items) |e| {
+        if (std.mem.eql(u8, e.path, StdLib.extra_path)) {
+            try writer.putFile(io, e.path, e.mode, StdLib.extra_data);
+            continue;
+        }
+        const value = obj.get(e.path).?;
         const decoded = try stdlibValueBytes(allocator, value);
         defer if (decoded.owned) allocator.free(decoded.bytes);
-        try writer.putFile(io, path, 0o100644, decoded.bytes);
+        try writer.putFile(io, e.path, e.mode, decoded.bytes);
     }
     return try (try writer.flush(io)).clone(allocator);
 }

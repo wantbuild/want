@@ -4,6 +4,7 @@ pub const Client = cap.Client;
 const CapService = cap.Service(root.Thread);
 
 const root = @import("root.zig");
+const mach = @import("dnu/mach");
 const Kernel = root.Kernel;
 const ID = root.ID;
 
@@ -35,6 +36,8 @@ pub const Service = struct {
         .ptnode_get = ptnode_get,
         .ptnode_list = ptnode_list,
         .ptnode_delete = ptnode_delete,
+        .ptnode_delete_range = ptnode_delete_range,
+        .tlb_flush = tlb_flush,
     };
 
     /// service erases a `Kernel` and this vtable for the cap server.
@@ -162,5 +165,15 @@ pub const Service = struct {
 
     fn ptnode_delete(ctx: ?*anyopaque, caller_id: ID, node: cap.PttNode, index: u16, slot: u16) cap.Error!void {
         return kernelOf(ctx).ptnodeDelete(caller_id, node, index, slot);
+    }
+
+    fn ptnode_delete_range(ctx: ?*anyopaque, caller_id: ID, node: cap.PttNode, index: u16, slot: u16, count: u16) cap.Error!void {
+        return kernelOf(ctx).ptnodeDeleteRange(caller_id, node, index, slot, count);
+    }
+
+    fn tlb_flush(ctx: ?*anyopaque, caller_id: ID, addr: u64, len: u64) cap.Error!void {
+        _ = caller_id;
+        kernelOf(ctx).shootdownTlb(addr, len);
+        return;
     }
 };

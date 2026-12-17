@@ -361,11 +361,68 @@ pub fn add(
             },
         }),
     });
+    // Link linuxemu above the guest's low address space so the root guest
+    // process can share the emulator's page table without overlapping it.
+    linuxemu_amd64_exe.image_base = 0x6000_0000;
     guest_steps.append(b.allocator, &linuxemu_amd64_exe.step) catch @panic("OOM");
     const install_linuxemu_riscv = b.addInstallFile(linuxemu_exe.getEmittedBin(), "bin/linuxemu-riscv64");
     const install_linuxemu_amd64 = b.addInstallFile(linuxemu_amd64_exe.getEmittedBin(), "bin/linuxemu-amd64");
     const install_guest_riscv = b.addInstallFile(linux_guest_exe.getEmittedBin(), "bin/linux-guest-riscv64");
     const install_guest_amd64 = b.addInstallFile(linux_guest_exe_amd64.getEmittedBin(), "bin/linux-guest-amd64");
+
+    // Small Linux corpus programs under linuxemu/testdata/corpus_*.zig. Each
+    // becomes an x86_64-linux-musl executable embedded with the linuxemu
+    // payload and boot kernel for the dnu linuxemu corpus tests, so the tests
+    // need no host install directory or executor plumbing.
+    const corpus_dir = "stdlib/dnu/linuxemu/testdata";
+    b.dependOnDirectoryContents(b.path(corpus_dir));
+    const corpus_io = b.graph.io;
+    const corpus_handle = b.root.openDir(corpus_io, corpus_dir, .{ .iterate = true }) catch |err|
+        std.debug.panic("build: cannot open {s}: {s}", .{ corpus_dir, @errorName(err) });
+    defer corpus_handle.close(corpus_io);
+    var corpus_names: std.ArrayList([]const u8) = .empty;
+    defer corpus_names.deinit(b.allocator);
+    var corpus_walker = corpus_handle.walk(b.allocator) catch |err|
+        std.debug.panic("build: cannot walk {s}: {s}", .{ corpus_dir, @errorName(err) });
+    defer corpus_walker.deinit();
+    while (corpus_walker.next(corpus_io) catch |err|
+        std.debug.panic("build: cannot walk {s}: {s}", .{ corpus_dir, @errorName(err) })) |entry|
+    {
+        if (entry.kind != .file) continue;
+        if (!std.mem.startsWith(u8, entry.path, "corpus_")) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const stem = entry.path["corpus_".len .. entry.path.len - ".zig".len];
+        corpus_names.append(b.allocator, b.allocator.dupe(u8, stem) catch @panic("OOM")) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, corpus_names.items, {}, guestLessThan);
+    const linuxemu_test_wf = b.addWriteFiles();
+    _ = linuxemu_test_wf.addCopyFile(boot_amd64_exe.getEmittedBin(), "boot-amd64.elf");
+    _ = linuxemu_test_wf.addCopyFile(linuxemu_amd64_exe.getEmittedBin(), "linuxemu-amd64.elf");
+    var linuxemu_testdata_source: std.ArrayList(u8) = .empty;
+    defer linuxemu_testdata_source.deinit(b.allocator);
+    linuxemu_testdata_source.appendSlice(b.allocator,
+        \\pub const boot_kernel_amd64 = @embedFile("boot-amd64.elf");
+        \\pub const linuxemu_amd64 = @embedFile("linuxemu-amd64.elf");
+        \\
+    ) catch @panic("OOM");
+    for (corpus_names.items) |name| {
+        const exe = b.addExecutable(.{
+            .name = b.fmt("linuxemu-corpus-{s}", .{name}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.pathJoin(&.{ corpus_dir, b.fmt("corpus_{s}.zig", .{name}) })),
+                .target = linux_guest_target_amd64,
+                .optimize = .ReleaseSmall,
+            }),
+        });
+        guest_steps.append(b.allocator, &exe.step) catch @panic("OOM");
+        const file_name = b.fmt("corpus-{s}.elf", .{name});
+        _ = linuxemu_test_wf.addCopyFile(exe.getEmittedBin(), file_name);
+        linuxemu_testdata_source.appendSlice(b.allocator, b.fmt("pub const corpus_{s} = @embedFile(\"{s}\");\n", .{ name, file_name })) catch @panic("OOM");
+    }
+    const linuxemu_testdata = b.addModule("linuxemu_testdata", .{
+        .root_source_file = linuxemu_test_wf.add("linuxemu_testdata.zig", linuxemu_testdata_source.items),
+        .target = target,
+    });
 
     // The dnu usermode smoke guest: a pure dnu program (only `dnu/user`),
     // built freestanding and installed under `bin/` for the spore stdlib to
@@ -696,6 +753,25 @@ pub fn add(
         }),
     });
 
+    // The linuxemu syscall corpus: a host test that boots the real linuxemu
+    // payload under the dnu boot image and serves its in-memory virtio-fs
+    // mount over shared RAM. It imports only dnu modules and the generated
+    // testdata module, with no executor-host dependencies.
+    const linuxemu_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/dnu/linuxemu/test.zig"),
+            .target = target,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
+                .{ .name = "dnu/mach", .module = mach },
+                .{ .name = "dnu/svc", .module = svc },
+                .{ .name = "linuxemu_testdata", .module = linuxemu_testdata },
+            },
+        }),
+    });
+
     // The root's `check` step type-checks every test root without running it.
     // These are the dnu roots; the root lists the rest. A check-only `addTest`
     // has no matching `addRunArtifact`, so the build runner stops after
@@ -707,6 +783,7 @@ pub fn add(
         sched_tests.root_module,
         kernel_tests.root_module,
         test_tests.root_module,
+        linuxemu_tests.root_module,
     };
     for (check_modules) |module| {
         const check = b.addTest(.{ .root_module = module });
@@ -737,6 +814,10 @@ pub fn add(
     // without them fails rather than skips.
     const dnu_test_step = b.step("dnu-test", "Boot the kernel with a userspace ELF under QEMU");
     dnu_test_step.dependOn(&b.addRunArtifact(test_tests).step);
+    const linuxemu_test_run = b.addRunArtifact(linuxemu_tests);
+    const linuxemu_test_step = b.step("linuxemu-test", "Run the linuxemu syscall corpus tests");
+    linuxemu_test_step.dependOn(&linuxemu_test_run.step);
+    test_step.dependOn(&linuxemu_test_run.step);
 
     // `kernel-test` runs the kernel's own unit tests, with no QEMU.
     const kernel_test_step = b.step("kernel-test", "Run the kernel unit tests (no QEMU)");
@@ -752,6 +833,7 @@ pub fn add(
     dnu_step.dependOn(&b.addRunArtifact(sched_tests).step);
     dnu_step.dependOn(&b.addRunArtifact(kernel_tests).step);
     dnu_step.dependOn(&b.addRunArtifact(test_tests).step);
+    dnu_step.dependOn(&linuxemu_test_run.step);
     for (guest_steps.items) |step| dnu_step.dependOn(step);
 
     return .{

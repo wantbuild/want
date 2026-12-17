@@ -469,11 +469,67 @@ fn plausibleProg(ap: myc.AnyProg) bool {
     return ap.len <= stores.MAX_BLOB_SIZE / @sizeOf(u32);
 }
 
+/// mayContainCallee reports whether a value of `ty` can hold a Proc or Lazy
+/// (directly or inside an erased AnyValue). Leaf types and aggregates of
+/// leaves need no walking: skipping them avoids reading or iterating large
+/// embedded data blobs (for example a multi-megabyte embedded binary stored as
+/// a List(Byte) constant) just to discover they contain no programs.
+fn mayContainCallee(io: std.Io, a: std.mem.Allocator, s: stores.RO, ty: myc.DynType, depth: u32) anyerror!bool {
+    if (depth > 32) return true;
+    return switch (ty) {
+        .proc, .lazy, .any_lazy, .any_value => true,
+        .bit, .any_prog, .any_type, .type2, .port, .opaque_, .run => false,
+        .array => |arr| blk: {
+            var et = try myc.ManagedType.init(io, a, s, arr.elem);
+            defer et.deinit();
+            break :blk try mayContainCallee(io, a, s, et.x, depth + 1);
+        },
+        .list => |l| blk: {
+            var et = try myc.ManagedType.init(io, a, s, l.elem);
+            defer et.deinit();
+            break :blk try mayContainCallee(io, a, s, et.x, depth + 1);
+        },
+        .ref => |r| blk: {
+            var et = try myc.ManagedType.init(io, a, s, r.elem);
+            defer et.deinit();
+            if (et.x == .run) break :blk false;
+            break :blk try mayContainCallee(io, a, s, et.x, depth + 1);
+        },
+        .product => |fields| blk: {
+            for (fields) |f| {
+                var ft = try myc.ManagedType.init(io, a, s, f);
+                defer ft.deinit();
+                if (try mayContainCallee(io, a, s, ft.x, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .sum => |cases| blk: {
+            for (cases) |c| {
+                var ct = try myc.ManagedType.init(io, a, s, c);
+                defer ct.deinit();
+                if (try mayContainCallee(io, a, s, ct.x, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .distinct => |d| blk: {
+            var bt = try myc.ManagedType.init(io, a, s, d.base);
+            defer bt.deinit();
+            break :blk try mayContainCallee(io, a, s, bt.x, depth + 1);
+        },
+        .tree => |t| blk: {
+            var bt = try myc.ManagedType.init(io, a, s, t.node);
+            defer bt.deinit();
+            break :blk try mayContainCallee(io, a, s, bt.x, depth + 1);
+        },
+    };
+}
+
 /// walkCallees recursively walks one typed value and appends every referenced
 /// program to `out`. `depth` bounds the walk so a self-referential value
 /// (e.g. a Ref cycle) cannot recurse forever.
 fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: stores.RO, ty: myc.DynType, value: []const u8, out: *std.ArrayListUnmanaged(Callee), depth: u32) anyerror!void {
     if (depth > 32) return;
+    if (!try mayContainCallee(io, a, s, ty, depth)) return;
     switch (ty) {
         .proc => |p| {
             if (value.len * 8 < myc.PROC_BITS) return;

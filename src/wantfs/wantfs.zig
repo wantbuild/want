@@ -343,6 +343,26 @@ pub const File = struct {
         return .{ .agg = try FileAgg.init(io, a, ro, seg, path) };
     }
 
+    /// fromExtents builds a File from an info mode and an extent list without
+    /// re-walking the segment. The returned file owns its extents.
+    pub fn fromExtents(a: std.mem.Allocator, file_mode: u32, ext_list: []const Extent) !File {
+        var ext: std.ArrayListUnmanaged(Extent) = .empty;
+        errdefer ext.deinit(a);
+        try ext.appendSlice(a, ext_list);
+        var total_size: usize = 0;
+        for (ext_list) |e| total_size += e.len;
+        return .{ .agg = .{ .info = .{ .mode = file_mode }, .extents = ext, .size = total_size } };
+    }
+
+    /// clone makes a shallow metadata copy with a fresh extent list and no
+    /// data cache. The clone owns its extents and is closed like any File.
+    pub fn clone(self: *const File, a: std.mem.Allocator) !File {
+        var ext: std.ArrayListUnmanaged(Extent) = .empty;
+        errdefer ext.deinit(a);
+        try ext.appendSlice(a, self.agg.extents.items);
+        return .{ .agg = .{ .info = self.agg.info, .extents = ext, .size = self.agg.size } };
+    }
+
     /// close frees the extent list and cache buffer. The segment is owned by
     /// the caller.
     pub fn close(self: *File, a: std.mem.Allocator) void {
@@ -353,6 +373,11 @@ pub const File = struct {
     /// size is the file's length in bytes.
     pub fn size(self: *const File) u64 {
         return @intCast(self.agg.size);
+    }
+
+    /// extents exposes the file's content extents in order.
+    pub fn extents(self: *const File) []const Extent {
+        return self.agg.extents.items;
     }
 
     /// mode is the file's mode from its info entry.

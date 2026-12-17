@@ -19,6 +19,37 @@ pub var kernel_base: u64 = 0;
 /// kernel_vma is where the linker places the kernel's high half.
 pub const kernel_vma: u64 = 0xffffffff80000000;
 
+/// direct_split is where KERNEL_VMA's contiguous high alias stops: it leaves
+/// only 2 GiB below the top of the address space. The boot page tables map
+/// physical 2..3 GiB at high_phys2_base, a free PDPT slot just below
+/// KERNEL_VMA, and physical 4..6 GiB at high_phys4_base above QEMU pc's
+/// 3..4 GiB PCI hole.
+pub const direct_split: u64 = 2 << 30;
+pub const direct_phys_end: u64 = 3 << 30;
+pub const high_phys2_base: u64 = kernel_vma - (2 << 30);
+/// QEMU pc places RAM above its 3..4 GiB PCI hole starting at 4 GiB. The boot
+/// maps physical 4..6 GiB at the base of the PML4[511] region.
+pub const high_phys4_base: u64 = 0xffffff8000000000;
+pub const high_phys4_start: u64 = 4 << 30;
+pub const high_phys4_end: u64 = 6 << 30;
+
+/// kernelPtrFromPhys maps a physical address to the kernel's linear alias for
+/// the same bytes. On the host kernel_base is zero, so it is the identity.
+pub fn kernelPtrFromPhys(phys: u64) u64 {
+    if (kernel_base == 0) return phys;
+    if (phys >= direct_split and phys < direct_phys_end) return high_phys2_base + (phys - direct_split);
+    if (phys >= high_phys4_start and phys < high_phys4_end) return high_phys4_base + (phys - high_phys4_start);
+    return phys + kernel_base;
+}
+
+/// physFromKernelPtr is the inverse of kernelPtrFromPhys.
+pub fn physFromKernelPtr(va: u64) u64 {
+    if (kernel_base == 0) return va;
+    if (va >= high_phys4_base and va < high_phys4_base + (high_phys4_end - high_phys4_start)) return high_phys4_start + (va - high_phys4_base);
+    if (va >= high_phys2_base and va < kernel_vma) return direct_split + (va - high_phys2_base);
+    return va - kernel_base;
+}
+
 /// kernel_root is the kernel's own top-level table, published by the boot. A
 /// `Space` copies its high-half entries so the kernel stays mapped while a
 /// guest CR3 is active. It is null on the host.
@@ -38,12 +69,18 @@ pub fn setKernelRoot(root: *Table) void {
 /// registers.
 pub const Thread = extern struct {
     rip: u64 = 0,
-    rflags: u64 = 0,
+    rflags: u64 = 2,
     /// regs is rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8..r15.
     regs: [16]u64 = @splat(0),
     /// fs_base is the IA32_FS_BASE the guest's TLS lives behind. It is kept
     /// after `regs` so the entry stubs' fixed offsets do not move.
     fs_base: u64 = 0,
+    /// xmm holds XMM0..XMM15 (two u64 words each), saved across traps and
+    /// environment switches. The trap stubs access it at fixed offset 152.
+    xmm: [32]u64 = @splat(0),
+    /// mxcsr holds the SSE control/status register, saved beside xmm at 408.
+    mxcsr: u32 = 0x1f80,
+    pad: u32 = 0,
 
     pub const nregs = 16;
 
@@ -176,13 +213,44 @@ pub fn emulateCounter(thread: *Thread, tval: u64) bool {
 // enumerate yet, so there is no controller to route. The stubs keep the
 // machine interface uniform and let the kernel compile the router out.
 
-/// interrupt_cause is a sentinel that never appears, because no external
-/// vector is installed.
-pub const interrupt_cause: u64 = std.math.maxInt(u64);
+/// timer_vector is the IDT vector PIT IRQ0 is delivered on after the PIC is
+/// remapped to the standard 0x20..0x2f range.
+pub const timer_vector: u64 = 32;
+/// interrupt_cause is the vector the timer interrupt uses. The kernel treats it
+/// as a preemption point and returns to its scheduler.
+pub const interrupt_cause: u64 = timer_vector;
 
 pub fn isInterrupt(cause: u64) bool {
-    _ = cause;
-    return false;
+    return cause == interrupt_cause;
+}
+
+/// tlbIpiCause is the IDT vector used for cross-core TLB shootdown IPIs.
+pub const tlbIpiCause: u64 = 48;
+/// lapic_va is the kernel high-half alias of the local APIC MMIO page, mapped
+/// by the boot so it remains reachable under every guest page table.
+pub const lapic_va: u64 = 0xffffffff7ee00000;
+
+/// isTlbIpi reports whether `cause` is a TLB shootdown interrupt.
+pub fn isTlbIpi(cause: u64) bool {
+    return cause == tlbIpiCause;
+}
+
+/// sendTlbIpi sends a fixed-delivery IPI to every other core on the machine.
+pub fn sendTlbIpi() void {
+    if (builtin.os.tag != .freestanding) return;
+    const icr: *volatile u32 = @ptrFromInt(lapic_va + 0x300);
+    icr.* = (0b11 << 18) | @as(u32, @intCast(tlbIpiCause));
+    var spins: usize = 0;
+    while ((icr.* & (1 << 12)) != 0 and spins < 1_000_000) : (spins += 1) {
+        asm volatile ("pause");
+    }
+}
+
+/// currentCore returns the logical core index of the calling hart.
+pub fn currentCore() u32 {
+    if (builtin.os.tag != .freestanding) return 0;
+    const hart: *const Hart = @ptrFromInt(rdmsr(gs_base_msr));
+    return hart.core;
 }
 
 pub fn interruptClaim(core: u32) ?u32 {
@@ -480,7 +548,7 @@ pub const Space = struct {
     /// The page must stay alive while it is mapped. An existing mapping is
     /// replaced.
     pub fn mapPageAt(self: *Self, addr: Addr, page: *const Page) Error!void {
-        return self.mapPhysPageAt(addr, @intFromPtr(page) - kernel_base);
+        return self.mapPhysPageAt(addr, physFromKernelPtr(@intFromPtr(page)));
     }
 
     /// mapPhysPageAt maps the physical frame `phys` at the page containing
@@ -577,7 +645,7 @@ pub const Space = struct {
             if (pte.present == 0 or pte.ps_or_pat == 1) continue;
             const phys = pte.paddr();
             visit(ctx, phys, @intCast(level - 1));
-            self.walkTables(@ptrFromInt(phys + kernel_base), level - 1, ctx, visit);
+            self.walkTables(@ptrFromInt(kernelPtrFromPhys(phys)), level - 1, ctx, visit);
         }
     }
 
@@ -591,7 +659,7 @@ pub const Space = struct {
             if (level == 0) {
                 visit(ctx, addr, pte.paddr());
             } else {
-                self.walkPages(@ptrFromInt(pte.paddr() + kernel_base), level - 1, addr, ctx, visit);
+                self.walkPages(@ptrFromInt(kernelPtrFromPhys(pte.paddr())), level - 1, addr, ctx, visit);
             }
         }
     }
@@ -599,7 +667,7 @@ pub const Space = struct {
     /// loadPage returns the already-mapped page containing `addr`.
     pub fn loadPage(self: *Self, addr: Addr) Error!*Page {
         const pte = try self.walk(addr);
-        return @ptrFromInt(pte.paddr() + kernel_base);
+        return @ptrFromInt(kernelPtrFromPhys(pte.paddr()));
     }
 
     /// physPage returns the physical frame containing `addr`, for a caller
@@ -680,7 +748,7 @@ pub const Space = struct {
         while (level > 0) : (level -= 1) {
             const pte = &table[vpn(addr, level)];
             if (pte.present == 0) return error.PageNotMapped;
-            table = @ptrFromInt(pte.paddr() + kernel_base);
+            table = @ptrFromInt(kernelPtrFromPhys(pte.paddr()));
         }
         const pte = &table[vpn(addr, 0)];
         if (pte.present == 0) return error.PageNotMapped;
@@ -697,9 +765,9 @@ pub const Space = struct {
             const pte = &table[vpn(addr, level)];
             if (pte.present == 0) {
                 const next = try self.newTable();
-                pte.* = .{ .present = 1, .rw = 1, .user = 1, .phys = @intCast((@intFromPtr(next) - kernel_base) >> PAGE_LOG_BYTES) };
+                pte.* = .{ .present = 1, .rw = 1, .user = 1, .phys = @intCast(physFromKernelPtr(@intFromPtr(next)) >> PAGE_LOG_BYTES) };
             }
-            table = @ptrFromInt(pte.paddr() + kernel_base);
+            table = @ptrFromInt(kernelPtrFromPhys(pte.paddr()));
         }
         return table;
     }
@@ -768,7 +836,7 @@ pub const Hart = extern struct {
     kernel_rsp: u64 = 0,
     /// resume_rip is where the kernel resumes after a trap.
     resume_rip: u64 = 0,
-    /// kernel_cr3 is the kernel's own top-level table.
+    /// kernel_cr3 tracks the last root loaded into CR3.
     kernel_cr3: u64 = 0,
     /// user_cr3 is the guest's top-level table.
     user_cr3: u64 = 0,
@@ -785,6 +853,8 @@ pub const Hart = extern struct {
     kregs: [6]u64 = @splat(0),
     /// hw is the hardware exception frame pointer parked by a fault stub.
     hw: u64 = 0,
+    /// core is the logical core index this Hart belongs to.
+    core: u32 = 0,
 };
 
 comptime {
@@ -802,6 +872,8 @@ comptime {
     std.debug.assert(@offsetOf(Frame, "rip") == 128);
     std.debug.assert(@offsetOf(Frame, "rflags") == 136);
     std.debug.assert(@offsetOf(Thread, "fs_base") == 144);
+    std.debug.assert(@offsetOf(Thread, "xmm") == 152);
+    std.debug.assert(@offsetOf(Thread, "mxcsr") == 408);
 }
 
 /// TrapHandler handles a non-timer trap: a `syscall`, a page fault, and so on.
@@ -870,6 +942,10 @@ fn idtSet(vector: usize, handler: usize, dpl: u2) void {
     };
 }
 
+fn outb(port: u16, value: u8) void {
+    asm volatile ("outb %[v], %[p]" : : [v] "{al}" (value), [p] "{dx}" (port));
+}
+
 fn wrmsr(msr: u32, value: u64) void {
     asm volatile ("wrmsr"
         :
@@ -890,13 +966,34 @@ fn rdmsr(msr: u32) u64 {
     return (@as(u64, hi) << 32) | lo;
 }
 
+/// invalidateRange invalidates TLB entries in `[va, va + len)` with invlpg.
+pub fn invalidateRange(va: u64, len: u64) void {
+    if (builtin.os.tag != .freestanding) return;
+    if (len == 0) return;
+    const end = va + len;
+    var at = std.mem.alignBackward(u64, va, 4096);
+    while (at < end) : (at += 4096) {
+        asm volatile ("invlpg (%[p])" : : [p] "r" (at) : .{ .memory = true });
+    }
+}
+
+/// flushTlb invalidates every non-global translation by reloading CR3.
+pub fn flushTlb() void {
+    if (builtin.os.tag != .freestanding) return;
+    asm volatile ("mov %%cr3, %%rax\n\tmov %%rax, %%cr3"
+        :
+        :
+        : .{ .rax = true, .memory = true });
+}
+
 /// install programs the per-hart, run-once machine state: the GDT, IDT, TSS,
 /// and the `syscall` MSRs. `root` is the kernel's own page table.
 pub fn install(hart: *Hart, core: u32, root: *Table, handler: ?TrapHandler) void {
     setKernelBase(kernel_vma);
-    setKernelRoot(root);
+    setKernelRoot(@ptrFromInt(@intFromPtr(root) + kernel_vma));
     hart.handler = if (handler) |h| @intFromPtr(h) else 0;
     hart.kernel_cr3 = @intFromPtr(root);
+    hart.core = core;
 
     // GDT: null, kernel code, kernel data, user data, user code, TSS.
     const gdt = &gdts[core];
@@ -928,7 +1025,31 @@ pub fn install(hart: *Hart, core: u32, root: *Table, handler: ?TrapHandler) void
 
     idtSet(14, @intFromPtr(&amd64_page_fault_entry), 0);
     idtSet(13, @intFromPtr(&amd64_general_protection_entry), 0);
+    idtSet(timer_vector, @intFromPtr(&amd64_timer_entry), 0);
+    idtSet(tlbIpiCause, @intFromPtr(&amd64_tlb_entry), 0);
     loadDescriptor("lidt", @sizeOf(@TypeOf(idt)) - 1, @intFromPtr(&idt));
+
+    // Program PIT channel 0 to a ~1 kHz periodic interrupt and unmask IRQ0 on
+    // the PIC. The timer preempts long-running guests so one user thread cannot
+    // hold a core away from the others or the emulator.
+    if (core == 0) {
+        const divisor: u16 = 1193; // 1193182 / 1193 ~= 1000 Hz
+        asm volatile ("outb %[v], %[p]" : : [v] "{al}" (@as(u8, 0x36)), [p] "{dx}" (@as(u16, 0x43)));
+        asm volatile ("outb %[v], %[p]" : : [v] "{al}" (@as(u8, @truncate(divisor))), [p] "{dx}" (@as(u16, 0x40)));
+        asm volatile ("outb %[v], %[p]" : : [v] "{al}" (@as(u8, @truncate(divisor >> 8))), [p] "{dx}" (@as(u16, 0x40)));
+        // SeaBIOS leaves the PIC at its reset vectors; remap IRQ0..15 to
+        // 0x20..0x2f before unmasking IRQ0.
+        outb(0x20, 0x11);
+        outb(0xa0, 0x11);
+        outb(0x21, 0x20);
+        outb(0xa1, 0x28);
+        outb(0x21, 0x04);
+        outb(0xa1, 0x02);
+        outb(0x21, 0x01);
+        outb(0xa1, 0x01);
+        outb(0x21, 0xfe);
+        outb(0xa1, 0xff);
+    }
 
     // SYSCALL/SYSRET: kernel CS 0x08 -> user CS 0x20, user SS 0x18.
     wrmsr(0xC0000080, rdmsr(0xC0000080) | (1 << 11) | 1); // EFER.NXE | EFER.SCE
@@ -945,7 +1066,7 @@ pub fn install(hart: *Hart, core: u32, root: *Table, handler: ?TrapHandler) void
 pub fn run(hart: *Hart, thread: *Thread, space: anytype) void {
     wrmsr(gs_base_msr, @intFromPtr(hart));
     hart.current = @intFromPtr(thread);
-    hart.user_cr3 = if (space.root) |root| (@intFromPtr(root) - kernel_base) else 0;
+    hart.user_cr3 = if (space.root) |root| physFromKernelPtr(@intFromPtr(root)) else 0;
     asm volatile ("call *%[f]"
         :
         : [f] "r" (@intFromPtr(&amd64_enter)),
@@ -956,14 +1077,6 @@ pub fn run(hart: *Hart, thread: *Thread, space: anytype) void {
 /// and returns to the kernel. The naked stubs call it by name.
 fn trapMain(frame: *Frame, cause: u64, tval: u64) callconv(.c) noreturn {
     const hart: *Hart = @ptrFromInt(rdmsr(gs_base_msr));
-    // The trap arrived with the guest CR3 active. Switch to the kernel's own
-    // table before touching physical memory: the kernel dereferences the
-    // frames `resolve` returns through its identity map, which the guest table
-    // does not have.
-    asm volatile ("mov %[cr3], %%cr3"
-        :
-        : [cr3] "r" (hart.kernel_cr3),
-        : .{ .memory = true });
     const thread: *Thread = @ptrFromInt(hart.current);
     thread.regs = frame.regs;
     thread.rip = frame.rip;
@@ -972,6 +1085,12 @@ fn trapMain(frame: *Frame, cause: u64, tval: u64) callconv(.c) noreturn {
     thread.regs[Thread.rsp] = hart.scratch_user_rsp;
     hart.cause = cause;
     hart.tval = tval;
+    if (cause == timer_vector) {
+        asm volatile ("outb %[v], %[p]" : : [v] "{al}" (@as(u8, 0x20)), [p] "{dx}" (@as(u16, 0x20)));
+    } else if (cause == tlbIpiCause) {
+        const eoi: *volatile u32 = @ptrFromInt(lapic_va + 0xB0);
+        eoi.* = 0;
+    }
     if (hart.handler != 0) {
         const handler: TrapHandler = @ptrFromInt(hart.handler);
         handler(hart, thread, cause, tval);
@@ -999,30 +1118,60 @@ fn amd64_enter() callconv(.naked) void {
         \\ movq %%r14, %%gs:104
         \\ movq %%r15, %%gs:112
         \\ movq %%gs:24, %%rax
+        \\ cmpq %%gs:16, %%rax
+        \\ je 1f
         \\ movq %%rax, %%cr3
-        \\ movq %%gs:32, %%rdi
-        \\ movq 144(%%rdi), %%rax
+        \\ movq %%rax, %%gs:16
+        \\ 1:
+        \\ movq %%gs:32, %%rbx
+        \\ movq 144(%%rbx), %%rax
         \\ movq %%rax, %%rdx
         \\ shrq $32, %%rdx
         \\ movl $0xC0000100, %%ecx
         \\ wrmsr
-        \\ movq 136(%%rdi), %%r15
-        \\ movq 128(%%rdi), %%r14
-        \\ movq 120(%%rdi), %%r13
-        \\ movq 112(%%rdi), %%r12
-        \\ movq 96(%%rdi), %%r10
-        \\ movq 88(%%rdi), %%r9
-        \\ movq 80(%%rdi), %%r8
-        \\ movq 64(%%rdi), %%rsi
-        \\ movq 56(%%rdi), %%rbp
-        \\ movq 40(%%rdi), %%rbx
-        \\ movq 32(%%rdi), %%rdx
-        \\ movq 0(%%rdi), %%rcx
-        \\ movq 8(%%rdi), %%r11
-        \\ movq 48(%%rdi), %%rsp
-        \\ movq 16(%%rdi), %%rax
-        \\ movq 72(%%rdi), %%rdi
-        \\ sysretq
+        \\ subq $40, %%rsp
+        \\ movq 0(%%rbx), %%rax
+        \\ movq %%rax, 0(%%rsp)
+        \\ movq $0x23, 8(%%rsp)
+        \\ movq 8(%%rbx), %%rax
+        \\ orq $2, %%rax
+        \\ movq %%rax, 16(%%rsp)
+        \\ movq 48(%%rbx), %%rax
+        \\ movq %%rax, 24(%%rsp)
+        \\ movq $0x1b, 32(%%rsp)
+        \\ movq 16(%%rbx), %%rax
+        \\ movq 24(%%rbx), %%rcx
+        \\ movq 32(%%rbx), %%rdx
+        \\ movq 64(%%rbx), %%rsi
+        \\ movq 56(%%rbx), %%rbp
+        \\ movq 72(%%rbx), %%rdi
+        \\ movq 96(%%rbx), %%r10
+        \\ movq 88(%%rbx), %%r9
+        \\ movq 80(%%rbx), %%r8
+        \\ movq 112(%%rbx), %%r12
+        \\ movq 120(%%rbx), %%r13
+        \\ movq 128(%%rbx), %%r14
+        \\ movq 136(%%rbx), %%r15
+        \\ movq 104(%%rbx), %%r11
+        \\ movups 152(%%rbx), %%xmm0
+        \\ movups 168(%%rbx), %%xmm1
+        \\ movups 184(%%rbx), %%xmm2
+        \\ movups 200(%%rbx), %%xmm3
+        \\ movups 216(%%rbx), %%xmm4
+        \\ movups 232(%%rbx), %%xmm5
+        \\ movups 248(%%rbx), %%xmm6
+        \\ movups 264(%%rbx), %%xmm7
+        \\ movups 280(%%rbx), %%xmm8
+        \\ movups 296(%%rbx), %%xmm9
+        \\ movups 312(%%rbx), %%xmm10
+        \\ movups 328(%%rbx), %%xmm11
+        \\ movups 344(%%rbx), %%xmm12
+        \\ movups 360(%%rbx), %%xmm13
+        \\ movups 376(%%rbx), %%xmm14
+        \\ movups 392(%%rbx), %%xmm15
+        \\ ldmxcsr 408(%%rbx)
+        \\ movq 40(%%rbx), %%rbx
+        \\ iretq
     );
 }
 
@@ -1040,7 +1189,7 @@ fn amd64_syscall_entry() callconv(.naked) void {
         \\ pushq %%r14
         \\ pushq %%r13
         \\ pushq %%r12
-        \\ pushq $0
+        \\ pushq %%r11
         \\ pushq %%r10
         \\ pushq %%r9
         \\ pushq %%r8
@@ -1050,8 +1199,26 @@ fn amd64_syscall_entry() callconv(.naked) void {
         \\ pushq $0
         \\ pushq %%rbx
         \\ pushq %%rdx
-        \\ pushq $0
+        \\ pushq %%rcx
         \\ pushq %%rax
+        \\ movq %%gs:32, %%rax
+        \\ movups %%xmm0, 152(%%rax)
+        \\ movups %%xmm1, 168(%%rax)
+        \\ movups %%xmm2, 184(%%rax)
+        \\ movups %%xmm3, 200(%%rax)
+        \\ movups %%xmm4, 216(%%rax)
+        \\ movups %%xmm5, 232(%%rax)
+        \\ movups %%xmm6, 248(%%rax)
+        \\ movups %%xmm7, 264(%%rax)
+        \\ movups %%xmm8, 280(%%rax)
+        \\ movups %%xmm9, 296(%%rax)
+        \\ movups %%xmm10, 312(%%rax)
+        \\ movups %%xmm11, 328(%%rax)
+        \\ movups %%xmm12, 344(%%rax)
+        \\ movups %%xmm13, 360(%%rax)
+        \\ movups %%xmm14, 376(%%rax)
+        \\ movups %%xmm15, 392(%%rax)
+        \\ stmxcsr 408(%%rax)
         \\ movq %%rsp, %%rdi
         \\ xorl %%esi, %%esi
         \\ xorl %%edx, %%edx
@@ -1067,27 +1234,48 @@ fn amd64_syscall_entry() callconv(.naked) void {
 fn excStubAsm(comptime vector: u64) []const u8 {
     return std.fmt.comptimePrint(
         \\ movq %%rsp, %%gs:120
-        \\ pushq %%r15
-        \\ pushq %%r14
-        \\ pushq %%r13
-        \\ pushq %%r12
-        \\ pushq $0
-        \\ pushq %%r10
-        \\ pushq %%r9
-        \\ pushq %%r8
-        \\ pushq %%rdi
-        \\ pushq %%rsi
-        \\ pushq %%rbp
-        \\ pushq $0
-        \\ pushq %%rbx
-        \\ pushq %%rdx
-        \\ pushq $0
-        \\ pushq %%rax
+        \\ subq $144, %%rsp
+        \\ movq %%rax, 0(%%rsp)
+        \\ movq %%rcx, 8(%%rsp)
+        \\ movq %%rdx, 16(%%rsp)
+        \\ movq %%rbx, 24(%%rsp)
+        \\ movq $0, 32(%%rsp)
+        \\ movq %%rbp, 40(%%rsp)
+        \\ movq %%rsi, 48(%%rsp)
+        \\ movq %%rdi, 56(%%rsp)
+        \\ movq %%r8, 64(%%rsp)
+        \\ movq %%r9, 72(%%rsp)
+        \\ movq %%r10, 80(%%rsp)
+        \\ movq %%r11, 88(%%rsp)
+        \\ movq %%r12, 96(%%rsp)
+        \\ movq %%r13, 104(%%rsp)
+        \\ movq %%r14, 112(%%rsp)
+        \\ movq %%r15, 120(%%rsp)
         \\ movq %%gs:120, %%rax
+        \\ movq 8(%%rax), %%rcx
+        \\ movq %%rcx, 128(%%rsp)
+        \\ movq 24(%%rax), %%rcx
+        \\ movq %%rcx, 136(%%rsp)
         \\ movq 32(%%rax), %%rcx
         \\ movq %%rcx, %%gs:64
-        \\ pushq 8(%%rax)
-        \\ pushq 24(%%rax)
+        \\ movq %%gs:32, %%rax
+        \\ movups %%xmm0, 152(%%rax)
+        \\ movups %%xmm1, 168(%%rax)
+        \\ movups %%xmm2, 184(%%rax)
+        \\ movups %%xmm3, 200(%%rax)
+        \\ movups %%xmm4, 216(%%rax)
+        \\ movups %%xmm5, 232(%%rax)
+        \\ movups %%xmm6, 248(%%rax)
+        \\ movups %%xmm7, 264(%%rax)
+        \\ movups %%xmm8, 280(%%rax)
+        \\ movups %%xmm9, 296(%%rax)
+        \\ movups %%xmm10, 312(%%rax)
+        \\ movups %%xmm11, 328(%%rax)
+        \\ movups %%xmm12, 344(%%rax)
+        \\ movups %%xmm13, 360(%%rax)
+        \\ movups %%xmm14, 376(%%rax)
+        \\ movups %%xmm15, 392(%%rax)
+        \\ stmxcsr 408(%%rax)
         \\ movq %%rsp, %%rdi
         \\ movl ${d}, %%esi
         \\ movq %%cr2, %%rdx
@@ -1105,12 +1293,22 @@ fn amd64_general_protection_entry() callconv(.naked) void {
     asm volatile (excStubAsm(13));
 }
 
+/// amd64_timer_entry handles PIT IRQ0. The CPU pushes no error code for an
+/// interrupt, so the stub pushes a dummy one to match the common exception
+/// frame layout.
+fn amd64_timer_entry() callconv(.naked) void {
+    asm volatile ("pushq $0\n" ++ excStubAsm(timer_vector));
+}
+
+/// amd64_tlb_entry handles cross-core TLB shootdown IPIs.
+fn amd64_tlb_entry() callconv(.naked) void {
+    asm volatile ("pushq $0\n" ++ excStubAsm(tlbIpiCause));
+}
+
 /// amd64_resume restores the kernel context parked by `amd64_enter` and jumps
 /// back into `run`.
 fn amd64_resume() callconv(.naked) noreturn {
     asm volatile (
-        \\ movq %%gs:16, %%rcx
-        \\ movq %%rcx, %%cr3
         \\ movq %%gs:72, %%rbx
         \\ movq %%gs:80, %%rbp
         \\ movq %%gs:88, %%r12

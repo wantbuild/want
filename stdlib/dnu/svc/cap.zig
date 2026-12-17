@@ -351,6 +351,10 @@ pub const Tag = enum(u32) {
     ptnode_list,
     /// ptnode_delete clears one entry in one node.
     ptnode_delete,
+    /// ptnode_delete_range clears `count` consecutive entries in one node.
+    ptnode_delete_range,
+    /// tlb_flush invalidates translations for `[addr, addr+len)`.
+    tlb_flush,
     /// A tag the peer invented: the server rejects it rather than trapping.
     _,
 };
@@ -549,6 +553,19 @@ fn Protocol(comptime Thread: type) type {
                 index: u16,
                 slot: u16,
             },
+            /// ptnode_delete_range clears `count` consecutive entries starting
+            /// at slot `slot` in node `index`.
+            ptnode_delete_range: extern struct {
+                node: Cap.Token,
+                index: u16,
+                slot: u16,
+                count: u16,
+            },
+            /// tlb_flush invalidates translations for the virtual range.
+            tlb_flush: extern struct {
+                addr: u64,
+                len: u64,
+            },
         }, Tag);
 
         pub const RespBody = extern union {
@@ -585,6 +602,8 @@ fn Protocol(comptime Thread: type) type {
             pub const PttNodeGet = svc.Fallible(Cap.Token, WireError);
             pub const PttNodeList = svc.Fallible(ListResult, WireError);
             pub const PttNodeDelete = svc.Fallible(void, WireError);
+            pub const PttNodeDeleteRange = svc.Fallible(void, WireError);
+            pub const TlbFlush = svc.Fallible(void, WireError);
 
             whoami: IdentityCap,
             mint_space: MintSpace,
@@ -614,6 +633,8 @@ fn Protocol(comptime Thread: type) type {
             ptnode_get: PttNodeGet,
             ptnode_list: PttNodeList,
             ptnode_delete: PttNodeDelete,
+            ptnode_delete_range: PttNodeDeleteRange,
+            tlb_flush: TlbFlush,
         };
 
         pub const proto = svc.AskProtocol(@This().ReqBody, @This().RespBody, false);
@@ -781,6 +802,12 @@ pub const Response = proto.Response;
 /// pipe_size is the byte footprint a capability pipe needs.
 pub const pipe_size = Protocol(mach.Thread).pipe_size;
 
+/// client_inflight_capacity bounds the fixed in-flight request table user
+/// programs build over their capability pipe. Linuxemu keeps one asynchronous
+/// waitFor request per live guest task, so this needs enough headroom for a
+/// multi-threaded toolchain plus a few synchronous capability calls.
+pub const client_inflight_capacity = 512;
+
 /// serverPipe is the server's view of the pipe in `queue_mem`.
 pub fn serverPipe(queue_mem: []const u8) dev.Pipe.InitError!dev.Pipe {
     return dev.Pipe.init(queue_mem, &server_lanes);
@@ -909,6 +936,28 @@ pub const Client = struct {
         const r = self.transport.tryAwait(id) orelse return null;
         r.waitFor.err.asError() catch return null;
         return r.waitFor.payload;
+    }
+
+    /// forgetWaitFor drops an outstanding `submitWaitFor` from the client's
+    /// in-flight table without waiting for its reply.
+    pub fn forgetWaitFor(self: *Client, id: u64) void {
+        self.transport.forget(id);
+    }
+
+    /// WaitPoll is the result of polling one outstanding `submitWaitFor`.
+    pub const WaitPoll = union(enum) {
+        pending,
+        stopped: Stop,
+        failed: Error,
+    };
+
+    /// pollWaitFor is `tryWaitFor` with an explicit distinction between a
+    /// request still pending and one answered with an error. Either kind of
+    /// answer removes the request from the client's in-flight table.
+    pub fn pollWaitFor(self: *Client, id: u64) WaitPoll {
+        const r = self.transport.tryAwait(id) orelse return .pending;
+        r.waitFor.err.asError() catch |e| return .{ .failed = e };
+        return .{ .stopped = r.waitFor.payload };
     }
 
     /// replyWake is the reply lane's head cursor, the word that changes when a
@@ -1158,6 +1207,26 @@ pub const Client = struct {
         });
         try r.ptnode_delete.err.asError();
     }
+
+    /// ptnodeDeleteRange clears `count` consecutive entries starting at `slot`
+    /// in `node`'s page `index`.
+    pub fn ptnodeDeleteRange(self: *Client, io: std.Io, node: Cap.Token, index: u16, slot: u16, count: u16) SendError!void {
+        const r = try self.transport.ask(io, .{
+            .tag = .ptnode_delete_range,
+            .data = .{ .ptnode_delete_range = .{ .node = node, .index = index, .slot = slot, .count = count } },
+        });
+        try r.ptnode_delete_range.err.asError();
+    }
+
+    /// tlbFlush invalidates translations for `[addr, addr + len)` on the
+    /// server's core.
+    pub fn tlbFlush(self: *Client, io: std.Io, addr: u64, len: u64) SendError!void {
+        const r = try self.transport.ask(io, .{
+            .tag = .tlb_flush,
+            .data = .{ .tlb_flush = .{ .addr = addr, .len = len } },
+        });
+        try r.tlb_flush.err.asError();
+    }
 };
 
 /// vpn is the radix-tree index for `va` at `level`, where level 0 is the leaf
@@ -1242,6 +1311,7 @@ pub const PageTable = struct {
                 i += @as(u64, 1) << @intCast(9 * @as(u6, level));
             }
         }
+        try self.client.tlbFlush(self.io, va, count * page_bytes);
     }
 
     /// ensureRange creates the interior nodes covering every page in
@@ -1268,6 +1338,7 @@ pub const PageTable = struct {
             try self.client.ptnodePutRange(self.io, leaf.cap, leaf.index, vpn(at, 0), frame, frame_off + @as(u32, @intCast(i)), @intCast(chunk), prot);
             i += chunk;
         }
+        try self.client.tlbFlush(self.io, va, count * Space.PAGE_BYTES);
     }
 
     /// unmapRange clears every entry covering `bytes` from `va`, deleting the
@@ -1298,6 +1369,32 @@ pub const PageTable = struct {
         }
     }
 
+    /// unmapLeavesRange clears leaf mappings covering `[va, va + bytes)` made
+    /// with `mapLeaves`, without interpreting any interior entry as a block.
+    /// `unmapRange` can delete whole interior index nodes in one call for
+    /// mappings made with `mapRange`; doing that to a leaf-mapped tree orphans
+    /// the leaf refcounts underneath. This walks only level-0 entries.
+    pub fn unmapLeavesRange(self: *PageTable, va: u64, bytes: u64) SendError!void {
+        if (bytes == 0) return;
+        const end = std.math.add(u64, va, bytes) catch return error.CapDecryptFailed;
+        var at = std.mem.alignBackward(u64, va, Space.PAGE_BYTES);
+        while (at < end) {
+            const remaining_pages = (end - at) / Space.PAGE_BYTES;
+            const first = vpn(at, 0);
+            const chunk: u64 = @min(512 - first, remaining_pages);
+            const leaf = self.ensureNoAlloc(at, 0) orelse {
+                at += chunk * Space.PAGE_BYTES;
+                continue;
+            };
+            self.client.ptnodeDeleteRange(self.io, leaf.cap, leaf.index, first, @intCast(chunk)) catch |e| switch (e) {
+                error.NotMounted => {},
+                else => return e,
+            };
+            at += chunk * Space.PAGE_BYTES;
+        }
+        try self.client.tlbFlush(self.io, va, bytes);
+    }
+
     /// tryDeleteLevel removes the entry naming the whole block at `level`
     /// covering `va`, if one exists.
     fn tryDeleteLevel(self: *PageTable, va: u64, level: u4) bool {
@@ -1321,6 +1418,7 @@ pub const PageTable = struct {
     pub fn unmap(self: *PageTable, va: u64) SendError!void {
         const leaf = try self.ensure(va, 0);
         try self.client.ptnodeDelete(self.io, leaf.cap, leaf.index, vpn(va, 0));
+        try self.client.tlbFlush(self.io, va, Space.PAGE_BYTES);
     }
 
     /// ensure returns the node at `level` covering `va`, creating the nodes on
@@ -1436,6 +1534,10 @@ pub fn Service(comptime Thread: type) type {
             ptnode_list: *const fn (ctx: ?*anyopaque, caller_id: Identity, node: PttNode, index: u16, offset: u16, count: u16) Error!ListResult,
             /// ptnode_delete clears `node`, slot `slot`.
             ptnode_delete: *const fn (ctx: ?*anyopaque, caller_id: Identity, node: PttNode, index: u16, slot: u16) Error!void,
+            /// ptnode_delete_range clears `count` consecutive entries in `node`.
+            ptnode_delete_range: *const fn (ctx: ?*anyopaque, caller_id: Identity, node: PttNode, index: u16, slot: u16, count: u16) Error!void,
+            /// tlb_flush invalidates translations for `[addr, addr + len)`.
+            tlb_flush: *const fn (ctx: ?*anyopaque, caller_id: Identity, addr: u64, len: u64) Error!void,
         };
 
         /// init erases a concrete handler and its context.
@@ -1515,6 +1617,12 @@ pub fn Service(comptime Thread: type) type {
         pub fn ptnode_delete(self: Self, caller_id: Identity, node: PttNode, index: u16, slot: u16) Error!void {
             return self.vtable.ptnode_delete(self.ctx, caller_id, node, index, slot);
         }
+        pub fn ptnode_delete_range(self: Self, caller_id: Identity, node: PttNode, index: u16, slot: u16, count: u16) Error!void {
+            return self.vtable.ptnode_delete_range(self.ctx, caller_id, node, index, slot, count);
+        }
+        pub fn tlb_flush(self: Self, caller_id: Identity, addr: u64, len: u64) Error!void {
+            return self.vtable.tlb_flush(self.ctx, caller_id, addr, len);
+        }
     };
 }
 
@@ -1549,13 +1657,59 @@ pub fn Server(comptime Thread: type) type {
         service: Service(Thread),
         /// pending_wait holds `waitFor`s that arrived before their target
         /// halted, so `halted` can answer the ones that match.
-        pending_wait: [8]PendingWait = @splat(.{}),
+        pending_wait: []PendingWait = &.{},
         pending_wait_len: usize = 0,
+        /// pending_alloc, when set, lets the wait list grow past its initial
+        /// capacity instead of silently dropping waiter requests.
+        pending_alloc: ?std.mem.Allocator = null,
 
         const PendingWait = struct {
             target: Identity = 0,
             req_id: u64 = 0,
+            /// ready marks a stop or error whose reply could not be posted yet
+            /// because the reply lane was full. `drainWaitRepliesLocked` retries
+            /// these before serving new requests.
+            ready: bool = false,
+            stop: Stop = .{},
+            wait_err: WireError = .OK,
         };
+
+        fn ensurePendingSlot(self: *@This()) Error!void {
+            if (self.pending_wait_len < self.pending_wait.len) return;
+            const alloc = self.pending_alloc orelse return error.OutOfMemory;
+            const new_cap: usize = if (self.pending_wait.len == 0) 8 else self.pending_wait.len * 2;
+            const fresh = try alloc.alloc(PendingWait, new_cap);
+            if (self.pending_wait.len != 0) {
+                @memcpy(fresh[0..self.pending_wait_len], self.pending_wait[0..self.pending_wait_len]);
+                alloc.free(self.pending_wait);
+            }
+            self.pending_wait = fresh;
+        }
+
+        /// initWithAllocator is `init` with a backing allocator for the
+        /// pending-wait list. The kernel uses it so a server can hold one
+        /// waitFor per live environment.
+        pub fn initWithAllocator(
+            secret: *[32]u8,
+            id: Identity,
+            queue_mem: []const u8,
+            service: Service(Thread),
+            alloc: std.mem.Allocator,
+        ) (dev.Pipe.InitError || std.mem.Allocator.Error)!@This() {
+            var s = try init(secret, id, queue_mem, service);
+            s.pending_alloc = alloc;
+            return s;
+        }
+
+        /// deinitPending releases the grown wait list. Callers that used the
+        /// default fixed-capacity init need not call it.
+        pub fn deinitPending(self: *@This()) void {
+            if (self.pending_alloc) |alloc| {
+                if (self.pending_wait.len != 0) alloc.free(self.pending_wait);
+            }
+            self.pending_wait = &.{};
+            self.pending_wait_len = 0;
+        }
 
         /// pipe is this server's view of the pipe in `queue_mem`. It is the
         /// server-lane view for this server's own `Thread`, so a caller can drive a
@@ -1565,7 +1719,10 @@ pub fn Server(comptime Thread: type) type {
         }
 
         fn lock(self: *@This()) void {
-            while (!self.mu.tryLock()) {}
+            while (!self.mu.tryLock()) {
+                mach.serviceTlbShootdown();
+                std.atomic.spinLoopHint();
+            }
         }
 
         fn unlock(self: *@This()) void {
@@ -1588,32 +1745,94 @@ pub fn Server(comptime Thread: type) type {
             return self.asker.serveOne(io, self, serveHandle);
         }
 
-        /// serveOneNB drains any pending notifications, then serves one pending
-        /// request without blocking and without a `std.Io`, returning whether it
-        /// served one. It is the cooperative driver's entry: a request just
-        /// consumed leaves the reply lane with room, so the reply never waits.
+        fn tryReplyWaitLocked(self: *@This(), pending: *const PendingWait) bool {
+            const body: P.RespBody = if (pending.wait_err != .OK)
+                .{ .waitFor = .{ .payload = .{}, .err = pending.wait_err } }
+            else
+                .{ .waitFor = .{ .payload = pending.stop, .err = .OK } };
+            const response = P.Response{ .req_id = pending.req_id, .body = body };
+            return self.pipe.lane(self.asker.base + 1).tryProduce(std.mem.asBytes(&response));
+        }
+
+        /// drainWaitRepliesLocked posts replies for stopped or destroyed targets
+        /// whose waitFor reply could not fit in the reply lane when the event
+        /// arrived. The caller must hold the server lock.
+        fn drainWaitRepliesLocked(self: *@This()) bool {
+            var progressed = false;
+            var i: usize = 0;
+            while (i < self.pending_wait_len) {
+                if (!self.pending_wait[i].ready) {
+                    i += 1;
+                    continue;
+                }
+                if (!self.tryReplyWaitLocked(&self.pending_wait[i])) break;
+                progressed = true;
+                self.pending_wait_len -= 1;
+                self.pending_wait[i] = self.pending_wait[self.pending_wait_len];
+            }
+            return progressed;
+        }
+
+        /// serveOneNB drains any pending notifications and ready wait replies,
+        /// then serves one pending request without waiting for a request or
+        /// `std.Io`, returning whether it made progress. It is the cooperative
+        /// driver's entry: a request just consumed leaves the reply lane with
+        /// room, so the reply never waits. The server lock is taken blocking:
+        /// several cores may service the same cause VM at once, and a
+        /// tryLock here can lose the request to a concurrent `pickCause`.
         pub fn serveOneNB(self: *@This()) bool {
             self.lock();
             defer self.unlock();
-            _ = self.drainNotify();
+            const notified = self.drainNotify();
+            const sent_wait = self.drainWaitRepliesLocked();
+            const progress = notified != 0 or sent_wait;
             // Do not consume a request we cannot answer: a full reply lane would
             // drop the reply and hang the client.
-            if (!self.pipe.lane(self.asker.base + 1).hasRoom(@sizeOf(P.Response))) return false;
+            if (!self.pipe.lane(self.asker.base + 1).hasRoom(@sizeOf(P.Response))) return progress;
             var request: P.Request = undefined;
-            if (self.pipe.lane(self.asker.base).tryConsume(std.mem.asBytes(&request)) == null) return false;
+            if (self.pipe.lane(self.asker.base).tryConsume(std.mem.asBytes(&request)) == null) return progress;
             const body = serveHandle(self, request.req_id, request.body) orelse return true;
             const response = P.Response{ .req_id = request.req_id, .body = body };
             _ = self.pipe.lane(self.asker.base + 1).tryProduce(std.mem.asBytes(&response));
             return true;
         }
 
-        /// halted answers every `waitFor` held for `target`, now that it has
-        /// exited with `status`, and reports whether it answered any. A waiter
-        /// fields its `waitFor` on its own capability server, so the kernel asks
-        /// every server, not just the target's.
+        /// halted records a stop for every `waitFor` held for `target`, now that
+        /// it has exited with `status`, and reports whether it posted a reply. A
+        /// waiter fields its `waitFor` on its own capability server, so the
+        /// kernel asks every server, not just the target's. If the reply lane is
+        /// full the event stays queued in `pending_wait` and is retried by
+        /// `drainWaitRepliesLocked`.
         pub fn halted(self: *@This(), target: Identity, stop: Stop) bool {
             self.lock();
             defer self.unlock();
+            var answered = self.drainWaitRepliesLocked();
+            var i: usize = 0;
+            while (i < self.pending_wait_len) {
+                if (self.pending_wait[i].target != target) {
+                    i += 1;
+                    continue;
+                }
+                self.pending_wait[i].ready = true;
+                self.pending_wait[i].stop = stop;
+                self.pending_wait[i].wait_err = .OK;
+                if (!self.tryReplyWaitLocked(&self.pending_wait[i])) {
+                    i += 1;
+                    continue;
+                }
+                answered = true;
+                self.pending_wait_len -= 1;
+                self.pending_wait[i] = self.pending_wait[self.pending_wait_len];
+            }
+            return answered;
+        }
+
+        /// failWaitersLocked answers every pending `waitFor` for `target` with
+        /// an error. The caller already holds the server lock (it is used from
+        /// the destroy handler, where a destroyed target can no longer report a
+        /// stop event). Replies that do not fit in the reply lane are retried by
+        /// `drainWaitRepliesLocked`.
+        fn failWaitersLocked(self: *@This(), target: Identity, err: WireError) bool {
             var answered = false;
             var i: usize = 0;
             while (i < self.pending_wait_len) {
@@ -1621,11 +1840,12 @@ pub fn Server(comptime Thread: type) type {
                     i += 1;
                     continue;
                 }
-                const response = P.Response{
-                    .req_id = self.pending_wait[i].req_id,
-                    .body = .{ .waitFor = .{ .payload = stop, .err = .OK } },
-                };
-                _ = self.pipe.lane(self.asker.base + 1).tryProduce(std.mem.asBytes(&response));
+                self.pending_wait[i].ready = true;
+                self.pending_wait[i].wait_err = err;
+                if (!self.tryReplyWaitLocked(&self.pending_wait[i])) {
+                    i += 1;
+                    continue;
+                }
                 answered = true;
                 self.pending_wait_len -= 1;
                 self.pending_wait[i] = self.pending_wait[self.pending_wait_len];
@@ -1767,10 +1987,9 @@ pub fn Server(comptime Thread: type) type {
                     }
                     // Not halted yet: hold the request and answer it from
                     // `halted` when the thread exits.
-                    if (self.pending_wait_len < self.pending_wait.len) {
-                        self.pending_wait[self.pending_wait_len] = .{ .target = iden.target.iden.id, .req_id = req_id };
-                        self.pending_wait_len += 1;
-                    }
+                    try self.ensurePendingSlot();
+                    self.pending_wait[self.pending_wait_len] = .{ .target = iden.target.iden.id, .req_id = req_id };
+                    self.pending_wait_len += 1;
                     return null;
                 },
                 .setState => {
@@ -1818,7 +2037,12 @@ pub fn Server(comptime Thread: type) type {
                     if (!iden.target.iden.destroy) return error.PermissionDenied;
                     // The kernel returns the page the environment lived in; the
                     // server reseals it as a memory capability for the caller.
-                    const prefix = try self.service.destroy(self.id, iden.target.iden.id);
+                    const target_id = iden.target.iden.id;
+                    const prefix = try self.service.destroy(self.id, target_id);
+                    // A pending waitFor on a destroyed identity can no longer
+                    // observe a stop event; answer it instead of leaking the
+                    // request forever.
+                    _ = self.failWaitersLocked(target_id, .Destroyed);
                     const cap: Cap = .{ .target = .{ .shared = .{
                         .prefix = prefix,
                         .read = true,
@@ -1977,6 +2201,18 @@ pub fn Server(comptime Thread: type) type {
                     try self.service.ptnode_delete(self.id, node.target.ptnode, m.index, m.slot);
                     return .{ .ptnode_delete = .{ .payload = {}, .err = .OK } };
                 },
+                .ptnode_delete_range => {
+                    const m = req.data.ptnode_delete_range;
+                    const node = Cap.decrypt(&deriveKey(self.secret, self.id), m.node) catch return error.CapDecryptFailed;
+                    if (node.tag != .ptnode) return error.CapDecryptFailed;
+                    try self.service.ptnode_delete_range(self.id, node.target.ptnode, m.index, m.slot, m.count);
+                    return .{ .ptnode_delete_range = .{ .payload = {}, .err = .OK } };
+                },
+                .tlb_flush => {
+                    const m = req.data.tlb_flush;
+                    try self.service.tlb_flush(self.id, m.addr, m.len);
+                    return .{ .tlb_flush = .{ .payload = {}, .err = .OK } };
+                },
                 else => return error.CapDecryptFailed,
             }
         }
@@ -2014,6 +2250,7 @@ pub fn Server(comptime Thread: type) type {
                 .ptnode_get => .{ .ptnode_get = .{ .payload = @splat(0), .err = wire } },
                 .ptnode_list => .{ .ptnode_list = .{ .payload = .{}, .err = wire } },
                 .ptnode_delete => .{ .ptnode_delete = .{ .payload = {}, .err = wire } },
+                .ptnode_delete_range => .{ .ptnode_delete_range = .{ .payload = {}, .err = wire } },
                 else => .{ .space_refcount = .{ .payload = 0, .err = wire } },
             };
         }

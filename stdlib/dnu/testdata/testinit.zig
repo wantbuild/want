@@ -126,7 +126,7 @@ const MemService = struct {
         const tok = try self.caps.transfer(self.io, mine, self.child);
         // The client is the page's only user now. Drop the scratch mapping so
         // a page it later hands to `create` is exclusive to its environment.
-        self.table.unmapRange(at, bytes) catch {};
+        self.table.unmapLeavesRange(at, bytes) catch {};
         return tok;
     }
 
@@ -446,13 +446,13 @@ fn main(init: user.Init) !void {
         // Drop our own mapping before handing the page to the kernel: a page
         // that still has a userspace reference cannot be claimed as a control
         // block. The token keeps naming the hardware page after the unmount.
-        init_table.unmapRange(block_at, page_bytes) catch {};
+        init_table.unmapLeavesRange(block_at, page_bytes) catch {};
         const pt_base = ptt_at + i * ptt_len;
         const root_tok = caps.mint_space(init.io, pt_base, page_bytes) catch user.exit(0xa3);
         const p0_tok = caps.mint_space(init.io, pt_base + page_bytes, ptt_pool_bytes) catch user.exit(0xa3);
         const p1_tok = caps.mint_space(init.io, pt_base + page_bytes + ptt_pool_bytes, ptt_pool_bytes) catch user.exit(0xa3);
         const p2_tok = caps.mint_space(init.io, pt_base + page_bytes + 2 * ptt_pool_bytes, ptt_pool_bytes) catch user.exit(0xa3);
-        init_table.unmapRange(pt_base, 1 << 20) catch {};
+        init_table.unmapLeavesRange(pt_base, 1 << 20) catch {};
         const pt_root = caps.ptnodeCreate(init.io, root_tok, 1, 3) catch user.exit(0xa3);
         const pt0 = caps.ptnodeCreate(init.io, p0_tok, ptt_pool_pages, 0) catch user.exit(0xa3);
         const pt1 = caps.ptnodeCreate(init.io, p1_tok, ptt_pool_pages, 1) catch user.exit(0xa3);

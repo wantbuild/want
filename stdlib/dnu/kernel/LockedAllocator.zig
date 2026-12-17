@@ -4,6 +4,7 @@
 //! address: the `Allocator` `allocator()` returns points back at it.
 
 const std = @import("std");
+const mach = @import("dnu/mach");
 
 pub const LockedAllocator = struct {
     inner: std.mem.Allocator,
@@ -59,7 +60,10 @@ const Mutex = struct {
     mu: std.atomic.Mutex = .unlocked,
 
     fn lock(self: *Mutex) void {
-        while (!self.mu.tryLock()) {}
+        while (!self.mu.tryLock()) {
+            mach.serviceTlbShootdown();
+            std.atomic.spinLoopHint();
+        }
     }
 
     fn unlock(self: *Mutex) void {

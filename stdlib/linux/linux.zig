@@ -30,6 +30,7 @@ pub const Errno = struct {
     pub const INTR: i64 = 4;
     pub const IO: i64 = 5;
     pub const NXIO: i64 = 6;
+    pub const NOEXEC: i64 = 8;
     pub const CHILD: i64 = 10;
     pub const BADF: i64 = 9;
     pub const AGAIN: i64 = 11;
@@ -38,17 +39,21 @@ pub const Errno = struct {
     pub const FAULT: i64 = 14;
     pub const BUSY: i64 = 16;
     pub const EXIST: i64 = 17;
+    pub const EXDEV: i64 = 18;
     pub const NODEV: i64 = 19;
     pub const NOTDIR: i64 = 20;
     pub const ISDIR: i64 = 21;
     pub const INVAL: i64 = 22;
+    pub const NOTTY: i64 = 25;
     pub const NOSPC: i64 = 28;
+    pub const SPIPE: i64 = 29;
     pub const ROFS: i64 = 30;
     pub const PIPE: i64 = 32;
     pub const RANGE: i64 = 34;
     pub const NOSYS: i64 = 38;
     pub const NOTEMPTY: i64 = 39;
     pub const OPNOTSUPP: i64 = 95;
+    pub const TIMEDOUT: i64 = 110;
 };
 
 /// PROT is `mmap`/`mprotect` protection.
@@ -101,6 +106,7 @@ pub const AT = struct {
     pub const SECURE: u64 = 23;
     pub const RANDOM: u64 = 25;
     pub const EXECFN: u64 = 31;
+    pub const SYSINFO_EHDR: u64 = 33;
 };
 
 /// CLONE is the `clone` flag word. `VM` is what makes a call a thread rather
@@ -110,11 +116,13 @@ pub const CLONE = struct {
     pub const FS: u64 = 0x0000_0200;
     pub const FILES: u64 = 0x0000_0400;
     pub const SIGHAND: u64 = 0x0000_0800;
+    pub const VFORK: u64 = 0x0000_4000;
     pub const THREAD: u64 = 0x0001_0000;
     pub const SYSVSEM: u64 = 0x0004_0000;
     pub const SETTLS: u64 = 0x0008_0000;
     pub const PARENT_SETTID: u64 = 0x0010_0000;
     pub const CHILD_CLEARTID: u64 = 0x0020_0000;
+    pub const CHILD_SETTID: u64 = 0x0100_0000;
 };
 
 /// ElfHeader is the leading ELF64 file header.
@@ -183,8 +191,36 @@ pub const Service = struct {
         pwrite: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
         /// `pwritev` (4 args).
         pwritev: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `copy_file_range` (6 args).
+        copy_file_range: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) Result,
         /// `ftruncate` (2 args).
         ftruncate: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `truncate` (2 args).
+        truncate: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `fsync` (1 args).
+        fsync: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `fdatasync` (1 args).
+        fdatasync: *const fn (ctx: ?*anyopaque, a0: u64) Result,
+        /// `fchmod` (2 args).
+        fchmod: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64) Result,
+        /// `fchmodat` / `fchmodat2` (4 args).
+        fchmodat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `fchown` (3 args).
+        fchown: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `fchownat` (5 args).
+        fchownat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) Result,
+        /// `renameat` (4 args).
+        renameat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `renameat2` (5 args).
+        renameat2: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) Result,
+        /// `linkat` (5 args).
+        linkat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) Result,
+        /// `symlinkat` (3 args).
+        symlinkat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `utimensat` (4 args).
+        utimensat: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+        /// `fallocate` (4 args).
+        fallocate: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
         /// `close` (1 args).
         close: *const fn (ctx: ?*anyopaque, a0: u64) Result,
         /// `lseek` (3 args).
@@ -233,6 +269,10 @@ pub const Service = struct {
         epoll_ctl: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
         /// `epoll_pwait` (6 args).
         epoll_pwait: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) Result,
+        /// `poll` (3 args).
+        poll: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `ppoll` (5 args).
+        ppoll: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) Result,
         /// `mmap` (6 args).
         mmap: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) Result,
         /// `munmap` (2 args).
@@ -317,6 +357,9 @@ pub const Service = struct {
         prlimit64: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
         /// `getrandom` (3 args).
         getrandom: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) Result,
+        /// `rseq` (4 args).
+        rseq: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64) Result,
+
         /// `riscv_hwprobe` (5 args).
         riscv_hwprobe: *const fn (ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) Result,
         /// `uname` (1 args).
@@ -364,6 +407,34 @@ pub const Service = struct {
         if (builtin.cpu.arch == .x86_64 and op == @backingInt(SYS.fork)) return self.vtable.fork(self.userdata);
         if (builtin.cpu.arch == .x86_64 and op == @backingInt(SYS.vfork)) return self.vtable.vfork(self.userdata);
         if (builtin.cpu.arch == .x86_64 and op == @backingInt(SYS.dup2)) return self.vtable.dup2(self.userdata, args[0], args[1]);
+        if (builtin.cpu.arch == .x86_64 and op == @backingInt(SYS.renameat)) return self.vtable.renameat(self.userdata, args[0], args[1], args[2], args[3]);
+        // x86_64 still has the legacy non-at filesystem syscalls; translate
+        // them onto the *at handlers, which every other architecture uses too.
+        if (builtin.cpu.arch == .x86_64) {
+            const fdcwd: u64 = @bitCast(@as(i64, -100));
+            if (op == @backingInt(SYS.open)) return self.vtable.openat(self.userdata, fdcwd, args[0], args[1], args[2]);
+            if (op == @backingInt(SYS.creat)) return self.vtable.openat(self.userdata, fdcwd, args[0], 0o241, args[1]);
+            if (op == @backingInt(SYS.access)) return self.vtable.faccessat(self.userdata, fdcwd, args[0], args[1], 0);
+            if (op == @backingInt(SYS.stat)) return self.vtable.fstatat(self.userdata, fdcwd, args[0], args[1], 0);
+            if (op == @backingInt(SYS.lstat)) return self.vtable.fstatat(self.userdata, fdcwd, args[0], args[1], 0x100);
+            if (op == @backingInt(SYS.mkdir)) return self.vtable.mkdirat(self.userdata, fdcwd, args[0], args[1]);
+            if (op == @backingInt(SYS.rmdir)) return self.vtable.unlinkat(self.userdata, fdcwd, args[0], 0x200);
+            if (op == @backingInt(SYS.unlink)) return self.vtable.unlinkat(self.userdata, fdcwd, args[0], 0);
+            if (op == @backingInt(SYS.rename)) return self.vtable.renameat(self.userdata, fdcwd, args[0], fdcwd, args[1]);
+            if (op == @backingInt(SYS.link)) return self.vtable.linkat(self.userdata, fdcwd, args[0], fdcwd, args[1], 0);
+            if (op == @backingInt(SYS.symlink)) return self.vtable.symlinkat(self.userdata, args[0], fdcwd, args[1]);
+            if (op == @backingInt(SYS.readlink)) return self.vtable.readlinkat(self.userdata, fdcwd, args[0], args[1], args[2]);
+            if (op == @backingInt(SYS.chmod)) return self.vtable.fchmodat(self.userdata, fdcwd, args[0], args[1], 0);
+            if (op == @backingInt(SYS.chown)) return self.vtable.fchownat(self.userdata, fdcwd, args[0], args[1], args[2], 0);
+            if (op == @backingInt(SYS.lchown)) return self.vtable.fchownat(self.userdata, fdcwd, args[0], args[1], args[2], 0x100);
+            if (op == @backingInt(SYS.umask)) return self.vtable.prctl(self.userdata, 0, 0, 0, 0, 0);
+        }
+        if (comptime @hasField(SYS, "poll")) {
+            if (op == @intFromEnum(@field(SYS, "poll"))) return self.vtable.poll(self.userdata, args[0], args[1], args[2]);
+        }
+        if (comptime @hasField(SYS, "ppoll")) {
+            if (op == @intFromEnum(@field(SYS, "ppoll"))) return self.vtable.ppoll(self.userdata, args[0], args[1], args[2], args[3], args[4]);
+        }
         return switch (op) {
             @backingInt(SYS.write) => self.vtable.write(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.writev) => self.vtable.writev(self.userdata, args[0], args[1], args[2]),
@@ -377,7 +448,21 @@ pub const Service = struct {
             @backingInt(SYS.pread64) => self.vtable.pread(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.pwrite64) => self.vtable.pwrite(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.pwritev) => self.vtable.pwritev(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.copy_file_range) => self.vtable.copy_file_range(self.userdata, args[0], args[1], args[2], args[3], args[4], args[5]),
             @backingInt(SYS.ftruncate) => self.vtable.ftruncate(self.userdata, args[0], args[1]),
+            @backingInt(SYS.truncate) => self.vtable.truncate(self.userdata, args[0], args[1]),
+            @backingInt(SYS.fsync) => self.vtable.fsync(self.userdata, args[0]),
+            @backingInt(SYS.fdatasync) => self.vtable.fdatasync(self.userdata, args[0]),
+            @backingInt(SYS.fchmod) => self.vtable.fchmod(self.userdata, args[0], args[1]),
+            @backingInt(SYS.fchmodat) => self.vtable.fchmodat(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.fchmodat2) => self.vtable.fchmodat(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.fchown) => self.vtable.fchown(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.fchownat) => self.vtable.fchownat(self.userdata, args[0], args[1], args[2], args[3], args[4]),
+            @backingInt(SYS.renameat2) => self.vtable.renameat2(self.userdata, args[0], args[1], args[2], args[3], args[4]),
+            @backingInt(SYS.linkat) => self.vtable.linkat(self.userdata, args[0], args[1], args[2], args[3], args[4]),
+            @backingInt(SYS.symlinkat) => self.vtable.symlinkat(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.utimensat) => self.vtable.utimensat(self.userdata, args[0], args[1], args[2], args[3]),
+            @backingInt(SYS.fallocate) => self.vtable.fallocate(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.close) => self.vtable.close(self.userdata, args[0]),
             @backingInt(SYS.lseek) => self.vtable.lseek(self.userdata, args[0], args[1], args[2]),
             @backingInt(SYS.openat) => self.vtable.openat(self.userdata, args[0], args[1], args[2], args[3]),
@@ -439,6 +524,7 @@ pub const Service = struct {
             @backingInt(SYS.setsid) => self.vtable.setsid(self.userdata),
             @backingInt(SYS.prlimit64) => self.vtable.prlimit64(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.getrandom) => self.vtable.getrandom(self.userdata, args[0], args[1], args[2]),
+            @backingInt(SYS.rseq) => self.vtable.rseq(self.userdata, args[0], args[1], args[2], args[3]),
             @backingInt(SYS.uname) => self.vtable.uname(self.userdata, args[0]),
             @backingInt(SYS.sysinfo) => self.vtable.sysinfo(self.userdata, args[0]),
             @backingInt(SYS.clone) => self.vtable.clone(self.userdata, args[0], args[1], args[2], args[3], args[4]),
@@ -455,6 +541,15 @@ pub const Service = struct {
 /// errno encodes a Linux return value: the negative of an `Errno`.
 pub fn errno(e: i64) u64 {
     return @bitCast(-e);
+}
+
+test "an unknown syscall reports ENOSYS" {
+    // The dispatch switch ignores the vtable for a syscall it does not know;
+    // an undefined vtable is therefore enough to check the fallback.
+    var vtable: Service.VTable = undefined;
+    const service = Service.init(null, &vtable);
+    const r = service.call(0xffff_fffe, .{ 0, 0, 0, 0, 0, 0 });
+    try std.testing.expectEqual(@as(u64, @bitCast(@as(i64, -Errno.NOSYS))), r.value);
 }
 
 test "the syscall table has the target's numbering" {

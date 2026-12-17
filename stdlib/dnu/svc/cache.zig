@@ -145,6 +145,6 @@ fn victim(self: *Cache) usize {
 /// granted them, and unmounting only drops this side of the mapping.
 fn drop(self: *Cache, io: std.Io, e: *Entry) void {
     _ = io;
-    self.pt.unmapRange(e.at, e.len) catch {};
+    self.pt.unmapLeavesRange(e.at, e.len) catch {};
     e.used = false;
 }

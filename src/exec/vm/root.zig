@@ -65,6 +65,19 @@ pub const ENV_QEMU = qemu.ENV_QEMU;
 /// from one place.
 pub const Executor = @import("Executor.zig").Executor;
 
+/// usermodeMountsUseCache reports whether a usermode mount table includes a
+/// persistent cache filesystem.
+fn usermodeMountsUseCache(mounts: []const utasks.Mount) bool {
+    for (mounts) |m| switch (m.src) {
+        .virtiofs => |fs| switch (fs) {
+            .cache => return true,
+            else => {},
+        },
+        else => {},
+    };
+    return false;
+}
+
 /// taskUsesCache reports whether a vm.<arch> task is non-hermetic: it declares
 /// a `cache` share (state that persists across runs) or any network interface
 /// (traffic that is not a function of the task). Such a result must not be
@@ -102,9 +115,11 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
                 else => {},
             };
         },
-        .amd64_u, .riscv64_u => {
-            // The `utasks.Mount` shape has no networking variant and no
-            // persistent cache, so a usermode task is hermetic.
+        .amd64_u => |u_task| {
+            if (usermodeMountsUseCache(u_task.mounts)) return true;
+        },
+        .riscv64_u => |u_task| {
+            if (usermodeMountsUseCache(u_task.mounts)) return true;
         },
     }
     return false;

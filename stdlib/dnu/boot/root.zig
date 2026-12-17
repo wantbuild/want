@@ -21,6 +21,116 @@ const launch = @import("dnu/launch");
 const Mount = launch.Mount;
 const Image = launch.Image;
 
+/// BootConfig is the boot-only configuration carried in the launch.Image
+/// value as a tagged mount record. The launch.Image wire format stays
+/// unchanged: the boot strips this record before launching the environment.
+pub const BootConfig = struct {
+    /// scratch_bytes is the low arena size the first process may use from the
+    /// boot's arena_start; zero keeps the boot's default scratch size.
+    scratch_bytes: u64 = 0,
+    /// high_scratch_bytes is the optional amd64 physical arena above 4 GiB.
+    high_scratch_bytes: u64 = 0,
+    /// entropy seeds the board's random source so each boot's getrandom
+    /// stream differs, even when the boot image is identical.
+    entropy: u64 = 0,
+};
+
+/// TAG_BOOT_CONFIG marks the control mount that carries a BootConfig.
+pub const TAG_BOOT_CONFIG = "dnu/boot/config";
+/// TAG_BOOT_ENTROPY marks the control mount that carries host entropy.
+pub const TAG_BOOT_ENTROPY = "dnu/boot/entropy";
+const boot_config_tags = [_][]const u8{TAG_BOOT_CONFIG};
+const boot_entropy_tags = [_][]const u8{TAG_BOOT_ENTROPY};
+
+/// withBootConfig returns an Image value with `config` attached as a tagged
+/// control mount. The wire format is unchanged; the boot reads and removes the
+/// mount before launch.
+pub fn withBootConfig(a: std.mem.Allocator, image: Image, config: BootConfig) !Image {
+    const has_space = config.scratch_bytes != 0 or config.high_scratch_bytes != 0;
+    const has_entropy = config.entropy != 0;
+    if (!has_space and !has_entropy) return image;
+    const extra: usize = @as(usize, @intFromBool(has_space)) + @as(usize, @intFromBool(has_entropy));
+    const mounts = try a.alloc(Mount, image.mounts.len + extra);
+    @memcpy(mounts[0..image.mounts.len], image.mounts);
+    var at = image.mounts.len;
+    if (has_space) {
+        mounts[at] = .{
+            .dst = config.scratch_bytes,
+            .len = 1,
+            .src = .{ .mem = .{ .phys = config.high_scratch_bytes } },
+            .tags = &boot_config_tags,
+        };
+        at += 1;
+    }
+    if (has_entropy) {
+        mounts[at] = .{
+            .dst = config.entropy,
+            .len = 0,
+            .src = .{ .mem = .{ .phys = 0 } },
+            .tags = &boot_entropy_tags,
+        };
+    }
+    return .{ .thread = image.thread, .mounts = mounts };
+}
+
+fn hasTag(m: Mount, tag: []const u8) bool {
+    for (m.tags) |t| {
+        if (std.mem.eql(u8, t, tag)) return true;
+    }
+    return false;
+}
+
+fn isBootConfigMount(m: Mount) bool {
+    return hasTag(m, TAG_BOOT_CONFIG) or hasTag(m, TAG_BOOT_ENTROPY);
+}
+
+fn mergeConfigMount(config: *BootConfig, m: Mount) void {
+    if (hasTag(m, TAG_BOOT_CONFIG)) {
+        switch (m.src) {
+            .mem => |mem| {
+                config.scratch_bytes = m.dst;
+                config.high_scratch_bytes = mem.phys;
+            },
+            else => {},
+        }
+    } else if (hasTag(m, TAG_BOOT_ENTROPY)) {
+        config.entropy = m.dst;
+    }
+}
+
+/// bootConfigFromImage reads the BootConfig attached to an Image value.
+pub fn bootConfigFromImage(image: Image) BootConfig {
+    var config: BootConfig = .{};
+    for (image.mounts) |m| {
+        if (isBootConfigMount(m)) mergeConfigMount(&config, m);
+    }
+    return config;
+}
+
+/// TakenBootConfig is the result of removing BootConfig mounts from a mount
+/// array: the decoded config and the new live length of the array.
+pub const TakenBootConfig = struct {
+    config: BootConfig = .{},
+    mounts_len: usize,
+};
+
+/// takeBootConfig removes every boot-config control mount from `mounts` in
+/// place and returns the merged config plus the reduced live length. The boot
+/// calls this on the decoded plan before handing the image to the launcher.
+pub fn takeBootConfig(mounts: []Mount) TakenBootConfig {
+    var config: BootConfig = .{};
+    var out: usize = 0;
+    for (mounts, 0..) |m, i| {
+        if (isBootConfigMount(m)) {
+            mergeConfigMount(&config, m);
+            continue;
+        }
+        if (out != i) mounts[out] = m;
+        out += 1;
+    }
+    return .{ .config = config, .mounts_len = out };
+}
+
 /// handoff_va is where a usermode task's `Handoff` appears. It sits above
 /// the task image, stack, and device regions and clear of the cap service's
 /// fixed address.
@@ -54,7 +164,7 @@ pub const max_cores: u32 = mach.Mach.max_harts;
 /// `arena_start`: the RAM the launcher fills capability and fill mounts from
 /// and the first process owns. It is fixed per boot image, so the host and the
 /// guest agree without the image naming it.
-pub const default_scratch: u64 = 48 << 20;
+pub const default_scratch: u64 = 64 << 20;
 
 /// compute_slots is the compute region's capacity: one capability per core the
 /// machine can bring up.
@@ -94,7 +204,7 @@ pub fn archConfig(arch: Arch) ArchConfig {
         .amd64 => .{
             .ram_base = 0,
             .plan_addr = 0x0200_0000,
-            .arena_start = 0x0400_0000,
+            .arena_start = 0x0540_0000,
             .scenario_addr = 0x0300_0000,
         },
         .arm64 => .{
@@ -104,6 +214,23 @@ pub fn archConfig(arch: Arch) ArchConfig {
             .scenario_addr = 0x4300_0000,
         },
     };
+}
+
+/// qemu_pc_split_min is the RAM size at which QEMU's `pc` machine starts
+/// placing RAM above the 3..4 GiB PCI hole. Below it all RAM is contiguous
+/// below 4 GiB; at or above it QEMU keeps 3 GiB below the hole and puts the
+/// remainder starting at 4 GiB.
+pub const qemu_pc_split_min: u64 = 0xe000_0000;
+
+/// ramTop returns the highest guest physical address plus one that QEMU gives
+/// the guest. On amd64 `pc`, RAM sizes between 3 and 3.5 GiB stay entirely
+/// below the PCI hole; only `ram_bytes >= qemu_pc_split_min` splits at 3 GiB.
+pub fn ramTop(arch: Arch, ram_bytes: u64) u64 {
+    const cfg = archConfig(arch);
+    if (arch == .amd64 and ram_bytes >= qemu_pc_split_min) {
+        return cfg.ram_base + (4 << 30) + (ram_bytes - (3 << 30));
+    }
+    return cfg.ram_base + ram_bytes;
 }
 
 /// Options configures `createBootImage`.
@@ -148,7 +275,15 @@ pub const BootImage = struct {
     /// create records the image and rejects one that cannot fit.
     pub fn create(kernel: []const u8, image: Image, options: Options) !BootImage {
         const cfg = archConfig(options.arch);
-        const ram_top = cfg.ram_base + options.ram_bytes;
+        // QEMU pc has a PCI hole between 3 and 4 GiB only once RAM exceeds
+        // the 3.5 GiB ceiling below it; until then all RAM stays below 4 GiB.
+        const ram_top: u64 = ramTop(options.arch, options.ram_bytes);
+        const boot_cfg = bootConfigFromImage(image);
+        const scratch_bytes: u64 = if (boot_cfg.scratch_bytes != 0) boot_cfg.scratch_bytes else default_scratch;
+        const high_base: u64 = 4 << 30;
+        if (cfg.arena_start < cfg.ram_base or cfg.arena_start + scratch_bytes > ram_top) return error.ProgramTooLarge;
+        if (boot_cfg.high_scratch_bytes != 0 and
+            (options.arch != .amd64 or options.ram_bytes < qemu_pc_split_min or high_base + boot_cfg.high_scratch_bytes > ram_top)) return error.ProgramTooLarge;
         for (image.mounts) |m| switch (m.src) {
             .seeded => |s| {
                 const len = @as(u64, m.len) * page_bytes;
@@ -156,7 +291,8 @@ pub const BootImage = struct {
                 const end = s.phys + len;
                 if (s.phys < cfg.ram_base or end > ram_top) return error.ProgramTooLarge;
                 // The arena and the seeded hosts must not overlap.
-                if (s.phys < cfg.arena_start + default_scratch and end > cfg.arena_start) return error.ProgramTooLarge;
+                if (s.phys < cfg.arena_start + scratch_bytes and end > cfg.arena_start) return error.ProgramTooLarge;
+                if (boot_cfg.high_scratch_bytes != 0 and s.phys < high_base + boot_cfg.high_scratch_bytes and end > high_base) return error.ProgramTooLarge;
             },
             else => {},
         };

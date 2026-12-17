@@ -113,7 +113,7 @@ test "want stdlib packages compile cleanly" {
     // same way, exercising the release upload wrapper. The list covers every
     // package the build's planning files reach, so a package that only a
     // planning file imports cannot rot unseen.
-    for ([_][]const u8{ "want:build", "want:net/http", "want:build/paths", "want:host", "want:com/docker", "want:linux", "want:dnu", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:linux/dist/appimage", "want:doc/mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian", "want:vm/crosvm", "want:vm/qemu", "want:vm", "want:vm/wasm" }) |pkg| {
+    for ([_][]const u8{ "want:build", "want:net/http", "want:build/paths", "want:host", "want:com/docker", "want:linux", "want:dnu", "want:dnu/linuxemu", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:linux/dist/appimage", "want:doc/mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian", "want:vm/crosvm", "want:vm/qemu", "want:vm", "want:vm/wasm" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);

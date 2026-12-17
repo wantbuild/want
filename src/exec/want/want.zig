@@ -55,6 +55,8 @@ pub fn buildEnvID(io: std.Io) stores.CID {
     h.update(@tagName(builtin.cpu.arch));
     h.update(builtin.zig_version_string);
     h.update(want.Planner.StdLib.data);
+    h.update(want.Planner.StdLib.extra_path);
+    h.update(want.Planner.StdLib.extra_data);
     var digest: [32]u8 = undefined;
     h.final(&digest);
     const id: stores.CID = @bitCast(digest);

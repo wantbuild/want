@@ -80,7 +80,37 @@ pub const Stat = extern struct {
     atime: i64 = 0,
     mtime: i64 = 0,
     ctime: i64 = 0,
+    atimensec: u32 = 0,
+    mtimensec: u32 = 0,
+    ctimensec: u32 = 0,
 };
+
+/// lower_time_sec is the synthetic timestamp reported for immutable lower
+/// files. It predates any real cache/timestamp file, so Zig's build cache
+/// treats it as a reliable (non-problematic) timestamp; content changes are
+/// detected through the content-derived inode instead.
+const lower_time_sec: i64 = 1;
+
+/// lowerIno derives a stable, nonzero inode from a lower file's path, mode,
+/// and content extents. Wantfs entries carry no host inode or mtime, so this
+/// gives cache clients an identity that changes when the content changes.
+fn lowerIno(path: []const u8, mode: u32, extents: []const wantfs.Extent) u64 {
+    var h = std.hash.Wyhash.init(0);
+    h.update("wantfs-lower");
+    h.update(path);
+    var mode_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &mode_buf, mode, .little);
+    h.update(&mode_buf);
+    for (extents) |ext| {
+        const ref_buf: [32]u8 = @bitCast(ext.ref);
+        h.update(&ref_buf);
+        var len_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_buf, ext.len, .little);
+        h.update(&len_buf);
+    }
+    const v = h.final();
+    return if (v == 0) 1 else v;
+}
 
 /// at_fdcwd resolves a path against the overlay's working directory, matching
 /// the Linux constant.
@@ -92,6 +122,8 @@ const whiteout_prefix = ".wh.";
 
 /// Overlay serves one filesystem root: an optional read-only stored tree and an
 /// optional writable host directory shadowing it.
+const CachedLowerFile = struct { key: []u8, file: wantfs.File, ino: u64 };
+
 pub const Overlay = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -111,6 +143,12 @@ pub const Overlay = struct {
     /// next_fd starts at 3 so the descriptors the guest sees never collide
     /// with its standard streams.
     next_fd: i64 = 3,
+    /// lower_files caches lower-layer file metadata (extents and mode) by
+    /// relative path. The synthetic snapshots are immutable, so reopening a
+    /// known file only needs a clone instead of a full wantfs descent.
+    lower_files: std.StringHashMapUnmanaged(CachedLowerFile) = .empty,
+    lower_dirs: std.StringHashMapUnmanaged(void) = .empty,
+    lower_indexed: bool = false,
 
     /// Fd is one open file: either a host upper file or a lazy handle on the
     /// lower layer, plus the read/write cursor.
@@ -157,6 +195,112 @@ pub const Overlay = struct {
         while (it.next()) |f| self.freeFd(f);
         self.fds.deinit(self.alloc);
         self.cwd.deinit(self.alloc);
+        var lit = self.lower_files.iterator();
+        while (lit.next()) |e| {
+            self.alloc.free(e.key_ptr.*);
+            e.value_ptr.file.close(self.alloc);
+        }
+        self.lower_files.deinit(self.alloc);
+        var dit = self.lower_dirs.keyIterator();
+        while (dit.next()) |k| self.alloc.free(k.*);
+        self.lower_dirs.deinit(self.alloc);
+    }
+
+    fn markLowerDir(self: *Overlay, path: []const u8) void {
+        if (path.len == 0 or self.lower_dirs.contains(path)) return;
+        const key = self.alloc.dupe(u8, path) catch return;
+        self.lower_dirs.put(self.alloc, key, {}) catch self.alloc.free(key);
+    }
+
+    /// ensureLowerIndexed performs one sequential pass over the lower segment
+    /// and records every file's metadata and implicit directories. Random
+    /// wantfs descents are expensive (each lookup decodes from a leaf start),
+    /// while one sequential scan is cheap and makes later opens/stats O(1).
+    fn ensureLowerIndexed(self: *Overlay) void {
+        if (self.lower_indexed) return;
+        self.lower_indexed = true;
+        const seg = self.lower orelse return;
+        const Pending = struct {
+            mode: u32 = 0o100644,
+            extents: std.ArrayListUnmanaged(wantfs.Extent) = .empty,
+        };
+        var pending: std.StringHashMapUnmanaged(Pending) = .empty;
+        defer {
+            var pit = pending.valueIterator();
+            while (pit.next()) |p| p.extents.deinit(self.alloc);
+            var kit = pending.keyIterator();
+            while (kit.next()) |k| self.alloc.free(k.*);
+            pending.deinit(self.alloc);
+        }
+        var it = wantfs.Iter.init(self.io, self.alloc, self.ro, seg, .{}) catch return;
+        defer it.deinit();
+        while (it.next(self.io) catch null) |entry| {
+            const path = entry.key.path;
+            if (path.len == 0) continue;
+            var pos: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, path, pos, '/')) |slash| {
+                self.markLowerDir(path[0..slash]);
+                pos = slash + 1;
+            }
+            var p: *Pending = undefined;
+            if (pending.getPtr(path)) |found| {
+                p = found;
+            } else {
+                const key = self.alloc.dupe(u8, path) catch continue;
+                pending.put(self.alloc, key, .{}) catch {
+                    self.alloc.free(key);
+                    continue;
+                };
+                p = pending.getPtr(path).?;
+            }
+            switch (entry.value) {
+                .info => |info| {
+                    p.mode = info.mode;
+                    if (info.mode & 0o170000 == 0o040000) self.markLowerDir(path);
+                },
+                .extent => |ext| p.extents.append(self.alloc, ext) catch {},
+            }
+        }
+        var pit = pending.iterator();
+        while (pit.next()) |e| {
+            if (e.value_ptr.extents.items.len == 0 and e.value_ptr.mode & 0o170000 == 0o040000) continue;
+            if (self.lower_files.contains(e.key_ptr.*)) continue;
+            const key = self.alloc.dupe(u8, e.key_ptr.*) catch continue;
+            const file = wantfs.File.fromExtents(self.alloc, e.value_ptr.mode, e.value_ptr.extents.items) catch {
+                self.alloc.free(key);
+                continue;
+            };
+            const ino = lowerIno(e.key_ptr.*, e.value_ptr.mode, e.value_ptr.extents.items);
+            self.lower_files.put(self.alloc, key, .{ .key = key, .file = file, .ino = ino }) catch {
+                self.alloc.free(key);
+                var f = file;
+                f.close(self.alloc);
+            };
+        }
+    }
+
+    fn openLowerFile(self: *Overlay, rel: []const u8) !wantfs.File {
+        self.ensureLowerIndexed();
+        if (self.lower_files.getPtr(rel)) |cached| {
+            return cached.file.clone(self.alloc);
+        }
+        const seg = self.lower orelse return error.NoEntry;
+        const file = try wantfs.File.open(self.io, self.alloc, self.ro, seg, rel);
+        if (file.clone(self.alloc)) |copy| {
+            if (self.alloc.dupe(u8, rel)) |key| {
+                const ino = lowerIno(rel, copy.mode(), copy.extents());
+                if (self.lower_files.put(self.alloc, key, .{ .key = key, .file = copy, .ino = ino })) |_| {
+                } else |_| {
+                    self.alloc.free(key);
+                    var c = copy;
+                    c.close(self.alloc);
+                }
+            } else |_| {
+                var c = copy;
+                c.close(self.alloc);
+            }
+        } else |_| {}
+        return file;
     }
 
     fn ov(ud: ?*anyopaque) *Overlay {
@@ -313,10 +457,12 @@ pub const Overlay = struct {
         defer self.alloc.free(abs);
         if (abs.len == 0) return -Errno.NOENT;
         const rel = relOf(abs);
-        if (rel.len == 0) return -Errno.ISDIR;
-
         const read_mode = flags & O.ACCMODE != O.WRONLY;
         const write_mode = flags & O.ACCMODE != O.RDONLY;
+        if (rel.len == 0) {
+            if (write_mode) return -Errno.ISDIR;
+            return self.fdFor(io, abs, .{ .dir = true, .writable = false });
+        }
         if (self.read_only and write_mode) return -Errno.ROFS;
         const create = flags & O.CREAT != 0;
         const trunc = flags & O.TRUNC != 0;
@@ -343,9 +489,10 @@ pub const Overlay = struct {
         // A read opens the exact lower file first. Only a failed file open
         // needs the child-span probe for an implicit lower directory.
         if (!write_mode) {
-            const seg = self.lower orelse return -Errno.NOENT;
-            const lower_file = wantfs.File.open(io, self.alloc, self.ro, seg, rel) catch {
-                if (self.isDir(rel)) return self.fdFor(io, abs, .{ .dir = true, .writable = false });
+            if (self.lower == null) return -Errno.NOENT;
+            self.ensureLowerIndexed();
+            const lower_file = self.openLowerFile(rel) catch {
+                if (self.lower_dirs.contains(rel)) return self.fdFor(io, abs, .{ .dir = true, .writable = false });
                 return -Errno.NOENT;
             };
             return self.fdFor(io, abs, .{ .lower_file = lower_file, .writable = false });
@@ -436,14 +583,28 @@ pub const Overlay = struct {
             return 0;
         }
         if (f.dir) {
-            out.* = .{ .kind = @backingInt(Kind.directory), .mode = 0o040755 };
-            return 0;
+            return statFn(ud, io, at_fdcwd, f.path, out);
         }
         if (f.lower_file) |*lf| {
-            out.* = .{ .kind = @backingInt(Kind.regular), .mode = lf.mode(), .size = lf.size() };
+            const rel = relOf(f.path);
+            fillLowerFileStat(rel, lf, out);
             return 0;
         }
         return -Errno.BADF;
+    }
+
+    /// fillLowerFileStat reports a lower-layer file's synthetic inode and
+    /// timestamp alongside its mode and size.
+    fn fillLowerFileStat(rel: []const u8, lf: *const wantfs.File, out: *Stat) void {
+        out.* = .{
+            .kind = @backingInt(Kind.regular),
+            .mode = lf.mode(),
+            .size = lf.size(),
+            .ino = lowerIno(rel, lf.mode(), lf.extents()),
+            .atime = lower_time_sec,
+            .mtime = lower_time_sec,
+            .ctime = lower_time_sec,
+        };
     }
 
     fn statFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8, out: *Stat) i64 {
@@ -455,7 +616,14 @@ pub const Overlay = struct {
         // matters: a file lookup on the root walks the whole stored tree, and
         // a guest that stats "/" first would otherwise stall for minutes.
         if (rel.len == 0) {
-            out.* = .{ .kind = @backingInt(Kind.directory), .mode = 0o040755 };
+            out.* = .{
+                .kind = @backingInt(Kind.directory),
+                .mode = 0o040755,
+                .ino = lowerIno("", 0o040755, &.{}),
+                .atime = lower_time_sec,
+                .mtime = lower_time_sec,
+                .ctime = lower_time_sec,
+            };
             return 0;
         }
         if (self.upper) |upper| {
@@ -474,11 +642,10 @@ pub const Overlay = struct {
         // than paying for a child-span probe and then a second index descent.
         // Only an implicit lower directory (one with no info entry of its own)
         // needs the child probe.
-        if (self.lower) |seg| {
-            if (wantfs.File.open(io, self.alloc, self.ro, seg, rel)) |file_const| {
-                var file = file_const;
-                defer file.close(self.alloc);
-                const mode = file.mode();
+        if (self.lower != null) {
+            self.ensureLowerIndexed();
+            if (self.lower_files.getPtr(rel)) |cached| {
+                const mode = cached.file.mode();
                 const kind: Kind = switch (mode & 0o170000) {
                     0o120000 => .symlink,
                     0o040000 => .directory,
@@ -488,13 +655,28 @@ pub const Overlay = struct {
                     0o140000 => .socket,
                     else => .regular,
                 };
-                out.* = .{ .kind = @backingInt(kind), .mode = mode, .size = file.size() };
+                out.* = .{
+                    .kind = @backingInt(kind),
+                    .mode = mode,
+                    .size = cached.file.size(),
+                    .ino = cached.ino,
+                    .atime = lower_time_sec,
+                    .mtime = lower_time_sec,
+                    .ctime = lower_time_sec,
+                };
                 return 0;
-            } else |_| {}
-        }
-        if (self.lowerIsDir(rel)) {
-            out.* = .{ .kind = @backingInt(Kind.directory), .mode = 0o040755 };
-            return 0;
+            }
+            if (self.lower_dirs.contains(rel)) {
+                out.* = .{
+                    .kind = @backingInt(Kind.directory),
+                    .mode = 0o040755,
+                    .ino = lowerIno(rel, 0o040755, &.{}),
+                    .atime = lower_time_sec,
+                    .mtime = lower_time_sec,
+                    .ctime = lower_time_sec,
+                };
+                return 0;
+            }
         }
         return -Errno.NOENT;
     }
@@ -757,20 +939,29 @@ pub const Overlay = struct {
         // A symlink may live in either layer: the guest's own writes land in
         // the upper, a snapshot's symlinks (e.g. Alpine's /bin -> usr/bin) in
         // the lower. Try the upper, then read the lower file's bytes.
+        const rel = relOf(abs);
         if (self.upper) |upper| {
-            if (upper.readLink(io, relOf(abs), buf)) |n| return @intCast(n) else |err| switch (err) {
-                error.NotLink, error.FileNotFound => {},
+            if (upper.readLink(io, rel, buf)) |n| return @intCast(n) else |err| switch (err) {
+                // An existing non-symlink in the upper layer shadows the lower
+                // layer; readlink must fail rather than expose lower bytes.
+                error.NotLink => return -Errno.INVAL,
+                error.FileNotFound => {},
                 else => return -Errno.IO,
             }
         }
         if (self.lower != null) {
-            const data = (self.lowerRead(relOf(abs)) catch null) orelse return -Errno.INVAL;
-            defer self.alloc.free(data);
-            const n = @min(data.len, buf.len);
-            @memcpy(buf[0..n], data[0..n]);
-            return @intCast(n);
+            self.ensureLowerIndexed();
+            if (self.lower_files.getPtr(rel)) |cached| {
+                if (cached.file.mode() & 0o170000 != 0o120000) return -Errno.INVAL;
+                const data = (self.lowerRead(rel) catch null) orelse return -Errno.INVAL;
+                defer self.alloc.free(data);
+                const n = @min(data.len, buf.len);
+                @memcpy(buf[0..n], data[0..n]);
+                return @intCast(n);
+            }
+            if (self.lower_dirs.contains(rel) or rel.len == 0) return -Errno.INVAL;
         }
-        return -Errno.INVAL;
+        return -Errno.NOENT;
     }
 
     fn truncateFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8, len: u64) i64 {
@@ -956,7 +1147,18 @@ pub const Overlay = struct {
     /// listRelTyped is listRel plus the child kinds already visible to the
     /// upper iterator and lower info records. The returned map borrows the
     /// names in `names`; it must be destroyed before those names are freed.
-    pub fn listRelTyped(self: *Overlay, rel: []const u8, names: *std.ArrayListUnmanaged([]const u8), kinds: *std.StringHashMapUnmanaged(u8)) !void {
+    pub fn listRelTyped(self: *Overlay, rel: []const u8, names: *std.ArrayListUnmanaged([]const u8), kinds: *std.StringHashMapUnmanaged(u8), stats: ?*std.StringHashMapUnmanaged(Stat), cache_lower: bool) !void {
+        const PendingLower = struct {
+            mode: u32 = 0o100644,
+            dir: bool = false,
+            extents: std.ArrayListUnmanaged(wantfs.Extent) = .empty,
+        };
+        var pending: std.StringHashMapUnmanaged(PendingLower) = .empty;
+        defer {
+            var pit = pending.valueIterator();
+            while (pit.next()) |p| p.extents.deinit(self.alloc);
+            pending.deinit(self.alloc);
+        }
         const abs = try self.resolve(rel);
         defer self.alloc.free(abs);
         const rel_abs = relOf(abs);
@@ -1011,7 +1213,72 @@ pub const Overlay = struct {
                 },
                 .extent => @backingInt(Kind.regular),
             };
-            if (try self.pushName(names, child)) |owned| try kinds.put(self.alloc, owned, kind);
+            const owned_new = try self.pushName(names, child);
+            if (owned_new) |owned| {
+                try kinds.put(self.alloc, owned, kind);
+                if (stats) |sm| {
+                    try sm.put(self.alloc, owned, .{
+                        .kind = kind,
+                        .mode = if (nested) 0o040755 else if (kind == @backingInt(Kind.directory)) 0o040755 else 0o100644,
+                    });
+                }
+                if (cache_lower and !self.lower_indexed) {
+                    try pending.put(self.alloc, owned, .{
+                        .mode = if (nested) 0o040755 else if (kind == @backingInt(Kind.directory)) 0o040755 else 0o100644,
+                        .dir = nested or kind == @backingInt(Kind.directory),
+                    });
+                }
+            }
+            if (stats) |sm| {
+                if (sm.getPtr(child)) |st| {
+                    if (nested) {
+                        st.kind = @backingInt(Kind.directory);
+                        st.mode = 0o040755;
+                    } else switch (entry.value) {
+                        .info => |info| {
+                            st.kind = kind;
+                            st.mode = info.mode;
+                        },
+                        .extent => |ext| st.size += ext.len,
+                    }
+                }
+            }
+            if (cache_lower and !self.lower_indexed) {
+                if (pending.getPtr(child)) |pend_entry| {
+                    if (nested) {
+                        pend_entry.dir = true;
+                        pend_entry.mode = 0o040755;
+                    } else switch (entry.value) {
+                        .info => |info| pend_entry.mode = info.mode,
+                        .extent => |ext| try pend_entry.extents.append(self.alloc, ext),
+                    }
+                }
+            }
+        }
+        if (cache_lower and !self.lower_indexed) {
+            var pit = pending.iterator();
+            while (pit.next()) |e| {
+                const p = e.value_ptr;
+                if (p.dir) continue;
+                const full_rel = if (rel_abs.len == 0)
+                    self.alloc.dupe(u8, e.key_ptr.*) catch continue
+                else
+                    std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ rel_abs, e.key_ptr.* }) catch continue;
+                if (self.lower_files.contains(full_rel)) {
+                    self.alloc.free(full_rel);
+                    continue;
+                }
+                if (wantfs.File.fromExtents(self.alloc, p.mode, p.extents.items)) |file| {
+                    const ino = lowerIno(full_rel, p.mode, p.extents.items);
+                    self.lower_files.put(self.alloc, full_rel, .{ .key = full_rel, .file = file, .ino = ino }) catch {
+                        self.alloc.free(full_rel);
+                        var f = file;
+                        f.close(self.alloc);
+                    };
+                } else |_| {
+                    self.alloc.free(full_rel);
+                }
+            }
         }
     }
     pub fn mkdirRel(self: *Overlay, rel: []const u8) i32 {
@@ -1046,6 +1313,9 @@ pub const Overlay = struct {
     }
 };
 
+const CachedStat = struct { path: []u8, st: Stat };
+const CachedDirEnt = struct { name: []u8, ino: u64, typ: u32, off: u64 };
+
 /// Vfs is the virtio-fs `Service` over one `Overlay`: it maps FUSE node ids to
 /// overlay paths and forwards each operation. Node ids are assigned on lookup
 /// and never reused; the guest caches them, so they must stay valid.
@@ -1057,6 +1327,11 @@ pub const Vfs = struct {
     nodes: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
     /// paths maps an absolute path back to its node id.
     paths: std.StringHashMapUnmanaged(u64) = .empty,
+    /// stat_cache caches metadata for a path on an immutable lower-only
+    /// overlay. The synthetic snapshots are read-only, so repeated stats from
+    /// a compiler tree scan do not need to re-walk the wantfs segment each time.
+    stat_cache: std.StringHashMapUnmanaged(CachedStat) = .empty,
+    dir_cache: std.AutoHashMapUnmanaged(u64, []CachedDirEnt) = .empty,
     next_node: u64 = 2,
 
     pub fn init(alloc: std.mem.Allocator, overlay: *Overlay) !Vfs {
@@ -1074,6 +1349,29 @@ pub const Vfs = struct {
         while (it.next()) |p| self.alloc.free(p.*);
         self.nodes.deinit(self.alloc);
         self.paths.deinit(self.alloc);
+        var sit = self.stat_cache.valueIterator();
+        while (sit.next()) |c| self.alloc.free(c.path);
+        self.stat_cache.deinit(self.alloc);
+        var dit = self.dir_cache.valueIterator();
+        while (dit.next()) |ents| {
+            for (ents.*) |e| self.alloc.free(e.name);
+            self.alloc.free(ents.*);
+        }
+        self.dir_cache.deinit(self.alloc);
+    }
+
+    /// clearCaches drops the metadata caches after a mutation can change the
+    /// tree. Snapshots are normally read-only, so this rare path can be broad.
+    fn clearCaches(self: *Vfs) void {
+        var sit = self.stat_cache.valueIterator();
+        while (sit.next()) |c| self.alloc.free(c.path);
+        self.stat_cache.clearRetainingCapacity();
+        var dit = self.dir_cache.valueIterator();
+        while (dit.next()) |ents| {
+            for (ents.*) |e| self.alloc.free(e.name);
+            self.alloc.free(ents.*);
+        }
+        self.dir_cache.clearRetainingCapacity();
     }
 
     pub fn service(self: *Vfs) virtiofs.Service {
@@ -1097,6 +1395,59 @@ pub const Vfs = struct {
         return id;
     }
 
+    fn pathAtOrUnder(path: []const u8, prefix: []const u8) bool {
+        if (std.mem.eql(u8, path, prefix)) return true;
+        return path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/';
+    }
+
+    fn removeNodePaths(self: *Vfs, abs: []const u8) void {
+        var ids: std.ArrayListUnmanaged(u64) = .empty;
+        defer ids.deinit(self.alloc);
+        var it = self.nodes.iterator();
+        while (it.next()) |e| {
+            if (pathAtOrUnder(e.value_ptr.*, abs)) {
+                ids.append(self.alloc, e.key_ptr.*) catch {};
+            }
+        }
+        for (ids.items) |id| {
+            const kv = self.nodes.fetchRemove(id) orelse continue;
+            _ = self.paths.remove(kv.value);
+            self.alloc.free(kv.value);
+        }
+    }
+
+    fn renameNodePaths(self: *Vfs, old_abs: []const u8, new_abs: []const u8) void {
+        if (std.mem.eql(u8, old_abs, new_abs)) return;
+        const Update = struct { id: u64, path: []u8 };
+        var updates: std.ArrayListUnmanaged(Update) = .empty;
+        defer updates.deinit(self.alloc);
+        var it = self.nodes.iterator();
+        while (it.next()) |e| {
+            const p = e.value_ptr.*;
+            if (!pathAtOrUnder(p, old_abs)) continue;
+            const np = if (p.len == old_abs.len)
+                self.alloc.dupe(u8, new_abs) catch continue
+            else
+                std.fmt.allocPrint(self.alloc, "{s}{s}", .{ new_abs, p[old_abs.len..] }) catch continue;
+            updates.append(self.alloc, .{ .id = e.key_ptr.*, .path = np }) catch {
+                self.alloc.free(np);
+            };
+        }
+        for (updates.items) |u| {
+            const kv = self.nodes.fetchRemove(u.id) orelse {
+                self.alloc.free(u.path);
+                continue;
+            };
+            _ = self.paths.remove(kv.value);
+            self.alloc.free(kv.value);
+            self.nodes.put(self.alloc, u.id, u.path) catch {
+                self.alloc.free(u.path);
+                continue;
+            };
+            self.paths.put(self.alloc, u.path, u.id) catch {};
+        }
+    }
+
     fn childPath(self: *Vfs, parent: u64, name: []const u8) ![]u8 {
         const pp = self.nodes.get(parent) orelse return error.NoEntry;
         if (std.mem.eql(u8, name, ".")) return self.alloc.dupe(u8, pp);
@@ -1109,7 +1460,19 @@ pub const Vfs = struct {
     }
 
     fn statAbs(self: *Vfs, abs: []const u8, st: *Stat) i32 {
-        return @intCast(Overlay.statFn(self.overlay, self.overlay.io, at_fdcwd, abs, st));
+        const cacheable = self.overlay.lower != null;
+        if (cacheable) {
+            if (self.stat_cache.getPtr(abs)) |c| {
+                st.* = c.st;
+                return 0;
+            }
+        }
+        const r: i32 = @intCast(Overlay.statFn(self.overlay, self.overlay.io, at_fdcwd, abs, st));
+        if (cacheable and r == 0) {
+            const key = self.alloc.dupe(u8, abs) catch return r;
+            self.stat_cache.put(self.alloc, key, .{ .path = key, .st = st.* }) catch self.alloc.free(key);
+        }
+        return r;
     }
 
     fn attrFor(self: *Vfs, nodeid: u64, abs: []const u8, a: *virtiofs.Attr) i32 {
@@ -1118,9 +1481,15 @@ pub const Vfs = struct {
         if (r < 0) return r;
         const is_dir = st.mode & 0o170000 == 0o040000;
         a.* = .{
-            .ino = nodeid,
+            .ino = if (st.ino != 0) st.ino else nodeid,
             .size = st.size,
             .blocks = (st.size + 511) / 512,
+            .atime = @bitCast(st.atime),
+            .mtime = @bitCast(st.mtime),
+            .ctime = @bitCast(st.ctime),
+            .atimensec = st.atimensec,
+            .mtimensec = st.mtimensec,
+            .ctimensec = st.ctimensec,
             .mode = st.mode,
             .nlink = if (is_dir) 2 else st.nlink,
             .uid = st.uid,
@@ -1202,9 +1571,14 @@ pub const Vfs = struct {
 
     fn setattrFn(ctx: ?*anyopaque, nodeid: u64, in: *const virtiofs.SetattrIn, out: *virtiofs.AttrOut) i32 {
         const self = vfs(ctx);
+        self.clearCaches();
         const abs = self.nodes.get(nodeid) orelse return virtiofs.Errno.noent;
         if (in.valid & virtiofs.Fatr.size != 0) {
             const r = Overlay.truncateFn(self.overlay, self.overlay.io, at_fdcwd, abs, in.size);
+            if (r < 0) return @intCast(r);
+        }
+        if (in.valid & virtiofs.Fatr.mode != 0) {
+            const r = Overlay.setModeFn(self.overlay, self.overlay.io, at_fdcwd, abs, in.mode);
             if (r < 0) return @intCast(r);
         }
         out.* = .{};
@@ -1218,12 +1592,13 @@ pub const Vfs = struct {
     }
 
     fn symlinkFn(ctx: ?*anyopaque, parent: u64, name: []const u8, target: []const u8, out: *virtiofs.EntryOut) i32 {
-        _ = ctx;
-        _ = parent;
-        _ = name;
-        _ = target;
-        _ = out;
-        return virtiofs.Errno.opnotsupp;
+        const self = vfs(ctx);
+        self.clearCaches();
+        const abs = self.childPath(parent, name) catch return virtiofs.Errno.noent;
+        defer self.alloc.free(abs);
+        const r = Overlay.symlinkFn(self.overlay, self.overlay.io, at_fdcwd, target, abs);
+        if (r < 0) return @intCast(r);
+        return self.entryFor(self.nodeFor(abs), abs, out);
     }
 
     fn mknodFn(ctx: ?*anyopaque, parent: u64, in: *const virtiofs.MknodIn, name: []const u8, out: *virtiofs.EntryOut) i32 {
@@ -1237,6 +1612,7 @@ pub const Vfs = struct {
 
     fn mkdirFn(ctx: ?*anyopaque, parent: u64, in: *const virtiofs.MkdirIn, name: []const u8, out: *virtiofs.EntryOut) i32 {
         const self = vfs(ctx);
+        self.clearCaches();
         const abs = self.childPath(parent, name) catch return virtiofs.Errno.noent;
         defer self.alloc.free(abs);
         const r = Overlay.mkdirFn(self.overlay, self.overlay.io, at_fdcwd, abs, in.mode);
@@ -1246,35 +1622,49 @@ pub const Vfs = struct {
 
     fn unlinkFn(ctx: ?*anyopaque, parent: u64, name: []const u8) i32 {
         const self = vfs(ctx);
+        self.clearCaches();
         const abs = self.childPath(parent, name) catch return virtiofs.Errno.noent;
         defer self.alloc.free(abs);
-        return @intCast(Overlay.unlinkFn(self.overlay, self.overlay.io, at_fdcwd, abs));
+        const r: i32 = @intCast(Overlay.unlinkFn(self.overlay, self.overlay.io, at_fdcwd, abs));
+        if (r == 0) self.removeNodePaths(abs);
+        return r;
     }
 
     fn rmdirFn(ctx: ?*anyopaque, parent: u64, name: []const u8) i32 {
         const self = vfs(ctx);
+        self.clearCaches();
         const abs = self.childPath(parent, name) catch return virtiofs.Errno.noent;
         defer self.alloc.free(abs);
-        return @intCast(Overlay.rmdirFn(self.overlay, self.overlay.io, at_fdcwd, abs));
+        const r: i32 = @intCast(Overlay.rmdirFn(self.overlay, self.overlay.io, at_fdcwd, abs));
+        if (r == 0) self.removeNodePaths(abs);
+        return r;
     }
 
     fn renameFn(ctx: ?*anyopaque, parent: u64, name: []const u8, newparent: u64, newname: []const u8, flags: u32) i32 {
         _ = flags;
         const self = vfs(ctx);
+        self.clearCaches();
         const old = self.childPath(parent, name) catch return virtiofs.Errno.noent;
         defer self.alloc.free(old);
         const new = self.childPath(newparent, newname) catch return virtiofs.Errno.noent;
         defer self.alloc.free(new);
-        return @intCast(Overlay.renameFn(self.overlay, self.overlay.io, old, new));
+        const r: i32 = @intCast(Overlay.renameFn(self.overlay, self.overlay.io, old, new));
+        if (r == 0) {
+            self.removeNodePaths(new);
+            self.renameNodePaths(old, new);
+        }
+        return r;
     }
 
     fn linkFn(ctx: ?*anyopaque, nodeid: u64, newparent: u64, name: []const u8, out: *virtiofs.EntryOut) i32 {
-        _ = ctx;
-        _ = nodeid;
-        _ = newparent;
-        _ = name;
-        _ = out;
-        return virtiofs.Errno.opnotsupp;
+        const self = vfs(ctx);
+        self.clearCaches();
+        const old_abs = self.nodes.get(nodeid) orelse return virtiofs.Errno.noent;
+        const new_abs = self.childPath(newparent, name) catch return virtiofs.Errno.noent;
+        defer self.alloc.free(new_abs);
+        const r = Overlay.linkFn(self.overlay, self.overlay.io, old_abs, new_abs);
+        if (r < 0) return @intCast(r);
+        return self.entryFor(self.nodeFor(new_abs), new_abs, out);
     }
 
     fn openFn(ctx: ?*anyopaque, nodeid: u64, in: *const virtiofs.OpenIn, out: *virtiofs.OpenOut) i32 {
@@ -1305,6 +1695,7 @@ pub const Vfs = struct {
     fn writeFn(ctx: ?*anyopaque, nodeid: u64, in: *const virtiofs.WriteIn, data: []const u8, out: *virtiofs.WriteOut) i32 {
         _ = nodeid;
         const self = vfs(ctx);
+        self.clearCaches();
         const n = Overlay.pwriteFn(self.overlay, self.overlay.io, @intCast(in.fh), data, in.offset);
         if (n < 0) return @intCast(n);
         out.* = .{ .size = @intCast(n) };
@@ -1314,14 +1705,76 @@ pub const Vfs = struct {
     fn readdirFn(ctx: ?*anyopaque, nodeid: u64, in: *const virtiofs.ReadIn, out: []u8) i32 {
         const self = vfs(ctx);
         const abs = self.nodes.get(nodeid) orelse return virtiofs.Errno.noent;
+        const cacheable = self.overlay.lower != null;
+        if (cacheable) {
+            if (self.dir_cache.get(nodeid)) |ents| {
+                return emitDirEnts(ents, in.offset, out);
+            }
+        }
         var names: std.ArrayListUnmanaged([]const u8) = .empty;
         defer {
             for (names.items) |n| self.alloc.free(n);
             names.deinit(self.alloc);
         }
+        if (cacheable) {
+            var kinds: std.StringHashMapUnmanaged(u8) = .empty;
+            defer kinds.deinit(self.alloc);
+            var stats: std.StringHashMapUnmanaged(Stat) = .empty;
+            defer stats.deinit(self.alloc);
+            self.overlay.listRelTyped(abs, &names, &kinds, &stats, true) catch return virtiofs.Errno.nomem;
+            std.mem.sort([]const u8, names.items, {}, strLess);
+            var ents: std.ArrayListUnmanaged(CachedDirEnt) = .empty;
+            errdefer {
+                for (ents.items) |e| self.alloc.free(e.name);
+                ents.deinit(self.alloc);
+            }
+            const dot = self.alloc.dupe(u8, ".") catch return virtiofs.Errno.nomem;
+            ents.append(self.alloc, .{ .name = dot, .ino = nodeid, .typ = 4, .off = 1 }) catch {
+                self.alloc.free(dot);
+                return virtiofs.Errno.nomem;
+            };
+            const dotdot = self.alloc.dupe(u8, "..") catch return virtiofs.Errno.nomem;
+            const pp = std.fs.path.dirname(abs) orelse "/";
+            const pp_ino = self.paths.get(if (pp.len == 0) "/" else pp) orelse virtiofs.root_nodeid;
+            ents.append(self.alloc, .{ .name = dotdot, .ino = pp_ino, .typ = 4, .off = 2 }) catch {
+                self.alloc.free(dotdot);
+                return virtiofs.Errno.nomem;
+            };
+            for (names.items, 0..) |name, ni| {
+                const cabs = self.childPath(nodeid, name) catch continue;
+                defer self.alloc.free(cabs);
+                const kind: Kind = @enumFromInt(kinds.get(name) orelse @backingInt(Kind.regular));
+                const typ: u32 = switch (kind) {
+                    .directory => 4,
+                    .symlink => 10,
+                    else => 8,
+                };
+                if (stats.get(name)) |st| {
+                    if (!self.stat_cache.contains(cabs)) {
+                        const key = self.alloc.dupe(u8, cabs) catch null;
+                        if (key) |k| {
+                            self.stat_cache.put(self.alloc, k, .{ .path = k, .st = st }) catch self.alloc.free(k);
+                        }
+                    }
+                }
+                const ino = self.nodeFor(cabs);
+                const owned = self.alloc.dupe(u8, name) catch return virtiofs.Errno.nomem;
+                ents.append(self.alloc, .{ .name = owned, .ino = ino, .typ = typ, .off = ni + 3 }) catch {
+                    self.alloc.free(owned);
+                    return virtiofs.Errno.nomem;
+                };
+            }
+            const slice = ents.toOwnedSlice(self.alloc) catch return virtiofs.Errno.nomem;
+            self.dir_cache.put(self.alloc, nodeid, slice) catch {
+                for (slice) |e| self.alloc.free(e.name);
+                self.alloc.free(slice);
+                return virtiofs.Errno.nomem;
+            };
+            return emitDirEnts(slice, in.offset, out);
+        }
+
         self.overlay.collectNames(self.overlay.io, abs, &names) catch return virtiofs.Errno.nomem;
         std.mem.sort([]const u8, names.items, {}, strLess);
-
         var written: usize = 0;
         const total: u64 = 2 + names.items.len;
         var index: u64 = in.offset;
@@ -1356,6 +1809,20 @@ pub const Vfs = struct {
             virtiofs.put(virtiofs.Dirent, out, written, .{ .ino = ino, .off = index + 1, .namelen = @intCast(name.len), .type = typ });
             @memcpy(out[written + virtiofs.dirent_name_offset ..][0..name.len], name);
             @memset(out[written + virtiofs.dirent_name_offset + name.len .. written + reclen], 0);
+            written += reclen;
+        }
+        return @intCast(written);
+    }
+
+    fn emitDirEnts(ents: []const CachedDirEnt, offset: u64, out: []u8) i32 {
+        var written: usize = 0;
+        for (ents) |e| {
+            if (e.off <= offset) continue;
+            const reclen = std.mem.alignForward(usize, virtiofs.dirent_name_offset + e.name.len, 8);
+            if (written + reclen > out.len) break;
+            virtiofs.put(virtiofs.Dirent, out, written, .{ .ino = e.ino, .off = e.off, .namelen = @intCast(e.name.len), .type = e.typ });
+            @memcpy(out[written + virtiofs.dirent_name_offset ..][0..e.name.len], e.name);
+            @memset(out[written + virtiofs.dirent_name_offset + e.name.len .. written + reclen], 0);
             written += reclen;
         }
         return @intCast(written);
@@ -1407,6 +1874,7 @@ pub const Vfs = struct {
 
     fn createFn(ctx: ?*anyopaque, parent: u64, in: *const virtiofs.CreateIn, name: []const u8, out: *virtiofs.CreateOut) i32 {
         const self = vfs(ctx);
+        self.clearCaches();
         const abs = self.childPath(parent, name) catch return virtiofs.Errno.noent;
         defer self.alloc.free(abs);
         const fd = Overlay.openFn(self.overlay, self.overlay.io, at_fdcwd, abs, in.flags | O.CREAT);
@@ -1440,6 +1908,18 @@ fn hostSize(io: std.Io, h: std.Io.File) u64 {
     return (h.stat(io) catch return 0).size;
 }
 
+const TimeParts = struct { sec: i64 = 0, nsec: u32 = 0 };
+
+fn timestampParts(ts: std.Io.Timestamp) TimeParts {
+    const per: i96 = std.time.ns_per_s;
+    const sec = @divFloor(ts.nanoseconds, per);
+    const nsec = ts.nanoseconds - sec * per;
+    return .{
+        .sec = std.math.cast(i64, sec) orelse 0,
+        .nsec = std.math.cast(u32, nsec) orelse 0,
+    };
+}
+
 fn statFromHost(st: std.Io.File.Stat) Stat {
     const kind: Kind = switch (st.kind) {
         .file => .regular,
@@ -1461,6 +1941,9 @@ fn statFromHost(st: std.Io.File.Stat) Stat {
         .socket => 0o140000,
         else => 0o100000,
     };
+    const m = timestampParts(st.mtime);
+    const c = timestampParts(st.ctime);
+    const a = if (st.atime) |at| timestampParts(at) else TimeParts{};
     return .{
         .kind = @backingInt(kind),
         // uid/gid report the guest's root: the local upper is owned by the
@@ -1469,6 +1952,12 @@ fn statFromHost(st: std.Io.File.Stat) Stat {
         .nlink = @intCast(st.nlink),
         .size = st.size,
         .ino = st.inode,
+        .atime = a.sec,
+        .mtime = m.sec,
+        .ctime = c.sec,
+        .atimensec = a.nsec,
+        .mtimensec = m.nsec,
+        .ctimensec = c.nsec,
     };
 }
 
@@ -1597,4 +2086,165 @@ test "overlay lists lower-layer directories" {
     try ovl.listRel("dir", &names);
     try std.testing.expectEqual(@as(usize, 1), names.items.len);
     try std.testing.expectEqualStrings("a", names.items[0]);
+}
+
+test "overlay reads lmdb headers from an imported tree" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const lmdb = try std.Io.Dir.cwd().readFileAlloc(io, "vendor/lmdb/c/lmdb.h", a, .unlimited);
+    defer a.free(lmdb);
+    const midl = try std.Io.Dir.cwd().readFileAlloc(io, "vendor/lmdb/c/midl.h", a, .unlimited);
+    defer a.free(midl);
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+    var writer = try wantfs.Writer.init(a, mem.wo());
+    defer writer.deinit();
+    try writer.putFile(io, "c/lmdb.h", 0o100644, lmdb);
+    try writer.putFile(io, "c/midl.h", 0o100644, midl);
+    var seg = try (try writer.flush(io)).clone(a);
+    defer seg.deinit(a);
+    var upper_tmp = std.testing.tmpDir(.{});
+    defer upper_tmp.cleanup();
+    var ovl = try Overlay.init(a, io, mem.ro(), seg, upper_tmp.dir);
+    defer ovl.deinit();
+    const fd = ovl.openRel("c/lmdb.h", 0);
+    try std.testing.expect(fd >= 0);
+    defer _ = ovl.closeRel(fd);
+    const got = try a.alloc(u8, lmdb.len);
+    defer a.free(got);
+    var off: usize = 0;
+    while (off < got.len) {
+        const n = ovl.readRel(fd, got[off..], off);
+        try std.testing.expect(n > 0);
+        off += @intCast(n);
+    }
+    try std.testing.expectEqualSlices(u8, lmdb, got);
+
+    // Repeat through the FUSE service, matching the guest's access path.
+    var vfs = try Vfs.init(a, &ovl);
+    defer vfs.deinit();
+    const num: u16 = 16;
+    var ring: [virtiofs.Queue.size(num)]u8 align(16) = @splat(0);
+    var req_buf: [8192]u8 = @splat(0);
+    var resp_buf: [8192]u8 = @splat(0);
+    const queue = try virtiofs.Queue.init(&ring, num);
+    var client = virtiofs.Client.init(queue, &req_buf, &resp_buf, @intFromPtr(&req_buf), @intFromPtr(&resp_buf));
+    var server = try virtiofs.Server.init(vfs.service(), &ring, num);
+    const H = struct {
+        fn call(c: *virtiofs.Client, s: *virtiofs.Server, io_: std.Io, op: virtiofs.Opcode, nodeid: u64, body: []const u8) ![]const u8 {
+            try c.send(io_, op, nodeid, body);
+            _ = s.tryServeOne(io_);
+            return virtiofs.Client.decode(c.poll().?);
+        }
+    };
+    {
+        const ii = virtiofs.InitIn{ .major = virtiofs.kernel_major, .minor = virtiofs.kernel_minor, .max_readahead = virtiofs.max_readahead, .flags = virtiofs.supported_flags };
+        _ = try H.call(&client, &server, io, .init, virtiofs.root_nodeid, std.mem.asBytes(&ii));
+    }
+    var dir_id: u64 = virtiofs.root_nodeid;
+    for ([_][]const u8{ "c", "lmdb.h" }) |name| {
+        var body: [64]u8 = @splat(0);
+        @memcpy(body[0..name.len], name);
+        body[name.len] = 0;
+        const e = virtiofs.get(virtiofs.EntryOut, try H.call(&client, &server, io, .lookup, dir_id, body[0 .. name.len + 1]), 0);
+        if (std.mem.eql(u8, name, "lmdb.h")) {
+            try std.testing.expectEqual(@as(u64, lmdb.len), e.attr.size);
+            try std.testing.expect(e.attr.ino != 0);
+            try std.testing.expect(e.attr.mtime != 0);
+        }
+        dir_id = e.nodeid;
+    }
+    const oo = virtiofs.get(virtiofs.OpenOut, try H.call(&client, &server, io, .open, dir_id, std.mem.asBytes(&virtiofs.OpenIn{ .flags = 0 })), 0);
+    off = 0;
+    while (off < lmdb.len) {
+        const want: u32 = @intCast(@min(4096, lmdb.len - off));
+        const ri = virtiofs.ReadIn{ .fh = oo.fh, .offset = off, .size = want };
+        const payload = try H.call(&client, &server, io, .read, dir_id, std.mem.asBytes(&ri));
+        try std.testing.expectEqual(@as(usize, want), payload.len);
+        try std.testing.expectEqualSlices(u8, lmdb[off..][0..want], payload);
+        off += want;
+    }
+}
+
+test "overlay reads a large lower file in chunks" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+    var writer = try wantfs.Writer.init(a, mem.wo());
+    defer writer.deinit();
+    const data = try a.alloc(u8, 88301);
+    defer a.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate((i *% 31) +% (i >> 8));
+    try writer.putFile(io, "big.h", 0o100644, data);
+    var seg = try (try writer.flush(io)).clone(a);
+    defer seg.deinit(a);
+
+    var ovl = try Overlay.init(a, io, mem.ro(), seg, null);
+    defer ovl.deinit();
+    var st: Stat = .{};
+    try std.testing.expectEqual(@as(i64, 0), ovl.statRel("big.h", &st));
+    try std.testing.expectEqual(@as(u64, data.len), st.size);
+    try std.testing.expect(st.ino != 0);
+    try std.testing.expectEqual(lower_time_sec, st.mtime);
+    const fd = ovl.openRel("big.h", 0);
+    try std.testing.expect(fd >= 0);
+    defer _ = ovl.closeRel(fd);
+
+    var off: usize = 0;
+    var buf: [4097]u8 = undefined;
+    while (off < data.len) {
+        const n = ovl.readRel(fd, &buf, off);
+        try std.testing.expect(n > 0);
+        const got: usize = @intCast(n);
+        try std.testing.expectEqualSlices(u8, data[off..][0..got], buf[0..got]);
+        off += got;
+    }
+}
+
+test "overlay lower stats derive a stable content-backed inode" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var ino_first: u64 = 0;
+    for ([_][]const u8{ "aaaa", "bbbb" }, 0..) |data, i| {
+        var mem = stores.Mem.init(a);
+        defer mem.deinit();
+        var w = try wantfs.Writer.init(a, mem.wo());
+        defer w.deinit();
+        try w.putFile(io, "f", 0o100644, data);
+        var seg = try (try w.flush(io)).clone(a);
+        defer seg.deinit(a);
+        var ovl = try Overlay.init(a, io, mem.ro(), seg, null);
+        defer ovl.deinit();
+        var st: Stat = .{};
+        try std.testing.expectEqual(@as(i64, 0), ovl.statRel("f", &st));
+        try std.testing.expect(st.ino != 0);
+        try std.testing.expectEqual(lower_time_sec, st.mtime);
+        try std.testing.expectEqual(@as(u64, @intCast(data.len)), st.size);
+        if (i == 0) {
+            ino_first = st.ino;
+        } else {
+            try std.testing.expect(st.ino != ino_first);
+        }
+    }
+}
+
+test "overlay upper stats preserve host inode and timestamps" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "u.txt", .data = "hello" });
+    var ovl = try Overlay.init(a, io, mem.ro(), null, tmp.dir);
+    defer ovl.deinit();
+    var st: Stat = .{};
+    try std.testing.expectEqual(@as(i64, 0), ovl.statRel("u.txt", &st));
+    const host_st = try tmp.dir.statFile(io, "u.txt", .{});
+    const m = timestampParts(host_st.mtime);
+    try std.testing.expectEqual(host_st.inode, st.ino);
+    try std.testing.expectEqual(m.sec, st.mtime);
+    try std.testing.expectEqual(m.nsec, st.mtimensec);
+    try std.testing.expectEqual(@as(u64, 5), st.size);
 }

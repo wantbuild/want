@@ -171,7 +171,7 @@ const Services = struct {
     sock: ?*socket.Client = null,
     fs: ?*virtiofs.Client = null,
 
-    caps_ask: caps.proto.FixedClient(8) = undefined,
+    caps_ask: caps.proto.FixedClient(32) = undefined,
     caps_client: caps.Client = undefined,
     mem_ask: mem.proto.FixedClient(8) = undefined,
     mem_client: mem.Client = undefined,
@@ -204,7 +204,7 @@ const Services = struct {
         // is a bug in the parent's Config, not a failure to report.
         if (config.caps_queue) |queue_mem| {
             const pipe = dev.Pipe.init(queue_mem, &caps.client_lanes) catch unreachable;
-            self.caps_ask = caps.proto.FixedClient(8).initOn(pipe, caps.ask_base) catch unreachable;
+            self.caps_ask = caps.proto.FixedClient(32).initOn(pipe, caps.ask_base) catch unreachable;
             self.caps_client = .init(self.caps_ask.service(), pipe.lane(caps.notify_lane));
         }
         if (config.mem_queue) |queue_mem| {
@@ -275,7 +275,7 @@ const Services = struct {
         const cap_mount = launch.findTag(&config, launch.TAG_SVC_CAP) orelse unreachable;
         const queue = @as([*]u8, @ptrFromInt(cap_mount.dst))[0..caps.Client.pipe_config.size()];
         const pipe = dev.Pipe.init(queue, &caps.client_lanes) catch unreachable;
-        self.caps_ask = caps.proto.FixedClient(8).initOn(pipe, caps.ask_base) catch unreachable;
+        self.caps_ask = caps.proto.FixedClient(32).initOn(pipe, caps.ask_base) catch unreachable;
         self.caps_client = .init(self.caps_ask.service(), pipe.lane(caps.notify_lane));
         self.io = initIO(&self.io_state, .{ .caps = &self.caps_client });
     }

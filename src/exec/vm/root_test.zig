@@ -1222,9 +1222,9 @@ fn runDnuGuest(
         .input = try exec_root.task_marshaller.makeAnyValue(vm.AMD64UTask, io, wo, vtask),
     };
     const spawned = try system.spawnWithBudget(ro, task, .{
-        .memory = 512 << 20,
+        .memory = 2 << 30,
         .cpu = sys.cpu_per_core,
-        .timeout = 30,
+        .timeout = 60,
     });
     const res = spawned[1].await() catch |err| switch (err) {
         error.Canceled => return null,
@@ -1320,11 +1320,6 @@ fn runUsermodeGuest(system: *System, io: std.Io, alloc: std.mem.Allocator, ro: s
 }
 
 test "vm.amd64_u boots the linuxemu sandbox" {
-    // SKIP: with the linuxemu payload installed this boots but the run does
-    // not report a clean result: QEMU exits non-zero and the child wait
-    // reports the guest as not found. Re-enable once that guest-exit path is
-    // fixed.
-    if (true) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;

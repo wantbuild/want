@@ -16,6 +16,7 @@ const kernel_mod = @import("dnu/kernel");
 /// `amd64_entry.S`. The machine runtime installs it as the kernel root.
 extern var amd64_boot_pml4: mach.amd64.Table;
 
+const boot_mod = @import("dnu/boot");
 const launch = @import("launch.zig").launch;
 const launch_mod = @import("dnu/launch");
 const Config = launch_mod.Config;
@@ -27,11 +28,14 @@ const com1: u16 = 0x3f8;
 /// QEMU's `-device loader`; the boot reads it there.
 const plan_addr: u64 = 0x0200_0000;
 /// arena_start is the first byte of RAM the boot hands the first process. It
-/// sits above the kernel image and the descriptor page.
-const arena_start: u64 = 0x0400_0000;
+/// sits above the kernel image, the descriptor page, and the gap the host
+/// uses for the scenario region and per-mount virtio-fs device regions. The
+/// 84 MiB point fits the maximum mount set below the arena and still leaves
+/// room for the task image and stack in a 128 MiB guest.
+const arena_start: u64 = 0x0540_0000;
 
 /// arena_bytes is the arena size; it must match `boot.default_scratch`.
-const arena_bytes: u64 = 48 << 20;
+const arena_bytes: u64 = 64 << 20;
 
 /// pool backs the kernel's allocator, including its page tables, the pipe, and
 /// the userspace pages.
@@ -99,7 +103,30 @@ fn serialWrite(bytes: []const u8) void {
 /// randomFill fills `buf` with a deterministic pattern. It is the kernel's
 /// randomness for the capability secret; a real board would seed from rdrand,
 /// but the test only needs a source the kernel accepts.
+var entropy_seed: u64 = 0;
+var random_calls: u64 = 0;
+
+fn mixSeed(input: u64) u64 {
+    var z = input;
+    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb;
+    return z ^ (z >> 31);
+}
+
+fn fillPseudo(buf: []u8, seed: u64) void {
+    var x = seed;
+    for (buf) |*b| {
+        x = mixSeed(x +% 0x9e37_79b9_7f4a_7c15);
+        b.* = @truncate(x);
+    }
+}
+
 fn randomFill(buf: []u8) error{NoEntropy}!void {
+    if (entropy_seed != 0) {
+        random_calls +%= 1;
+        fillPseudo(buf, entropy_seed ^ (random_calls *% 0x9e37_79b9_7f4a_7c15));
+        return;
+    }
     var x: u64 = 0x9e37_79b9_7f4a_7c15;
     for (buf) |*b| {
         x ^= x << 13;
@@ -212,7 +239,8 @@ const VM = @typeInfo(@typeInfo(RunnerFn).@"fn".param_types[1].?).pointer.child;
 fn mount(space: ?*mach.Space, hw: u64, bytes: u64) anyerror!u64 {
     _ = space;
     _ = bytes;
-    return if (hw >= mach.amd64.kernel_vma) hw else hw + mach.amd64.kernel_vma;
+    if (hw >= mach.amd64.kernel_vma) return hw;
+    return mach.amd64.kernelPtrFromPhys(hw);
 }
 
 /// unmount is the inverse of `mount`; see there.
@@ -227,7 +255,11 @@ fn unmount(space: ?*mach.Space, at: u64, len: u64) anyerror!void {
 /// `va - kernel_vma`.
 fn resolve(space: ?*mach.Space, va: u64) anyerror!u64 {
     _ = space;
-    return if (va >= mach.amd64.kernel_vma) va - mach.amd64.kernel_vma else va;
+    if (va >= mach.amd64.kernel_vma) return va - mach.amd64.kernel_vma;
+    if (va >= mach.amd64.high_phys2_base) return mach.amd64.direct_split + (va - mach.amd64.high_phys2_base);
+    const high4_end = mach.amd64.high_phys4_base + (mach.amd64.high_phys4_end - mach.amd64.high_phys4_start);
+    if (va >= mach.amd64.high_phys4_base and va < high4_end) return mach.amd64.high_phys4_start + (va - mach.amd64.high_phys4_base);
+    return va;
 }
 
 /// runner enters the guest for one slice through the amd64 runner, on the hart
@@ -257,15 +289,27 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
     var settle: usize = 0;
     while (settle < settle_cycles) : (settle += 1) asm volatile ("pause");
     const ncores: u32 = 1 + ap_count.load(.acquire);
-    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..arena_bytes];
+    const default_arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..arena_bytes];
 
-    // Decode the image against the arena; the launcher carves its spans from
-    // where the decode left off so nothing the image lives on is reused.
-    var decode_fba = std.heap.FixedBufferAllocator.init(arena);
+    // Decode the image against the default arena; the launcher carves its
+    // spans from where the decode left off so nothing the image lives on is
+    // reused. A usermode task may ask for a larger arena in the image header.
+    var decode_fba = std.heap.FixedBufferAllocator.init(default_arena);
     const dalloc = decode_fba.allocator();
     const mounts = dalloc.alloc(launch_mod.Mount, launch_mod.headerNumMounts(plan)) catch |err| launchFail(err);
-    const image = launch_mod.decode(dalloc, plan_slice, mounts) catch |err| launchFail(err);
+    var image = launch_mod.decode(dalloc, plan_slice, mounts) catch |err| launchFail(err);
+    const taken = boot_mod.takeBootConfig(mounts);
+    entropy_seed = taken.config.entropy;
+    image.mounts = mounts[0..taken.mounts_len];
     const arena_used = std.mem.alignForward(usize, decode_fba.end_index, 4096);
+    const scratch_bytes: u64 = if (taken.config.scratch_bytes != 0) blk: {
+        if (taken.config.scratch_bytes < arena_used) {
+            serialWrite("dnu init: boot arena too small\n");
+            halt();
+        }
+        break :blk taken.config.scratch_bytes;
+    } else arena_bytes;
+    const arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..@intCast(scratch_bytes)];
 
     const devices = [_]launch_mod.Device{
         .{ .kind = .pipe, .data = .{ .pipe = .{ .phys = 0x1_0000_8000, .config = launch_mod.Slice(dev.LaneSpec).empty(), .side = .left } } },
@@ -273,6 +317,8 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
     };
     const config = Config{
         .arena = @alignCast(arena[arena_used..]),
+        .high_base = if (taken.config.high_scratch_bytes != 0) 4 << 30 else 0,
+        .high_len = taken.config.high_scratch_bytes,
         .page_bytes = mach.Space.PAGE_BYTES,
         .max_cores = max_cores,
         .devices = &devices,

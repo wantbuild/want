@@ -3,22 +3,22 @@
 //! `user.Config`), the sandbox root gets the raw boot handoff and an opaque
 //! config blob mapped into its address space at the scenario region.
 //!
-//! The config names the guest ELF (by path in the mounted filesystem), its
-//! argv/env, and the virtio-fs mount the want process serves from outside QEMU.
-//! The mount lives in the same scenario blob, so it is already mapped here;
-//! linuxemu builds the virtio-fs driver over the mount bytes, loads the guest
-//! ELF through the POSIX adapter on top of it, and hands the emulator the image.
-//!
-//! This is the ABI `stdlib/linux` (Spore) produces and `src/sandbox` carries
-//! through as the boot scenario. Nothing about the Linux program is compiled
-//! into this image: the sandbox decides it.
+//! The config names the guest ELF (by path in the mounted filesystems), its
+//! argv/env, the filesystem mounts, and the path console output is written to.
+//! Each mount is a virtio-fs service region the sandbox host serves from
+//! outside QEMU. linuxemu builds a driver over each region, routes guest paths
+//! by mount prefix, loads the guest ELF through the POSIX adapter, and hands
+//! the emulator the image.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const launch = @import("dnu/launch");
 const user = @import("dnu/user");
 const svc = @import("dnu/svc");
 const virtiofs = svc.virtiofs;
-const virtio = @import("dnu/dev").virtio;
+const cap = svc.cap;
+const dev = @import("dnu/dev");
+const virtio = dev.virtio;
 const linuxemu = @import("linuxemu");
 const posix = linuxemu.posix;
 
@@ -34,16 +34,15 @@ const scenario_va: u64 = 0x6_0000_0000;
 /// below the guest's mmap region (0x7f00_0000_0000) and above its stack
 /// (0x2_0000_0000). The emulator allocates the guest's backing pages from it.
 const mem_va: u64 = 0x7_0000_0000;
-/// max_args bounds the argv/env list the config may name.
-const max_args = 32;
+/// max_mounts bounds the filesystem mount table the config may name.
+const max_mounts = 16;
 
 /// magic identifies a sandbox config, so a stale or misloaded blob is caught.
 pub const magic: u32 = 0x584e4253; // "SBNX"
 
-/// Config is the fixed-layout sandbox config at the start of the scenario
-/// region. Every offset is relative to `scenario_va`. `stdlib/linux` marshals
-/// this exact layout.
-pub const Config = extern struct {
+/// ConfigV1 is the legacy single-mount sandbox config. Every offset is
+/// relative to `scenario_va`.
+pub const ConfigV1 = extern struct {
     magic: u32 = magic,
     version: u32 = 1,
     /// guest_path is where the guest ELF sits in the mounted filesystem.
@@ -54,19 +53,75 @@ pub const Config = extern struct {
     argv_len: u32,
     env_off: u32,
     env_len: u32,
-    /// fs_queue/net_queue are service queue windows within the scenario region.
+    /// fs_queue_off/len name the one filesystem service region.
     fs_queue_off: u32,
     fs_queue_len: u32,
-    net_queue_off: u32,
-    net_queue_len: u32,
+    net_queue_off: u32 = 0,
+    net_queue_len: u32 = 0,
+};
+
+/// ConfigV2 is the multi-mount sandbox config: a mount table plus a console
+/// output path.
+pub const ConfigV2 = extern struct {
+    magic: u32 = magic,
+    version: u32 = 2,
+    guest_path_off: u32,
+    guest_path_len: u32,
+    argv_off: u32,
+    argv_len: u32,
+    env_off: u32,
+    env_len: u32,
+    /// mounts_off/count name the array of ConfigMount records.
+    mounts_off: u32,
+    mounts_count: u32,
+    /// console_off/len name the file the guest console is appended to.
+    console_off: u32,
+    console_len: u32,
+    /// wd_off/len name the guest process's initial working directory.
+    wd_off: u32,
+    wd_len: u32,
+};
+
+/// ConfigMount is one filesystem mount in the version-2 config. The guest
+/// mount path is NUL-padded to a fixed width so the config needs no second
+/// offset table and stays easy to build from Spore.
+pub const ConfigMount = extern struct {
+    path: [128]u8,
+    queue_off: u32,
+    queue_len: u32,
+};
+
+/// mountPath returns the NUL-terminated path of a wire mount record.
+fn mountPath(rec: *const ConfigMount) []const u8 {
+    const raw: [*]const u8 = @ptrCast(&rec.path);
+    var n: usize = 0;
+    while (n < rec.path.len and raw[n] != 0) : (n += 1) {}
+    return raw[0..n];
+}
+
+/// FsService is one mounted filesystem service and its POSIX adapter.
+const FsService = struct {
+    client: *posix.Client,
 };
 
 fn main(init: user.Init) !void {
     const boot_cfg = init.boot orelse user.exit(0xee);
-    const caps = init.caps orelse user.exit(0xee);
+    // linuxemu keeps one asynchronous waitFor per live guest task, so build a
+    // capability client large enough for them over the boot's cap pipe. The
+    // generic user runtime keeps its smaller table for scenario programs.
+    const cap_mount = launch.findTag(boot_cfg, launch.TAG_SVC_CAP) orelse user.exit(0xee);
+    const cap_queue = @as([*]u8, @ptrFromInt(cap_mount.dst))[0..cap.Client.pipe_config.size()];
+    const cap_pipe = dev.Pipe.init(cap_queue, &cap.client_lanes) catch user.exit(0xee);
+    var caps_ask = cap.proto.FixedClient(cap.client_inflight_capacity).initOn(cap_pipe, cap.ask_base) catch user.exit(0xee);
+    var caps_client = cap.Client.init(caps_ask.service(), cap_pipe.lane(cap.notify_lane));
+    const caps = &caps_client;
 
-    const cfg: *const Config = @ptrFromInt(scenario_va);
-    if (cfg.magic != magic) user.exit(0xb0);
+    const cfg_magic: *const u32 = @ptrFromInt(scenario_va);
+    if (cfg_magic.* != magic) user.exit(0xb0);
+    const cfg_version: *const u32 = @ptrFromInt(scenario_va + 4);
+    if (cfg_version.* != 1 and cfg_version.* != 2) user.exit(0xb1);
+    const cfg_v1: *const ConfigV1 = @ptrCast(&cfg_magic.*);
+    const cfg_v2: *const ConfigV2 = @ptrCast(&cfg_magic.*);
 
     // Map the memory capability the boot granted and back the guest's pages
     // from it. The mapping is identity, so a pointer into the window is also
@@ -76,17 +131,167 @@ fn main(init: user.Init) !void {
     const mem_region = @as([*]const u8, @ptrFromInt(mem_mount.dst))[0 .. @as(usize, mem_mount.len) * 4096];
     const ptt_mount = launch.findSource(boot_cfg, .cap_ptt) orelse user.exit(0xef);
     const ptt_region = @as([*]const u8, @ptrFromInt(ptt_mount.dst))[0 .. @as(usize, ptt_mount.len) * 4096];
-    const scratch_len = user.mountMemory(caps, init.io, me.cap, launch.runTokens(mem_region), launch.runTokens(ptt_region), mem_va) catch user.exit(0xa1);
-    var pool = Pool.init((@as([*]u8, @ptrFromInt(mem_va)))[0..@intCast(scratch_len)]);
+    const compute_mount = launch.findSource(boot_cfg, .cap_compute);
+    var compute_tokens: []const svc.cap.Cap.Token = &.{};
+    if (compute_mount) |m| {
+        const compute_region = @as([*]const u8, @ptrFromInt(m.dst))[0 .. @as(usize, m.len) * 4096];
+        compute_tokens = launch.runTokens(compute_region);
+    }
+    const mem_tokens = launch.runTokens(mem_region);
+    const scratch_len = user.mountMemory(caps, init.io, me.cap, mem_tokens, launch.runTokens(ptt_region), mem_va) catch user.exit(0xa1);
+    // The boot mints an optional high-memory token first (a whole 1 or 2 GiB
+    // prefix above the amd64 PCI hole). Its guest mapping starts at mem_va;
+    // the low arena's tokens follow it. Split allocators at that boundary so
+    // every run stays physically contiguous inside one memory range.
+    var high_bytes: u64 = 0;
+    if (mem_tokens.len != 0) {
+        const first_len = caps.memSize(init.io, mem_tokens[0]) catch 0;
+        if (first_len >= (1 << 30) and first_len <= scratch_len) high_bytes = first_len;
+    }
+    const mem_slice = (@as([*]u8, @ptrFromInt(mem_va)))[0..@intCast(scratch_len)];
+    const high_len: usize = @intCast(high_bytes);
+    var high_pool = Pool.init(mem_slice[0..high_len]);
+    var low_pool = Pool.init(mem_slice[high_len..]);
+    var router = MemRouter{ .low = &low_pool, .high = &high_pool, .low_base = mem_va + high_len };
+    const alloc = router.allocator();
 
-    // The filesystem is a virtio-fs device the sandbox host serves over this
-    // region. The host is a separate process, so the driver polls the used
+    // Each mount is a virtio-fs device region the sandbox host serves over the
+    // shared RAM. The device is another process, so the driver polls the used
     // ring instead of parking on a futex the device cannot reach.
-    if (cfg.fs_queue_len == 0) user.exit(0xee);
-    const region = (@as([*]u8, @ptrFromInt(scenario_va + cfg.fs_queue_off)))[0..@intCast(cfg.fs_queue_len)];
-    const queue = virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch user.exit(0xee);
-    const phys = scenario_va + cfg.fs_queue_off;
-    var vfs = virtiofs.Client.init(
+    const mounts = alloc.alloc(linuxemu.FsMount, max_mounts) catch user.exit(0xee);
+    var mount_count: usize = 0;
+    var root_client: ?*posix.Client = null;
+
+    if (cfg_version.* == 1) {
+        if (cfg_v1.fs_queue_len == 0) user.exit(0xe1);
+        const c = makeFsClient(init, boot_cfg, alloc, scenario_va + cfg_v1.fs_queue_off, cfg_v1.fs_queue_len) orelse user.exit(0xe2);
+        mounts[0] = .{ .prefix = "", .client = c };
+        mount_count = 1;
+        root_client = c;
+    } else {
+        const cfg = cfg_v2;
+        if (cfg.mounts_count == 0 or cfg.mounts_count > max_mounts) user.exit(0xe1);
+        const base: [*]const u8 = @ptrFromInt(scenario_va + cfg.mounts_off);
+        var mi: usize = 0;
+        while (mi < cfg.mounts_count) : (mi += 1) {
+            const rec: *const ConfigMount = @ptrCast(@alignCast(base + mi * @sizeOf(ConfigMount)));
+            const prefix = normalizeMount(mountPath(rec));
+            const c = makeFsClient(init, boot_cfg, alloc, scenario_va + rec.queue_off, rec.queue_len) orelse user.exit(0xe2);
+            mounts[mount_count] = .{ .prefix = prefix, .client = c };
+            if (prefix.len == 0) root_client = c;
+            mount_count += 1;
+        }
+    }
+    if (root_client == null) user.exit(0xe3);
+
+    const mount_clients = mounts[0..mount_count];
+    const guest_path = if (cfg_version.* == 1) str(cfg_v1.guest_path_off, cfg_v1.guest_path_len) else str(cfg_v2.guest_path_off, cfg_v2.guest_path_len);
+    const workdir = if (cfg_version.* == 1) "/" else if (cfg_v2.wd_len != 0) str(cfg_v2.wd_off, cfg_v2.wd_len) else "/";
+    const argv = if (cfg_version.* == 1)
+        splitList(alloc, cfg_v1.argv_off, cfg_v1.argv_len) catch user.exit(0xee)
+    else
+        splitList(alloc, cfg_v2.argv_off, cfg_v2.argv_len) catch user.exit(0xee);
+    const env = if (cfg_version.* == 1)
+        splitList(alloc, cfg_v1.env_off, cfg_v1.env_len) catch user.exit(0xee)
+    else
+        splitList(alloc, cfg_v2.env_off, cfg_v2.env_len) catch user.exit(0xee);
+
+    // Capture the guest's stdout/stderr and write it to the configured console
+    // path, so the host can surface it with the run's output.
+    var console = std.Io.Writer.Allocating.init(alloc);
+    low_pool.console = &console.writer;
+    high_pool.console = &console.writer;
+    var linux = linuxemu.Linux.init(
+        caps,
+        init.io,
+        alloc,
+        &console.writer,
+        root_client,
+        .{ .seed = linuxemu.seedFromEntropy(boot_cfg.entropy) },
+    );
+    linux.compute_tokens = compute_tokens;
+    linux.ncpu = @intCast(@max(@as(usize, 1), @min(compute_tokens.len, 64)));
+    linux.fs_mounts = mount_clients;
+    linux.guest_path = guest_path;
+    linux.workdir = workdir;
+    // On x86_64 the emulator is linked above the guest's address space, so
+    // the guest's first process can share its page-table root. This removes
+    // the CR3 switch (and TLB flush) from every forwarded syscall.
+    linux.shared_root = builtin.cpu.arch == .x86_64;
+    var sync_ctx = ConsoleSync{ .init = init, .path = consolePath(cfg_version.*, cfg_v2), .linux = &linux };
+    linux.console_sync = consoleSync;
+    linux.console_sync_ctx = &sync_ctx;
+    const status = linux.runPath(guest_path, argv, env) catch |err| {
+        const msg = std.fmt.allocPrint(alloc, "linuxemu: run failed: {s}\n", .{@errorName(err)}) catch "";
+        linux.syncConsole();
+        if (msg.len > 0) appendFile(init, &linux, sync_ctx.path, msg);
+        user.exit(0xfd);
+    };
+    linux.syncConsole();
+    user.exit(status);
+}
+
+const ConsoleSync = struct {
+    init: user.Init,
+    path: []const u8,
+    linux: *linuxemu.Linux,
+};
+
+fn consoleSync(ctx: ?*anyopaque, data: []const u8) void {
+    const s: *ConsoleSync = @ptrCast(@alignCast(ctx.?));
+    if (data.len != 0) appendFile(s.init, s.linux, s.path, data);
+}
+
+fn consolePath(version: u32, cfg_v2: *const ConfigV2) []const u8 {
+    if (version == 2 and cfg_v2.console_len != 0) return str(cfg_v2.console_off, cfg_v2.console_len);
+    return "/console.log";
+}
+
+/// appendFile appends `data` to a file at guest path `path` through the
+/// emulator's mount table.
+fn appendFile(init: user.Init, linux: *linuxemu.Linux, path: []const u8, data: []const u8) void {
+    const route = linux.route(path) orelse return;
+    const f = route.client;
+    const fd = f.open(init.io, posix.at_fdcwd, route.path, posix.O.WRONLY | posix.O.CREAT | posix.O.APPEND);
+    if (fd < 0) return;
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = @min(data.len - off, f.bulkBuffer().len);
+        @memcpy(f.bulkBuffer()[0..n], data[off..][0..n]);
+        const w = f.writeBulk(init.io, fd, @intCast(n));
+        if (w <= 0) break;
+        off += @intCast(w);
+    }
+    _ = f.close(init.io, fd);
+}
+
+fn normalizeMount(raw: []const u8) []const u8 {
+    var s = raw;
+    while (s.len > 1 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
+    if (std.mem.eql(u8, s, "/")) return "";
+    return s;
+}
+
+/// makeFsClient builds a virtio-fs driver and POSIX adapter for one service
+/// region. `region_va` is where the boot mapped the queue region into this
+/// process; the handoff mount at that same dst names the hardware address the
+/// device sees, which descriptor addresses carry.
+fn makeFsClient(init: user.Init, boot_cfg: *const launch.Handoff, alloc: std.mem.Allocator, region_va: u64, region_len: u32) ?*posix.Client {
+    if (region_len == 0) return null;
+    const region = (@as([*]u8, @ptrFromInt(region_va)))[0..@intCast(region_len)];
+    const queue = virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch return null;
+    var phys: u64 = 0;
+    var found = false;
+    for (boot_cfg.mounts.slice()) |m| {
+        if (m.source_tag == .dev_virtio and m.dst == region_va) {
+            phys = m.source.dev_virtio.phys;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return null;
+    const vfs = alloc.create(virtiofs.Client) catch return null;
+    vfs.* = virtiofs.Client.init(
         queue,
         virtiofs.Layout.req(region),
         virtiofs.Layout.resp(region),
@@ -94,44 +299,10 @@ fn main(init: user.Init) !void {
         virtiofs.Layout.respAddr(phys),
     );
     vfs.same_process = false;
-    vfs.start(init.io) catch user.exit(0xee);
-    var fs_client = posix.Client.init(pool.allocator(), init.io, &vfs) catch user.exit(0xee);
-    const guest_path = str(cfg.guest_path_off, cfg.guest_path_len);
-    var argv_buf: [max_args][]const u8 = undefined;
-    var env_buf: [max_args][]const u8 = undefined;
-    const argv = splitList(&argv_buf, cfg.argv_off, cfg.argv_len);
-    const env = splitList(&env_buf, cfg.env_off, cfg.env_len);
-
-    // Capture the guest's stdout/stderr and write it to the filesystem as
-    // /console.log, so the run's output tree carries whatever the guest said
-    // (there is no console device on the sandbox root).
-    var console = std.Io.Writer.Allocating.init(pool.allocator());
-    var linux = linuxemu.Linux.init(
-        caps,
-        init.io,
-        pool.allocator(),
-        &console.writer,
-        &fs_client,
-        .{ .seed = linuxemu.seedFromEntropy(boot_cfg.entropy) },
-    );
-    linux.guest_path = guest_path;
-    const status = linux.runPath(guest_path, argv, env) catch user.exit(0xfd);
-    const captured = console.written();
-    if (captured.len > 0) {
-        const fd = fs_client.open(init.io, posix.at_fdcwd, "/console.log", posix.O.WRONLY | posix.O.CREAT);
-        if (fd >= 0) {
-            var off: usize = 0;
-            while (off < captured.len) {
-                const n = @min(captured.len - off, fs_client.bulkBuffer().len);
-                @memcpy(fs_client.bulkBuffer()[0..n], captured[off..][0..n]);
-                const w = fs_client.writeBulk(init.io, fd, @intCast(n));
-                if (w <= 0) break;
-                off += @intCast(w);
-            }
-            _ = fs_client.close(init.io, fd);
-        }
-    }
-    user.exit(status);
+    vfs.start(init.io) catch return null;
+    const client = alloc.create(posix.Client) catch return null;
+    client.* = posix.Client.init(alloc, init.io, vfs) catch return null;
+    return client;
 }
 
 /// str is the bytes of a config window.
@@ -139,38 +310,60 @@ fn str(off: u32, len: u32) []const u8 {
     return (@as([*]const u8, @ptrFromInt(scenario_va + off)))[0..@intCast(len)];
 }
 
-/// Pool is a page-granular free-list allocator over the boot memory window.
-/// linuxemu's guest pages come from it, so a `munmap` that frees a run returns
-/// it for reuse. A plain `FixedBufferAllocator` would leak every freed run, and
-/// a long compile would exhaust the window.
+/// Pool is a buddy allocator over the boot memory window. linuxemu's guest
+/// pages come from it, so a `munmap` that frees a run returns it for reuse and
+/// a larger free run can be split for a smaller request. A plain bump
+/// allocator would leak every freed run and exhaust the window during a long
+/// compile.
 const Pool = struct {
     base: [*]u8,
     len: usize,
-    bump: usize = 0,
-    freelist: [max_order]?[*]u8 = @splat(null),
+    free_head: [max_order]?[*]u8 = @splat(null),
+    /// bitmap marks which aligned blocks at each order are free. The sum of
+    /// block slots over all orders is less than 2 * max_pages bits.
+    bitmap: [bitmap_words]u64 = @splat(0),
+    console: ?*std.Io.Writer = null,
+    live_pages: usize = 0,
+    peak_pages: usize = 0,
+    allocs: u64 = 0,
+    frees: u64 = 0,
+    fails: u64 = 0,
 
     const page: usize = 4096;
-    /// max_order covers 2^22 pages (16 GiB); the boot window is far smaller.
-    const max_order: usize = 22;
+    /// max_order covers 2^20 pages (4 GiB); the boot window is at most 2 GiB.
+    const max_order: usize = 20;
+    /// max_pages is the bitmap's address-space bound: 2^20 pages.
+    const max_pages: usize = 1 << 20;
+    const bitmap_words: usize = (2 * max_pages) / 64;
+
+    const FreeNode = struct {
+        next: ?[*]u8 = null,
+        prev: ?[*]u8 = null,
+    };
 
     fn init(mem: []u8) Pool {
-        return .{ .base = mem.ptr, .len = mem.len };
+        var self = Pool{ .base = mem.ptr, .len = mem.len };
+        // Decompose the window into aligned power-of-two blocks from the top
+        // down. The boot window is a concatenation of aligned memory tokens,
+        // so its length is a multiple of a page but not necessarily a power of
+        // two; each chosen chunk becomes one aligned free block.
+        var off_pages: usize = 0;
+        const total_pages = mem.len / page;
+        var o: usize = max_order;
+        while (o > 0) {
+            o -= 1;
+            const pages = @as(usize, 1) << @intCast(o);
+            if (off_pages + pages <= total_pages and (off_pages & (pages - 1)) == 0) {
+                const p: [*]u8 = @ptrFromInt(@intFromPtr(mem.ptr) + off_pages * page);
+                self.push(p, o);
+                off_pages += pages;
+            }
+        }
+        return self;
     }
 
     fn allocator(self: *Pool) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    /// allocExact carves `len` bytes (rounded to a page) off the bump cursor,
-    /// without the power-of-two rounding the free-list allocator uses. It is
-    /// for a one-shot buffer that is never freed; rounding a multi-hundred-MiB
-    /// ELF up a size class would waste more than the window can spare.
-    fn allocExact(self: *Pool, len: usize) ?[]u8 {
-        const bytes = std.mem.alignForward(usize, len, page);
-        if (self.bump + bytes > self.len) return null;
-        const p = self.base + self.bump;
-        self.bump += bytes;
-        return p[0..len];
     }
 
     /// order rounds `len` up to a power-of-two count of pages.
@@ -183,6 +376,57 @@ const Pool = struct {
         return o;
     }
 
+    fn blockBytes(o: usize) usize {
+        return page << @intCast(o);
+    }
+
+    fn bitBase(o: usize) usize {
+        if (o == 0) return 0;
+        return 2 * max_pages - (max_pages >> @intCast(o - 1));
+    }
+
+    fn bitIndex(self: *const Pool, p: [*]u8, o: usize) usize {
+        const off = @intFromPtr(p) - @intFromPtr(self.base);
+        return bitBase(o) + off / blockBytes(o);
+    }
+
+    fn isFree(self: *const Pool, p: [*]u8, o: usize) bool {
+        const idx = self.bitIndex(p, o);
+        return (self.bitmap[idx / 64] >> @intCast(idx % 64)) & 1 != 0;
+    }
+
+    fn setBit(self: *Pool, p: [*]u8, o: usize, on: bool) void {
+        const idx = self.bitIndex(p, o);
+        const mask: u64 = @as(u64, 1) << @intCast(idx % 64);
+        if (on) self.bitmap[idx / 64] |= mask else self.bitmap[idx / 64] &= ~mask;
+    }
+
+    fn node(p: [*]u8) *FreeNode {
+        return @ptrCast(@alignCast(p));
+    }
+
+    fn push(self: *Pool, p: [*]u8, o: usize) void {
+        const head = self.free_head[o];
+        node(p).* = .{ .next = head, .prev = null };
+        if (head) |h| node(h).prev = p;
+        self.free_head[o] = p;
+        self.setBit(p, o, true);
+    }
+
+    fn remove(self: *Pool, p: [*]u8, o: usize) void {
+        const n = node(p);
+        if (n.prev) |pv| node(pv).next = n.next else self.free_head[o] = n.next;
+        if (n.next) |nx| node(nx).prev = n.prev;
+        self.setBit(p, o, false);
+        n.* = .{};
+    }
+
+    fn pop(self: *Pool, o: usize) ?[*]u8 {
+        const p = self.free_head[o] orelse return null;
+        self.remove(p, o);
+        return p;
+    }
+
     const vtable = std.mem.Allocator.VTable{
         .alloc = alloc,
         .resize = resize,
@@ -193,18 +437,45 @@ const Pool = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         _ = ret_addr;
         const self: *Pool = @ptrCast(@alignCast(ctx));
-        if (alignment.toByteUnits() > page) return null;
         const o = order(len);
-        if (o >= max_order) return null;
-        if (self.freelist[o]) |p| {
-            self.freelist[o] = @as(*?[*]u8, @ptrCast(@alignCast(p))).*;
-            return p;
+        const bytes = blockBytes(o);
+        const align_bytes = alignment.toByteUnits();
+        if (o >= max_order or align_bytes > bytes) {
+            self.failAlloc(len, o);
+            return null;
         }
-        const bytes = (@as(usize, 1) << @intCast(o)) * page;
-        if (self.bump + bytes > self.len) return null;
-        const p = self.base + self.bump;
-        self.bump += bytes;
-        return p;
+        var j = o;
+        while (j < max_order) : (j += 1) {
+            if (self.free_head[j] != null) break;
+        }
+        if (j >= max_order) {
+            self.failAlloc(len, o);
+            return null;
+        }
+        const p = self.pop(j).?;
+        const used_pages = @as(usize, 1) << @intCast(o);
+        self.live_pages += used_pages;
+        if (self.live_pages > self.peak_pages) self.peak_pages = self.live_pages;
+        self.allocs += 1;
+        var split = j;
+        const cur = p;
+        while (split > o) {
+            split -= 1;
+            const buddy: [*]u8 = @ptrFromInt(@intFromPtr(cur) + blockBytes(split));
+            self.push(buddy, split);
+        }
+        return cur;
+    }
+
+    fn failAlloc(self: *Pool, len: usize, o: usize) void {
+        self.fails += 1;
+        if (self.console) |w| {
+            if (self.fails <= 5) {
+                w.print("pool FAIL len={d} order={d} live_pages={d} peak={d} allocs={d} frees={d}\n", .{
+                    len, o, self.live_pages, self.peak_pages, self.allocs, self.frees,
+                }) catch {};
+            }
+        }
     }
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
@@ -214,9 +485,85 @@ const Pool = struct {
         const self: *Pool = @ptrCast(@alignCast(ctx));
         const o = order(memory.len);
         if (o >= max_order) return;
-        const p: [*]u8 = memory.ptr;
-        @as(*?[*]u8, @ptrCast(@alignCast(p))).* = self.freelist[o];
-        self.freelist[o] = p;
+        const start_off = @intFromPtr(memory.ptr) - @intFromPtr(self.base);
+        if (self.isFree(memory.ptr, o)) {
+            if (self.console) |w| w.print("pool DOUBLEFREE ptr_off=0x{x} o={d}\n", .{ start_off, o }) catch {};
+            return;
+        }
+        if (start_off % blockBytes(o) != 0) {
+            if (self.console) |w| w.print("pool BADFREE off=0x{x} o={d} len={d}\n", .{ start_off, o, memory.len }) catch {};
+            return;
+        }
+        var cur_o = o;
+        var cur: [*]u8 = memory.ptr;
+        while (cur_o + 1 < max_order) {
+            const off = @intFromPtr(cur) - @intFromPtr(self.base);
+            const size = blockBytes(cur_o);
+            const buddy_off = off ^ size;
+            if (buddy_off >= self.len) break;
+            const buddy: [*]u8 = @ptrFromInt(@intFromPtr(self.base) + buddy_off);
+            if (!self.isFree(buddy, cur_o)) break;
+            self.remove(buddy, cur_o);
+            if (buddy_off < off) cur = buddy;
+            cur_o += 1;
+        }
+        self.push(cur, cur_o);
+        self.live_pages -|= @as(usize, 1) << @intCast(o);
+        self.frees += 1;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        _ = ctx;
+        _ = memory;
+        _ = alignment;
+        _ = new_len;
+        _ = ret_addr;
+        return false;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        _ = ctx;
+        _ = memory;
+        _ = alignment;
+        _ = new_len;
+        _ = ret_addr;
+        return null;
+    }
+};
+
+/// MemRouter combines the low and high arena pools into one allocator. Runs
+/// are carved from the high pool first and spill to the low pool; frees are
+/// routed by address because the two pools cover disjoint guest virtual
+/// ranges split at low_base.
+const MemRouter = struct {
+    low: *Pool,
+    high: *Pool,
+    low_base: usize,
+
+    fn allocator(self: *MemRouter) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = std.mem.Allocator.VTable{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *MemRouter = @ptrCast(@alignCast(ctx));
+        if (Pool.alloc(@ptrCast(self.high), len, alignment, ret_addr)) |p| return p;
+        return Pool.alloc(@ptrCast(self.low), len, alignment, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *MemRouter = @ptrCast(@alignCast(ctx));
+        if (@intFromPtr(memory.ptr) >= self.low_base) {
+            Pool.free(@ptrCast(self.low), memory, alignment, ret_addr);
+        } else {
+            Pool.free(@ptrCast(self.high), memory, alignment, ret_addr);
+        }
     }
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
@@ -240,19 +587,26 @@ const Pool = struct {
 
 /// splitList turns a NUL-separated window into a slice of its non-empty
 /// strings. The returned slices point into the scenario blob, which outlives
-/// the program.
-fn splitList(out: *[max_args][]const u8, off: u32, len: u32) []const []const u8 {
+/// the program; the pointer array is allocated from the emulator's pool so
+/// commands with large argument lists are never truncated.
+fn splitList(alloc: std.mem.Allocator, off: u32, len: u32) ![]const []const u8 {
     if (len == 0) return &.{};
     const buf = str(off, len);
-    var n: usize = 0;
+    var count: usize = 0;
     var it = std.mem.splitScalar(u8, buf, 0);
     while (it.next()) |s| {
+        if (s.len != 0) count += 1;
+    }
+    if (count == 0) return &.{};
+    const out = try alloc.alloc([]const u8, count);
+    var n: usize = 0;
+    it = std.mem.splitScalar(u8, buf, 0);
+    while (it.next()) |s| {
         if (s.len == 0) continue;
-        if (n == out.len) break;
         out[n] = s;
         n += 1;
     }
-    return out[0..n];
+    return out;
 }
 
 comptime {

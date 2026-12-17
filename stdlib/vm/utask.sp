@@ -45,6 +45,9 @@ build = (#import "build")
 	.rflags  = B64
 	.regs    = (#Array B64 16)
 	.fs_base = B64
+	.xmm     = (#Array B64 32)
+	.mxcsr   = B32
+	.pad     = B32
 })
 
 .RISCV64UThread = (#Struct {
@@ -101,7 +104,8 @@ build = (#import "build")
 /// `InitConfig` address (`boot.userImage`), so the adapter sets only pc/sp.
 .amd64Thread = \(entry: B64, sp: B64) AMD64UThread {
 	regs = (((#Array B64 16) [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) 4 sp)
-	(AMD64UThread {.rip = entry .rflags = (B64 0) .regs = regs .fs_base = (B64 0)})
+	xmm = ((#Array B64 32) [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+	(AMD64UThread {.rip = entry .rflags = (B64 2) .regs = regs .fs_base = (B64 0) .xmm = xmm .mxcsr = (B32 8064) .pad = (B32 0)})
 }
 
 .riscv64Thread = \(entry: B64, sp: B64) RISCV64UThread {

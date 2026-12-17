@@ -16,7 +16,12 @@ const std = @import("std");
 const virtiofs = @import("virtiofs.zig");
 
 /// path_max bounds a path the adapter will resolve.
-pub const path_max = 256;
+pub const path_max = 1024;
+
+/// read_cache_bytes is the per-descriptor read-ahead window. Most clients
+/// hash or copy files in small sequential reads (Zig's cache hashes in 2 KiB
+/// chunks), so refilling this window amortizes the virtio-fs round trips.
+const read_cache_bytes: usize = 64 * 1024;
 
 /// at_fdcwd resolves a path against the working directory, matching Linux.
 pub const at_fdcwd: i64 = -100;
@@ -32,6 +37,7 @@ pub const O = struct {
     pub const TRUNC: u32 = 0o1000;
     pub const APPEND: u32 = 0o2000;
     pub const DIRECTORY: u32 = 0o200000;
+    pub const NOFOLLOW: u32 = 0o400000;
 };
 
 /// Kind is the generic file type a `Stat` reports.
@@ -60,6 +66,9 @@ pub const Stat = extern struct {
     atime: i64 = 0,
     mtime: i64 = 0,
     ctime: i64 = 0,
+    atimensec: u32 = 0,
+    mtimensec: u32 = 0,
+    ctimensec: u32 = 0,
 };
 
 /// Errno is the subset of Linux error numbers the adapter reports, as positive
@@ -73,6 +82,7 @@ const Errno = struct {
     pub const ACCES: i64 = 13;
     pub const FAULT: i64 = 14;
     pub const EXIST: i64 = 17;
+    pub const EXDEV: i64 = 18;
     pub const NOTDIR: i64 = 20;
     pub const ISDIR: i64 = 21;
     pub const INVAL: i64 = 22;
@@ -80,6 +90,7 @@ const Errno = struct {
     pub const ROFS: i64 = 30;
     pub const RANGE: i64 = 34;
     pub const NAMETOOLONG: i64 = 36;
+    pub const LOOP: i64 = 40;
     pub const NOSYS: i64 = 38;
     pub const NOTEMPTY: i64 = 39;
     pub const OPNOTSUPP: i64 = 95;
@@ -102,10 +113,19 @@ pub const Client = struct {
     /// share the key bytes, which `nodes` owns.
     paths: std.StringHashMapUnmanaged(u64) = .empty,
     nodes: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
+    /// node_modes caches each node's file type/mode from lookup/getattr so
+    /// path resolution can spot symlink components without an extra call.
+    node_modes: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// stage is where write bytes are staged and Linux dirents are built.
     stage: []u8,
+    /// read_reply holds one cached read reply. Unlike a descriptor's cache it
+    /// outlives close(), so callers may keep using bulkReply across a close.
+    read_reply: []u8,
     reply_buf: [@sizeOf(Stat)]u8 = @splat(0),
     bulk_reply: []const u8 = &.{},
+    /// generation advances on every mutation, invalidating all read-ahead
+    /// buffers without walking every open descriptor.
+    generation: u64 = 0,
 
     const Fd = struct {
         nodeid: u64,
@@ -113,7 +133,17 @@ pub const Client = struct {
         offset: u64 = 0,
         dir: bool = false,
         writable: bool = false,
+        append: bool = false,
+        /// refs counts guest descriptors sharing this client handle. A fork or
+        /// dup retains the handle; only the last guest close releases it.
+        refs: u32 = 1,
         path: []u8 = &.{},
+        /// read_cache holds a window of file data starting at cache_off, valid
+        /// for cache_gen == Client.generation.
+        read_cache: []u8 = &.{},
+        cache_off: u64 = 0,
+        cache_len: usize = 0,
+        cache_gen: u64 = 0,
     };
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, vfs: *virtiofs.Client) !Client {
@@ -122,22 +152,29 @@ pub const Client = struct {
             .io = io,
             .alloc = alloc,
             .stage = try alloc.alloc(u8, virtiofs.max_write),
+            .read_reply = try alloc.alloc(u8, read_cache_bytes),
         };
         errdefer alloc.free(self.stage);
+        errdefer alloc.free(self.read_reply);
         try self.cwd.append(alloc, '/');
         return self;
     }
 
     pub fn deinit(self: *Client) void {
         var it = self.fds.valueIterator();
-        while (it.next()) |f| self.alloc.free(f.path);
+        while (it.next()) |f| {
+            self.alloc.free(f.path);
+            if (f.read_cache.len != 0) self.alloc.free(f.read_cache);
+        }
         self.fds.deinit(self.alloc);
         it = self.nodes.valueIterator();
         while (it.next()) |p| self.alloc.free(p.*);
         self.nodes.deinit(self.alloc);
         self.paths.deinit(self.alloc);
+        self.node_modes.deinit(self.alloc);
         self.cwd.deinit(self.alloc);
         self.alloc.free(self.stage);
+        self.alloc.free(self.read_reply);
     }
 
     // -- byte staging --------------------------------------------------------
@@ -190,12 +227,124 @@ pub const Client = struct {
     /// component and caching the result.
     fn lookupNode(self: *Client, abs: []const u8) !u64 {
         if (self.paths.get(abs)) |id| return id;
-        if (abs.len <= 1) return virtiofs.root_nodeid;
+        if (abs.len <= 1) {
+            self.rememberMode(virtiofs.root_nodeid, 0o040755);
+            return virtiofs.root_nodeid;
+        }
         const sp = splitPath(abs);
         const pid = try self.lookupNode(sp.parent);
         const e = try self.vfs.lookup(self.io, pid, sp.name);
+        self.rememberMode(e.nodeid, e.attr.mode);
         self.cacheNode(abs, e.nodeid);
         return e.nodeid;
+    }
+
+    fn rememberMode(self: *Client, nodeid: u64, mode: u32) void {
+        self.node_modes.put(self.alloc, nodeid, mode) catch {};
+    }
+
+    fn nodeMode(self: *Client, nodeid: u64) !u32 {
+        if (self.node_modes.get(nodeid)) |m| return m;
+        if (nodeid == virtiofs.root_nodeid) return 0o040755;
+        const a = try self.vfs.getattr(self.io, nodeid);
+        self.rememberMode(nodeid, a.attr.mode);
+        return a.attr.mode;
+    }
+
+    /// resolveFollow normalizes `path` and follows symlink components through
+    /// the filesystem. `follow_final` controls the last component; when
+    /// `allow_missing_final` is set, a missing last component is returned as
+    /// a path so the caller can create it.
+    fn resolveFollow(self: *Client, dirfd: i64, path: []const u8, follow_final: bool, allow_missing_final: bool) ![]u8 {
+        const initial = try self.resolve(dirfd, path);
+        if (initial.len <= 1) return initial;
+        if (self.lookupNode(initial)) |id| {
+            const mode = self.nodeMode(id) catch 0;
+            if (mode & 0o170000 != 0o120000 or !follow_final) return initial;
+        } else |_| {}
+        var pending = initial;
+        errdefer self.alloc.free(pending);
+        var links: usize = 0;
+        while (true) {
+            var comps: [512][]const u8 = undefined;
+            var nc: usize = 0;
+            var it = std.mem.tokenizeScalar(u8, pending, '/');
+            while (it.next()) |part| {
+                if (nc == comps.len) return error.NameTooLong;
+                comps[nc] = part;
+                nc += 1;
+            }
+            var prefix: [path_max]u8 = undefined;
+            var plen: usize = 0;
+            var ci: usize = 0;
+            var restarted = false;
+            while (ci < nc) : (ci += 1) {
+                const part = comps[ci];
+                const prev_plen = plen;
+                if (plen + 1 + part.len > prefix.len) return error.NameTooLong;
+                prefix[plen] = '/';
+                plen += 1;
+                @memcpy(prefix[plen..][0..part.len], part);
+                plen += part.len;
+                const node = self.lookupNode(prefix[0..plen]) catch |err| {
+                    if (ci + 1 == nc and allow_missing_final) return pending;
+                    return err;
+                };
+                const mode = self.nodeMode(node) catch 0;
+                const is_symlink = mode & 0o170000 == 0o120000;
+                const should_follow = is_symlink and (follow_final or ci + 1 < nc);
+                if (!should_follow) continue;
+                links += 1;
+                if (links > 40) return error.SymLinkLoop;
+                const target_payload = self.vfs.readlink(self.io, node) catch return error.NoEntry;
+                var target_buf: [path_max]u8 = undefined;
+                if (target_payload.len == 0 or target_payload.len > target_buf.len) return error.NameTooLong;
+                @memcpy(target_buf[0..target_payload.len], target_payload);
+                const target = target_buf[0..target_payload.len];
+                var joined: [path_max * 2]u8 = undefined;
+                var jlen: usize = 0;
+                if (target[0] == '/') {
+                    @memcpy(joined[0..target.len], target);
+                    jlen = target.len;
+                } else {
+                    const parent = prefix[0..prev_plen];
+                    if (parent.len == 0) {
+                        joined[0] = '/';
+                        jlen = 1;
+                    } else {
+                        @memcpy(joined[0..parent.len], parent);
+                        jlen = parent.len;
+                        joined[jlen] = '/';
+                        jlen += 1;
+                    }
+                    @memcpy(joined[jlen..][0..target.len], target);
+                    jlen += target.len;
+                }
+                var ri = ci + 1;
+                while (ri < nc) : (ri += 1) {
+                    if (jlen + 1 + comps[ri].len > joined.len) return error.NameTooLong;
+                    joined[jlen] = '/';
+                    jlen += 1;
+                    @memcpy(joined[jlen..][0..comps[ri].len], comps[ri]);
+                    jlen += comps[ri].len;
+                }
+                const next = normalizeAlloc(self.alloc, joined[0..jlen]) catch |err| return err;
+                self.alloc.free(pending);
+                pending = next;
+                restarted = true;
+                break;
+            }
+            if (!restarted) return pending;
+        }
+    }
+
+    fn resolveErr(err: anyerror) i64 {
+        return switch (err) {
+            error.SymLinkLoop => -Errno.LOOP,
+            error.NameTooLong => -Errno.NAMETOOLONG,
+            error.OutOfMemory => -Errno.NOMEM,
+            else => -Errno.NOENT,
+        };
     }
 
     fn cacheNode(self: *Client, abs: []const u8, nodeid: u64) void {
@@ -214,10 +363,12 @@ pub const Client = struct {
     /// invalidate drops the whole path cache: a mutation may have moved or
     /// removed a path that a cached node id still names.
     fn invalidate(self: *Client) void {
+        self.generation +%= 1;
         var it = self.nodes.valueIterator();
         while (it.next()) |p| self.alloc.free(p.*);
         self.nodes.clearRetainingCapacity();
         self.paths.clearRetainingCapacity();
+        self.node_modes.clearRetainingCapacity();
     }
 
     fn lastErrno(self: *Client, fallback: i64) i64 {
@@ -229,7 +380,8 @@ pub const Client = struct {
 
     pub fn open(self: *Client, io: std.Io, dirfd: i64, path: []const u8, flags: u32) i64 {
         _ = io;
-        const abs = self.resolve(dirfd, path) catch return -Errno.NOMEM;
+        const follow_final = flags & O.NOFOLLOW == 0 and !(flags & O.CREAT != 0 and flags & O.EXCL != 0);
+        const abs = self.resolveFollow(dirfd, path, follow_final, flags & O.CREAT != 0) catch |err| return resolveErr(err);
         defer self.alloc.free(abs);
         if (abs.len == 0) return -Errno.NOENT;
         const read_mode = flags & O.ACCMODE != O.WRONLY;
@@ -250,6 +402,7 @@ pub const Client = struct {
             const o = self.vfs.opendir(self.io, nodeid) catch return self.lastErrno(Errno.IO);
             return self.addFd(abs, .{ .nodeid = nodeid, .fh = o.fh, .dir = true });
         }
+        if (flags & O.TRUNC != 0) self.generation +%= 1;
 
         var fh: u64 = 0;
         if (nodeid == 0) {
@@ -258,6 +411,7 @@ pub const Client = struct {
             const co = self.vfs.create(self.io, pid, sp.name, flags, 0o644) catch return self.lastErrno(Errno.IO);
             nodeid = co.entry.nodeid;
             fh = co.open.fh;
+            self.rememberMode(nodeid, co.entry.attr.mode);
             self.cacheNode(abs, nodeid);
         } else {
             if (flags & O.EXCL != 0 and flags & O.CREAT != 0) return -Errno.EXIST;
@@ -265,7 +419,7 @@ pub const Client = struct {
             fh = o.fh;
         }
         _ = read_mode;
-        return self.addFd(abs, .{ .nodeid = nodeid, .fh = fh, .writable = write_mode });
+        return self.addFd(abs, .{ .nodeid = nodeid, .fh = fh, .writable = write_mode, .append = flags & O.APPEND != 0 });
     }
 
     fn addFd(self: *Client, abs: []const u8, fd: Fd) i64 {
@@ -280,8 +434,21 @@ pub const Client = struct {
         return n;
     }
 
+    /// fdPath returns the normalized client-relative path a descriptor names,
+    /// or null for an unknown descriptor. The slice is owned by the client and
+    /// valid until the descriptor is closed.
+    pub fn fdPath(self: *const Client, fd: i64) ?[]const u8 {
+        const f = self.fds.get(fd) orelse return null;
+        return f.path;
+    }
+
     pub fn close(self: *Client, io: std.Io, fd: i64) i64 {
         _ = io;
+        const f = self.fds.getPtr(fd) orelse return -Errno.BADF;
+        if (f.refs > 1) {
+            f.refs -= 1;
+            return 0;
+        }
         const kv = self.fds.fetchRemove(fd) orelse return -Errno.BADF;
         if (kv.value.dir) {
             self.vfs.releasedir(self.io, kv.value.nodeid, kv.value.fh) catch {};
@@ -289,7 +456,15 @@ pub const Client = struct {
             self.vfs.release(self.io, kv.value.nodeid, kv.value.fh) catch {};
         }
         self.alloc.free(kv.value.path);
+        if (kv.value.read_cache.len != 0) self.alloc.free(kv.value.read_cache);
         return 0;
+    }
+
+    /// retain adds a guest reference to an existing client handle.
+    pub fn retain(self: *Client, fd: i64) bool {
+        const f = self.fds.getPtr(fd) orelse return false;
+        f.refs += 1;
+        return true;
     }
 
     // -- bytes ---------------------------------------------------------------
@@ -298,16 +473,56 @@ pub const Client = struct {
         _ = io;
         const f = self.fds.getPtr(fd) orelse return -Errno.BADF;
         if (f.dir) return -Errno.ISDIR;
-        const payload = self.vfs.read(self.io, f.nodeid, f.fh, f.offset, want) catch return self.lastErrno(Errno.IO);
-        self.bulk_reply = payload;
-        f.offset += payload.len;
-        return @intCast(payload.len);
+        const n = self.readCached(f, f.offset, want);
+        if (n > 0) f.offset += @intCast(n);
+        return n;
     }
 
     pub fn pread(self: *Client, io: std.Io, fd: i64, offset: u64, want: u32) i64 {
         _ = io;
-        const f = self.fds.get(fd) orelse return -Errno.BADF;
+        const f = self.fds.getPtr(fd) orelse return -Errno.BADF;
         if (f.dir) return -Errno.ISDIR;
+        return self.readCached(f, offset, want);
+    }
+
+    /// readCached serves `want` bytes at `offset` from the descriptor's
+    /// read-ahead window when possible, refilling it with a larger read on a
+    /// miss. Large requests bypass the cache to avoid an extra copy.
+    fn readCached(self: *Client, f: *Fd, offset: u64, want: u32) i64 {
+        if (want == 0) {
+            self.bulk_reply = &.{};
+            return 0;
+        }
+        if (want <= read_cache_bytes) {
+            if (f.cache_gen == self.generation and
+                offset >= f.cache_off and
+                offset - f.cache_off + want <= f.cache_len)
+            {
+                const rel: usize = @intCast(offset - f.cache_off);
+                @memcpy(self.read_reply[0..want], f.read_cache[rel..][0..want]);
+                self.bulk_reply = self.read_reply[0..want];
+                return @intCast(want);
+            }
+            if (f.read_cache.len == 0) {
+                f.read_cache = self.alloc.alloc(u8, read_cache_bytes) catch &.{};
+            }
+            if (f.read_cache.len >= read_cache_bytes) {
+                const payload = self.vfs.read(self.io, f.nodeid, f.fh, offset, read_cache_bytes) catch return self.lastErrno(Errno.IO);
+                const n = @min(payload.len, read_cache_bytes);
+                @memcpy(f.read_cache[0..n], payload[0..n]);
+                f.cache_off = offset;
+                f.cache_len = n;
+                f.cache_gen = self.generation;
+                if (n == 0) {
+                    self.bulk_reply = &.{};
+                    return 0;
+                }
+                const take = @min(@as(usize, want), n);
+                @memcpy(self.read_reply[0..take], f.read_cache[0..take]);
+                self.bulk_reply = self.read_reply[0..take];
+                return @intCast(take);
+            }
+        }
         const payload = self.vfs.read(self.io, f.nodeid, f.fh, offset, want) catch return self.lastErrno(Errno.IO);
         self.bulk_reply = payload;
         return @intCast(payload.len);
@@ -317,7 +532,12 @@ pub const Client = struct {
         _ = io;
         const f = self.fds.getPtr(fd) orelse return -Errno.BADF;
         if (!f.writable) return -Errno.BADF;
+        if (f.append) {
+            const a = self.vfs.getattr(self.io, f.nodeid) catch return self.lastErrno(Errno.IO);
+            f.offset = a.attr.size;
+        }
         const n = self.vfs.write(self.io, f.nodeid, f.fh, f.offset, self.stage[0..len]) catch return self.lastErrno(Errno.IO);
+        self.generation +%= 1;
         f.offset += n;
         return @intCast(n);
     }
@@ -327,6 +547,7 @@ pub const Client = struct {
         const f = self.fds.get(fd) orelse return -Errno.BADF;
         if (!f.writable) return -Errno.BADF;
         const n = self.vfs.write(self.io, f.nodeid, f.fh, offset, self.stage[0..len]) catch return self.lastErrno(Errno.IO);
+        self.generation +%= 1;
         return @intCast(n);
     }
 
@@ -334,7 +555,19 @@ pub const Client = struct {
         _ = io;
         const f = self.fds.get(fd) orelse return -Errno.BADF;
         _ = self.vfs.setattr(self.io, f.nodeid, .{ .valid = virtiofs.Fatr.size, .size = len }) catch return self.lastErrno(Errno.IO);
+        self.generation +%= 1;
         return 0;
+    }
+
+    /// fdOffset returns the current file offset of an open descriptor.
+    pub fn fdOffset(self: *const Client, fd: i64) ?u64 {
+        const f = self.fds.get(fd) orelse return null;
+        return f.offset;
+    }
+
+    /// setFdOffset updates an open descriptor's current file offset.
+    pub fn setFdOffset(self: *Client, fd: i64, offset: u64) void {
+        if (self.fds.getPtr(fd)) |f| f.offset = offset;
     }
 
     pub fn lseek(self: *Client, io: std.Io, fd: i64, offset: i64, whence: u32) i64 {
@@ -365,8 +598,16 @@ pub const Client = struct {
     }
 
     pub fn stat(self: *Client, io: std.Io, dirfd: i64, path: []const u8) i64 {
+        return self.statImpl(io, dirfd, path, true);
+    }
+
+    pub fn lstat(self: *Client, io: std.Io, dirfd: i64, path: []const u8) i64 {
+        return self.statImpl(io, dirfd, path, false);
+    }
+
+    fn statImpl(self: *Client, io: std.Io, dirfd: i64, path: []const u8, follow: bool) i64 {
         _ = io;
-        const abs = self.resolve(dirfd, path) catch return -Errno.NOMEM;
+        const abs = self.resolveFollow(dirfd, path, follow, false) catch |err| return resolveErr(err);
         defer self.alloc.free(abs);
         const node = self.lookupNode(abs) catch return -Errno.NOENT;
         const a = self.vfs.getattr(self.io, node) catch return self.lastErrno(Errno.IO);
@@ -389,6 +630,12 @@ pub const Client = struct {
             .gid = a.gid,
             .size = a.size,
             .ino = a.ino,
+            .atime = @bitCast(a.atime),
+            .mtime = @bitCast(a.mtime),
+            .ctime = @bitCast(a.ctime),
+            .atimensec = a.atimensec,
+            .mtimensec = a.mtimensec,
+            .ctimensec = a.ctimensec,
         };
         @memcpy(&self.reply_buf, std.mem.asBytes(&st));
     }
@@ -444,7 +691,7 @@ pub const Client = struct {
 
     pub fn access(self: *Client, io: std.Io, dirfd: i64, path: []const u8, mode: u32) i64 {
         _ = io;
-        const abs = self.resolve(dirfd, path) catch return -Errno.NOMEM;
+        const abs = self.resolveFollow(dirfd, path, true, false) catch |err| return resolveErr(err);
         defer self.alloc.free(abs);
         const node = self.lookupNode(abs) catch return -Errno.NOENT;
         self.vfs.access(self.io, node, mode) catch return self.lastErrno(Errno.ACCES);
@@ -453,7 +700,7 @@ pub const Client = struct {
 
     pub fn readlink(self: *Client, io: std.Io, dirfd: i64, path: []const u8, want: u32) i64 {
         _ = io;
-        const abs = self.resolve(dirfd, path) catch return -Errno.NOMEM;
+        const abs = self.resolveFollow(dirfd, path, false, false) catch |err| return resolveErr(err);
         defer self.alloc.free(abs);
         const node = self.lookupNode(abs) catch return -Errno.NOENT;
         const payload = self.vfs.readlink(self.io, node) catch return self.lastErrno(Errno.INVAL);
@@ -462,15 +709,73 @@ pub const Client = struct {
         return @intCast(n);
     }
 
-    // -- mutations -----------------------------------------------------------
+    /// chmodPath applies a mode to the file at `path` (client-absolute).
+    pub fn chmodPath(self: *Client, io: std.Io, path: []const u8, mode: u32) i64 {
+        _ = io;
+        const abs = self.resolveFollow(at_fdcwd, path, true, false) catch |err| return resolveErr(err);
+        defer self.alloc.free(abs);
+        const node = self.lookupNode(abs) catch return -Errno.NOENT;
+        _ = self.vfs.setattr(self.io, node, .{ .valid = virtiofs.Fatr.mode, .mode = mode }) catch return self.lastErrno(Errno.IO);
+        self.generation +%= 1;
+        return 0;
+    }
 
-    pub fn mkdir(self: *Client, io: std.Io, dirfd: i64, path: []const u8, mode: u32) i64 {
+    /// chmod applies a mode to an open descriptor.
+    pub fn chmod(self: *Client, io: std.Io, fd: i64, mode: u32) i64 {
+        _ = io;
+        const f = self.fds.get(fd) orelse return -Errno.BADF;
+        _ = self.vfs.setattr(self.io, f.nodeid, .{ .valid = virtiofs.Fatr.mode, .mode = mode }) catch return self.lastErrno(Errno.IO);
+        self.generation +%= 1;
+        return 0;
+    }
+
+    /// truncatePath sets the length of the file at `path` (client-absolute).
+    pub fn truncatePath(self: *Client, io: std.Io, path: []const u8, len: u64) i64 {
+        _ = io;
+        const node = self.lookupNode(path) catch return -Errno.NOENT;
+        _ = self.vfs.setattr(self.io, node, .{ .valid = virtiofs.Fatr.size, .size = len }) catch return self.lastErrno(Errno.IO);
+        self.generation +%= 1;
+        return 0;
+    }
+
+    /// symlink creates a symbolic link at `path` whose contents are `target`.
+    pub fn symlink(self: *Client, io: std.Io, target: []const u8, dirfd: i64, path: []const u8) i64 {
         _ = io;
         const abs = self.resolve(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
         const sp = splitPath(abs);
         const pid = self.lookupNode(sp.parent) catch return -Errno.NOENT;
+        _ = self.vfs.symlink(self.io, pid, sp.name, target) catch return self.lastErrno(Errno.IO);
+        self.invalidate();
+        return 0;
+    }
+
+    /// link creates a hard link at `new_path` naming `old_path`'s node.
+    pub fn link(self: *Client, io: std.Io, old_path: []const u8, new_path: []const u8) i64 {
+        _ = io;
+        const old = self.resolve(at_fdcwd, old_path) catch return -Errno.NOMEM;
+        defer self.alloc.free(old);
+        const new_abs = self.resolve(at_fdcwd, new_path) catch return -Errno.NOMEM;
+        defer self.alloc.free(new_abs);
+        const old_node = self.lookupNode(old) catch return -Errno.NOENT;
+        const sp = splitPath(new_abs);
+        const pid = self.lookupNode(sp.parent) catch return -Errno.NOENT;
+        _ = self.vfs.link(self.io, old_node, pid, sp.name) catch return self.lastErrno(Errno.IO);
+        self.invalidate();
+        return 0;
+    }
+
+    // -- mutations -----------------------------------------------------------
+
+    pub fn mkdir(self: *Client, io: std.Io, dirfd: i64, path: []const u8, mode: u32) i64 {
+        _ = io;
+        const abs = self.resolveFollow(dirfd, path, false, true) catch |err| return resolveErr(err);
+        defer self.alloc.free(abs);
+        const sp = splitPath(abs);
+        const pid = self.lookupNode(sp.parent) catch return -Errno.NOENT;
         const e = self.vfs.mkdir(self.io, pid, sp.name, mode) catch return self.lastErrno(Errno.IO);
+        self.generation +%= 1;
+        self.rememberMode(e.nodeid, e.attr.mode);
         self.cacheNode(abs, e.nodeid);
         return 0;
     }
@@ -485,7 +790,7 @@ pub const Client = struct {
 
     fn remove(self: *Client, io: std.Io, dirfd: i64, path: []const u8, is_dir: bool) i64 {
         _ = io;
-        const abs = self.resolve(dirfd, path) catch return -Errno.NOMEM;
+        const abs = self.resolveFollow(dirfd, path, false, false) catch |err| return resolveErr(err);
         defer self.alloc.free(abs);
         const sp = splitPath(abs);
         const pid = self.lookupNode(sp.parent) catch return -Errno.NOENT;
@@ -500,9 +805,9 @@ pub const Client = struct {
 
     pub fn rename(self: *Client, io: std.Io, old_path: []const u8, new_path: []const u8) i64 {
         _ = io;
-        const old = self.resolve(at_fdcwd, old_path) catch return -Errno.NOMEM;
+        const old = self.resolveFollow(at_fdcwd, old_path, false, false) catch |err| return resolveErr(err);
         defer self.alloc.free(old);
-        const new = self.resolve(at_fdcwd, new_path) catch return -Errno.NOMEM;
+        const new = self.resolveFollow(at_fdcwd, new_path, false, true) catch |err| return resolveErr(err);
         defer self.alloc.free(new);
         const osp = splitPath(old);
         const nsp = splitPath(new);

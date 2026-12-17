@@ -900,6 +900,29 @@ pub fn install(hart: *Hart, handler: ?TrapHandler) void {
     asm volatile ("isb" ::: .{ .memory = true });
 }
 
+/// tlbIpiCause is a sentinel: this machine has no TLB shootdown IPI.
+pub const tlbIpiCause: u64 = std.math.maxInt(u64);
+pub fn isTlbIpi(cause: u64) bool {
+    _ = cause;
+    return false;
+}
+pub fn sendTlbIpi() void {}
+pub fn currentCore() u32 {
+    return 0;
+}
+
+/// invalidateRange invalidates the whole TLB on arm64.
+pub fn invalidateRange(va: u64, len: u64) void {
+    _ = va;
+    _ = len;
+    asm volatile ("dsb ishst\n\ttlbi vmalle1\n\tdsb ish\n\tisb" ::: .{ .memory = true });
+}
+
+/// flushTlb invalidates every non-global translation.
+pub fn flushTlb() void {
+    asm volatile ("dsb ishst\n\ttlbi vmalle1\n\tdsb ish\n\tisb" ::: .{ .memory = true });
+}
+
 /// run enters `thread` at EL0 with the page table `space`, and returns when the
 /// guest traps. The `max_cycles` budget is cooperative on this machine: there
 /// is no preemption timer, so a slice ends at the guest's next trap.

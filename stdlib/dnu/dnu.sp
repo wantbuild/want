@@ -25,8 +25,7 @@ str   = (#import "core:strings")
 
 // Sandbox region layout. The guest reads the same offsets from `sandbox.Config`
 // (`stdlib/dnu/user/sandbox.zig`), and the fs length is the executor's
-// virtiofs `Layout.total` (the value `stdlib/linux` uses). Keep the four in
-// step.
+// virtiofs `Layout.total`. Keep the four in step.
 .fsOff       = (B32 1048576)
 .fsLen       = (B32 2107024)
 // httpOff is page-aligned (4 KiB) just past the fs region. The boot maps whole

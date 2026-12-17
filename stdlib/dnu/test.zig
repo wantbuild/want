@@ -411,6 +411,35 @@ fn checkOne(a: std.mem.Allocator, io: std.Io, arch: Arch, comptime name: []const
     }
 }
 
+test "boot ramTop matches QEMU pc memory layout" {
+    // QEMU's pc machine keeps RAM below the 3..4 GiB PCI hole until the
+    // machine reaches 3.5 GiB; only then does the excess move above 4 GiB.
+    try std.testing.expectEqual(@as(u64, 3 << 30), boot_mod.ramTop(.amd64, 3 << 30));
+    try std.testing.expectEqual(@as(u64, 3400 << 20), boot_mod.ramTop(.amd64, 3400 << 20));
+    try std.testing.expectEqual(@as(u64, (4 << 30) + (512 << 20)), boot_mod.ramTop(.amd64, 3584 << 20));
+    try std.testing.expectEqual(@as(u64, 5 << 30), boot_mod.ramTop(.amd64, 4 << 30));
+    try std.testing.expectEqual(@as(u64, (0x8000_0000) + (512 << 20)), boot_mod.ramTop(.riscv64, 512 << 20));
+
+    const a = std.testing.allocator;
+    var thread = std.mem.zeroes(mach.amd64.Thread);
+    const base = launch_mod.Image{
+        .thread = std.mem.asBytes(&thread),
+        .mounts = &.{},
+    };
+    const below_split = try boot_mod.withBootConfig(a, base, .{ .high_scratch_bytes = 1 << 30 });
+    defer a.free(below_split.mounts);
+    try std.testing.expectError(error.ProgramTooLarge, boot_mod.createBootImage(kernelFor(.amd64), below_split, .{
+        .arch = .amd64,
+        .ram_bytes = 3200 << 20,
+    }));
+    const split = try boot_mod.withBootConfig(a, base, .{ .high_scratch_bytes = 1 << 30 });
+    defer a.free(split.mounts);
+    _ = try boot_mod.createBootImage(kernelFor(.amd64), split, .{
+        .arch = .amd64,
+        .ram_bytes = 4 << 30,
+    });
+}
+
 test "createBootImage sizes the first process's memory" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -482,7 +511,21 @@ test "prog13: linuxemu runs a Linux guest" {
         .flags = scenario_mod.Plan.flag_mem | scenario_mod.Plan.flag_console | scenario_mod.Plan.flag_random,
         .wait_mask = 1,
     };
-    try checkBothOn(a, io, &linux_archs, "prog13", plan, &.{ "linuxemu: hello from linux", "linuxemu: done", "env status = 0x0" });
+    try checkBothOn(a, io, &linux_archs, "prog13", plan, &.{
+        "linuxemu: hello from linux",
+        "linuxemu: io_uring ENOSYS ok",
+        "linuxemu: rseq ok",
+        "linuxemu: copy_file_range EBADF ok",
+        "linuxemu: ioctl ENOTTY ok",
+        "linuxemu: fcntl ok",
+        "linuxemu: mmap hint ok",
+        "linuxemu: munmap hint ok",
+        "linuxemu: mmap slab reuse ok",
+        "linuxemu: mremap ok",
+        "linuxemu: clone futex ok",
+        "linuxemu: done",
+        "env status = 0x0",
+    });
 }
 
 test "prog5: the hosted DynMem service backs the allocator" {

@@ -519,7 +519,7 @@ const Fs = struct {
     /// listPath appends the names of `path`'s children: the owning mount's own
     /// entries plus the immediate names of any submount rooted under it.
     fn listPath(self: *Fs, path: []const u8, names: *std.ArrayListUnmanaged([]const u8), kinds: *std.StringHashMapUnmanaged(u8)) !void {
-        if (self.route(path)) |r| try self.entries[r.entry].ovl.listRelTyped(r.rel, names, kinds);
+        if (self.route(path)) |r| try self.entries[r.entry].ovl.listRelTyped(r.rel, names, kinds, null, false);
         for (self.entries) |e| {
             if (e.prefix.len == 0) continue;
             if (path.len == 0) {

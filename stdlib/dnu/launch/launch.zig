@@ -110,6 +110,11 @@ fn identityResolve(_: ?*anyopaque, addr: u64) u64 {
 pub const Config = struct {
     /// arena is the RAM the launcher carves fill and capability mounts from.
     arena: []align(4096) u8 = &.{},
+    /// high_base/high_len name an optional second contiguous physical RAM
+    /// range (above the amd64 PCI hole) minted into the memory capability run
+    /// ahead of the low arena's tail.
+    high_base: u64 = 0,
+    high_len: u64 = 0,
     /// page_bytes is the page size the machine maps at.
     page_bytes: u64,
     /// max_cores is the largest number of harts the machine can bring up.
@@ -405,9 +410,34 @@ fn computeMount(mounts: []const Mount) ?Mount {
 /// capability can name) and returns how many it wrote into `out`. It is what
 /// lets the first process own the scratch it was not told a fixed address for.
 fn mintArenaTail(api: KernelAPI, id: ID, config: Config, out: []cap.Cap.Token) !usize {
+    var n: usize = 0;
+    // Mint the optional high physical range first, as one or more aligned
+    // prefixes. Linuxemu recognizes it by its leading large token so it can
+    // split its allocator at the physical discontinuity.
+    if (config.high_len != 0 and out.len != 0) {
+        var at = std.mem.alignForward(u64, config.high_base, page_bytes);
+        var rem: u64 = config.high_len - (at - config.high_base);
+        while (rem >= page_bytes and n < out.len) {
+            var log: u6 = @intCast(std.math.log2_int(u64, rem));
+            while (log > 12 and (at & ((@as(u64, 1) << log) - 1)) != 0) log -= 1;
+            const bytes = @as(u64, 1) << log;
+            const mem_cap: cap.Cap = .{
+                .target = .{ .shared = .{
+                    .prefix = .{ .start = @intCast(at), .log_size = log },
+                    .read = true,
+                    .write = true,
+                    .execute = false,
+                } },
+                .tag = .mem,
+            };
+            out[n] = try api.mint(mem_cap, id);
+            n += 1;
+            at += bytes;
+            rem -= bytes;
+        }
+    }
     const free_start: u64 = @intCast(@intFromPtr(arena.ptr) + cursor);
     const free_len: u64 = @intCast(arena.len - cursor);
-    var n: usize = 0;
     var at = std.mem.alignForward(u64, free_start, page_bytes);
     var rem: u64 = free_len - (at - free_start);
     while (rem >= page_bytes and n < out.len) {

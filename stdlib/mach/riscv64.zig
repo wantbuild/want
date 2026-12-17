@@ -917,6 +917,29 @@ pub fn install(hart: *Hart, handler: ?TrapHandler) void {
         ::: .{ .t0 = true, .memory = true });
 }
 
+/// tlbIpiCause is a sentinel: this machine has no TLB shootdown IPI.
+pub const tlbIpiCause: u64 = std.math.maxInt(u64);
+pub fn isTlbIpi(cause: u64) bool {
+    _ = cause;
+    return false;
+}
+pub fn sendTlbIpi() void {}
+pub fn currentCore() u32 {
+    return 0;
+}
+
+/// invalidateRange invalidates the whole TLB on RISC-V.
+pub fn invalidateRange(va: u64, len: u64) void {
+    _ = va;
+    _ = len;
+    asm volatile ("sfence.vma zero, zero" ::: .{ .memory = true });
+}
+
+/// flushTlb invalidates every non-global translation.
+pub fn flushTlb() void {
+    asm volatile ("sfence.vma zero, zero" ::: .{ .memory = true });
+}
+
 /// run enters `thread` in user mode with the page table `space`, and returns
 /// when the slice's timer fires or `hart.handler` returns. `ticks` is how long
 /// the slice runs on the `mtime` clock.

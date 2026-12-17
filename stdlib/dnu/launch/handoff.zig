@@ -31,7 +31,7 @@ pub const ptt_slots: u32 = 3;
 /// ptt_pages is how many page-table nodes each bootstrap pool holds (levels 0,
 /// 1, 2). The launcher mints them into the handoff so the first process can map
 /// its own scratch with the ptnode primitives.
-pub const ptt_pages: [3]u16 = .{ 64, 16, 16 };
+pub const ptt_pages: [3]u16 = .{ 4096, 32, 32 };
 
 /// run_header_bytes is the head of a capability run: a u32 live-token count
 /// followed by the tokens. The launcher writes runs into the regions the
@@ -90,7 +90,6 @@ pub fn mountMemoryTable(caps: *svc.cap.Client, io: std.Io, id: cap.Cap.Token, to
     }
     return .{ .end = total, .table = table };
 }
-
 
 /// Handoff is the environment a child process sets itself up from: the mounts
 /// the launcher installed, tagged with the services on them, and the entropy

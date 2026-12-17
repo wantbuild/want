@@ -177,9 +177,37 @@ pub fn build(b: *std.Build) void {
         std.process.exit(1);
     };
     const want_stdlib_wf = b.addWriteFiles();
+    // Build linuxemu for amd64 freestanding and embed it in the stdlib module,
+    // so the Spore `dnu` binding can run Linux guests under vm.amd64_u from
+    // `#embedFile "want:dnu/linuxemu/linuxemu-amd64"` without building the
+    // emulator from inside every target.
+    const dnu_embed_dep = b.dependency("dnu", .{});
+    const linuxemu_embed_exe = b.addExecutable(.{
+        .name = "want-linuxemu-amd64",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/dnu/linuxemu/main.zig"),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .x86_64,
+                .os_tag = .freestanding,
+                .cpu_model = .baseline,
+            }),
+            .optimize = .ReleaseFast,
+            .strip = strip,
+            .imports = &.{
+                .{ .name = "dnu/user", .module = dnu_embed_dep.module("dnu/user") },
+                .{ .name = "dnu/svc", .module = dnu_embed_dep.module("dnu/svc") },
+                .{ .name = "dnu/dev", .module = dnu_embed_dep.module("dnu/dev") },
+                .{ .name = "dnu/boot", .module = dnu_embed_dep.module("dnu/boot") },
+                .{ .name = "dnu/launch", .module = dnu_embed_dep.module("dnu/launch") },
+                .{ .name = "linuxemu", .module = dnu_embed_dep.module("linuxemu_amd64") },
+            },
+        }),
+    });
+    linuxemu_embed_exe.image_base = 0x6000_0000;
+    _ = want_stdlib_wf.addCopyFile(linuxemu_embed_exe.getEmittedBin(), "linuxemu-amd64.elf");
     const want_stdlib_file = want_stdlib_wf.add("want_stdlib.zig", std.fmt.allocPrint(
         b.allocator,
-        "pub const json = \\\\{s}\n;\n",
+        "pub const json = \\\\{s}\n;\npub const linuxemu_amd64 = @embedFile(\"linuxemu-amd64.elf\");\n",
         .{want_stdlib_json},
     ) catch @panic("OOM"));
     const want_stdlib_mod = b.addModule("stdlib", .{
@@ -820,7 +848,6 @@ pub fn build(b: *std.Build) void {
         const step = b.step(group.step, group.desc);
         step.dependOn(&run.step);
     }
-
     // `want` covers the `want` module test (src/want/test.zig) and the
     // application's `cmd` root module (src/cmd/main.zig), since a test
     // executable only covers one module at a time. The `sys` and `exec`
@@ -923,7 +950,8 @@ pub fn build(b: *std.Build) void {
     for (dnu_payload_steps) |payload_step| {
         exec_all_run.step.dependOn(payload_step);
         for (exec_test_runs, exec_test_groups) |run, group| {
-            if (std.mem.eql(u8, group.step, "exec-vm")) run.step.dependOn(payload_step);
+            if (std.mem.eql(u8, group.step, "exec-vm"))
+                run.step.dependOn(payload_step);
         }
     }
 

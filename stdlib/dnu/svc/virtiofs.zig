@@ -1264,6 +1264,30 @@ pub const Client = struct {
         _ = try self.call(io, .access, nodeid, std.mem.asBytes(&ai));
     }
 
+    /// symlink creates a symbolic link `name` under `parent` pointing at
+    /// `target`.
+    pub fn symlink(self: *Client, io: std.Io, parent: u64, name: []const u8, target: []const u8) !EntryOut {
+        var buf: [1024]u8 = undefined;
+        if (name.len + 1 + target.len + 1 > buf.len) return error.NameTooLong;
+        @memcpy(buf[0..name.len], name);
+        buf[name.len] = 0;
+        @memcpy(buf[name.len + 1 ..][0..target.len], target);
+        buf[name.len + 1 + target.len] = 0;
+        const payload = try self.call(io, .symlink, parent, buf[0 .. name.len + 1 + target.len + 1]);
+        return get(EntryOut, payload, 0);
+    }
+
+    /// link creates a hard link `name` under `newparent` to `oldnodeid`.
+    pub fn link(self: *Client, io: std.Io, oldnodeid: u64, newparent: u64, name: []const u8) !EntryOut {
+        var buf: [512]u8 = undefined;
+        if (@sizeOf(LinkIn) + name.len + 1 > buf.len) return error.NameTooLong;
+        put(LinkIn, &buf, 0, .{ .oldnodeid = oldnodeid });
+        @memcpy(buf[@sizeOf(LinkIn)..][0..name.len], name);
+        buf[@sizeOf(LinkIn) + name.len] = 0;
+        const payload = try self.call(io, .link, newparent, buf[0 .. @sizeOf(LinkIn) + name.len + 1]);
+        return get(EntryOut, payload, 0);
+    }
+
     /// rename moves `name` under `parent` to `newname` under `newparent`.
     pub fn rename(self: *Client, io: std.Io, parent: u64, name: []const u8, newparent: u64, newname: []const u8, flags: u32) !void {
         var buf: [1088]u8 = undefined;
@@ -1279,6 +1303,12 @@ pub const Client = struct {
 };
 
 // ---- Memory ---------------------------------------------------------------
+
+fn trimLeadingSlashes(path: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < path.len and path[i] == '/') : (i += 1) {}
+    return path[i..];
+}
 
 /// Memory is the default `Service`: an in-memory tree keyed by FUSE nodeid,
 /// enough to exercise every operation this module implements without a host
@@ -1301,9 +1331,9 @@ pub const Memory = struct {
         data: std.ArrayListUnmanaged(u8) = .empty,
         target: []u8 = &.{},
         parent: u64 = 0,
-        name: []u8 = &.{},
         children: std.StringHashMapUnmanaged(u64) = .empty,
         nlookup: u64 = 0,
+        nlink: u32 = 1,
     };
 
     const Fh = struct {
@@ -1316,7 +1346,7 @@ pub const Memory = struct {
     pub fn init(a: std.mem.Allocator) !Memory {
         var m = Memory{ .a = a };
         const root = try m.a.create(Node);
-        root.* = .{ .kind = .dir, .mode = 0o755, .name = try m.a.dupe(u8, "/") };
+        root.* = .{ .kind = .dir, .mode = 0o755, .nlink = 2 };
         try m.nodes.put(m.a, root_nodeid, root);
         return m;
     }
@@ -1330,6 +1360,69 @@ pub const Memory = struct {
 
     pub fn service(self: *Memory) Service {
         return .init(self, &vtable);
+    }
+
+    /// putFile creates or replaces a regular file at the absolute `path`,
+    /// creating any missing parent directories.
+    pub fn putFile(self: *Memory, path: []const u8, data: []const u8) !void {
+        var rest = trimLeadingSlashes(path);
+        if (rest.len == 0) return error.InvalidPath;
+        var parent: u64 = root_nodeid;
+        while (true) {
+            const slash = std.mem.indexOfScalar(u8, rest, '/');
+            const name = if (slash) |at| rest[0..at] else rest;
+            if (name.len == 0) return error.InvalidPath;
+            if (slash == null) {
+                if (self.child(parent, name)) |n| {
+                    if (n.kind != .file) return error.NotFile;
+                    n.data.clearRetainingCapacity();
+                    try n.data.appendSlice(self.a, data);
+                    return;
+                }
+                const rc = self.addNode(parent, name, .file, 0o644, &.{});
+                if (rc < 0) return switch (rc) {
+                    Errno.exist => error.PathAlreadyExists,
+                    Errno.nomem => error.OutOfMemory,
+                    else => error.InvalidPath,
+                };
+                const id = self.childId(parent, name) orelse return error.InvalidPath;
+                try self.node(id).?.data.appendSlice(self.a, data);
+                return;
+            }
+            if (self.child(parent, name)) |n| {
+                if (n.kind != .dir) return error.NotDir;
+            } else {
+                const rc = self.addNode(parent, name, .dir, 0o755, &.{});
+                if (rc < 0) return switch (rc) {
+                    Errno.nomem => error.OutOfMemory,
+                    else => error.InvalidPath,
+                };
+            }
+            parent = self.childId(parent, name) orelse return error.InvalidPath;
+            rest = trimLeadingSlashes(rest[slash.? + 1 ..]);
+            if (rest.len == 0) return error.InvalidPath;
+        }
+    }
+
+    /// getFile returns the contents of the regular file at `path`, or null.
+    pub fn getFile(self: *Memory, path: []const u8) ?[]const u8 {
+        var parent: u64 = root_nodeid;
+        var rest = trimLeadingSlashes(path);
+        if (rest.len == 0) return null;
+        while (true) {
+            const slash = std.mem.indexOfScalar(u8, rest, '/');
+            const name = if (slash) |at| rest[0..at] else rest;
+            const id = self.childId(parent, name) orelse return null;
+            const n = self.node(id) orelse return null;
+            if (slash == null) {
+                if (n.kind != .file) return null;
+                return n.data.items;
+            }
+            if (n.kind != .dir) return null;
+            parent = id;
+            rest = trimLeadingSlashes(rest[slash.? + 1 ..]);
+            if (rest.len == 0) return null;
+        }
     }
 
     const vtable = Service.VTable{
@@ -1399,7 +1492,7 @@ pub const Memory = struct {
             .mtime = self.clock,
             .ctime = self.clock,
             .mode = typ | (n.mode & 0o7777),
-            .nlink = if (n.kind == .dir) 2 else 1,
+            .nlink = n.nlink,
             .uid = n.uid,
             .gid = n.gid,
             .blksize = 4096,
@@ -1425,14 +1518,9 @@ pub const Memory = struct {
         if (p.children.contains(name)) return Errno.exist;
 
         const n = self.a.create(Node) catch return Errno.nomem;
-        const key = self.a.dupe(u8, name) catch {
-            self.a.destroy(n);
-            return Errno.nomem;
-        };
-        n.* = .{ .kind = kind, .mode = mode, .parent = parent, .name = key };
+        n.* = .{ .kind = kind, .mode = mode, .parent = parent, .nlink = if (kind == .dir) 2 else 1 };
         if (target.len != 0) {
             n.target = self.a.dupe(u8, target) catch {
-                self.a.free(key);
                 self.a.destroy(n);
                 return Errno.nomem;
             };
@@ -1442,7 +1530,13 @@ pub const Memory = struct {
             self.freeNode(n);
             return Errno.nomem;
         };
-        p.children.put(self.a, n.name, id) catch {
+        const key = self.a.dupe(u8, name) catch {
+            _ = self.nodes.remove(id);
+            self.freeNode(n);
+            return Errno.nomem;
+        };
+        p.children.put(self.a, key, id) catch {
+            self.a.free(key);
             _ = self.nodes.remove(id);
             self.freeNode(n);
             return Errno.nomem;
@@ -1451,21 +1545,28 @@ pub const Memory = struct {
         return 0;
     }
 
-    /// removeNode detaches and frees child `name` of `parent`.
+    /// removeNode detaches child `name` of `parent`, freeing the node once its
+    /// last directory entry is gone.
     fn removeNode(self: *Memory, parent: u64, name: []const u8) i32 {
         const p = self.nodes.get(parent) orelse return Errno.noent;
         if (p.kind != .dir) return Errno.notdir;
-        const id = p.children.get(name) orelse return Errno.noent;
-        _ = p.children.fetchRemove(name);
-        const kv = self.nodes.fetchRemove(id) orelse return Errno.noent;
-        self.freeNode(kv.value);
+        const entry = p.children.fetchRemove(name) orelse return Errno.noent;
+        self.a.free(entry.key);
+        const n = self.nodes.get(entry.value) orelse return Errno.noent;
+        if (n.kind != .dir and n.nlink > 1) {
+            n.nlink -= 1;
+            return 0;
+        }
+        _ = self.nodes.fetchRemove(entry.value);
+        self.freeNode(n);
         return 0;
     }
 
     fn freeNode(self: *Memory, n: *Node) void {
-        self.a.free(n.name);
         self.a.free(n.target);
         n.data.deinit(self.a);
+        var it = n.children.keyIterator();
+        while (it.next()) |key| self.a.free(key.*);
         n.children.deinit(self.a);
         self.a.destroy(n);
     }
@@ -1593,24 +1694,36 @@ pub const Memory = struct {
             _ = self.removeNode(newparent, newname);
         }
         const p = self.nodes.get(parent).?;
-        _ = p.children.fetchRemove(name);
         const new_key = self.a.dupe(u8, newname) catch return Errno.nomem;
-        self.a.free(c.name);
-        c.name = new_key;
-        c.parent = newparent;
-        np.children.put(self.a, c.name, id) catch return Errno.nomem;
+        const old = p.children.fetchRemove(name) orelse {
+            self.a.free(new_key);
+            return Errno.noent;
+        };
+        self.a.free(old.key);
+        np.children.put(self.a, new_key, id) catch {
+            self.a.free(new_key);
+            return Errno.nomem;
+        };
+        if (c.kind == .dir) c.parent = newparent;
         return 0;
     }
 
     fn linkFn(ctx: ?*anyopaque, nodeid: u64, newparent: u64, name: []const u8, out: *EntryOut) i32 {
-        // Hard links would give a node two names; the in-memory tree keeps one,
-        // so they are not supported in the first cut.
-        _ = ctx;
-        _ = nodeid;
-        _ = newparent;
-        _ = name;
-        _ = out;
-        return Errno.opnotsupp;
+        const self = mem(ctx);
+        const n = self.node(nodeid) orelse return Errno.noent;
+        if (n.kind == .dir) return Errno.perm;
+        const np = self.nodes.get(newparent) orelse return Errno.noent;
+        if (np.kind != .dir) return Errno.notdir;
+        if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) return Errno.inval;
+        if (np.children.contains(name)) return Errno.exist;
+        const key = self.a.dupe(u8, name) catch return Errno.nomem;
+        np.children.put(self.a, key, nodeid) catch {
+            self.a.free(key);
+            return Errno.nomem;
+        };
+        n.nlink += 1;
+        out.* = self.entryOf(nodeid, n);
+        return 0;
     }
 
     fn openFn(ctx: ?*anyopaque, nodeid: u64, in: *const OpenIn, out: *OpenOut) i32 {

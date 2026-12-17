@@ -12,9 +12,12 @@
  * there on -- the GDT, IDT, TSS, trap vector, and `syscall` entry -- is the
  * machine runtime in `mach/amd64.zig`, exactly as riscv64.zig holds it.
  *
- * The boot page tables identity-map the low 1 GiB and map the same 1 GiB at
- * `KERNEL_VMA`. Every guest page table copies the high PML4 entry, so the
- * kernel's code and data stay mapped while a guest CR3 is active.
+ * The boot page tables identity-map the low 2 GiB and map the same 2 GiB at
+ * `KERNEL_VMA`, plus a 1 GiB window at KERNEL_VMA-2GiB for physical 2..3 GiB
+ * and a 2 GiB window at the base of the PML4[511] range for physical 4..6 GiB
+ * (QEMU `pc`'s PCI hole sits between them). Every guest page table copies the
+ * high PML4 entry, so the kernel's code and data stay mapped while a guest CR3
+ * is active.
  */
 
 .set MB_MAGIC, 0x1BADB002
@@ -54,10 +57,10 @@ _start:
 
     lgdt amd64_gdt_desc
 
-    /* Zero the five static page tables (20 KiB = 5120 dwords). */
+    /* Zero the nine static page tables (36 KiB = 9216 dwords). */
     xorl %eax, %eax
     movl $amd64_boot_pml4, %edi
-    movl $5120, %ecx
+    movl $9216, %ecx
     rep stosl
 
     /* PML4[0] -> low PDPT; PDPT[0] -> the 2 MiB-page PD. */
@@ -67,16 +70,35 @@ _start:
     movl $amd64_boot_pd, %eax
     orl $0x3, %eax
     movl %eax, amd64_boot_pdpt_lo
+    movl $amd64_boot_pd2, %eax
+    orl $0x3, %eax
+    movl %eax, amd64_boot_pdpt_lo + 1 * 8
 
-    /* PML4[511] -> high PDPT; PDPT[510] -> the same PD at KERNEL_VMA. */
+    /* PML4[511] -> high PDPT; PDPT[510] -> the same PD at KERNEL_VMA and
+     * PDPT[511] -> PD2 covering the second GiB (physical 1 GiB..2 GiB).
+     * PDPT[508] maps physical 2..3 GiB at KERNEL_VMA-2GiB so the kernel's
+     * high alias reaches the full scratch arena below QEMU's PCI hole. */
     movl $amd64_boot_pdpt_hi, %eax
     orl $0x3, %eax
     movl %eax, amd64_boot_pml4 + 511 * 8
     movl $amd64_boot_pd, %eax
     orl $0x3, %eax
     movl %eax, amd64_boot_pdpt_hi + 510 * 8
+    movl $amd64_boot_pd2, %eax
+    orl $0x3, %eax
+    movl %eax, amd64_boot_pdpt_hi + 511 * 8
+    movl $amd64_boot_pd3, %eax
+    orl $0x3, %eax
+    movl %eax, amd64_boot_pdpt_hi + 508 * 8
+    movl $amd64_boot_pd4, %eax
+    orl $0x3, %eax
+    movl %eax, amd64_boot_pdpt_hi
+    movl $amd64_boot_pd5, %eax
+    orl $0x3, %eax
+    movl %eax, amd64_boot_pdpt_hi + 1 * 8
 
-    /* The 2 MiB-page PD maps the low 1 GiB identity. */
+    /* The 2 MiB-page PD maps the low 1 GiB identity and PD2 maps the next
+     * GiB at its high alias. */
     xorl %ecx, %ecx
 1:
     movl %ecx, %eax
@@ -84,6 +106,30 @@ _start:
     orl $0x83, %eax
     movl %eax, amd64_boot_pd(,%ecx,8)
     movl $0, amd64_boot_pd + 4(,%ecx,8)
+    leal 512(%ecx), %edx
+    shll $21, %edx
+    orl $0x83, %edx
+    movl %edx, amd64_boot_pd2(,%ecx,8)
+    movl $0, amd64_boot_pd2 + 4(,%ecx,8)
+    leal 1024(%ecx), %edx
+    shll $21, %edx
+    orl $0x83, %edx
+    movl %edx, amd64_boot_pd3(,%ecx,8)
+    movl $0, amd64_boot_pd3 + 4(,%ecx,8)
+    leal 2048(%ecx), %esi
+    movl %esi, %edx
+    shll $21, %edx
+    orl $0x83, %edx
+    movl %edx, amd64_boot_pd4(,%ecx,8)
+    shrl $11, %esi
+    movl %esi, amd64_boot_pd4 + 4(,%ecx,8)
+    leal 2560(%ecx), %esi
+    movl %esi, %edx
+    shll $21, %edx
+    orl $0x83, %edx
+    movl %edx, amd64_boot_pd5(,%ecx,8)
+    shrl $11, %esi
+    movl %esi, amd64_boot_pd5 + 4(,%ecx,8)
     incl %ecx
     cmpl $512, %ecx
     jne 1b
@@ -93,6 +139,11 @@ _start:
     movl $amd64_boot_lapic_pd, %eax
     orl $0x3, %eax
     movl %eax, amd64_boot_pdpt_lo + 3 * 8
+    /* Also map it in the kernel high half at PDPT_hi[509], so guest page
+     * tables (which copy the high-half PML4 entries) still reach the local
+     * APIC for IPIs and EOI. The resulting virtual address is lapic_va in
+     * mach/amd64.zig. */
+    movl %eax, amd64_boot_pdpt_hi + 509 * 8
     movl $0xFEE00093, %eax
     movl %eax, amd64_boot_lapic_pd + 503 * 8
     movl $0, amd64_boot_lapic_pd + 503 * 8 + 4
@@ -156,6 +207,14 @@ amd64_boot_pdpt_lo:
 amd64_boot_pdpt_hi:
     .space 4096
 amd64_boot_pd:
+    .space 4096
+amd64_boot_pd2:
+    .space 4096
+amd64_boot_pd3:
+    .space 4096
+amd64_boot_pd4:
+    .space 4096
+amd64_boot_pd5:
     .space 4096
 amd64_boot_lapic_pd:
     .space 4096

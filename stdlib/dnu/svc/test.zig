@@ -179,6 +179,20 @@ fn ptnodeDeleteStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode
 
 /// blockToken seals a one-page memory capability for `iden`, the shape the
 /// capability service requires a `create` to carry.
+fn tlbFlushStub(ctx: ?*anyopaque, caller_id: cap.Identity, addr: u64, len: u64) cap.Error!void {
+    _ = ctx;
+    _ = caller_id;
+    _ = addr;
+    _ = len;
+}
+
+fn ptnodeDeleteRangeStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16, count: u16) cap.Error!void {
+    var i: u16 = 0;
+    while (i < count) : (i += 1) {
+        try ptnodeDeleteStub(ctx, caller_id, node, index, slot + i);
+    }
+}
+
 fn blockToken(secret: *[32]u8, iden: cap.Identity, prefix: cap.MemPrefix) cap.Cap.Token {
     const c: cap.Cap = .{ .target = .{ .shared = .{
         .prefix = prefix,
@@ -247,6 +261,8 @@ const TestSpace = struct {
         .ptnode_get = ptnodeGetStub,
         .ptnode_list = ptnodeListStub,
         .ptnode_delete = ptnodeDeleteStub,
+        .ptnode_delete_range = ptnodeDeleteRangeStub,
+        .tlb_flush = tlbFlushStub,
     };
 
     fn handler(self: *TestSpace) cap.Service(mach.Thread) {
@@ -1655,7 +1671,6 @@ test "cap server mints hardware spans and mounts them as one mount" {
     var bad = tok;
     bad[0] ^= 1;
     try testing.expectError(error.AuthenticationFailed, cap.Cap.decrypt(&cap.deriveKey(server.secret, 5), bad));
-
 
 }
 

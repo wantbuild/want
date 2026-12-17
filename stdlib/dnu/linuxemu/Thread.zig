@@ -17,6 +17,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const svc = @import("dnu/svc");
 const dev = @import("dnu/dev");
+const user = @import("dnu/user");
 const linux = @import("linux");
 const Process = @import("Process.zig");
 
@@ -49,6 +50,22 @@ exit_status: u64 = 0,
 /// syscall will answer later (0 when none is pending).
 req: u64 = 0,
 blocked_req: u64 = 0,
+/// wait_id is an outstanding capability waitFor watching this task for a
+/// synchronous fault while it runs in user mode.
+wait_id: ?u64 = null,
+/// clear_child_tid is the guest address set by `set_tid_address` or
+/// `clone(CLONE_CHILD_CLEARTID)`: on thread exit the kernel stores zero there
+/// and wakes a futex waiter.
+clear_child_tid: u64 = 0,
+/// last syscall and arguments, for deadlock diagnostics.
+last_op: u64 = 0,
+last_args: [6]u64 = @splat(0),
+/// compute_slot indexes the slice of Linuxemu's compute round assigned to
+/// this thread's environment; null until scheduled.
+compute_slot: ?usize = null,
+/// slot is this thread's index in the owning Process's thread table, so an
+/// exiting thread can return its slot for reuse.
+slot: usize = 0,
 
 /// init builds the thread over `process` and its queue memory.
 pub fn init(self: *Thread, process: *Process, queue: []u8) void {
@@ -103,13 +120,16 @@ fn call5(ud: ?*anyopaque, io: std.Io, id: u64, op: u64, a0: u64, a1: u64, a2: u6
 fn call6(userdata: ?*anyopaque, io: std.Io, req_id: u64, op: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) ?ecall.RespBody {
     _ = io;
     const self = threadOf(userdata);
+    const args = [6]u64{ a0, a1, a2, a3, a4, a5 };
     self.req = req_id;
-    return switch (self.service().call(op, .{ a0, a1, a2, a3, a4, a5 })) {
+    self.last_op = op;
+    self.last_args = args;
+    const result = self.service().call(op, args);
+    return switch (result) {
         .value => |v| ecall.RespBody.init(&.{v}),
         .parked => null,
     };
 }
-
 
 fn mkdirat(ctx: ?*anyopaque, dirfd: u64, path: u64, mode: u64) linux.Result {
     const t = threadOf(ctx);
@@ -141,9 +161,36 @@ fn dup2(ctx: ?*anyopaque, oldfd: u64, newfd: u64) linux.Result {
     return Process.result(t.process.sysDup2(oldfd, newfd));
 }
 
+fn dup(ctx: ?*anyopaque, oldfd: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysDup(oldfd));
+}
+
+fn dup3(ctx: ?*anyopaque, oldfd: u64, newfd: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysDup3(oldfd, newfd, flags));
+}
+
+fn fcntl(ctx: ?*anyopaque, fd: u64, cmd: u64, arg: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFcntl(fd, cmd, arg));
+}
+
 fn pipe2(ctx: ?*anyopaque, fds: u64, flags: u64) linux.Result {
     const t = threadOf(ctx);
     return Process.result(t.process.sysPipe2(fds, flags));
+}
+
+fn poll(ctx: ?*anyopaque, fds: u64, nfds: u64, timeout: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysPoll(t, fds, nfds, timeout));
+}
+
+fn ppoll(ctx: ?*anyopaque, fds: u64, nfds: u64, tmo: u64, sigmask: u64, sigsetsize: u64) linux.Result {
+    const t = threadOf(ctx);
+    _ = sigmask;
+    _ = sigsetsize;
+    return Process.result(t.process.sysPpoll(t, fds, nfds, tmo));
 }
 
 fn execve(ctx: ?*anyopaque, path: u64, argv: u64, envp: u64) linux.Result {
@@ -168,6 +215,11 @@ fn munmap(ctx: ?*anyopaque, addr: u64, len: u64) linux.Result {
     return Process.result(t.process.sysMunmap(addr, len));
 }
 
+fn copyFileRange(ctx: ?*anyopaque, fd_in: u64, off_in: u64, fd_out: u64, off_out: u64, len: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysCopyFileRange(fd_in, off_in, fd_out, off_out, len, flags));
+}
+
 fn pwritev(ctx: ?*anyopaque, fd: u64, iov: u64, count: u64, offset: u64) linux.Result {
     const t = threadOf(ctx);
     return Process.result(t.process.sysPwritev(fd, iov, count, offset));
@@ -175,7 +227,7 @@ fn pwritev(ctx: ?*anyopaque, fd: u64, iov: u64, count: u64, offset: u64) linux.R
 
 fn readv(ctx: ?*anyopaque, fd: u64, iov: u64, count: u64) linux.Result {
     const t = threadOf(ctx);
-    return Process.result(t.process.sysReadv(fd, iov, count));
+    return Process.result(t.process.sysReadv(t, fd, iov, count));
 }
 
 fn preadv(ctx: ?*anyopaque, fd: u64, iov: u64, count: u64, offset: u64) linux.Result {
@@ -193,10 +245,102 @@ fn ftruncate(ctx: ?*anyopaque, fd: u64, len: u64) linux.Result {
     return Process.result(t.process.sysFtruncate(fd, len));
 }
 
+fn truncate(ctx: ?*anyopaque, path: u64, len: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysTruncate(path, len));
+}
+
+fn fsync(ctx: ?*anyopaque, fd: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFsync(fd, false));
+}
+
+fn fdatasync(ctx: ?*anyopaque, fd: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFsync(fd, true));
+}
+
+fn fchmod(ctx: ?*anyopaque, fd: u64, mode: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFchmod(fd, mode));
+}
+
+fn fchmodat(ctx: ?*anyopaque, dirfd: u64, path: u64, mode: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFchmodat(dirfd, path, mode, flags));
+}
+
+fn fchown(ctx: ?*anyopaque, fd: u64, uid: u64, gid: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFchown(fd, uid, gid));
+}
+
+fn fchownat(ctx: ?*anyopaque, dirfd: u64, path: u64, uid: u64, gid: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFchownat(dirfd, path, uid, gid, flags));
+}
+
+fn renameat(ctx: ?*anyopaque, olddir: u64, oldpath: u64, newdir: u64, newpath: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysRenameat(olddir, oldpath, newdir, newpath, 0));
+}
+
+fn renameat2(ctx: ?*anyopaque, olddir: u64, oldpath: u64, newdir: u64, newpath: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysRenameat(olddir, oldpath, newdir, newpath, flags));
+}
+
+fn linkat(ctx: ?*anyopaque, olddir: u64, oldpath: u64, newdir: u64, newpath: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysLinkat(olddir, oldpath, newdir, newpath, flags));
+}
+
+fn symlinkat(ctx: ?*anyopaque, target: u64, newdir: u64, path: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysSymlinkat(target, newdir, path));
+}
+
+fn utimensat(ctx: ?*anyopaque, dirfd: u64, path: u64, times: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysUtimensat(dirfd, path, times, flags));
+}
+
+fn fallocate(ctx: ?*anyopaque, fd: u64, mode: u64, off: u64, len: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysFallocate(fd, mode, off, len));
+}
+
+fn signalThread(ctx: ?*anyopaque, tid: u64, sig: u64) linux.Result {
+    const t = threadOf(ctx);
+    if (sig == 0) return .{ .value = 0 };
+    // No handlers are delivered, so a terminating signal ends the process.
+    const ignored = sig == 17 or sig == 18 or sig == 23 or sig == 28 or sig == 19;
+    if (!ignored and (tid == t.tid or tid == t.process.root.tid or tid == 0)) {
+        return Process.result(t.process.sysExit(t, true, 128 + sig));
+    }
+    return .{ .value = 0 };
+}
+
+fn kill(ctx: ?*anyopaque, pid: u64, sig: u64) linux.Result {
+    return signalThread(ctx, pid, sig);
+}
+
+fn tkill(ctx: ?*anyopaque, tid: u64, sig: u64) linux.Result {
+    return signalThread(ctx, tid, sig);
+}
+
+fn tgkill(ctx: ?*anyopaque, tgid: u64, tid: u64, sig: u64) linux.Result {
+    _ = tgid;
+    return signalThread(ctx, tid, sig);
+}
+
 /// reply answers a syscall this thread deferred.
 pub fn reply(self: *Thread, io: std.Io, req_id: u64, value: u64) void {
     self.server.reply(io, req_id, ecall.RespBody.init(&.{value})) catch {};
     self.blocked_req = 0;
+    // The waking thread may be parked on another core. Notifying an unmapped
+    // address makes the kernel kick every core's idle loop.
+    user.notify(Process.wake_all_addr, 1);
 }
 
 fn threadOf(ctx: ?*anyopaque) *Thread {
@@ -218,8 +362,23 @@ const vtable = linux.Service.VTable{
     .epoll_create1 = epollCreate1,
     .epoll_ctl = ok4,
     .epoll_pwait = ok6,
+    .poll = poll,
+    .ppoll = ppoll,
     .close = close,
     .ftruncate = ftruncate,
+    .truncate = truncate,
+    .fsync = fsync,
+    .fdatasync = fdatasync,
+    .fchmod = fchmod,
+    .fchmodat = fchmodat,
+    .fchown = fchown,
+    .fchownat = fchownat,
+    .renameat = renameat,
+    .renameat2 = renameat2,
+    .linkat = linkat,
+    .symlinkat = symlinkat,
+    .utimensat = utimensat,
+    .fallocate = fallocate,
     .lseek = lseek,
     .openat = openat,
     .faccessat = faccessat,
@@ -234,18 +393,19 @@ const vtable = linux.Service.VTable{
     .getdents64 = getdents64,
     .getcwd = getcwd,
     .flock = ok2,
-    .fcntl = ok3,
-    .ioctl = einval3,
-    .dup = arg0_1,
-    .dup3 = arg0_3,
+    .fcntl = fcntl,
+    .copy_file_range = copyFileRange,
+    .ioctl = enotty3,
+    .dup = dup,
+    .dup3 = dup3,
     .pipe2 = pipe2,
     .mmap = mmap,
     .munmap = munmap,
     .mprotect = mprotect,
     .mremap = mremap,
-    .msync = ok3,
+    .msync = msync,
     .mlock = ok2,
-    .madvise = ok3,
+    .madvise = madvise,
     .brk = brk,
     .futex = futex,
     .nanosleep = nanosleep,
@@ -262,7 +422,7 @@ const vtable = linux.Service.VTable{
     .geteuid = ok0,
     .getgid = ok0,
     .getegid = ok0,
-    .set_tid_address = gettid1,
+    .set_tid_address = setTidAddress,
     .arch_prctl = archPrctl,
     .set_robust_list = ok2,
     .get_robust_list = ok3,
@@ -271,9 +431,9 @@ const vtable = linux.Service.VTable{
     .sigaltstack = ok2,
     .rt_sigreturn = ok0,
     .rt_sigsuspend = ok2,
-    .kill = ok2,
-    .tkill = ok2,
-    .tgkill = ok3,
+    .kill = kill,
+    .tkill = tkill,
+    .tgkill = tgkill,
     .prctl = ok5,
     .setpgid = ok2,
     .getpgid = ok1,
@@ -281,6 +441,7 @@ const vtable = linux.Service.VTable{
     .setsid = ok0,
     .prlimit64 = prlimit64,
     .getrandom = getrandom,
+    .rseq = rseq,
     .riscv_hwprobe = ok5,
     .uname = uname,
     .sysinfo = sysinfo,
@@ -371,6 +532,14 @@ fn noent1(ctx: ?*anyopaque, a0: u64) linux.Result {
     return .{ .value = errno(E.NOENT) };
 }
 
+fn enotty3(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) linux.Result {
+    _ = ctx;
+    _ = a0;
+    _ = a1;
+    _ = a2;
+    return .{ .value = errno(E.NOTTY) };
+}
+
 fn einval3(ctx: ?*anyopaque, a0: u64, a1: u64, a2: u64) linux.Result {
     _ = ctx;
     _ = a0;
@@ -399,19 +568,20 @@ fn gettid0(ctx: ?*anyopaque) linux.Result {
     return .{ .value = threadOf(ctx).tid };
 }
 
-fn gettid1(ctx: ?*anyopaque, a0: u64) linux.Result {
-    _ = a0;
-    return .{ .value = threadOf(ctx).tid };
+fn setTidAddress(ctx: ?*anyopaque, ptr: u64) linux.Result {
+    const t = threadOf(ctx);
+    t.clear_child_tid = ptr;
+    return .{ .value = t.tid };
 }
 
 fn write(ctx: ?*anyopaque, fd: u64, buf: u64, len: u64) linux.Result {
     const t = threadOf(ctx);
-    return Process.result(t.process.sysWrite(fd, buf, len));
+    return Process.result(t.process.sysWrite(t, fd, buf, len));
 }
 
 fn writev(ctx: ?*anyopaque, fd: u64, iov: u64, cnt: u64) linux.Result {
     const t = threadOf(ctx);
-    return Process.result(t.process.sysWritev(fd, iov, cnt));
+    return Process.result(t.process.sysWritev(t, fd, iov, cnt));
 }
 
 fn syntheticFd2(ctx: ?*anyopaque, a0: u64, a1: u64) linux.Result {
@@ -508,11 +678,14 @@ fn getdents64(ctx: ?*anyopaque, fd: u64, buf: u64, len: u64) linux.Result {
     return Process.result(t.process.sysGetdents64(fd, buf, len));
 }
 
+fn madvise(ctx: ?*anyopaque, addr: u64, len: u64, advice: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysMadvise(addr, len, advice));
+}
+
 fn mmap(ctx: ?*anyopaque, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) linux.Result {
     const t = threadOf(ctx);
-    _ = fd;
-    _ = off;
-    return Process.result(t.process.sysMmap(addr, len, prot, flags));
+    return Process.result(t.process.sysMmap(addr, len, prot, flags, fd, off));
 }
 
 fn mprotect(ctx: ?*anyopaque, addr: u64, len: u64, prot: u64) linux.Result {
@@ -527,16 +700,18 @@ fn brk(ctx: ?*anyopaque, addr: u64) linux.Result {
 
 fn futex(ctx: ?*anyopaque, addr: u64, op: u64, val: u64, timeout: u64, addr2: u64, val3: u64) linux.Result {
     const t = threadOf(ctx);
-    _ = timeout;
-    _ = addr2;
-    _ = val3;
-    return Process.result(t.process.sysFutex(t, addr, op, val));
+    return Process.result(t.process.sysFutex(t, addr, op, val, timeout, addr2, val3));
 }
 
 fn nanosleep(ctx: ?*anyopaque, req: u64, rem: u64) linux.Result {
     const t = threadOf(ctx);
     _ = rem;
-    return Process.result(t.process.sysNanosleep(req));
+    return Process.result(t.process.sysNanosleep(t, req));
+}
+
+fn msync(ctx: ?*anyopaque, addr: u64, len: u64, flags: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysMsync(addr, len, flags));
 }
 
 fn clock_nanosleep(ctx: ?*anyopaque, clockid: u64, flags: u64, req: u64, rem: u64) linux.Result {
@@ -544,7 +719,7 @@ fn clock_nanosleep(ctx: ?*anyopaque, clockid: u64, flags: u64, req: u64, rem: u6
     _ = clockid;
     _ = flags;
     _ = rem;
-    return Process.result(t.process.sysNanosleep(req));
+    return Process.result(t.process.sysNanosleep(t, req));
 }
 
 fn clock_gettime(ctx: ?*anyopaque, clockid: u64, tp: u64) linux.Result {
@@ -566,9 +741,12 @@ fn sched_getaffinity(ctx: ?*anyopaque, pid: u64, size: u64, mask: u64) linux.Res
 fn prlimit64(ctx: ?*anyopaque, pid: u64, resource: u64, new: u64, old: u64) linux.Result {
     const t = threadOf(ctx);
     _ = pid;
-    _ = resource;
-    _ = new;
-    return Process.result(t.process.sysPrlimit64(old));
+    return Process.result(t.process.sysPrlimit64(resource, new, old));
+}
+
+fn rseq(ctx: ?*anyopaque, ptr: u64, len: u64, flags: u64, sig: u64) linux.Result {
+    const t = threadOf(ctx);
+    return Process.result(t.process.sysRseq(ptr, len, flags, sig));
 }
 
 fn getrandom(ctx: ?*anyopaque, buf: u64, len: u64, flags: u64) linux.Result {
@@ -587,8 +765,12 @@ fn sysinfo(ctx: ?*anyopaque, buf: u64) linux.Result {
     return Process.result(t.process.sysSysinfo(buf));
 }
 
-fn clone(ctx: ?*anyopaque, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) linux.Result {
+fn clone(ctx: ?*anyopaque, flags: u64, stack: u64, ptid: u64, a3: u64, a4: u64) linux.Result {
     const t = threadOf(ctx);
+    // x86_64 clone passes (ptid, ctid, tls); riscv64 uses the generic Linux
+    // order (ptid, tls, ctid).
+    const ctid = if (builtin.cpu.arch == .x86_64) a3 else a4;
+    const tls = if (builtin.cpu.arch == .x86_64) a4 else a3;
     return Process.result(t.process.sysClone(t, flags, stack, ptid, ctid, tls));
 }
 

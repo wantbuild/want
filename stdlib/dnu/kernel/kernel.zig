@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const dev = @import("dnu/dev");
 const faayn = @import("dnu/faayn");
 const mach = @import("dnu/mach");
@@ -36,6 +37,13 @@ const EnvTable = RadixTable(*align(Space.PAGE_BYTES) VMEnv);
 const ROOT_LEVEL: u4 = 3;
 const max_watchers: usize = 64;
 const AWAIT_TOO_MANY: u32 = faayn.await_too_many;
+
+/// active_kernel lets contended spinlocks, via the mach TLB service hook,
+/// acknowledge an in-flight TLB shootdown on the core they are spinning on.
+var active_kernel: ?*Kernel = null;
+fn tlbServiceHook() void {
+    if (active_kernel) |k| k.serviceTlbShootdown(mach.currentCore());
+}
 
 /// Env is the environment that the kernel requires to run.
 pub const Env = struct {
@@ -100,7 +108,10 @@ const Spin = struct {
     mu: std.atomic.Mutex = .unlocked,
 
     fn lock(self: *Spin) void {
-        while (!self.mu.tryLock()) {}
+        while (!self.mu.tryLock()) {
+            mach.serviceTlbShootdown();
+            std.atomic.spinLoopHint();
+        }
     }
 
     fn tryLock(self: *Spin) bool {
@@ -139,6 +150,15 @@ pub const Kernel = struct {
     refcounts: Refcounts,
     /// cores is one scheduler per core.
     cores: []Core,
+    /// tlb_mu serializes cross-core TLB shootdowns.
+    tlb_mu: std.atomic.Mutex = .unlocked,
+    /// tlb_epoch is incremented for each shootdown and published to all cores.
+    tlb_epoch: std.atomic.Value(u64) = .init(0),
+    /// tlb_addr and tlb_len describe the range of the current shootdown.
+    tlb_addr: u64 = 0,
+    tlb_len: u64 = 0,
+    /// tlb_acked records the last shootdown epoch each core has flushed.
+    tlb_acked: []std.atomic.Value(u64) = &.{},
     /// envs_mu guards `envs`. Environments are removed by `destroy`, so a
     /// pointer returned by `lookup` is only valid while the caller's operation
     /// holds the environment lock and the identity has not been destroyed.
@@ -169,6 +189,7 @@ pub const Kernel = struct {
     /// init makes a kernel with `num_cores` schedulers. `random` fills the cap
     /// secret, so the caller decides where randomness comes from.
     pub fn init(env: Env, num_cores: u32, config: Config) !Kernel {
+        mach.setTlbServiceHook(&tlbServiceHook);
         const a = env.allocator;
         const secret = try a.create([32]u8);
         errdefer a.destroy(secret);
@@ -186,16 +207,19 @@ pub const Kernel = struct {
                 .local = .{ .pos = 0 },
             };
         }
+        const tlb_acked = try a.alloc(std.atomic.Value(u64), num_cores);
+        for (tlb_acked) |*slot| slot.* = .init(0);
         return .{
             .env = env,
             .a = a,
             .secret = secret,
             .config = config,
             .cores = cores,
+            .tlb_acked = tlb_acked,
             .envs = EnvTable.init(a),
             .wake_pubsub = wake_pubsub,
             .ecall_pubsub = ecall_pubsub,
-            .refcounts = .init(a),
+            .refcounts = try Refcounts.init(a),
             .irq_routes = IrqRoutes.init(a),
         };
     }
@@ -203,6 +227,7 @@ pub const Kernel = struct {
     pub fn deinit(self: *Kernel) void {
         const Cleanup = struct {
             fn run(k: *Kernel, env: *VMEnv) void {
+                if (env.cap) |*srv| srv.deinitPending();
                 if (env.cap_buf) |buf| k.a.free(buf);
                 env.vm.space.deinit();
             }
@@ -215,9 +240,65 @@ pub const Kernel = struct {
         self.a.destroy(self.ecall_pubsub);
         for (self.cores) |*core| core.shared.sched.deinit();
         self.a.free(self.cores);
+        self.a.free(self.tlb_acked);
         std.crypto.secureZero(u8, self.secret);
         self.a.destroy(self.secret);
         self.* = undefined;
+    }
+
+    /// flushLocal invalidates `[addr, addr + len)` on the calling core.
+    fn flushLocal(addr: u64, len: u64) void {
+        if (len == 0) return;
+        if (len >= 64 * Space.PAGE_BYTES) {
+            mach.flushTlb();
+        } else {
+            mach.invalidateRange(addr, len);
+        }
+    }
+
+    /// serviceTlbShootdown flushes the current shootdown on `core_id` and
+    /// records that this core has observed it.
+    fn serviceTlbShootdown(self: *Kernel, core_id: u32) void {
+        if (core_id >= self.tlb_acked.len) return;
+        const epoch = self.tlb_epoch.load(.acquire);
+        if (epoch == 0) return;
+        if (self.tlb_acked[core_id].load(.acquire) == epoch) return;
+        const addr = self.tlb_addr;
+        const len = self.tlb_len;
+        flushLocal(addr, len);
+        self.tlb_acked[core_id].store(epoch, .release);
+    }
+
+    /// shootdownTlb invalidates `[addr, addr + len)` on every core. It sends an
+    /// IPI to guest-running cores and wakes idle run loops so each core notices
+    /// the pending epoch and acknowledges it before the caller returns.
+    pub fn shootdownTlb(self: *Kernel, addr: u64, len: u64) void {
+        if (len == 0) return;
+        active_kernel = self;
+        if (builtin.os.tag != .freestanding or self.cores.len <= 1) {
+            flushLocal(addr, len);
+            return;
+        }
+        const self_core = mach.currentCore();
+        while (!self.tlb_mu.tryLock()) {
+            self.serviceTlbShootdown(self_core);
+            std.atomic.spinLoopHint();
+        }
+        defer self.tlb_mu.unlock();
+        const epoch = self.tlb_epoch.load(.monotonic) +% 1;
+        self.tlb_addr = addr;
+        self.tlb_len = len;
+        flushLocal(addr, len);
+        self.tlb_epoch.store(epoch, .release);
+        self.wakeAll();
+        mach.sendTlbIpi();
+        var core_id: u32 = 0;
+        while (core_id < self.cores.len) : (core_id += 1) {
+            if (core_id == self_core) continue;
+            while (self.tlb_acked[core_id].load(.acquire) != epoch) {
+                std.atomic.spinLoopHint();
+            }
+        }
     }
 
     /// run drives the round-robin schedule on `core_id` until the kernel shuts
@@ -225,9 +306,11 @@ pub const Kernel = struct {
     /// that makes work for it is responsible for waking it.
     pub fn run(self: *Kernel, core_id: u32) !void {
         if (core_id >= self.cores.len) return error.CoreNotFound;
+        active_kernel = self;
         const core = &self.cores[core_id];
         while (!self.shutdown.load(.acquire)) {
             core.wake_pending.store(false, .release);
+            self.serviceTlbShootdown(core_id);
             // The kernel runs with interrupts disabled, so a device line is
             // serviced by polling the controller on every pass. This is what
             // wakes a driver parked on a bound futex.
@@ -544,12 +627,14 @@ pub const Kernel = struct {
         self.envs_mu.lock();
         _ = self.envs.remove(target);
         self.envs_mu.unlock();
+        if (env.cap) |*srv| srv.deinitPending();
         if (env.cap_buf) |buf| self.a.free(buf);
-        if (env.vm.space.external) self.forgetSpaceTables(env);
+        var last_root = true;
+        if (env.ptnode_root) |r| last_root = self.refcounts.unrefKernelLast(r.base);
+        if (env.vm.space.external and last_root) self.forgetSpaceTables(env);
         env.vm.space.deinit();
         // The environment lives in its control block; translate its kernel
         // address back to the hardware page the capability names.
-        if (env.ptnode_root) |r| self.refcounts.unrefKernel(r.base);
         const hw = self.env.resolve(null, @intFromPtr(env)) catch @intFromPtr(env);
         // Zero the control page while the kernel still owns it, then hand the
         // page back. Clearing it before releasing avoids racing a concurrent
@@ -794,6 +879,22 @@ pub const Kernel = struct {
         t[slot] = 0;
     }
 
+    /// ptnodeDeleteRange clears `count` consecutive entries of `node` in one
+    /// call, releasing each present mapping's frame reference once.
+    pub fn ptnodeDeleteRange(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, count: u16) cap.Error!void {
+        _ = caller;
+        if (count == 0) return;
+        if (@as(u32, slot) + @as(u32, count) > 512) return error.BadIndex;
+        const t = try self.nodePage(node, index);
+        var i: u16 = 0;
+        while (i < count) : (i += 1) {
+            const at: usize = @as(usize, slot) + @as(usize, i);
+            const e: Space.Entry = t[at];
+            if (Space.entryPresent(e)) self.releaseEntry(node.level, e);
+            t[at] = 0;
+        }
+    }
+
     /// unschedule removes `id` from every core's schedule, so a removed
     /// environment is never looked up by a run loop again.
     fn unschedule(self: *Kernel, id: ID) void {
@@ -963,7 +1064,13 @@ pub const Kernel = struct {
     pub fn notify(self: *Kernel, caller: ID, addr: u64, num_waiter: u32) void {
         const env = self.lookup(caller) orelse return;
         const va = addr & ~@as(u64, 3);
-        const phys = env.vm.space.resolve(va) catch return;
+        const phys = env.vm.space.resolve(va) catch {
+            // An unmapped notify is the "kick every core" convention used by
+            // the emulator to wake cores after it posts a reply into shared
+            // memory.
+            self.wakeAll();
+            return;
+        };
         self.publishWake(self.wake_pubsub, phys, num_waiter, caller);
     }
 
@@ -1079,6 +1186,10 @@ pub const Kernel = struct {
         // server (notify/requests) as part of its slice.
         if (self.serviceCap(id)) result.progress = true;
         if (self.lookup(id) == null) return result;
+        // An environment already running on another core is making progress
+        // there; walking its causes from this core only burns cycles chasing
+        // the handler that is already executing.
+        if (env.isRunning()) return result;
 
         // A blocked environment checks its own watches against the PubSub when
         // its slot is serviced. Notify itself never walks environments.
@@ -1171,7 +1282,10 @@ pub const Kernel = struct {
         // targets are the precise causes of a wait on the reply lane. Only an
         // environment without one falls back to scanning its children.
         if (env.cap) |*server| {
-            while (!server.mu.tryLock()) std.atomic.spinLoopHint();
+            while (!server.mu.tryLock()) {
+                mach.serviceTlbShootdown();
+                std.atomic.spinLoopHint();
+            }
             defer server.mu.unlock();
             var i: usize = 0;
             while (i < server.pending_wait_len) : (i += 1) {
@@ -1280,6 +1394,10 @@ pub const Kernel = struct {
     ///     rather than ending the guest; a runtime reads `time` at startup.
     ///   - anything else ends the guest with the trap cause as its status.
     pub fn trap(self: *Kernel, core_id: u32, thread: *Thread, cause: u64, tval: u64) void {
+        if (mach.isTlbIpi(cause)) {
+            self.serviceTlbShootdown(core_id);
+            return;
+        }
         if (mach.isInterrupt(cause)) {
             _ = self.pollInterrupts(core_id);
             return;
@@ -1535,7 +1653,7 @@ pub const Kernel = struct {
             return e;
         };
         if (env.vm.space.external) self.registerSpaceTables(env);
-        const server = try CapServer.init(self.secret, id, buf[0..size], CapHandler.service(self));
+        const server = try CapServer.initWithAllocator(self.secret, id, buf[0..size], CapHandler.service(self), self.a);
         env.cap = server;
         env.cap_buf = buf;
         env.cap_addr = addr;
@@ -1869,6 +1987,17 @@ const VMEnv = struct {
         return self.isDoneLocked();
     }
 
+    /// isRunning reports whether the environment is executing in user mode on
+    /// some core. Callers on other cores must not run it or walk its causes.
+    pub fn isRunning(self: *VMEnv) bool {
+        self.lock();
+        defer self.unlock();
+        return switch (self.status) {
+            .running => true,
+            else => false,
+        };
+    }
+
     /// isDoneLocked reports whether the environment has halted. The caller must
     /// hold the environment lock.
     fn isDoneLocked(self: *VMEnv) bool {
@@ -2132,10 +2261,15 @@ pub const VM = struct { thread: Thread, space: Space };
 /// span with one lowerBound, and page/control/node claims are exact lookups.
 /// A page is never both userspace-referenced and kernel-owned.
 const Refcounts = struct {
-    /// mu guards both tables.
+    /// mu guards both tables and the dense page table.
     mu: Spin = .{},
-    /// users maps each referenced page/block run to its positive mount count.
+    /// users maps each referenced block run (and sparse high page) to its
+    /// positive mount count.
     users: UserTree,
+    /// pages is a dense per-page userspace refcount table for hardware pages
+    /// below max_flat_phys, so mapping a multi-gigabyte guest does not need one
+    /// tree node per page.
+    pages: []i32 = &.{},
     /// kernel maps each kernel-owned page to its owner role and reference
     /// count (always <= -1: -1 for the owner's reference, one more per index
     /// entry pointing at it).
@@ -2143,6 +2277,13 @@ const Refcounts = struct {
 
     const UserTree = Map(cap.MemPrefix, i64, prefixLess);
     const KernelTree = Map(HWAddr, KernelPage, addrLess);
+    const max_flat_phys: u64 = 6 << 30;
+    const max_flat_pages: usize = @intCast(max_flat_phys / Space.PAGE_BYTES);
+
+    fn flatIndex(hw: HWAddr) ?usize {
+        if (hw >= max_flat_phys or hw & (Space.PAGE_BYTES - 1) != 0) return null;
+        return @intCast(hw >> Space.PAGE_LOG_BYTES);
+    }
 
     const Owner = enum(u8) { reserved, control, node, space_node };
 
@@ -2153,9 +2294,12 @@ const Refcounts = struct {
     };
 
     /// init returns an empty count table backed by `a`.
-    pub fn init(a: std.mem.Allocator) Refcounts {
+    pub fn init(a: std.mem.Allocator) !Refcounts {
+        const pages = try a.alloc(i32, max_flat_pages);
+        @memset(pages, 0);
         return .{
             .users = UserTree.init(a),
+            .pages = pages,
             .kernel = KernelTree.init(a),
         };
     }
@@ -2185,6 +2329,8 @@ const Refcounts = struct {
     /// The caller must hold the lock.
     fn coveringUsersLocked(self: *Refcounts, hw: HWAddr) i64 {
         var total: i64 = 0;
+        const page = std.mem.alignBackward(u64, hw, Space.PAGE_BYTES);
+        if (flatIndex(page)) |idx| total += self.pages[idx];
         var level: u4 = 0;
         while (level <= Space.max_block_level) : (level += 1) {
             const key = runPrefix(std.mem.alignBackward(u64, hw, blockBytes(level)), level);
@@ -2252,6 +2398,10 @@ const Refcounts = struct {
         self.mu.lock();
         defer self.mu.unlock();
         if (self.kernel.contains(hw)) return error.NotMapped;
+        if (flatIndex(hw)) |idx| {
+            self.pages[idx] += 1;
+            return;
+        }
         const key = pagePrefix(hw);
         if (self.users.getPtr(key)) |count| {
             count.* +%= 1;
@@ -2265,6 +2415,10 @@ const Refcounts = struct {
     pub fn release(self: *Refcounts, hw: HWAddr) void {
         self.mu.lock();
         defer self.mu.unlock();
+        if (flatIndex(hw)) |idx| {
+            if (self.pages[idx] > 0) self.pages[idx] -= 1;
+            return;
+        }
         const key = pagePrefix(hw);
         const count = self.users.getPtr(key) orelse return;
         if (count.* <= 0) return;
@@ -2413,6 +2567,16 @@ const Refcounts = struct {
         if (kp.refs < -1) kp.refs += 1;
     }
 
+    /// unrefKernelLast drops one reference and reports whether only the
+    /// owner's reference remains.
+    pub fn unrefKernelLast(self: *Refcounts, hw: HWAddr) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const kp = self.kernel.getPtr(hw) orelse return false;
+        if (kp.refs < -1) kp.refs += 1;
+        return kp.refs == -1;
+    }
+
     /// countOf reports the raw signed count of the hardware page at `hw`. A
     /// positive value is userspace mappings, a negative value kernel
     /// references, and 0 a free page.
@@ -2423,6 +2587,10 @@ const Refcounts = struct {
     }
 
     pub fn deinit(self: *Refcounts) void {
+        if (self.pages.len != 0) {
+            self.users.allocator.free(self.pages);
+            self.pages = &.{};
+        }
         self.users.deinit();
         self.kernel.deinit();
     }

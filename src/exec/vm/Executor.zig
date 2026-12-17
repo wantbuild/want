@@ -210,18 +210,36 @@ pub const Executor = struct {
         const ram_bytes: u64 = std.mem.alignBackward(u64, claimed, 1 << 20);
         const cfg = boot.archConfig(boot_arch);
         const ram_base = cfg.ram_base;
-        const ram_top = ram_base + ram_bytes;
+        // QEMU pc's RAM is split by the 3..4 GiB PCI hole only once it exceeds
+        // the 3.5 GiB ceiling below the hole; the second part begins at 4 GiB.
+        const ram_top = boot.ramTop(boot_arch, ram_bytes);
         // QEMU's PVH boot writes its `hvm_start_info` at the top of RAM, so the
         // amd64 task image is placed below a margin.
         const reserve: u64 = if (boot_arch == .amd64) 4 << 20 else 0;
 
-        const ram_rel = "ram.bin";
-        {
+        // Back guest RAM with a memfd rather than a sparse file in the job
+        // directory. The host and QEMU both map it shared, and keeping the
+        // pages anonymous avoids filesystem allocation/writeback when a guest
+        // compiler zeros large anonymous mappings.
+        var ram_fd: ?std.posix.fd_t = null;
+        var ram_file: ?std.Io.File = null;
+        var ram_path: []const u8 = undefined;
+        if (comptime builtin.os.tag == .linux) {
+            const fd = std.posix.memfd_create("dnu-ram", 0) catch return error.MmapFailed;
+            ram_fd = fd;
+            if (std.posix.errno(linux.ftruncate(fd, @intCast(ram_bytes))) != .SUCCESS) return error.MmapFailed;
+            ram_path = try std.fmt.allocPrint(alloc, "/proc/{d}/fd/{d}", .{ linux.getpid(), fd });
+        } else {
+            const ram_rel = "ram.bin";
             var f = try job_dir.createFile(io, ram_rel, .{ .truncate = true });
-            defer f.close(io);
             try f.setLength(io, ram_bytes);
+            ram_file = f;
+            ram_path = try std.fs.path.join(alloc, &.{ job_abs, ram_rel });
         }
-        const ram_path = try std.fs.path.join(alloc, &.{ job_abs, ram_rel });
+        defer {
+            if (ram_fd) |fd| _ = linux.close(fd);
+            if (ram_file) |f| f.close(io);
+        }
 
         // The boot's shutdown hook writes the final thread to the serial
         // console; send it to a file we read back once the guest stops.
@@ -275,10 +293,15 @@ pub const Executor = struct {
                     try patches.append(alloc, .{ .slot = mounts.items.len - 1, .off = off, .len = prefix_len });
                 },
                 .virtiofs => |fs| {
-                    const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{i});
-                    const dir = try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
+                    const dir = switch (fs) {
+                        .cache => |c| try cache_dir.openCacheDir(io, self.state_dir, c.name),
+                        else => blk: {
+                            const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{i});
+                            break :blk try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
+                        },
+                    };
                     try upper_dirs.append(alloc, dir);
-                    try overlays.append(alloc, try overlay_mod.Overlay.init(alloc, io, ro, fsLower(fs), dir));
+                    try overlays.append(alloc, try overlay_mod.Overlay.init(jc.allocator, io, ro, fsLower(fs), dir));
                     const len = virtiofs.Layout.total;
                     dev_phys = std.mem.alignForward(u64, dev_phys, boot.page_bytes);
                     try mounts.append(alloc, .{ .dst = dst, .len = @intCast(len / boot.page_bytes), .src = .{ .dev_virtio = .{ .phys = @intCast(dev_phys), .pages = @intCast(len / boot.page_bytes) } } });
@@ -311,6 +334,30 @@ pub const Executor = struct {
             mounts.items[p.slot].src = .{ .seeded = .{ .phys = image_addr + p.off, .data = data } };
         }
 
+        // Give an amd64 usermode task as much of the claimed RAM as the boot's
+        // direct-map windows can reach, as the free run between arena_start and
+        // the seeded task image (capped below QEMU pc's PCI hole at 3 GiB). A
+        // hosted Linux compiler needs over 2 GiB for large debug builds, while
+        // a small guest still gets all the room left below its image.
+        const scratch_bytes: u64 = if (boot_arch == .amd64) blk: {
+            const max_end: u64 = 3 << 30;
+            const end = @min(image_addr, max_end);
+            if (end <= cfg.arena_start) return error.ProgramTooLarge;
+            break :blk end - cfg.arena_start;
+        } else 0;
+        // The RAM above QEMU's PCI hole is also usable, as a separate
+        // contiguous arena starting at 4 GiB. Expose a whole 1 or 2 GiB run
+        // below the seeded image; linuxemu detects the leading token and
+        // routes its high allocations there.
+        const high_scratch_bytes: u64 = if (boot_arch == .amd64 and ram_bytes >= boot.qemu_pc_split_min) blk: {
+            const high_base: u64 = ram_base + (4 << 30);
+            if (image_addr <= high_base) break :blk 0;
+            const free_high = image_addr - high_base;
+            if (free_high >= (2 << 30)) break :blk 2 << 30;
+            if (free_high >= (1 << 30)) break :blk 1 << 30;
+            break :blk 0;
+        } else 0;
+
         // Fold in the boot handoff: a usermode program reaches the resources
         // the boot owns through `launch.InitConfig`, and never names its
         // address.
@@ -318,12 +365,30 @@ pub const Executor = struct {
             .thread = std.mem.asBytes(&task.thread),
             .mounts = mounts.items,
         };
-        const user_image = try boot.userImage(alloc, boot_arch, base, boot.handoff_va);
+        var entropy_bytes: [8]u8 = undefined;
+        std.Io.randomSecure(io, &entropy_bytes) catch {
+            const ts = std.Io.Timestamp.now(io, .real);
+            const ns: u96 = @bitCast(ts.nanoseconds);
+            std.mem.writeInt(u64, &entropy_bytes, @truncate(ns), .little);
+        };
+        const configured = try boot.withBootConfig(alloc, base, .{
+            .scratch_bytes = scratch_bytes,
+            .high_scratch_bytes = high_scratch_bytes,
+            .entropy = std.mem.readInt(u64, &entropy_bytes, .little),
+        });
+        const user_image = try boot.userImage(alloc, boot_arch, configured, boot.handoff_va);
+        // Give usermode tasks one virtual core per core in their CPU budget,
+        // capped by the board's hart count; other architectures keep one.
+        const guest_cores: u32 = if (boot_arch == .amd64) blk: {
+            const cpu_budget = if (budget.cpu == 0) sys.cpu_per_core else budget.cpu;
+            break :blk @intCast(std.math.clamp(cpu_budget / sys.cpu_per_core, 1, boot.max_cores));
+        } else 1;
         const image = try boot.createBootImage(boot_elf, user_image, .{
             .arch = boot_arch,
             .ram_bytes = ram_bytes,
             .shared_ram = ram_path,
             .serial = serial_arg,
+            .cores = guest_cores,
         });
         const qemu_bin = try qemu.resolveBinary(alloc, io, arch, self.qemu_path);
         const argv = try image.qemuArgs(alloc, job_dir, io, qemu_bin);
@@ -335,14 +400,13 @@ pub const Executor = struct {
         jc.kill_pgid().store(child.pid, .seq_cst);
         defer jc.kill_pgid().store(0, .seq_cst);
 
-        const ram_file = try job_dir.openFile(io, ram_rel, .{ .mode = .read_write });
-        defer ram_file.close(io);
-        const ram = std.posix.mmap(null, @intCast(ram_bytes), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, ram_file.handle, 0) catch return error.MmapFailed;
+        const ram_handle: std.posix.fd_t = ram_fd orelse (ram_file orelse return error.MmapFailed).handle;
+        const ram = std.posix.mmap(null, @intCast(ram_bytes), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, ram_handle, 0) catch return error.MmapFailed;
         defer std.posix.munmap(ram);
 
         // Serve the device regions in place, over the shared RAM.
         var vfs_list: std.ArrayListUnmanaged(overlay_mod.Vfs) = .empty;
-        for (overlays.items) |*ovl| try vfs_list.append(alloc, try overlay_mod.Vfs.init(alloc, ovl));
+        for (overlays.items) |*ovl| try vfs_list.append(alloc, try overlay_mod.Vfs.init(jc.allocator, ovl));
         var servers: std.ArrayListUnmanaged(virtiofs.Server) = .empty;
         defer servers.deinit(alloc);
         for (vfs_list.items, vfs_phys.items) |*v, vp| {
@@ -893,10 +957,26 @@ pub fn loadElfImage(alloc: std.mem.Allocator, bytes: []const u8) !LoadElfResult 
 /// cancelled. The guest is a separate process, so the server yields instead of
 /// parking; the sleep is a cancellation point.
 fn serveUsermodeFs(io: std.Io, server: *virtiofs.Server) std.Io.Cancelable!void {
+    // Poll the shared-ring avail word in a short spin before sleeping. A 1ms
+    // sleep on every miss makes a compiler's thousands of FUSE round trips
+    // take milliseconds each; spinning while the guest is actively issuing
+    // requests keeps the service responsive, and backing off once the guest
+    // is busy computing keeps idle mounts from burning cores.
+    var spins: u32 = 0;
     while (true) {
         var served = false;
-        while (server.tryServeOne(io)) served = true;
-        if (!served) std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch return error.Canceled;
+        while (server.tryServeOne(io)) {
+            served = true;
+            spins = 0;
+        }
+        if (served) continue;
+        if (spins < 200_000) {
+            spins += 1;
+            std.atomic.spinLoopHint();
+            continue;
+        }
+        std.Io.sleep(io, std.Io.Duration.fromMicroseconds(50), .awake) catch return error.Canceled;
+        spins = 0;
     }
 }
 

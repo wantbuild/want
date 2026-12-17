@@ -17,6 +17,7 @@
 //! the current sequence.
 
 const std = @import("std");
+const mach = @import("dnu/mach");
 
 pub const max_cores = 8;
 pub const default_bucket_count = 256;
@@ -26,7 +27,10 @@ const Spin = struct {
     mu: std.atomic.Mutex = .unlocked,
 
     fn lock(self: *Spin) void {
-        while (!self.mu.tryLock()) std.atomic.spinLoopHint();
+        while (!self.mu.tryLock()) {
+            mach.serviceTlbShootdown();
+            std.atomic.spinLoopHint();
+        }
     }
 
     fn unlock(self: *Spin) void {
