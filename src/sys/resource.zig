@@ -68,14 +68,21 @@ pub fn roundCpuQuota(quota: u64) u64 {
     return (quota + 9_999) / 10_000 * 10_000;
 }
 
+/// host_executor_reserve is the fixed host-scratch allowance an executor keeps
+/// under a Job's budget for its own process: spawning the VMM, staging the
+/// task's inputs, collecting the output, and cleanup all run on the host, so
+/// the container or guest gets the budget minus this reserve.
+pub const host_executor_reserve: u64 = 512 << 20;
+
 /// executorClaim returns the resources an executor reserves from a Job's
-/// budget for its container or guest. It leaves a host-scratch allowance
-/// under the Job budget for Ctx.allocator: at least 10% of memory and at least
-/// 32 MiB (a container payload is staged through the Job allocator). CPU is
-/// not host-allocated, so it is passed on whole.
+/// budget for its container or guest. It leaves a fixed host-scratch allowance
+/// (`host_executor_reserve`) under the Job budget for Ctx.allocator, capped at
+/// half the budget so a small budget still gives the container or guest room;
+/// a percentage reserve shrinks to nothing on a small budget, which is exactly
+/// when the host still needs room to spawn the VMM and stage inputs. CPU is not
+/// host-allocated, so it is passed on whole.
 pub fn executorClaim(budget: Cost) Cost {
-    const ten_percent = budget.memory / 10;
-    const reserve = @max(ten_percent, 32 << 20);
+    const reserve = @min(host_executor_reserve, budget.memory / 2);
     return .{
         .memory = budget.memory -| reserve,
         .cpu = budget.cpu,

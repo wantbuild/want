@@ -30,6 +30,31 @@ const overlay_mod = @import("fs.zig");
 const boot_image = @import("boot_image");
 const boot_image_amd64 = @import("boot_image_amd64");
 
+/// vm_host_overhead is the QEMU process's non-guest memory (binary, device
+/// models, TCG/KVM structures, the shared-memory object) counted against the
+/// job budget alongside the guest RAM.
+const vm_host_overhead: u64 = 128 << 20;
+
+/// share_host_overhead is the host-side memory for serving one virtio-fs
+/// share (the in-process backend and its buffers). Every share adds to the
+/// VM's non-guest footprint.
+const share_host_overhead: u64 = 32 << 20;
+
+const VmBudget = struct { claim: sys.Cost, guest_mem: u64 };
+
+/// vmBudget splits a VM job's budget into the claimed resources (guest RAM
+/// plus the host overhead that backs it) and the guest's usable RAM. Charging
+/// the overhead keeps parallel VMs from oversubscribing the host, and capping
+/// it at half the claim keeps a small budget from starving the guest.
+fn vmBudget(jc_budget: sys.Cost, shares: usize) VmBudget {
+    const claim = sys.executorClaim(jc_budget);
+    const overhead = @min(
+        vm_host_overhead + @as(u64, @intCast(shares)) * share_host_overhead,
+        claim.memory / 2,
+    );
+    return .{ .claim = claim, .guest_mem = claim.memory -| overhead };
+}
+
 /// ENV_QEMU names the directory holding the QEMU system emulators the vm
 /// executor runs, overriding the PATH lookup. `want config` reports the value.
 const ENV_QEMU = qemu.ENV_QEMU;
@@ -179,7 +204,8 @@ pub const Executor = struct {
         const job_abs = try realDirPath(io, alloc, job_dir);
         const budget = sys.executorClaim(jc.budget);
         try jc.claim(budget);
-        defer jc.release(budget);
+        var guest_claimed = true;
+        defer if (guest_claimed) jc.release(budget);
         const claimed: u64 = if (budget.memory == 0) boot.default_ram else budget.memory;
         const ram_bytes: u64 = std.mem.alignBackward(u64, claimed, 1 << 20);
         const cfg = boot.archConfig(boot_arch);
@@ -363,6 +389,13 @@ pub const Executor = struct {
         }
         _ = term;
 
+        // The guest is gone, so return its budget before capturing the output:
+        // the import is host scratch that can exceed the reserve
+        // executorClaim leaves under the job budget, and should run under the
+        // whole job budget, as linux.cspawn's import does.
+        jc.release(budget);
+        guest_claimed = false;
+
         // Capture the filesystems the task asked for.
         var fs_out: std.ArrayListUnmanaged(utasks.UOutcome(UThread).FSOutcome) = .empty;
         for (task.collect_fs) |idx| {
@@ -388,12 +421,20 @@ pub const Executor = struct {
 
         // Claim a slice of the job's budget for the guest; the rest stays
         // available for this executor's own Ctx.allocator scratch. The guest's
-        // RAM and cores are exactly what the task's budget carries: sizing is
-        // the caller's policy (see build.downloadBudget / build.buildBudget),
-        // not the executor's.
-        const budget = sys.executorClaim(jc.budget);
+        // RAM and cores come from the task's budget after carving out the host
+        // overhead that backs the VM and its shares: sizing is the caller's
+        // policy (see build.downloadBudget / build.buildBudget), not the
+        // executor's.
+        var share_count: usize = 0;
+        for (task.devices) |d| {
+            if (d.backend == .virtiofs) share_count += 1;
+        }
+        const vmb = vmBudget(jc.budget, share_count);
+        const budget = vmb.claim;
+        const guest_mem = vmb.guest_mem;
         try jc.claim(budget);
-        defer jc.release(budget);
+        var guest_claimed = true;
+        defer if (guest_claimed) jc.release(budget);
 
         // Validate the task's output selection before staging anything, so a
         // malformed task fails the same way on every host (and never boots).
@@ -599,7 +640,7 @@ pub const Executor = struct {
             .console_path = console_path,
             .qmp_socket = qmp_path,
             .kargs = task.kargs,
-            .memory_bytes = budget.memory,
+            .memory_bytes = guest_mem,
             .cpus = cpus,
         });
 
@@ -658,6 +699,13 @@ pub const Executor = struct {
             std.log.warn("vm.{s}: QEMU exited with status {d} (see this job's vmm log for its output)", .{ @tagName(arch), exit_code });
             return .{ .err = try exec_root.task_marshaller.makeAnyValue(u8, io, jc.store.wo(), exit_code) };
         }
+
+        // The guest is gone, so return its budget before capturing the output:
+        // the import is host scratch that can exceed the reserve
+        // executorClaim leaves under the job budget, and should run under the
+        // whole job budget, as linux.cspawn's import does.
+        jc.release(budget);
+        guest_claimed = false;
 
         // Capture the devices the task named as outputs, in order. A block
         // output is a disk image (flat file); a virtio-fs output is the share
