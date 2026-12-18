@@ -85,7 +85,7 @@ fn ptnodeGet(ctx: ?*anyopaque, node: cap.Cap.Token, index: u16, slot: u16) anyer
     const info = try k.ptnodeGet(0, n, index, slot);
     const c: cap.Cap = switch (info.kind) {
         .frame => .{ .target = .{ .shared = .{
-            .prefix = .{ .start = @intCast(info.phys), .log_size = 12 },
+            .prefix = .{ .start = @intCast(info.phys), .log_size = @intCast(mach.Space.PAGE_LOG_BYTES + 9 * @as(u32, info.level)) },
             .read = info.read,
             .write = info.write,
             .execute = info.execute,

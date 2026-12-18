@@ -11,6 +11,16 @@ const cap = svc.cap;
 /// ID identifies an environment.
 pub const ID = cap.Identity;
 
+/// Resolve maps an address in the launcher's own address space to the address
+/// the `KernelAPI` names memory with.
+pub const Resolve = *const fn (ctx: ?*anyopaque, addr: u64) u64;
+
+/// identityResolve leaves an address unchanged: the launcher and the target
+/// share an address space, so a pointer is already the hardware address.
+pub fn identityResolve(_: ?*anyopaque, addr: u64) u64 {
+    return addr;
+}
+
 /// API is the launcher's view of an environment manager: an erased
 /// `userdata` pointer and the table of operations that act on it.
 pub const API = struct {
@@ -196,9 +206,26 @@ pub const Client = struct {
         return cap.PageTable.init(self.client, self.io, try self.client.getRoot(self.io, self.me.cap), 4);
     }
 
+    /// frameTokenFor returns a frame capability for `pages` contiguous pages
+    /// at `addr` in this launcher's own space. It prefers walking the
+    /// launcher's own page table with `ptnodeGet` and falls back to the
+    /// deprecated `mint_space` only when the range is not a single matching
+    /// entry (for example a multi-page run mapped as leaves).
+    fn frameTokenFor(self: *Client, addr: u64, pages: u16) !cap.Cap.Token {
+        if (self.ownFrameToken(addr, pages) catch null) |tok| return tok;
+        return self.client.mint_space(self.io, addr, @as(u64, pages) * mach.Space.PAGE_BYTES);
+    }
+
+    fn ownFrameToken(self: *Client, addr: u64, pages: u16) !?cap.Cap.Token {
+        const root = try self.client.getRoot(self.io, self.me.cap);
+        const frame = try cap.frameAt(self.client, self.io, root, addr, 4);
+        if (frame.frame_off != 0 or frame.pages != pages) return null;
+        return frame.token;
+    }
+
     fn create(ctx: ?*anyopaque, _: ID, control_block: u64, root_tok: ?cap.Cap.Token, config: ?cap.ECallConfig) anyerror!ID {
         const self = selfOf(ctx);
-        const block = try self.client.mint_space(self.io, control_block, mach.Space.PAGE_BYTES);
+        const block = try self.frameTokenFor(control_block, 1);
         // The kernel owns the control block after create, so drop our mapping.
         var own = try self.ownTable();
         own.unmapLeavesRange(control_block, mach.Space.PAGE_BYTES) catch {};
@@ -215,7 +242,7 @@ pub const Client = struct {
     fn ptnodeCreate(ctx: ?*anyopaque, _: ID, mem: u64, pages: u16, level: u8) anyerror!cap.Cap.Token {
         const self = selfOf(ctx);
         const bytes = @as(u64, pages) * mach.Space.PAGE_BYTES;
-        const mem_cap = try self.client.mint_space(self.io, mem, bytes);
+        const mem_cap = try self.frameTokenFor(mem, pages);
         var own = try self.ownTable();
         own.unmapLeavesRange(mem, bytes) catch {};
         const tok = try self.client.ptnodeCreate(self.io, mem_cap, pages, level);
@@ -225,7 +252,7 @@ pub const Client = struct {
 
     fn ptnodeGet(ctx: ?*anyopaque, node: cap.Cap.Token, index: u16, slot: u16) anyerror!cap.Cap.Token {
         const self = selfOf(ctx);
-        return self.client.ptnodeGet(self.io, node, index, slot);
+        return (try self.client.ptnodeGet(self.io, node, index, slot)).token;
     }
 
     fn ptnodePutIndex(ctx: ?*anyopaque, node: cap.Cap.Token, index: u16, slot: u16, child: cap.Cap.Token, child_index: u16) anyerror!void {
@@ -240,7 +267,7 @@ pub const Client = struct {
 
     fn mintLocal(ctx: ?*anyopaque, addr: u64) anyerror!cap.Cap.Token {
         const self = selfOf(ctx);
-        return self.client.mint_space(self.io, addr, mach.Space.PAGE_BYTES);
+        return self.frameTokenFor(addr, 1);
     }
 
     fn pass(ctx: ?*anyopaque, token: cap.Cap.Token, id: ID) anyerror!cap.Cap.Token {
@@ -293,7 +320,12 @@ pub const Client = struct {
     fn mint(ctx: ?*anyopaque, c: cap.Cap, _: ID) anyerror!cap.Cap.Token {
         const self = selfOf(ctx);
         return switch (c.tag) {
-            .mem => self.client.mint_space(self.io, c.target.shared.prefix.start, c.target.shared.prefix.bytes()),
+            .mem => {
+                const mem_prefix = c.target.shared.prefix;
+                const pages = mem_prefix.bytes() / mach.Space.PAGE_BYTES;
+                if (pages == 0 or pages > std.math.maxInt(u16)) return error.Unsupported;
+                return self.frameTokenFor(mem_prefix.start, @intCast(pages));
+            },
             .time => self.client.mint_compute(self.io),
             else => error.Unsupported,
         };

@@ -152,21 +152,36 @@ pub const ListResult = extern struct {
     _pad: u32 = 0,
 };
 
+/// EntryKind names what a `ptnode_get` entry holds.
+pub const EntryKind = enum(u8) { frame, node, _ };
+
 /// EntryInfo is what a `ptnode_get` finds: either a frame mapping or a child
 /// node. The server turns it into the matching sealed capability.
-pub const EntryInfo = struct {
-    kind: enum(u8) { frame, node, _ } = .frame,
+pub const EntryInfo = extern struct {
+    kind: EntryKind = .frame,
+    /// level is the block level for a frame entry (0 for a 4 KiB leaf) or the
+    /// radix level of a child node.
+    level: u8 = 0,
+    /// count is meaningful for a node: how many contiguous node pages the
+    /// capability names.
+    count: u16 = 0,
+    _pad: u32 = 0,
     /// phys is the hardware address the entry names: the frame page, or the
     /// child node page.
     phys: u64 = 0,
-    /// count and level are meaningful for a node.
-    count: u16 = 0,
-    level: u8 = 0,
     /// read, write, and execute are the permission bits carried into the
     /// minted capability.
     read: bool = false,
     write: bool = false,
     execute: bool = false,
+    _pad2: [3]u8 = .{ 0, 0, 0 },
+};
+
+/// Entry is the result of a `ptnode_get`: the sealed capability plus the
+/// metadata describing the entry it came from.
+pub const Entry = extern struct {
+    token: Cap.Token = @splat(0),
+    info: EntryInfo = .{},
 };
 
 /// Cap is the plaintext of a capability
@@ -599,7 +614,7 @@ fn Protocol(comptime Thread: type) type {
             pub const PttNodePutRange = svc.Fallible(void, WireError);
             pub const PttNodePutBlock = svc.Fallible(void, WireError);
             pub const PttNodePutIndex = svc.Fallible(void, WireError);
-            pub const PttNodeGet = svc.Fallible(Cap.Token, WireError);
+            pub const PttNodeGet = svc.Fallible(Entry, WireError);
             pub const PttNodeList = svc.Fallible(ListResult, WireError);
             pub const PttNodeDelete = svc.Fallible(void, WireError);
             pub const PttNodeDeleteRange = svc.Fallible(void, WireError);
@@ -866,6 +881,11 @@ pub const Client = struct {
     /// The pages behind a range must be contiguous in hardware; a range that
     /// spans separately allocated pages cannot be named by one span
     /// (`error.NotContiguous`).
+    ///
+    /// Deprecated: new code should obtain frame capabilities by walking its own
+    /// page table with `getRoot` + `ptnodeGet` (see `frameAt`). This entry point
+    /// remains for services that hand out multi-page buffers and will be
+    /// removed once those callers move to ptnode-based grants.
     pub fn mint_space(self: *Client, io: std.Io, addr: u64, len: u64) SendError!Cap.Token {
         const r = try self.transport.ask(io, .{
             .tag = .mint_space,
@@ -1177,14 +1197,21 @@ pub const Client = struct {
     }
 
     /// ptnodeGet reads `node`'s page `index`, entry `slot`, and returns the
-    /// capability the entry names (a frame or a child node).
-    pub fn ptnodeGet(self: *Client, io: std.Io, node: Cap.Token, index: u16, slot: u16) SendError!Cap.Token {
+    /// capability the entry names (a frame or a child node) together with its
+    /// metadata.
+    pub fn ptnodeGet(self: *Client, io: std.Io, node: Cap.Token, index: u16, slot: u16) SendError!Entry {
         const r = try self.transport.ask(io, .{
             .tag = .ptnode_get,
             .data = .{ .ptnode_get = .{ .node = node, .index = index, .slot = slot } },
         });
         try r.ptnode_get.err.asError();
         return r.ptnode_get.payload;
+    }
+
+    /// ptnodeGetToken is `ptnodeGet` for callers that only need the token; it
+    /// is kept as a convenience and is not the preferred inspection path.
+    pub fn ptnodeGetToken(self: *Client, io: std.Io, node: Cap.Token, index: u16, slot: u16) SendError!Cap.Token {
+        return (try self.ptnodeGet(io, node, index, slot)).token;
     }
 
     /// ptnodeList reads up to `list_count` raw entries from `node`'s page
@@ -1234,6 +1261,57 @@ pub const Client = struct {
 pub fn vpn(va: u64, level: u5) u16 {
     const shift: u6 = @intCast(Space.PAGE_LOG_BYTES + 9 * @as(u6, level));
     return @intCast((va >> shift) & 0x1ff);
+}
+
+/// Frame is a frame capability obtained from a page-table walk, together with
+/// where `va` sits inside the capability's span.
+pub const Frame = struct {
+    token: Cap.Token,
+    info: EntryInfo,
+    /// frame_off is the page offset of `va` inside the capability's `MemPrefix`.
+    frame_off: u32,
+    /// pages is the number of pages the capability covers.
+    pages: u32,
+};
+
+/// frameAt walks the page table rooted at `root` to `va` using `ptnodeGet` and
+/// returns the frame capability covering it, plus the offset of the page in
+/// that capability. It is the ptnode-based replacement for `mint_space` when
+/// the caller can name the page in its own address space.
+pub fn frameAt(self: *Client, io: std.Io, root: Cap.Token, va: u64, levels: u5) SendError!Frame {
+    var node = root;
+    var level: u5 = levels - 1;
+    var base: u64 = 0;
+    while (true) {
+        const shift: u6 = @intCast(Space.PAGE_LOG_BYTES + 9 * @as(u32, level));
+        const slot = vpn(va, @intCast(level));
+        const entry_base = base + (@as(u64, slot) << shift);
+        const entry = self.ptnodeGet(io, node, 0, slot) catch |err| switch (err) {
+            error.NotMounted => return error.NotMapped,
+            else => return err,
+        };
+        switch (entry.info.kind) {
+            .frame => {
+                const pages: u64 = @as(u64, 1) << @intCast(9 * @as(u32, level));
+                const block_span = pages << Space.PAGE_LOG_BYTES;
+                if (va < entry_base or va >= entry_base + block_span) return error.NotMapped;
+                const off: u64 = (va - entry_base) >> Space.PAGE_LOG_BYTES;
+                return .{
+                    .token = entry.token,
+                    .info = entry.info,
+                    .frame_off = @intCast(off),
+                    .pages = @intCast(pages),
+                };
+            },
+            .node => {
+                if (level == 0) return error.NotMapped;
+                base = entry_base;
+                node = entry.token;
+                level -= 1;
+            },
+            else => return error.NotMapped,
+        }
+    }
 }
 
 /// PageTable maps frames into a caller-built page table by walking it with the
@@ -1396,10 +1474,15 @@ pub const PageTable = struct {
     }
 
     /// tryDeleteLevel removes the entry naming the whole block at `level`
-    /// covering `va`, if one exists.
+    /// covering `va`, if one exists. It leaves a child-table index in place so
+    /// a single-page unmap inside a large mapped region never tears down the
+    /// subtree holding its neighbours.
     fn tryDeleteLevel(self: *PageTable, va: u64, level: u4) bool {
         const node = self.ensureNoAlloc(va, level) orelse return false;
-        self.client.ptnodeDelete(self.io, node.cap, node.index, vpn(va, level)) catch return false;
+        const slot = vpn(va, level);
+        const entry = self.client.ptnodeGet(self.io, node.cap, node.index, slot) catch return false;
+        if (entry.info.kind != .frame or entry.info.level != level) return false;
+        self.client.ptnodeDelete(self.io, node.cap, node.index, slot) catch return false;
         return true;
     }
 
@@ -1408,8 +1491,9 @@ pub const PageTable = struct {
         var node: NodeRef = .{ .cap = self.root, .index = 0 };
         var l: u5 = self.levels - 1;
         while (l > level) : (l -= 1) {
-            const existing = self.client.ptnodeGet(self.io, node.cap, node.index, vpn(va, l)) catch return null;
-            node = .{ .cap = existing, .index = 0 };
+            const entry = self.client.ptnodeGet(self.io, node.cap, node.index, vpn(va, l)) catch return null;
+            if (entry.info.kind != .node) return null;
+            node = .{ .cap = entry.token, .index = 0 };
         }
         return node;
     }
@@ -1428,11 +1512,15 @@ pub const PageTable = struct {
         var node: NodeRef = .{ .cap = self.root, .index = 0 };
         var l: u5 = self.levels - 1;
         while (l > level) : (l -= 1) {
-            const existing: ?Cap.Token = self.client.ptnodeGet(self.io, node.cap, node.index, vpn(va, l)) catch |e| switch (e) {
+            const existing: ?Entry = self.client.ptnodeGet(self.io, node.cap, node.index, vpn(va, l)) catch |e| switch (e) {
                 error.NotMounted => null,
                 else => return e,
             };
-            if (existing) |cap| {
+            if (existing) |entry| {
+                const cap = switch (entry.info.kind) {
+                    .node => entry.token,
+                    else => return error.AlreadyMapped,
+                };
                 node = .{ .cap = cap, .index = 0 };
             } else {
                 const fresh = try self.allocNode(@intCast(l - 1));
@@ -2170,12 +2258,15 @@ pub fn Server(comptime Thread: type) type {
                     if (node.tag != .ptnode) return error.CapDecryptFailed;
                     const info = try self.service.ptnode_get(self.id, node.target.ptnode, m.index, m.slot);
                     const cap: Cap = switch (info.kind) {
-                        .frame => .{ .target = .{ .shared = .{
-                            .prefix = .{ .start = @intCast(info.phys), .log_size = Space.PAGE_LOG_BYTES },
-                            .read = info.read,
-                            .write = info.write,
-                            .execute = info.execute,
-                        } }, .tag = .mem },
+                        .frame => blk: {
+                            const block_log: u6 = @intCast(9 * @as(u32, info.level));
+                            break :blk .{ .target = .{ .shared = .{
+                                .prefix = .{ .start = @intCast(info.phys), .log_size = Space.PAGE_LOG_BYTES + block_log },
+                                .read = info.read,
+                                .write = info.write,
+                                .execute = info.execute,
+                            } }, .tag = .mem };
+                        },
                         else => .{ .target = .{ .ptnode = .{
                             .base = @intCast(info.phys),
                             .count = info.count,
@@ -2185,7 +2276,8 @@ pub fn Server(comptime Thread: type) type {
                             .execute = info.execute,
                         } }, .tag = .ptnode },
                     };
-                    return .{ .ptnode_get = .{ .payload = cap.encrypt(&deriveKey(self.secret, self.id)), .err = .OK } };
+                    const entry = Entry{ .token = cap.encrypt(&deriveKey(self.secret, self.id)), .info = info };
+                    return .{ .ptnode_get = .{ .payload = entry, .err = .OK } };
                 },
                 .ptnode_list => {
                     const m = req.data.ptnode_list;
@@ -2247,7 +2339,7 @@ pub fn Server(comptime Thread: type) type {
                 .ptnode_put_range => .{ .ptnode_put_range = .{ .payload = {}, .err = wire } },
                 .ptnode_put_block => .{ .ptnode_put_block = .{ .payload = {}, .err = wire } },
                 .ptnode_put_index => .{ .ptnode_put_index = .{ .payload = {}, .err = wire } },
-                .ptnode_get => .{ .ptnode_get = .{ .payload = @splat(0), .err = wire } },
+                .ptnode_get => .{ .ptnode_get = .{ .payload = .{}, .err = wire } },
                 .ptnode_list => .{ .ptnode_list = .{ .payload = .{}, .err = wire } },
                 .ptnode_delete => .{ .ptnode_delete = .{ .payload = {}, .err = wire } },
                 .ptnode_delete_range => .{ .ptnode_delete_range = .{ .payload = {}, .err = wire } },

@@ -151,6 +151,7 @@ fn ptnodePutIndexStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNo
 fn ptnodeGetStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16) cap.Error!cap.EntryInfo {
     _ = caller_id;
     const self = ts(ctx);
+    if (self.frame_entry) |entry| return entry;
     const pid = tsNodeId(node, index);
     const cid = tsChild(self, pid, slot) orelse return error.NotMounted;
     return .{ .kind = .node, .phys = cid, .count = 1, .level = self.nodes[cid].level, .read = true, .write = true, .execute = true };
@@ -220,6 +221,9 @@ const TestSpace = struct {
     destroyed: bool = false,
     /// frame_refcount is the value `space_refcount` reports.
     frame_refcount: u32 = 1,
+    /// frame_entry, when set, overrides `ptnode_get` so a test can describe a
+    /// frame or block entry without building a full node tree.
+    frame_entry: ?cap.EntryInfo = null,
     /// block is the last control block `create` was handed.
     block: cap.MemPrefix = .{ .start = 0, .log_size = Space.PAGE_LOG_BYTES },
     /// ecall_config is the last config `create` was handed, or null when the
@@ -1581,6 +1585,56 @@ test "cap server reports a frame refcount and gates it on permission" {
     try server.serveOne(io);
     _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
     try testing.expectEqual(cap.WireError.CapDecryptFailed, resp.body.space_refcount.err);
+}
+
+test "cap server sizes a block frame capability from the entry level" {
+    const a = std.testing.allocator;
+    var space = Space.init(a);
+    defer space.deinit();
+
+    var buf: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
+    var secret: [32]u8 = @splat(19);
+    var h = TestSpace{ .space = &space, .frame_entry = .{
+        .kind = .frame,
+        .level = 1,
+        .phys = 0x4000_0000,
+        .read = true,
+        .write = true,
+        .execute = false,
+    } };
+    var server = try cap.Server(mach.Thread).init(&secret, 5, &buf, h.handler());
+    const q = try cap.serverPipe(&buf);
+    const io = std.Io.failing;
+    var resp: cap.Response = undefined;
+
+    const node_cap: cap.Cap = .{ .target = .{ .ptnode = .{
+        .base = 0,
+        .count = 1,
+        .level = 1,
+        .read = true,
+        .write = true,
+        .execute = true,
+    } }, .tag = .ptnode };
+    const node_tok = node_cap.encrypt(&cap.deriveKey(&secret, 5));
+    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
+        .req_id = 1,
+        .body = .{ .tag = .ptnode_get, .data = .{ .ptnode_get = .{ .node = node_tok, .index = 0, .slot = 0 } } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.OK, resp.body.ptnode_get.err);
+    const entry = resp.body.ptnode_get.payload;
+    try testing.expectEqual(cap.EntryKind.frame, entry.info.kind);
+    try testing.expectEqual(@as(u8, 1), entry.info.level);
+    try testing.expectEqual(@as(u64, 0x4000_0000), entry.info.phys);
+
+    // Level 1 names a 2 MiB block: log_size is 12 + 9.
+    const opened = try cap.Cap.decrypt(&cap.deriveKey(&secret, 5), entry.token);
+    try testing.expectEqual(cap.Cap.Type.mem, opened.tag);
+    try testing.expectEqual(@as(u64, 0x4000_0000), opened.target.shared.prefix.start);
+    try testing.expectEqual(@as(u6, 21), opened.target.shared.prefix.log_size);
+    try testing.expect(opened.target.shared.read and opened.target.shared.write);
+    try testing.expect(!opened.target.shared.execute);
 }
 
 test "cap server mints hardware spans and mounts them as one mount" {

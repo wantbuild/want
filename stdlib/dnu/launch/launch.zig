@@ -17,6 +17,8 @@ const cap = svc.cap;
 const handoff = @import("handoff.zig");
 const image_mod = @import("image.zig");
 const kernel_mod = @import("kernel.zig");
+const save_mod = @import("save.zig");
+const load_mod = @import("load.zig");
 
 /// Slice and Handoff are the boot-to-userspace handoff. They live beside the
 /// launcher so the boot and the `user` library share the exact same type.
@@ -50,12 +52,19 @@ pub const headerLen = image_mod.headerLen;
 pub const Tags = image_mod.Tags;
 pub const mountTags = image_mod.mountTags;
 pub const encode = image_mod.encode;
+pub const encodeLayout = image_mod.encodeLayout;
 pub const decode = image_mod.decode;
 pub const TAG_SVC_CAP = image_mod.TAG_SVC_CAP;
 pub const TAG_MEM = image_mod.TAG_MEM;
 pub const TAG_COMPUTE = image_mod.TAG_COMPUTE;
 pub const TAG_CAP_IRQ = image_mod.TAG_CAP_IRQ;
 pub const TAG_CAP_PTT = image_mod.TAG_CAP_PTT;
+
+/// save and load convert between a live unscheduled identity and an Image.
+pub const Saver = save_mod.Saver;
+pub const Loader = load_mod.Loader;
+pub const save = save_mod.save;
+pub const load = load_mod.load;
 
 /// ID and KernelAPI are the launcher's view of an environment manager; they
 /// live in `kernel.zig` beside the launcher.
@@ -73,6 +82,42 @@ var page_bytes: u64 = 4096;
 /// `cursor` is the next free byte.
 var arena: []align(4096) u8 = &.{};
 var cursor: usize = 0;
+
+var arena_alloc_marker: u8 = 0;
+
+/// arenaAllocator exposes the launcher arena as a `std.mem.Allocator` so the
+/// shared identity builder can allocate its page-table and mount pages.
+fn arenaAllocator() std.mem.Allocator {
+    return .{ .ptr = &arena_alloc_marker, .vtable = &arena_alloc_vtable };
+}
+
+const arena_alloc_vtable = std.mem.Allocator.VTable{
+    .alloc = arenaAlloc,
+    .resize = arenaResize,
+    .remap = arenaRemap,
+    .free = arenaFree,
+};
+
+fn arenaAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+    const align_bytes: u64 = alignment.toByteUnits();
+    if (align_bytes > page_bytes) return null;
+    const aligned = std.mem.alignForward(usize, cursor, @as(usize, @intCast(page_bytes)));
+    const end = std.math.add(usize, aligned, len) catch return null;
+    if (end > arena.len) return null;
+    const ptr: [*]u8 = @ptrFromInt(@intFromPtr(arena.ptr) + aligned);
+    cursor = end;
+    return ptr;
+}
+
+fn arenaResize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+    return false;
+}
+
+fn arenaRemap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+    return null;
+}
+
+fn arenaFree(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
 
 /// Sink writes the final machine state somewhere the host can read it: shared
 /// memory, the serial port, ... The boot supplies it.
@@ -96,13 +141,8 @@ fn writeResult(sink: Sink, state: mach.Thread) void {
 
 /// Resolve maps an address in the launcher's own address space to the one the
 /// `KernelAPI` names memory with.
-pub const Resolve = *const fn (ctx: ?*anyopaque, addr: u64) u64;
-
-/// identityResolve leaves an address unchanged: the launcher and the target
-/// share an address space, so a pointer is already the hardware address.
-fn identityResolve(_: ?*anyopaque, addr: u64) u64 {
-    return addr;
-}
+pub const Resolve = kernel_mod.Resolve;
+const identityResolve = kernel_mod.identityResolve;
 
 /// Config is the environment description `launch` actualizes against: the
 /// machine facts its mounts are resolved with. The userspace layout itself is
@@ -164,13 +204,18 @@ pub fn launch(api: KernelAPI, config: Config, image: Image) !u64 {
     // address for the same queue and wins when it is present.
     const caps_addr = capPipe(mounts) orelse (capDevice(config.devices) orelse return error.InvalidConfig);
 
+    const loader = load_mod.Loader{
+        .api = api,
+        .a = arenaAllocator(),
+        .resolve = config.resolve,
+        .resolve_ctx = config.resolve_ctx,
+    };
+    var builder = try load_mod.Builder.init(loader);
+    defer builder.deinit();
+
     // The environment's state lives in a page the boot sets aside for it.
     const block = try allocSpan(page_bytes);
-    // The first environment gets a caller-built page table: a root node minted
-    // from a page of the arena, so userspace owns its tables.
-    const root_span = try allocSpan(page_bytes);
-    const root_tok = try api.ptnodeCreate(0, config.resolve(config.resolve_ctx, @intFromPtr(root_span.ptr)), 1, 3);
-    const id = try api.create(0, config.resolve(config.resolve_ctx, @intFromPtr(block.ptr)), root_tok, null);
+    const id = try builder.create(@intFromPtr(block.ptr));
 
     // Memory first: the spanned regions must exist before a handoff can point
     // at them. The capability-service pipe is not mounted here: its server

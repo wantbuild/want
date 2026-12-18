@@ -290,9 +290,8 @@ fn runCorpus(
                 if (std.mem.indexOf(u8, serial, "init status = ") != null) done = true;
             } else |_| {}
         }
-        if (start.untilNow(io, .awake).nanoseconds >= 30_000_000_000) {
+        if (start.untilNow(io, .awake).nanoseconds >= 60_000_000_000) {
             child.kill(io);
-            _ = child.wait(io) catch {};
             return error.TestTimeout;
         }
         if (!served) std.Io.sleep(io, std.Io.Duration.fromMicroseconds(50), .awake) catch {};

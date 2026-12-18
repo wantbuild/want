@@ -396,6 +396,15 @@ pub fn Space(comptime mode: Mode) type {
         const Self = @This();
         const table_levels = mode.levels();
 
+        /// radix_levels is the number of radix levels in this page-table format.
+        pub const radix_levels = table_levels;
+
+        /// isKernelEntry reports whether an entry belongs to the kernel half of
+        /// the address space rather than a user mapping.
+        pub fn isKernelEntry(_: u4, va: u64, _: Entry) bool {
+            return (va >> 47) != 0;
+        }
+
         /// init returns an empty space whose page tables come from `a`.
         pub fn init(a: std.mem.Allocator) Self {
             return .{ .alloc = std.heap.ArenaAllocator.init(a) };

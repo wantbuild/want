@@ -159,7 +159,7 @@ pub const Image = struct {
 
 /// magic identifies the boot image descriptor, so a misloaded or stale blob is
 /// caught before the first process runs.
-pub const magic: u32 = 0x31425044; // "DPB1"
+pub const magic: u32 = 0x32425044; // "DPB2"
 
 /// Header is the fixed descriptor at the start of the image blob. It is private
 /// to this file; callers use the accessor functions below.
@@ -201,7 +201,9 @@ const Record = extern struct {
     /// u32-length-prefixed tag strings.
     tags_off: u64 = 0,
     tags_len: u32 = 0,
-    reserved2: u32 = 0,
+    /// data_off and data_len name a seeded mount's bytes in the blob.
+    data_off: u64 = 0,
+    data_len: u32 = 0,
 };
 
 /// WireLane is one `dev.LaneSpec` as it appears on the image.
@@ -268,11 +270,22 @@ fn wireLane(lane: dev.LaneSpec) WireLane {
     };
 }
 
-/// encode writes `image` into a freshly allocated blob. The blob carries
-/// only the userspace layout: the thread, the mounts, the tags, and the pipe
-/// lane lists. Machine facts (page size, cores, arena) live in
+/// encode writes `image` into a freshly allocated blob, including the bytes
+/// of `.seeded` mounts. Machine facts (page size, cores, arena) live in
 /// `launch.Config`, not here.
 pub fn encode(a: std.mem.Allocator, image: Image) ![]u8 {
+    return encodeImpl(a, image, true);
+}
+
+/// encodeLayout is `encode` without seeded mount payloads. The boot image
+/// descriptor uses it because the host loads seeded blobs separately with
+/// `-device loader` and the fixed plan region is small; decode still returns
+/// the full layout, with empty `.seeded.data` slices.
+pub fn encodeLayout(a: std.mem.Allocator, image: Image) ![]u8 {
+    return encodeImpl(a, image, false);
+}
+
+fn encodeImpl(a: std.mem.Allocator, image: Image, include_data: bool) ![]u8 {
     var blob: std.ArrayListUnmanaged(u8) = .empty;
     errdefer blob.deinit(a);
 
@@ -291,7 +304,14 @@ pub fn encode(a: std.mem.Allocator, image: Image) ![]u8 {
             .tag = @backingInt(m.src),
         };
         switch (m.src) {
-            .seeded => |s| rec.phys = s.phys,
+            .seeded => |s| {
+                rec.phys = s.phys;
+                if (include_data and s.data.len != 0) {
+                    rec.data_off = @intCast(blob.items.len);
+                    rec.data_len = @intCast(s.data.len);
+                    try blob.appendSlice(a, s.data);
+                }
+            },
             .mem => |s| rec.phys = s.phys,
             .fill => |f| rec.slots = f.byte,
             .cap_mem => |run| rec.slots = run.max_len,
@@ -377,10 +397,14 @@ fn decodeMount(a: std.mem.Allocator, data: []const u8, i: usize) !Mount {
     const tag: SourceType = @fromBackingInt(@intCast(rec.tag));
     const tags = if (rec.tags_off != 0) try decodeTags(a, data, rec) else &.{};
     const src: Mount.Source = switch (tag) {
-        // The seeded bytes are loaded by QEMU at `phys` before the machine
-        // starts; the blob carries only the layout, so decoding names a zero-
-        // length slice.
-        .seeded => .{ .seeded = .{ .phys = rec.phys, .data = &.{} } },
+        .seeded => blk: {
+            if (rec.data_len == 0) break :blk .{ .seeded = .{ .phys = rec.phys, .data = &.{} } };
+            const data_end = std.math.add(u64, rec.data_off, rec.data_len) catch return error.TruncatedImage;
+            if (data_end > data.len) return error.TruncatedImage;
+            const at: usize = @intCast(rec.data_off);
+            const len: usize = @intCast(rec.data_len);
+            break :blk .{ .seeded = .{ .phys = rec.phys, .data = data[at..][0..len] } };
+        },
         .mem => .{ .mem = .{ .phys = rec.phys } },
         .fill => .{ .fill = .{ .byte = @intCast(rec.slots) } },
         .cap_mem => .{ .cap_mem = .{ .max_len = rec.slots } },

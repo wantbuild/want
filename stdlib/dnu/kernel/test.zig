@@ -711,6 +711,10 @@ test "ptnode block mapping covers a run and refcounts it once" {
 
     // A 2 MiB block is one entry and one reference covering the whole run.
     try k.ptnodePutBlock(ctx(), node, 0, 5, frame, 0, 1, .{ .read = true, .write = true, .execute = false });
+    const got = try k.ptnodeGet(ctx(), node, 0, 5);
+    try testing.expect(got.kind == .frame);
+    try testing.expectEqual(@as(u8, 1), got.level);
+    try testing.expectEqual(frame_hw, got.phys);
     try testing.expectEqual(@as(i64, 1), k.refcounts.coveringCount(frame_hw));
     try testing.expectEqual(@as(i64, 1), k.refcounts.coveringCount(frame_hw + 4096));
     try testing.expectEqual(@as(i64, 1), k.refcounts.coveringCount(frame_hw + 1024 * 1024));

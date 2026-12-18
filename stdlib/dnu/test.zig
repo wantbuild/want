@@ -440,6 +440,36 @@ test "boot ramTop matches QEMU pc memory layout" {
     });
 }
 
+test "image encode round trips seeded payload bytes" {
+    const a = std.testing.allocator;
+    const thread = [_]u8{ 1, 2, 3, 4 };
+    const payload = "seed bytes";
+    var mounts = [_]launch_mod.Mount{
+        .{ .dst = 0x1_0000_0000, .len = 1, .protect = .{ .read = true, .write = false, .execute = true }, .src = .{ .seeded = .{ .phys = 0x2_0000_0000, .data = payload } } },
+        .{ .dst = 0x1_0000_1000, .len = 1, .src = .{ .fill = .{ .byte = 0x5a } } },
+    };
+    const img = launch_mod.Image{ .thread = &thread, .mounts = &mounts };
+
+    const blob = try launch_mod.encode(a, img);
+    defer a.free(blob);
+    var decoded_mounts: [2]launch_mod.Mount = undefined;
+    const decoded = try launch_mod.decode(a, blob, &decoded_mounts);
+    try std.testing.expectEqualSlices(u8, &thread, decoded.thread);
+    try std.testing.expectEqual(@as(usize, 2), decoded.mounts.len);
+    try std.testing.expectEqualStrings(payload, decoded.mounts[0].src.seeded.data);
+    try std.testing.expectEqual(@as(u64, 0x2_0000_0000), decoded.mounts[0].src.seeded.phys);
+    try std.testing.expectEqual(@as(u8, 0x5a), decoded.mounts[1].src.fill.byte);
+
+    // The layout-only encoding used by the boot descriptor keeps the mounts
+    // but omits the payload.
+    const layout = try launch_mod.encodeLayout(a, img);
+    defer a.free(layout);
+    var layout_mounts: [2]launch_mod.Mount = undefined;
+    const layout_img = try launch_mod.decode(a, layout, &layout_mounts);
+    try std.testing.expectEqual(@as(usize, 0), layout_img.mounts[0].src.seeded.data.len);
+    try std.testing.expectEqual(@as(u8, 0x5a), layout_img.mounts[1].src.fill.byte);
+}
+
 test "createBootImage sizes the first process's memory" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -526,6 +556,14 @@ test "prog13: linuxemu runs a Linux guest" {
         "linuxemu: done",
         "env status = 0x0",
     });
+}
+
+test "prog26: load and save round-trip an identity" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const plan = scenario_mod.Plan{ .num_envs = 1, .flags = scenario_mod.Plan.flag_mem };
+    try checkBoth(a, io, "prog26", plan, &.{"env status = 0x99"});
 }
 
 test "prog5: the hosted DynMem service backs the allocator" {

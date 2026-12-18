@@ -686,9 +686,12 @@ fn ensurePtNode(self: *Process, va: u64, level: u4) !PtNodeRef {
     var l: u5 = self.pt_table.levels - 1;
     while (l > level) : (l -= 1) {
         const slot = vpnOf(va, @intCast(l));
-        const existing: ?cap.Cap.Token = self.linux.caps.ptnodeGet(self.linux.io, node.cap, node.index, slot) catch |e| switch (e) {
-            error.NotMounted => null,
-            else => return e,
+        const existing: ?cap.Cap.Token = blk: {
+            const entry = self.linux.caps.ptnodeGet(self.linux.io, node.cap, node.index, slot) catch |e| switch (e) {
+                error.NotMounted => break :blk null,
+                else => return e,
+            };
+            break :blk entry.token;
         };
         if (existing) |existing_cap| {
             node = .{ .cap = existing_cap, .index = 0 };
@@ -713,7 +716,7 @@ fn leafPtNode(self: *Process, va: u64) ?PtNodeRef {
     while (l > 0) : (l -= 1) {
         const slot = vpnOf(va, @intCast(l));
         const existing = self.linux.caps.ptnodeGet(self.linux.io, node.cap, node.index, slot) catch return null;
-        node = .{ .cap = existing, .index = 0 };
+        node = .{ .cap = existing.token, .index = 0 };
     }
     return node;
 }

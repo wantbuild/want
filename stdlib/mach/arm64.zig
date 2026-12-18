@@ -324,7 +324,7 @@ pub const Space = struct {
     /// entryProt is the access a leaf entry grants.
     pub fn entryProt(e: Entry) EntryProt {
         const pte: Pte = @bitCast(e);
-        return .{ .read = true, .write = pte.ap == 0b00, .execute = pte.uxn == 0 };
+        return .{ .read = true, .write = pte.ap == ap_user_rw or pte.ap == 0b11, .execute = pte.uxn == 0 };
     }
 
     /// Region names a page-aligned span of the virtual address space: a base
@@ -375,6 +375,25 @@ pub const Space = struct {
     external: bool = false,
 
     const Self = @This();
+
+    /// radix_levels is the number of radix levels in the page table.
+    pub const radix_levels = 4;
+
+    /// isKernelEntry reports whether an entry is a kernel-injected mapping
+    /// rather than a user mapping. The post-boot root identity-maps RAM at
+    /// `identity_base` with a 1 GiB block whose AP and nG bits are zero.
+    pub fn isKernelEntry(level: u4, va: u64, e: Entry) bool {
+        if ((va >> 47) != 0) return true;
+        if (level == 2) {
+            const pte: Pte = @bitCast(e);
+            if (pte.valid == 1 and pte.table == 0 and pte.ng == 0 and pte.ap == 0 and
+                (@as(u64, @intCast(pte.phys)) << page_log_bytes) == identity_base)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /// normal is the MAIR attribute a page mapping installs: index 0, normal
     /// write-back memory.

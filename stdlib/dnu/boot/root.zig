@@ -411,7 +411,7 @@ pub const BootImage = struct {
     /// The blob carries only the userspace layout; the boot supplies the
     /// machine facts itself.
     fn planBlob(self: BootImage, a: std.mem.Allocator) ![]u8 {
-        return launch.encode(a, self.image);
+        return launch.encodeLayout(a, self.image);
     }
 };
 

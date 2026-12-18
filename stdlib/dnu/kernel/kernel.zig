@@ -852,7 +852,14 @@ pub const Kernel = struct {
         const phys = Space.entryPaddr(e);
         if (node.level == 0 or Space.entryIsBlock(e, node.level)) {
             const prot = Space.entryProt(e);
-            return .{ .kind = .frame, .phys = phys, .read = prot.read, .write = prot.write, .execute = prot.execute };
+            return .{
+                .kind = .frame,
+                .level = if (node.level == 0) 0 else @intCast(node.level),
+                .phys = phys,
+                .read = prot.read,
+                .write = prot.write,
+                .execute = prot.execute,
+            };
         }
         return .{ .kind = .node, .phys = phys, .count = 1, .level = @intCast(node.level - 1) };
     }
