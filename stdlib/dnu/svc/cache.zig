@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const cap = @import("cap.zig");
+const pagetable = @import("pagetable.zig");
 
 pub const Cache = @This();
 
@@ -45,7 +46,7 @@ pub const Config = struct {
 a: std.mem.Allocator,
 /// pt is the page table of the space the mounts land in. The owner of that
 /// space built it (root plus per-level node pools) and handed it here.
-pt: *cap.PageTable,
+pt: *pagetable.PageTable,
 entries: []Entry,
 /// next is the address the next mount lands at. A cached mount is not thrown
 /// away, so a new one needs an address nothing else uses; addresses only ever
@@ -58,7 +59,7 @@ mounts: usize = 0,
 
 /// init returns an empty cache that mounts at `base`. The entries are allocated
 /// up front, so serving a request never allocates.
-pub fn init(a: std.mem.Allocator, pt: *cap.PageTable, base: u64, config: Config) !Cache {
+pub fn init(a: std.mem.Allocator, pt: *pagetable.PageTable, base: u64, config: Config) !Cache {
     const entries = try a.alloc(Entry, @max(config.entries, 1));
     @memset(entries, .{});
     return .{ .a = a, .pt = pt, .entries = entries, .next = base };
@@ -92,7 +93,9 @@ pub fn get(self: *Cache, io: std.Io, tok: cap.Cap.Token) !Region {
     const page_bytes: u64 = 4096;
     const bytes = try self.pt.client.memSize(io, tok);
     const count = bytes / page_bytes;
-    try self.pt.mapLeaves(at, tok, 0, count, .{ .read = true, .write = true, .execute = true });
+    // Map with the largest aligned blocks the capability allows, so a mapping
+    // made here comes apart in one entry per block.
+    try self.pt.mapRange(at, tok, 0, count, .{ .read = true, .write = true, .execute = true });
     const len = count * page_bytes;
     self.mounts += 1;
     self.next += len;
@@ -145,6 +148,6 @@ fn victim(self: *Cache) usize {
 /// granted them, and unmounting only drops this side of the mapping.
 fn drop(self: *Cache, io: std.Io, e: *Entry) void {
     _ = io;
-    self.pt.unmapLeavesRange(e.at, e.len) catch {};
+    self.pt.unmapRange(e.at, e.len) catch {};
     e.used = false;
 }

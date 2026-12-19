@@ -110,10 +110,13 @@ fn main(init: user.Init) !void {
     // capability client large enough for them over the boot's cap pipe. The
     // generic user runtime keeps its smaller table for scenario programs.
     const cap_mount = launch.findTag(boot_cfg, launch.TAG_SVC_CAP) orelse user.exit(0xee);
-    const cap_queue = @as([*]u8, @ptrFromInt(cap_mount.dst))[0..cap.Client.pipe_config.size()];
-    const cap_pipe = dev.Pipe.init(cap_queue, &cap.client_lanes) catch user.exit(0xee);
-    var caps_ask = cap.proto.FixedClient(cap.client_inflight_capacity).initOn(cap_pipe, cap.ask_base) catch user.exit(0xee);
-    var caps_client = cap.Client.init(caps_ask.service(), cap_pipe.lane(cap.notify_lane));
+    const cap_queue = @as([*]u8, @ptrFromInt(cap_mount.dst))[0..svc.kernel.pipe_size];
+    const cap_pipe = dev.Pipe.init(cap_queue, &svc.kernel.client_lanes) catch user.exit(0xee);
+    var caps_ask = svc.cap.proto.FixedClient(svc.kernel.client_inflight_capacity).initOn(cap_pipe, svc.kernel.cap_ask_base) catch user.exit(0xee);
+    var pt_ask = svc.pagetable.proto.FixedClient(svc.kernel.client_inflight_capacity).initOn(cap_pipe, svc.kernel.page_table_ask_base) catch user.exit(0xee);
+    var wait_ask = svc.kernel.wait_proto.FixedClient(svc.kernel.client_inflight_capacity).initOn(cap_pipe, svc.kernel.wait_pipe_base + svc.kernel.wait_ask_base) catch user.exit(0xee);
+    const watch_view = dev.PipeView{ .pipe = cap_pipe, .lane_offset = svc.kernel.watch_lane_offset };
+    var caps_client = svc.kernel.Client.init(caps_ask.service(), pt_ask.service(), wait_ask.service(), cap_pipe.lane(svc.kernel.wait_pipe_base + svc.kernel.wait_notify_lane), watch_view);
     const caps = &caps_client;
 
     const cfg_magic: *const u32 = @ptrFromInt(scenario_va);
@@ -145,7 +148,7 @@ fn main(init: user.Init) !void {
     // every run stays physically contiguous inside one memory range.
     var high_bytes: u64 = 0;
     if (mem_tokens.len != 0) {
-        const first_len = caps.memSize(init.io, mem_tokens[0]) catch 0;
+        const first_len = caps.cap.memSize(init.io, mem_tokens[0]) catch 0;
         if (first_len >= (1 << 30) and first_len <= scratch_len) high_bytes = first_len;
     }
     const mem_slice = (@as([*]u8, @ptrFromInt(mem_va)))[0..@intCast(scratch_len)];

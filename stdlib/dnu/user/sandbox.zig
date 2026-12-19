@@ -65,7 +65,7 @@ pub const Sandbox = struct {
 
     /// init wires the services the scenario config names. `caps` and
     /// `boot_cfg` are what the boot handed ID 1; both come from `user.Init`.
-    pub fn init(self: *Sandbox, caps: *svc.caps.Client, io: std.Io, boot_cfg: *const launch.Handoff) !void {
+    pub fn init(self: *Sandbox, caps: *svc.kernel.Client, io: std.Io, boot_cfg: *const launch.Handoff) !void {
         const cfg: *const Config = @ptrFromInt(scenario_va);
         if (cfg.magic != magic) return error.BadConfig;
         self.io = io;

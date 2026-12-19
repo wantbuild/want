@@ -19,6 +19,8 @@ const Space = @import("dnu/mach").Space;
 const svc = @import("root.zig");
 
 const caps = svc.caps;
+const kernel = svc.kernel;
+const pagetable = svc.pagetable;
 const cache = @import("cache.zig");
 
 /// CID is a content identifier: the 32-byte digest of a blob's bytes.
@@ -244,9 +246,9 @@ pub const Client = struct {
     };
 
     transport: proto.Service,
-    /// caps is how a buffer becomes a capability: mint_space in this address
-    /// space, then transfer it to the service's identity.
-    caps: *caps.Client,
+    /// caps is how a buffer becomes a capability: a page-table `get` in this
+    /// address space, then transfer it to the service's identity.
+    caps: *kernel.Client,
     /// dest is the service's identity, asked for once.
     dest: caps.Identity = 0,
     grants: [max_grants]Grant = @splat(.{}),
@@ -254,7 +256,7 @@ pub const Client = struct {
 
     /// init wraps a transport and the capability client the buffers are granted
     /// through.
-    pub fn init(transport: proto.Service, caps_client: *caps.Client) Client {
+    pub fn init(transport: proto.Service, caps_client: *kernel.Client) Client {
         return .{ .transport = transport, .caps = caps_client };
     }
 
@@ -331,8 +333,8 @@ pub const Client = struct {
         // The pages are named in this address space and sealed for the
         // service, which is the only identity that has to be able to open them.
         const dest = try self.identify(io);
-        const mine = try self.caps.mint_space(io, base, pages * Space.PAGE_BYTES);
-        const tok = try self.caps.transfer(io, mine, dest);
+        const mine = try self.mint(io, base);
+        const tok = try self.caps.cap.transfer(io, mine, dest);
 
         const slot = self.grantSlot();
         self.grants[slot] = .{
@@ -343,6 +345,16 @@ pub const Client = struct {
             .last_used = self.grant_tick,
         };
         return self.grants[slot];
+    }
+
+    /// mint names the frame behind `addr` in this address space. It reads the
+    /// page table directly (a page-table `get` of the leaf), so `addr` must
+    /// already be mapped: the caller's own arena is.
+    fn mint(self: *Client, io: std.Io, addr: u64) !caps.Cap.Token {
+        const me = try self.caps.whoami(io);
+        const root = try self.caps.getRoot(io, me.cap);
+        var table = pagetable.PageTable.init(&self.caps.page_table, io, root, 4);
+        return table.mint(addr, 0);
     }
 
     /// grantSlot is the grant to reuse: a free one, or the least recently used.
@@ -387,7 +399,7 @@ pub const Server = struct {
     /// space, and is the identity this service publishes: tokens are sealed for
     /// it. The server mounts through it and reaches the memory directly; it
     /// never holds a `Space`, so it cannot touch page tables.
-    caps: *caps.Client,
+    caps: *kernel.Client,
     mount_cache: cache.Cache,
     config: Config,
     pipe: dev.Pipe,
@@ -403,8 +415,8 @@ pub const Server = struct {
     pub fn init(
         a: std.mem.Allocator,
         service: Service,
-        cap_client: *caps.Client,
-        pt: *caps.PageTable,
+        cap_client: *kernel.Client,
+        pt: *pagetable.PageTable,
         config: Config,
         queue_mem: []const u8,
     ) !Server {

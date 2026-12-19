@@ -696,6 +696,7 @@ pub fn add(
             .imports = &.{
                 .{ .name = "dnu/dev", .module = dev },
                 .{ .name = "dnu/mach", .module = mach },
+                .{ .name = "faayn", .module = faayn },
             },
         }),
     });
@@ -722,6 +723,22 @@ pub fn add(
                 .{ .name = "dnu/mach", .module = mach },
                 .{ .name = "dnu/dev", .module = dev },
                 .{ .name = "dnu/svc", .module = svc },
+                .{ .name = "dnu/faayn", .module = faayn },
+            },
+        }),
+    });
+    // The userspace package's own tests. They cover `spawn` and the userspace
+    // launcher adapter it drives, so the userspace launch path stays live even
+    // though nothing else in the tree calls it yet.
+    const user_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/dnu/user/root.zig"),
+            .target = target,
+            .imports = &.{
+                .{ .name = "dnu/mach", .module = mach },
+                .{ .name = "dnu/dev", .module = dev },
+                .{ .name = "dnu/svc", .module = svc },
+                .{ .name = "dnu/launch", .module = launch_mod },
                 .{ .name = "dnu/faayn", .module = faayn },
             },
         }),
@@ -782,6 +799,7 @@ pub fn add(
         svc_tests.root_module,
         sched_tests.root_module,
         kernel_tests.root_module,
+        user_tests.root_module,
         test_tests.root_module,
         linuxemu_tests.root_module,
     };
@@ -800,6 +818,7 @@ pub fn add(
     faayn_step.dependOn(&b.addRunArtifact(svc_tests).step);
     faayn_step.dependOn(&b.addRunArtifact(sched_tests).step);
     faayn_step.dependOn(&b.addRunArtifact(kernel_tests).step);
+    faayn_step.dependOn(&b.addRunArtifact(user_tests).step);
     faayn_step.dependOn(&b.addRunArtifact(test_tests).step);
     // Build the bare-metal guests themselves, not just the host test that
     // embeds them.
@@ -832,6 +851,7 @@ pub fn add(
     dnu_step.dependOn(&b.addRunArtifact(svc_tests).step);
     dnu_step.dependOn(&b.addRunArtifact(sched_tests).step);
     dnu_step.dependOn(&b.addRunArtifact(kernel_tests).step);
+    dnu_step.dependOn(&b.addRunArtifact(user_tests).step);
     dnu_step.dependOn(&b.addRunArtifact(test_tests).step);
     dnu_step.dependOn(&linuxemu_test_run.step);
     for (guest_steps.items) |step| dnu_step.dependOn(step);

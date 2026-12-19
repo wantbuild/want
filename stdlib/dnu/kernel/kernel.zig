@@ -8,11 +8,13 @@ const RadixTable = @import("radix.zig").RadixTable;
 const pubsub = @import("pubsub.zig");
 const PubSub = pubsub.PubSub(pubsub.default_bucket_count, pubsub.default_ring_len);
 
-const cap = @import("dnu/svc").cap;
-const ecall = @import("dnu/svc").ecall;
-const ECallConfig = cap.ECallConfig;
-const CapHandler = @import("cap.zig").Service;
-const CapServer = @import("cap.zig").Server;
+const svc = @import("dnu/svc");
+const cap = svc.cap;
+const pagetable = svc.pagetable;
+const ecall = svc.ecall;
+const ECallConfig = svc.kernel.ECallConfig;
+const kernel_service = @import("service.zig");
+const KernelServer = svc.kernel.Server;
 const ComputeSlice = cap.ComputeSlice;
 const ThreadSlice = cap.ThreadSlice;
 
@@ -32,7 +34,7 @@ const Route = struct {
 const Thread = @import("root.zig").Thread;
 const Space = @import("root.zig").Space;
 const CACHE_LINE_BYTES = 64;
-const EnvTable = RadixTable(*align(Space.PAGE_BYTES) VMEnv);
+const EnvTable = RadixTable(u32, *align(Space.PAGE_BYTES) VMEnv);
 /// ROOT_LEVEL is the top radix level of every supported machine page table.
 const ROOT_LEVEL: u4 = 3;
 const max_watchers: usize = 64;
@@ -150,6 +152,11 @@ pub const Kernel = struct {
     refcounts: Refcounts,
     /// cores is one scheduler per core.
     cores: []Core,
+    /// service_mu serializes draining an environment's kernel capability
+    /// server. Cause-walking can bring several cores to the same blocked
+    /// environment at once; the pipe is single-consumer and handlers are not
+    /// reentrant.
+    service_mu: Spin = .{},
     /// tlb_mu serializes cross-core TLB shootdowns.
     tlb_mu: std.atomic.Mutex = .unlocked,
     /// tlb_epoch is incremented for each shootdown and published to all cores.
@@ -227,8 +234,8 @@ pub const Kernel = struct {
     pub fn deinit(self: *Kernel) void {
         const Cleanup = struct {
             fn run(k: *Kernel, env: *VMEnv) void {
-                if (env.cap) |*srv| srv.deinitPending();
-                if (env.cap_buf) |buf| k.a.free(buf);
+                if (env.kernel) |*srv| srv.async.deinitPending();
+                if (env.kernel_buf) |buf| k.a.free(buf);
                 env.vm.space.deinit();
             }
         };
@@ -430,6 +437,10 @@ pub const Kernel = struct {
             };
         }
         errdefer env.vm.space.deinit();
+        // An external root can carry kernel-owned tables the machine added
+        // when it adopted the root (arm64's identity block), so register them
+        // before any ptnode operation descends through them.
+        if (env.vm.space.external) self.registerSpaceTables(env);
         if (config) |cfg| env.ecall = try self.attachEcall(caller, cfg);
         self.envs_mu.lock();
         defer self.envs_mu.unlock();
@@ -479,6 +490,26 @@ pub const Kernel = struct {
             if (ts) |s| return .{ .core = @intCast(i), .slice = s };
         }
         return error.NotScheduled;
+    }
+
+    /// computeIn returns an owned span of `id`'s schedule on `core` that lies
+    /// inside `[offset, offset + length)`, or `NoComputeFound`. The returned
+    /// slice is always a subset of a span the identity currently owns, never a
+    /// bare window, so a caller cannot reach compute that is not `id`'s. To
+    /// enumerate everything `id` owns, advance `offset` to the returned slice's
+    /// end and call again.
+    pub fn computeIn(self: *Kernel, id: ID, core: u32, offset: u32, length: u32) !ComputeSlice {
+        if (core >= self.cores.len or length == 0) return error.NoComputeFound;
+        const c = &self.cores[core];
+        c.lock();
+        const owned = c.shared.sched.ownedSlice(id, offset);
+        c.unlock();
+        const s = owned orelse return error.NoComputeFound;
+        const win_hi = @min(@as(u64, offset) + length, @as(u64, 1) << 32);
+        const lo = @max(@as(u64, s.phase), @as(u64, offset));
+        const hi = @min(@as(u64, s.phase) + s.len, win_hi);
+        if (lo >= hi) return error.NoComputeFound;
+        return .{ .core = core, .slice = .{ .phase = @intCast(lo), .len = @intCast(hi - lo) } };
     }
 
     /// mount maps the hardware pages named by `hw` at `at` in `id`'s address
@@ -533,7 +564,6 @@ pub const Kernel = struct {
         const env = self.lookup(caller_id) orelse return error.NotMapped;
         env.lock();
         defer env.unlock();
-        const space = &env.vm.space;
 
         const page_bytes: u64 = Space.PAGE_BYTES;
         const first = std.mem.alignBackward(u64, addr, page_bytes);
@@ -544,10 +574,10 @@ pub const Kernel = struct {
         const count = (last - first) >> Space.PAGE_LOG_BYTES;
         const bytes = std.math.mul(u64, count, page_bytes) catch return error.NotMapped;
 
-        const head = space.resolve(first) catch return error.NotMapped;
+        const head = self.resolveEnvAddr(env, first) catch return error.NotMapped;
         var i: u64 = 1;
         while (i < count) : (i += 1) {
-            const hw = space.resolve(first + i * page_bytes) catch return error.NotMapped;
+            const hw = self.resolveEnvAddr(env, first + i * page_bytes) catch return error.NotMapped;
             // A capability names one run, so the pages must be next to each
             // other in hardware, not merely next to each other here.
             if (hw != head + i * page_bytes) return error.NotContiguous;
@@ -558,6 +588,94 @@ pub const Kernel = struct {
             .start = @intCast(head),
             .log_size = @intCast(std.math.log2_int(u64, bytes)),
         };
+    }
+
+    /// spanFrom names the contiguous hardware run behind `[addr, addr+len)` in
+    /// the page table rooted at `node`. It is the page-table twin of
+    /// `mintSpace`: it walks the entries instead of the `Space`, so it works
+    /// for a caller that names the tree rather than the environment.
+    pub fn spanFrom(self: *Kernel, node: cap.PttNode, addr: u64, len: u64) cap.Error!cap.MemPrefix {
+        if (len == 0) return error.CapDecryptFailed;
+        const page_bytes: u64 = Space.PAGE_BYTES;
+        const first = std.mem.alignBackward(u64, addr, page_bytes);
+        const end = std.math.add(u64, addr, len) catch return error.NotMapped;
+        const last = std.mem.alignForward(u64, end, page_bytes);
+        const count = (last - first) >> Space.PAGE_LOG_BYTES;
+        if (count == 0) return error.NotMapped;
+        var head: u64 = 0;
+        var i: u64 = 0;
+        while (i < count) : (i += 1) {
+            const hw = try self.frameAt(node, first + i * page_bytes);
+            if (i == 0) head = hw else if (hw != head + i * page_bytes) return error.NotContiguous;
+        }
+        const bytes = count * page_bytes;
+        if (bytes & (bytes - 1) != 0) return error.NotContiguous;
+        return .{
+            .start = @intCast(head),
+            .log_size = @intCast(std.math.log2_int(u64, bytes)),
+        };
+    }
+
+    /// frameAt reads the hardware frame the page table rooted at `node` maps
+    /// `va` to, descending index nodes and blocks to a leaf.
+    fn frameAt(self: *Kernel, node: cap.PttNode, va: u64) cap.Error!u64 {
+        var cur = node;
+        var l: u5 = 3;
+        while (l > 0) : (l -= 1) {
+            const entry = try self.ptnodeGet(0, cur, 0, pagetable.vpn(va, l));
+            switch (entry.kind) {
+                .node => cur = .{
+                    .base = @intCast(entry.phys),
+                    .count = entry.count,
+                    .level = @intCast(entry.level),
+                },
+                .frame => {
+                    const block_bytes = @as(u64, 1) << @intCast(12 + 9 * @as(u6, l));
+                    const base = va & ~(block_bytes - 1);
+                    return @as(u64, entry.phys) + (va - base);
+                },
+                else => return error.NotMapped,
+            }
+        }
+        const leaf = try self.ptnodeGet(0, cur, 0, pagetable.vpn(va, 0));
+        if (leaf.kind != .frame) return error.NotMapped;
+        return leaf.phys + (va & (Space.PAGE_BYTES - 1));
+    }
+
+    /// resolveEnvAddr maps a virtual word in `env` to its hardware address,
+    /// walking the caller-provided page-table tree when there is one. The
+    /// machine `Space` cannot decode block entries or external roots.
+    fn resolveEnvAddr(self: *Kernel, env: *VMEnv, va: u64) !u64 {
+        if (env.ptnode_root) |root| return self.frameAt(root, va);
+        return env.vm.space.resolve(va);
+    }
+
+    /// readEnvWord reads a little-endian guest word through the environment's
+    /// page tables, so block mappings and external roots are decoded the same
+    /// way for watch and futex registration.
+    fn readEnvWord(self: *Kernel, env: *VMEnv, addr: u64) !u64 {
+        if (addr > std.math.maxInt(u64) - 8) return error.OutOfBounds;
+        var v: u64 = 0;
+        var i: u64 = 0;
+        while (i < 8) : (i += 1) {
+            const phys = try self.resolveEnvAddr(env, addr + i);
+            const page_bytes = Space.PAGE_BYTES;
+            const page_hw = std.mem.alignBackward(u64, phys, page_bytes);
+            const kva = try self.env.mount(null, page_hw, page_bytes);
+            const page: [*]const u8 = @ptrFromInt(kva);
+            const b = page[@intCast(phys & (page_bytes - 1))];
+            v |= @as(u64, b) << @intCast(8 * i);
+        }
+        return v;
+    }
+
+    /// readEnvWatch decodes watch `i` of the set at guest address `ptr`.
+    fn readEnvWatch(self: *Kernel, env: *VMEnv, ptr: u64, i: u64) !faayn.WatchAny {
+        const off = std.math.mul(u64, i, @sizeOf(faayn.WatchAny)) catch return error.OutOfBounds;
+        const base = std.math.add(u64, ptr, off) catch return error.OutOfBounds;
+        const wire_addr = try self.readEnvWord(env, base);
+        const wire_belief = try self.readEnvWord(env, base + 8);
+        return faayn.WatchAny.fromWire(@intCast(wire_addr), wire_belief);
     }
 
     /// exitStatus reports what an environment left behind: its exit status, or
@@ -583,7 +701,7 @@ pub const Kernel = struct {
     /// so the capability server holds the request until `target` stops. A
     /// target that is already gone is `Destroyed`: the creator must wait before
     /// it destroys, and a destroyed identity has no status left to report.
-    pub fn waitFor(self: *Kernel, caller: ID, target: ID) cap.Error!?cap.Stop {
+    pub fn waitFor(self: *Kernel, caller: ID, target: ID) cap.Error!?svc.kernel.Stop {
         _ = caller;
         const env = self.lookup(target) orelse return error.Destroyed;
         return env.waitFor();
@@ -627,8 +745,8 @@ pub const Kernel = struct {
         self.envs_mu.lock();
         _ = self.envs.remove(target);
         self.envs_mu.unlock();
-        if (env.cap) |*srv| srv.deinitPending();
-        if (env.cap_buf) |buf| self.a.free(buf);
+        if (env.kernel) |*srv| srv.async.deinitPending();
+        if (env.kernel_buf) |buf| self.a.free(buf);
         var last_root = true;
         if (env.ptnode_root) |r| last_root = self.refcounts.unrefKernelLast(r.base);
         if (env.vm.space.external and last_root) self.forgetSpaceTables(env);
@@ -656,7 +774,7 @@ pub const Kernel = struct {
 
     /// getRoot reads `target`'s caller-provided page-table root, or
     /// `NotMounted` when the kernel owns its tables.
-    pub fn getRoot(self: *Kernel, target: ID) cap.Error!cap.NodeInfo {
+    pub fn getRoot(self: *Kernel, target: ID) cap.Error!pagetable.NodeInfo {
         const env = self.lookup(target) orelse return error.NotMapped;
         const r = env.ptnode_root orelse return error.NotMounted;
         return .{ .base = r.base, .count = r.count, .level = r.level };
@@ -680,7 +798,7 @@ pub const Kernel = struct {
 
     /// ptnodeCreate turns a run of frames named by `mem` into page-table nodes
     /// at `level`, refusing any page that is still referenced.
-    pub fn ptnodeCreate(self: *Kernel, caller: ID, mem: cap.MemPrefix, count: u16, level: u8) cap.Error!cap.NodeInfo {
+    pub fn ptnodeCreate(self: *Kernel, caller: ID, mem: cap.MemPrefix, count: u16, level: u8) cap.Error!pagetable.NodeInfo {
         _ = caller;
         if (level > 3) return error.BadIndex;
         if (count == 0 or !std.math.isPowerOfTwo(count)) return error.BadIndex;
@@ -764,7 +882,7 @@ pub const Kernel = struct {
 
     /// ptnodePutEntry installs a leaf mapping in `node`, entry `slot`, backed
     /// by `frame`.
-    pub fn ptnodePutEntry(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, prot: cap.Prot) cap.Error!void {
+    pub fn ptnodePutEntry(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, prot: pagetable.Prot) cap.Error!void {
         _ = caller;
         if (slot >= 512) return error.BadIndex;
         if (node.level != 0) return error.BadIndex;
@@ -779,7 +897,7 @@ pub const Kernel = struct {
     /// ptnodePutRange installs `count` consecutive leaf mappings in `node`,
     /// starting at `slot`, backed by `count` pages of `frame` from page
     /// `frame_off`. The kernel loops, but `count` is bounded by one table.
-    pub fn ptnodePutRange(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, count: u16, prot: cap.Prot) cap.Error!void {
+    pub fn ptnodePutRange(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, count: u16, prot: pagetable.Prot) cap.Error!void {
         _ = caller;
         if (count == 0) return;
         if (@as(u32, slot) + @as(u32, count) > 512) return error.BadIndex;
@@ -808,7 +926,7 @@ pub const Kernel = struct {
     /// ptnodePutBlock installs a block mapping at `node`'s entry `slot`,
     /// spanning `2^(9*level)` pages of `frame` from page `frame_off`. The frame
     /// must be aligned to the block's size.
-    pub fn ptnodePutBlock(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, level: u4, prot: cap.Prot) cap.Error!void {
+    pub fn ptnodePutBlock(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, level: u4, prot: pagetable.Prot) cap.Error!void {
         _ = caller;
         if (level == 0 or level > Space.max_block_level) return error.BadIndex;
         if (slot >= 512) return error.BadIndex;
@@ -843,7 +961,7 @@ pub const Kernel = struct {
 
     /// ptnodeGet reads `node`, entry `slot` and describes the capability it
     /// names.
-    pub fn ptnodeGet(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16) cap.Error!cap.EntryInfo {
+    pub fn ptnodeGet(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, slot: u16) cap.Error!pagetable.EntryInfo {
         _ = caller;
         if (slot >= 512) return error.BadIndex;
         const t = try self.nodePage(node, index);
@@ -852,25 +970,21 @@ pub const Kernel = struct {
         const phys = Space.entryPaddr(e);
         if (node.level == 0 or Space.entryIsBlock(e, node.level)) {
             const prot = Space.entryProt(e);
-            return .{
-                .kind = .frame,
-                .level = if (node.level == 0) 0 else @intCast(node.level),
-                .phys = phys,
-                .read = prot.read,
-                .write = prot.write,
-                .execute = prot.execute,
-            };
+            // `level` carries the block level for a frame, so a `ptnode_get`
+            // of a block entry seals a capability for the whole block rather
+            // than one page of it.
+            return .{ .kind = .frame, .phys = phys, .level = @intCast(node.level), .read = prot.read, .write = prot.write, .execute = prot.execute };
         }
         return .{ .kind = .node, .phys = phys, .count = 1, .level = @intCast(node.level - 1) };
     }
 
     /// ptnodeList reads `count` raw entries from `node`, starting at `offset`.
-    pub fn ptnodeList(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, offset: u16, count: u16) cap.Error!cap.ListResult {
+    pub fn ptnodeList(self: *Kernel, caller: ID, node: cap.PttNode, index: u16, offset: u16, count: u16) cap.Error!pagetable.ListResult {
         _ = caller;
-        if (count > cap.list_count) return error.BadIndex;
+        if (count > pagetable.list_count) return error.BadIndex;
         if (@as(u32, offset) + @as(u32, count) > 512) return error.BadIndex;
         const t = try self.nodePage(node, index);
-        var result: cap.ListResult = .{ .len = count };
+        var result: pagetable.ListResult = .{ .len = count };
         var i: u16 = 0;
         while (i < count) : (i += 1) result.entries[i] = t[offset + i];
         return result;
@@ -956,16 +1070,15 @@ pub const Kernel = struct {
         env.wait_cause = 0;
         env.watch_len = 0;
         env.status = .{ .waiting = .{ .ptr = ptr, .len = @intCast(n) } };
-        const space = &env.vm.space;
 
         // 1. Copy and resolve each watch into the fixed slots.
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            const watch = readWatch(space, ptr, i) catch {
+            const watch = self.readEnvWatch(env, ptr, i) catch {
                 env.status = .{ .preempted = .{} };
                 return;
             };
-            const phys = space.resolve(watch.address()) catch {
+            const phys = self.resolveEnvAddr(env, watch.address()) catch {
                 env.status = .{ .preempted = .{} };
                 return;
             };
@@ -998,9 +1111,8 @@ pub const Kernel = struct {
     }
 
     fn watchChangedLocked(self: *Kernel, env: *VMEnv, i: usize, ptr: u64) bool {
-        _ = self;
-        const watch = readWatch(&env.vm.space, ptr, i) catch return true;
-        const cur = loadWord(&env.vm.space, watch.address()) catch return true;
+        const watch = self.readEnvWatch(env, ptr, i) catch return true;
+        const cur = self.readEnvWord(env, watch.address()) catch return true;
         return watch.changed(cur);
     }
 
@@ -1028,15 +1140,16 @@ pub const Kernel = struct {
         const env = self.lookup(caller) orelse return;
         env.finish(status);
         self.publishEcallProgress(env);
-        const ev_end: cap.Stop = .{ .kind = .exited, .code = status };
+        const ev_end: svc.kernel.Stop = .{ .kind = .exited, .code = status };
         // The creator is the one that calls `waitFor`, and its server holds the
         // pending request. Answer it directly. A waiter that is not the parent
         // is not supported; it sees `Destroyed` if the identity is gone and
         // must wait before destroying.
         if (self.lookup(env.parent)) |parent| {
-            if (parent.cap) |*server| {
-                if (server.halted(caller, ev_end)) {
-                    self.publishWake(self.wake_pubsub, self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32), caller);
+            if (parent.kernel) |*server| {
+                const async = &server.async;
+                if (async.halted(caller, ev_end)) {
+                    self.publishWake(self.wake_pubsub, self.resolveKernel(@intFromPtr(async.pipe.lane(async.asker.base + 1).head)), std.math.maxInt(u32), caller);
                 }
             }
         }
@@ -1046,7 +1159,7 @@ pub const Kernel = struct {
 
     /// stop parks `caller` on a fault and answers any `waitFor` the parent is
     /// holding for it.
-    pub fn stop(self: *Kernel, caller: ID, s: cap.Stop) void {
+    pub fn stop(self: *Kernel, caller: ID, s: svc.kernel.Stop) void {
         const env = self.lookup(caller) orelse return;
         // A fault is resumable only when a parent can handle it. With no parent
         // (the root), or a parent without a capability server, end the
@@ -1055,14 +1168,15 @@ pub const Kernel = struct {
             self.exit(caller, s.code);
             return;
         };
-        const server = if (parent.cap) |*c| c else {
+        const server = if (parent.kernel) |*c| c else {
             self.exit(caller, s.code);
             return;
         };
+        const async = &server.async;
         env.stop(s);
         self.publishEcallProgress(env);
-        if (server.halted(caller, s)) {
-            self.publishWake(self.wake_pubsub, self.resolveKernel(@intFromPtr(server.pipe.lane(cap.ask_base + 1).head)), std.math.maxInt(u32), caller);
+        if (async.halted(caller, s)) {
+            self.publishWake(self.wake_pubsub, self.resolveKernel(@intFromPtr(async.pipe.lane(async.asker.base + 1).head)), std.math.maxInt(u32), caller);
         }
     }
 
@@ -1071,7 +1185,7 @@ pub const Kernel = struct {
     pub fn notify(self: *Kernel, caller: ID, addr: u64, num_waiter: u32) void {
         const env = self.lookup(caller) orelse return;
         const va = addr & ~@as(u64, 3);
-        const phys = env.vm.space.resolve(va) catch {
+        const phys = self.resolveEnvAddr(env, va) catch {
             // An unmapped notify is the "kick every core" convention used by
             // the emulator to wake cores after it posts a reply into shared
             // memory.
@@ -1093,25 +1207,33 @@ pub const Kernel = struct {
     /// scheduling runs cause VMs outside their own slot, so their capability
     /// servers must be driven here too, not only for the slot's owner.
     fn serviceCap(self: *Kernel, id: ID) bool {
-        const server = self.capServer(id) orelse return false;
-        const request_tail = server.pipe.lane(cap.ask_base).tail;
-        const reply_head = server.pipe.lane(cap.ask_base + 1).head;
+        self.service_mu.lock();
+        defer self.service_mu.unlock();
+        const server = self.kernelServer(id) orelse return false;
+        // Each sub-service has its own request/reply pair; wake a pair's
+        // producers and consumers when its cursors advance.
+        const bases = [_]usize{
+            server.cap.asker.base,
+            server.page_table.asker.base,
+            server.async.asker.base,
+        };
+        var before_tails: [bases.len]u64 = undefined;
+        var before_heads: [bases.len]u64 = undefined;
+        for (bases, 0..) |base, i| {
+            before_tails[i] = server.pipe.lane(base).tail.*;
+            before_heads[i] = server.pipe.lane(base + 1).head.*;
+        }
         var worked = false;
-        while (true) {
-            const before_reply = reply_head.*;
-            const before_tail = request_tail.*;
-            if (!server.serveOneNB()) break;
-            // Consuming a request advances the request lane's tail, which may
-            // release a client parked in produce waiting for room. A held
-            // waitFor produces no reply, so the tail wake is the only wake it
-            // gets.
-            if (request_tail.* != before_tail) {
+        while (server.serveOneNB()) worked = true;
+        for (bases, 0..) |base, i| {
+            const request_tail = server.pipe.lane(base).tail;
+            const reply_head = server.pipe.lane(base + 1).head;
+            if (request_tail.* != before_tails[i]) {
                 self.publishWake(self.wake_pubsub, self.resolveKernel(@intFromPtr(request_tail)), std.math.maxInt(u32), id);
             }
-            if (reply_head.* != before_reply) {
+            if (reply_head.* != before_heads[i]) {
                 self.publishWake(self.wake_pubsub, self.resolveKernel(@intFromPtr(reply_head)), std.math.maxInt(u32), id);
             }
-            worked = true;
         }
         return worked;
     }
@@ -1288,15 +1410,16 @@ pub const Kernel = struct {
         // If this environment owns a capability server, its held waitFor
         // targets are the precise causes of a wait on the reply lane. Only an
         // environment without one falls back to scanning its children.
-        if (env.cap) |*server| {
-            while (!server.mu.tryLock()) {
+        if (env.kernel) |*server| {
+            const async = &server.async;
+            while (!async.mu.tryLock()) {
                 mach.serviceTlbShootdown();
                 std.atomic.spinLoopHint();
             }
-            defer server.mu.unlock();
+            defer async.mu.unlock();
             var i: usize = 0;
-            while (i < server.pending_wait_len) : (i += 1) {
-                picker.offer(server.pending_wait[i].target);
+            while (i < async.pending_wait_len) : (i += 1) {
+                picker.offer(async.pending_wait[i].target);
             }
         } else {
             const Scan = struct {
@@ -1481,7 +1604,7 @@ pub const Kernel = struct {
     /// handling the interrupt.
     pub fn bindIrq(self: *Kernel, caller: ID, irq: u32, word: u64) !void {
         const env = self.lookup(caller) orelse return error.EnvNotFound;
-        const phys = env.vm.space.resolve(word & ~@as(u64, 3)) catch return error.NotMapped;
+        const phys = self.resolveEnvAddr(env, word & ~@as(u64, 3)) catch return error.NotMapped;
         self.irq_routes.put(irq, .{ .addr = phys, .owner = caller }) catch
             return error.OutOfMemory;
         var core: u32 = 0;
@@ -1632,15 +1755,15 @@ pub const Kernel = struct {
         while (core_id < self.cores.len) : (core_id += 1) self.env.wake_core(core_id);
     }
 
-    /// attachCapServer creates the capability service for `id`, maps its pipe
+    /// attachKernelServer creates the capability service for `id`, maps its pipe
     /// into `id`'s space at `addr`, and keeps it with the environment. The
     /// service is a singleton: an environment has at most one, though the pipe
     /// may be mounted wherever it likes. The pipe's own pages are mapped, not
     /// copied, because both ends write it.
-    pub fn attachCapServer(self: *Kernel, id: ID, addr: u64) !void {
+    pub fn attachKernelServer(self: *Kernel, id: ID, addr: u64) !void {
         const env = self.lookup(id) orelse return error.EnvNotFound;
-        if (env.cap != null) return;
-        const size = CapServer.pipe_config.size();
+        if (env.kernel != null) return;
+        const size = KernelServer.pipe_config.size();
         const page: usize = @intCast(Space.PAGE_BYTES);
         const buf = try self.a.alignedAlloc(u8, .fromByteUnits(page), roundUp(size, page));
         errdefer self.a.free(buf);
@@ -1660,10 +1783,10 @@ pub const Kernel = struct {
             return e;
         };
         if (env.vm.space.external) self.registerSpaceTables(env);
-        const server = try CapServer.initWithAllocator(self.secret, id, buf[0..size], CapHandler.service(self), self.a);
-        env.cap = server;
-        env.cap_buf = buf;
-        env.cap_addr = addr;
+        const server = try KernelServer.initWithAllocator(self.secret, id, buf[0..size], kernel_service.service(self), self.a);
+        env.kernel = server;
+        env.kernel_buf = buf;
+        env.kernel_addr = addr;
     }
 
     /// attachEcall builds the kernel's client view of the queue `config` names
@@ -1680,30 +1803,29 @@ pub const Kernel = struct {
         const lanes = ecall.clientLanes(config.req_queue_len, config.resp_queue_len);
         const size = dev.Pipe.size(&lanes);
         const parent = self.lookup(caller) orelse return error.NotMapped;
-        const space = &parent.vm.space;
         const page_bytes: u64 = Space.PAGE_BYTES;
-        const head = space.resolve(config.addr) catch return error.NotMapped;
+        const head = self.resolveEnvAddr(parent, config.addr) catch return error.NotMapped;
         var off: u64 = page_bytes;
         while (off < size) : (off += page_bytes) {
             const va = std.math.add(u64, config.addr, off) catch return error.NotMapped;
-            const hw = space.resolve(va) catch return error.NotMapped;
+            const hw = self.resolveEnvAddr(parent, va) catch return error.NotMapped;
             if (hw != head + off) return error.NotMapped;
         }
         const phys: [*]u8 = @ptrFromInt(try self.env.mount(null, head, size));
         return .{ .handler = caller, .base = phys, .lanes = lanes };
     }
 
-    /// capAddr returns where `id`'s capability pipe is mapped, or null when it
+    /// serviceAddr returns where `id`'s capability pipe is mapped, or null when it
     /// has none.
-    pub fn capAddr(self: *Kernel, id: ID) ?u64 {
+    pub fn serviceAddr(self: *Kernel, id: ID) ?u64 {
         const env = self.lookup(id) orelse return null;
-        return env.cap_addr;
+        return env.kernel_addr;
     }
 
-    /// capServer returns the capability service attached to `id`, or null.
-    pub fn capServer(self: *Kernel, id: ID) ?*CapServer {
+    /// kernelServer returns the capability service attached to `id`, or null.
+    pub fn kernelServer(self: *Kernel, id: ID) ?*KernelServer {
         const env = self.lookup(id) orelse return null;
-        if (env.cap) |*server| return server;
+        if (env.kernel) |*server| return server;
         return null;
     }
 
@@ -1819,11 +1941,11 @@ const VMEnv = struct {
     /// cap is the environment's single capability service. It is a singleton:
     /// an environment gets at most one, though the pipe may be mounted wherever
     /// the environment likes.
-    cap: ?CapServer = null,
-    /// cap_buf is the pipe memory behind `cap`, freed with the environment.
-    cap_buf: ?[]align(4096) u8 = null,
-    /// cap_addr is where `cap`'s pipe is mapped.
-    cap_addr: ?u64 = null,
+    kernel: ?KernelServer = null,
+    /// kernel_buf is the pipe memory behind `cap`, freed with the environment.
+    kernel_buf: ?[]align(4096) u8 = null,
+    /// kernel_addr is where `cap`'s pipe is mapped.
+    kernel_addr: ?u64 = null,
     /// ecall is the environment's forwarded-ecall transport, or null when its
     /// ecalls are handled as faayn calls instead of by a parent.
     ecall: ?ECallState = null,
@@ -1901,7 +2023,7 @@ const VMEnv = struct {
         /// it down; no core may claim it for user mode.
         destroying: struct {},
         done: struct {},
-        stopped: cap.Stop,
+        stopped: svc.kernel.Stop,
 
         /// waiting is kernel visible memory that the guest has blocked on.
         /// this memory is mounted in the guest.
@@ -2031,7 +2153,7 @@ const VMEnv = struct {
     /// while it is still running. The creator is the one that waits, so its
     /// server is answered directly by `exit` or `stop`; a missing environment
     /// is the caller's `Destroyed`.
-    pub fn waitFor(self: *VMEnv) ?cap.Stop {
+    pub fn waitFor(self: *VMEnv) ?svc.kernel.Stop {
         self.lock();
         defer self.unlock();
         return switch (self.status) {
@@ -2056,7 +2178,7 @@ const VMEnv = struct {
 
     /// stop parks the environment on a fault. The waiter decides whether to fix
     /// the mapping and resume it, or to destroy it.
-    pub fn stop(self: *VMEnv, s: cap.Stop) void {
+    pub fn stop(self: *VMEnv, s: svc.kernel.Stop) void {
         self.lock();
         defer self.unlock();
         self.status = .{ .stopped = s };
@@ -2619,23 +2741,6 @@ const IrqRoutes = Map(u32, Route, irqLess);
 
 fn irqLess(a: u32, b: u32) std.math.Order {
     return std.math.order(a, b);
-}
-
-/// readWatch decodes watch `i` of the set at guest address `ptr`. Every
-/// address calculation is checked, and the words are read through the guest
-/// Space, so malformed watches cannot overflow the kernel's address math.
-fn readWatch(space: *Space, ptr: u64, i: u64) !faayn.WatchAny {
-    const off = std.math.mul(u64, i, @sizeOf(faayn.WatchAny)) catch return error.OutOfBounds;
-    const base = std.math.add(u64, ptr, off) catch return error.OutOfBounds;
-    const wire_addr = try loadWord(space, base);
-    const wire_belief = try loadWord(space, base + 8);
-    return faayn.WatchAny.fromWire(@intCast(wire_addr), wire_belief);
-}
-
-/// loadWord reads a guest word with an overflow check on the address math.
-fn loadWord(space: *Space, addr: u64) !u64 {
-    if (addr > std.math.maxInt(u64) - 8) return error.OutOfBounds;
-    return space.loadW(addr);
 }
 
 /// roundUp rounds `n` up to a whole `page`.

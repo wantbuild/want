@@ -60,7 +60,7 @@ fn testBlock() !u64 {
 /// testCreate is `create` with a page from the test block pool. `create`
 /// requires the page to be referenced exactly once, so the pool takes that one
 /// reference first.
-fn testCreate(k: *Kernel, parent: kernel.ID, config: ?svc.cap.ECallConfig) !kernel.ID {
+fn testCreate(k: *Kernel, parent: kernel.ID, config: ?svc.kernel.ECallConfig) !kernel.ID {
     const block = try testBlock();
     try k.reserve(block);
     return k.create(parent, block, null, config);
@@ -137,6 +137,37 @@ test "create, schedule, read back, and unschedule an identity" {
 
     try k.schedUnset(slice, id);
     try testing.expectEqual(@as(?kernel.ID, null), try k.schedGet(slice));
+}
+
+test "computeIn returns only the identity's owned spans inside the window" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    const a = try testCreate(&k, ctx(), null);
+    const b = try testCreate(&k, ctx(), null);
+    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } }, a);
+    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 1 << 29, .len = 1 << 29 } }, b);
+
+    // b's compute is found only when b is the identity named.
+    const b_slice = try k.computeIn(b, 0, 0, std.math.maxInt(u32));
+    try testing.expectEqual(@as(u32, 0), b_slice.core);
+    try testing.expectEqual(@as(u32, 1 << 29), b_slice.slice.phase);
+    try testing.expectEqual(@as(u32, 1 << 29), b_slice.slice.len);
+
+    // a does not own b's span: a query for a inside b's window finds nothing.
+    try testing.expectError(error.NoComputeFound, k.computeIn(a, 0, 1 << 29, 1 << 20));
+
+    // a owns [0, 2^29): enumerating from 0 returns exactly that span, and
+    // advancing past it finds nothing more.
+    const a_slice = try k.computeIn(a, 0, 0, std.math.maxInt(u32));
+    try testing.expectEqual(@as(u32, 0), a_slice.slice.phase);
+    try testing.expectEqual(@as(u32, 1 << 29), a_slice.slice.len);
+    try testing.expectError(error.NoComputeFound, k.computeIn(a, 0, a_slice.slice.len, std.math.maxInt(u32)));
+
+    // A window that only clips the owned span returns just the clip.
+    const clip = try k.computeIn(a, 0, 1 << 20, 1 << 20);
+    try testing.expectEqual(@as(u32, 1 << 20), clip.slice.phase);
+    try testing.expectEqual(@as(u32, 1 << 20), clip.slice.len);
 }
 
 test "a slice shorter than slot_min_cycles is refused" {
@@ -246,7 +277,7 @@ test "waitFor reports a live status and Destroyed once the identity is gone" {
 
     k.exit(child, 0x11);
     const stop = (try k.waitFor(parent, child)).?;
-    try testing.expectEqual(svc.cap.StopKind.exited, stop.kind);
+    try testing.expectEqual(svc.kernel.StopKind.exited, stop.kind);
     try testing.expectEqual(@as(u64, 0x11), stop.code);
 
     // Once destroyed there is no status left to report.
@@ -711,10 +742,6 @@ test "ptnode block mapping covers a run and refcounts it once" {
 
     // A 2 MiB block is one entry and one reference covering the whole run.
     try k.ptnodePutBlock(ctx(), node, 0, 5, frame, 0, 1, .{ .read = true, .write = true, .execute = false });
-    const got = try k.ptnodeGet(ctx(), node, 0, 5);
-    try testing.expect(got.kind == .frame);
-    try testing.expectEqual(@as(u8, 1), got.level);
-    try testing.expectEqual(frame_hw, got.phys);
     try testing.expectEqual(@as(i64, 1), k.refcounts.coveringCount(frame_hw));
     try testing.expectEqual(@as(i64, 1), k.refcounts.coveringCount(frame_hw + 4096));
     try testing.expectEqual(@as(i64, 1), k.refcounts.coveringCount(frame_hw + 1024 * 1024));
@@ -760,7 +787,7 @@ test "ptnodePut validates frame ranges and overwrites release old refs" {
     const node: svc.cap.PttNode = .{ .base = @intCast(info.base), .count = 1, .level = 0 };
     const fa: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&frame_a)), .log_size = Space.PAGE_LOG_BYTES };
     const fb: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&frame_b)), .log_size = Space.PAGE_LOG_BYTES };
-    const prot: svc.cap.Prot = .{ .read = true, .write = true, .execute = false };
+    const prot: svc.pagetable.Prot = .{ .read = true, .write = true, .execute = false };
 
     // Out-of-range offsets and runs are rejected before touching the node.
     try testing.expectError(error.BadIndex, k.ptnodePutEntry(ctx(), node, 0, 0, fa, 1, prot));
@@ -817,7 +844,7 @@ test "ptnodePutBlock refuses a run covering a kernel page" {
     const info = try k.ptnodeCreate(ctx(), node_mem, 1, 1);
     const node: svc.cap.PttNode = .{ .base = @intCast(info.base), .count = 1, .level = 1 };
     const frame: svc.cap.MemPrefix = .{ .start = @intCast(frame_hw), .log_size = 21 };
-    const prot: svc.cap.Prot = .{ .read = true, .write = true, .execute = false };
+    const prot: svc.pagetable.Prot = .{ .read = true, .write = true, .execute = false };
 
     try testing.expectError(error.NotEmpty, k.ptnodePutBlock(ctx(), node, 0, 0, frame, 0, 1, prot));
     try testing.expectEqual(@as(i64, 0), k.refcounts.coveringCount(frame_hw));

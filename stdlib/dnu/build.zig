@@ -127,6 +127,7 @@ fn wire(b: *std.Build, target: std.Build.ResolvedTarget) Modules {
         .imports = &.{
             .{ .name = "dnu/dev", .module = dev },
             .{ .name = "dnu/mach", .module = mach },
+            .{ .name = "faayn", .module = faayn },
         },
     });
     const scenario_mod = b.addModule("dnu/scenario", .{

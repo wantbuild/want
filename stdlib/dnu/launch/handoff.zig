@@ -62,29 +62,33 @@ pub fn runTokens(region: []const u8) []const cap.Cap.Token {
 /// power-of-two prefixes (a capability names nothing else), but taken together
 /// they cover the whole region the boot granted, not just the largest prefix
 /// that fits.
-pub fn mountMemory(caps: *svc.cap.Client, io: std.Io, id: cap.Cap.Token, tokens: []const cap.Cap.Token, ptt: []const cap.Cap.Token, base: u64) !u64 {
+pub fn mountMemory(caps: *svc.kernel.Client, io: std.Io, id: cap.Cap.Token, tokens: []const cap.Cap.Token, ptt: []const cap.Cap.Token, base: u64) !u64 {
     return (try mountMemoryTable(caps, io, id, tokens, ptt, base)).end;
 }
 
 /// MountedMemory is what `mountMemoryTable` returns: the byte length mapped and
 /// the page table that did it, so the caller can keep editing it (for example
 /// to drop a mapping before handing a page to the kernel).
-pub const MountedMemory = struct { end: u64, table: cap.PageTable };
+pub const MountedMemory = struct { end: u64, table: svc.pagetable.PageTable };
 
 /// mountMemoryTable is `mountMemory` but hands back the table it built. `ptt`
 /// are the bootstrap page-table node pools (levels 0, 1, 2) the launcher minted
 /// for `id`; the table draws its interior nodes from them.
-pub fn mountMemoryTable(caps: *svc.cap.Client, io: std.Io, id: cap.Cap.Token, tokens: []const cap.Cap.Token, ptt: []const cap.Cap.Token, base: u64) !MountedMemory {
+pub fn mountMemoryTable(caps: *svc.kernel.Client, io: std.Io, id: cap.Cap.Token, tokens: []const cap.Cap.Token, ptt: []const cap.Cap.Token, base: u64) !MountedMemory {
     const root = try caps.getRoot(io, id);
-    var table = cap.PageTable.init(caps, io, root, 4);
+    var table = svc.pagetable.PageTable.init(&caps.page_table, io, root, 4);
     if (ptt.len >= 3) {
         table.setPool(0, ptt[0], ptt_pages[0]);
         table.setPool(1, ptt[1], ptt_pages[1]);
         table.setPool(2, ptt[2], ptt_pages[2]);
     }
+    // Map leaves, not blocks: a process unmounts sub-runs of its own memory
+    // window to hand pages to the kernel, and a leaf mapping comes apart
+    // without needing a page-table node allocator. `mintRun` still names the
+    // whole contiguous run via `getSpan`.
     var total: u64 = 0;
     for (tokens) |tok| {
-        const size = try caps.memSize(io, tok);
+        const size = try caps.cap.memSize(io, tok);
         try table.mapLeaves(base + total, tok, 0, size / page_bytes, .{ .read = true, .write = true, .execute = true });
         total += size;
     }

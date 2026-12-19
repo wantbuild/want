@@ -24,6 +24,8 @@ const Space = @import("dnu/mach").Space;
 
 const mem = svc.mem;
 const caps = svc.caps;
+const kernel = svc.kernel;
+const pagetable = svc.pagetable;
 
 const PageAllocator = @This();
 
@@ -63,12 +65,12 @@ const Block = struct {
     }
 };
 
-caps_client: *caps.Client,
+caps_client: *kernel.Client,
 mem_client: *mem.Client,
 io: std.Io,
 /// pt is the page table of the caller's space, built in `init` from the
 /// caller's own root and node pools minted from dyn mem.
-pt: caps.PageTable = undefined,
+pt: pagetable.PageTable = undefined,
 /// ready is whether `pt` was built (the identity had a root and pools).
 ready: bool = false,
 /// next is where the next block starts. It begins at the base the caller chose
@@ -87,7 +89,7 @@ blocks: [max_blocks]Block = @splat(.{}),
 /// `base` is the caller's choice: it has to sit above whatever the guest
 /// already maps (code, data, stack, devices), because every allocation is
 /// mounted there.
-pub fn init(self: *PageAllocator, caps_client: *caps.Client, mem_client: *mem.Client, io: std.Io, base: u64) void {
+pub fn init(self: *PageAllocator, caps_client: *kernel.Client, mem_client: *mem.Client, io: std.Io, base: u64) void {
     self.* = .{
         .caps_client = caps_client,
         .mem_client = mem_client,
@@ -103,7 +105,7 @@ fn ensureTable(self: *PageAllocator) bool {
     if (self.ready) return true;
     const me = self.caps_client.whoami(self.io) catch return false;
     const root = self.caps_client.getRoot(self.io, me.cap) catch return false;
-    self.pt = caps.PageTable.init(self.caps_client, self.io, root, 4);
+    self.pt = pagetable.PageTable.init(&self.caps_client.page_table, self.io, root, 4);
     self.ready = true;
     return true;
 }

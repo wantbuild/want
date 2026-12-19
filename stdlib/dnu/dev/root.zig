@@ -11,6 +11,9 @@ const std = @import("std");
 
 /// Pipe is a single-producer single-consumer pipe device.
 pub const Pipe = @import("Pipe.zig");
+/// Waiter is the pluggable wait/wake pair a pipe can use instead of the raw
+/// `std.Io` futex pair.
+pub const Waiter = Pipe.Waiter;
 /// LaneSpec, Origin, and Direction describe a pipe's lanes and which end
 /// writes what, so an embedder (the launcher, say) can configure a pipe's
 /// memory without importing `Pipe`.

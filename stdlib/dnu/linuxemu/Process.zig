@@ -320,7 +320,7 @@ phnum: u64 = 0,
 /// pt_table is the process's shared page-table builder. Every thread uses
 /// the same root, so a mapping made for one thread is visible to all, which
 /// is what `clone(CLONE_VM)` and pthreads need.
-pt_table: cap.PageTable = undefined,
+pt_table: svc.pagetable.PageTable = undefined,
 /// pt_ready is set once `ensureDomain` has minted the shared root and pools.
 pt_ready: bool = false,
 /// now_nanos is the guest's clock. dnu has a clock service, but a hosted
@@ -492,16 +492,18 @@ pub fn result(r: SyscallError!Result) Result {
 /// address-space lock was momentarily held by another core scheduling or
 /// probing this environment. `mint_space` reports that contention as
 /// `NotMapped`, indistinguishable from an actual hole, so spin briefly.
-fn mintSpaceRetry(self: *Process, base: u64, len: u64) cap.SendError!cap.Cap.Token {
+fn mintSpaceRetry(self: *Process, base: u64, len: u64) svc.pagetable.SendError!svc.pagetable.PageTable.Run {
     var tries: usize = 0;
     while (true) : (tries += 1) {
-        return self.linux.caps.mint_space(self.linux.io, base, len) catch |e| {
+        const table = self.linux.ownTable() orelse return error.NotMapped;
+        const minted = table.mintRun(base, len) catch |e| {
             if (e == error.NotMapped and tries < 1000) {
                 std.atomic.spinLoopHint();
                 continue;
             }
             return e;
         };
+        return minted;
     }
 }
 
@@ -526,7 +528,7 @@ fn ensureDomain(self: *Process) SyscallError!void {
     // processes still get private roots.
     const shared = self.linux.shared_root and self.slot == 0;
     var root_mem: []u8 = &.{};
-    var root_tok: cap.Cap.Token = undefined;
+    var root_run: svc.pagetable.PageTable.Run = .{ .tok = @splat(0), .off = 0, .pages = 0 };
     var root_cap: cap.Cap.Token = undefined;
     if (shared) {
         root_cap = (self.linux.ownTable() orelse return error.NoMemory).root;
@@ -537,7 +539,7 @@ fn ensureDomain(self: *Process) SyscallError!void {
         };
         @memset(root_mem, 0);
         const root_base = @intFromPtr(root_mem.ptr);
-        root_tok = self.mintSpaceRetry(root_base, page_bytes) catch |e| {
+        root_run = self.mintSpaceRetry(root_base, page_bytes) catch |e| {
             self.diag("ensure root mint {s}\n", .{@errorName(e)});
             return error.NoMemory;
         };
@@ -560,45 +562,45 @@ fn ensureDomain(self: *Process) SyscallError!void {
     const l0_base = @intFromPtr(l0_mem.ptr);
     const l1_base = @intFromPtr(l1_mem.ptr);
     const l2_base = @intFromPtr(l2_mem.ptr);
-    const l0_tok = self.mintSpaceRetry(l0_base, l0_bytes) catch |e| {
+    const l0_run = self.mintSpaceRetry(l0_base, l0_bytes) catch |e| {
         self.diag("ensure l0 mint {s}\n", .{@errorName(e)});
         return error.NoMemory;
     };
-    const l1_tok = self.mintSpaceRetry(l1_base, l1_bytes) catch |e| {
+    const l1_run = self.mintSpaceRetry(l1_base, l1_bytes) catch |e| {
         self.diag("ensure l1 mint {s}\n", .{@errorName(e)});
         return error.NoMemory;
     };
-    const l2_tok = self.mintSpaceRetry(l2_base, l2_bytes) catch |e| {
+    const l2_run = self.mintSpaceRetry(l2_base, l2_bytes) catch |e| {
         self.diag("ensure l2 mint {s}\n", .{@errorName(e)});
         return error.NoMemory;
     };
     // The frames must have no userspace reference before the kernel can take
     // them as page-table nodes, so drop our own mapping of each run.
     if (self.linux.ownTable()) |tbl| {
-        if (!shared) tbl.unmapLeavesRange(@intFromPtr(root_mem.ptr), page_bytes) catch {};
-        tbl.unmapLeavesRange(l0_base, l0_bytes) catch {};
-        tbl.unmapLeavesRange(l1_base, l1_bytes) catch {};
-        tbl.unmapLeavesRange(l2_base, l2_bytes) catch {};
+        if (!shared) tbl.unmapRange(@intFromPtr(root_mem.ptr), page_bytes) catch {};
+        tbl.unmapRange(l0_base, l0_bytes) catch {};
+        tbl.unmapRange(l1_base, l1_bytes) catch {};
+        tbl.unmapRange(l2_base, l2_bytes) catch {};
     }
     if (!shared) {
-        root_cap = self.linux.caps.ptnodeCreate(self.linux.io, root_tok, 1, 3) catch |e| {
+        root_cap = self.linux.caps.page_table.ptnodeCreate(self.linux.io, root_run.tok, 1, 3, root_run.off) catch |e| {
             self.diag("ensure root ptnode {s}\n", .{@errorName(e)});
             return error.NoMemory;
         };
     }
-    const p0 = self.linux.caps.ptnodeCreate(self.linux.io, l0_tok, l0_pages, 0) catch |e| {
+    const p0 = self.linux.caps.page_table.ptnodeCreate(self.linux.io, l0_run.tok, l0_pages, 0, l0_run.off) catch |e| {
         self.diag("ensure l0 ptnode {s}\n", .{@errorName(e)});
         return error.NoMemory;
     };
-    const p1 = self.linux.caps.ptnodeCreate(self.linux.io, l1_tok, l1_pages, 1) catch |e| {
+    const p1 = self.linux.caps.page_table.ptnodeCreate(self.linux.io, l1_run.tok, l1_pages, 1, l1_run.off) catch |e| {
         self.diag("ensure l1 ptnode {s} reg=0x{x}/{x} ch=0x{x}/{x} l0=0x{x}/{x} l1=0x{x}/{x} l2=0x{x}/{x}\n", .{ @errorName(e), @intFromPtr(self.regions_mem.ptr), self.regions_mem.len, @intFromPtr(self.chunks_mem.ptr), self.chunks_mem.len, l0_base, l0_bytes, l1_base, l1_bytes, l2_base, l2_bytes });
         return error.NoMemory;
     };
-    const p2 = self.linux.caps.ptnodeCreate(self.linux.io, l2_tok, l2_pages, 2) catch |e| {
+    const p2 = self.linux.caps.page_table.ptnodeCreate(self.linux.io, l2_run.tok, l2_pages, 2, l2_run.off) catch |e| {
         self.diag("ensure l2 ptnode {s}\n", .{@errorName(e)});
         return error.NoMemory;
     };
-    self.pt_table = cap.PageTable.init(self.linux.caps, self.linux.io, root_cap, 4);
+    self.pt_table = svc.pagetable.PageTable.init(&self.linux.caps.page_table, self.linux.io, root_cap, 4);
     self.pt_table.setPool(0, p0, l0_pages);
     self.pt_table.setPool(1, p1, l1_pages);
     self.pt_table.setPool(2, p2, l2_pages);
@@ -623,8 +625,8 @@ fn allocRun(self: *Process, bytes: u64) SyscallError!Run {
     };
     @memset(host, 0);
     const base = @intFromPtr(host.ptr);
-    const tok = self.mintSpaceRetry(base, len) catch return error.NoMemory;
-    return .{ .host = host.ptr, .run = len, .tok = tok };
+    const minted = self.mintSpaceRetry(base, len) catch return error.NoMemory;
+    return .{ .host = host.ptr, .run = len, .tok = minted.tok };
 }
 
 /// commit backs `[va, va + len)` with real pages at `prot` and mounts them
@@ -673,12 +675,12 @@ const PtNodeRef = struct { cap: cap.Cap.Token, index: u16 };
 const LeafCache = struct { window: u64 = std.math.maxInt(u64), node: PtNodeRef = undefined };
 
 fn vpnOf(va: u64, level: u4) u16 {
-    return cap.vpn(va, @intCast(level));
+    return svc.pagetable.vpn(va, @intCast(level));
 }
 
 /// ensurePtNode descends the page table, allocating missing interior nodes
 /// from the process's existing ptnode pools. It is the linuxemu-side twin of
-/// cap.PageTable.ensure so batch operations can defer and coalesce TLB
+/// svc.pagetable.PageTable.ensure so batch operations can defer and coalesce TLB
 /// flushes.
 fn ensurePtNode(self: *Process, va: u64, level: u4) !PtNodeRef {
     if (self.pt_table.levels == 0 or level >= self.pt_table.levels) return error.Bad;
@@ -686,12 +688,9 @@ fn ensurePtNode(self: *Process, va: u64, level: u4) !PtNodeRef {
     var l: u5 = self.pt_table.levels - 1;
     while (l > level) : (l -= 1) {
         const slot = vpnOf(va, @intCast(l));
-        const existing: ?cap.Cap.Token = blk: {
-            const entry = self.linux.caps.ptnodeGet(self.linux.io, node.cap, node.index, slot) catch |e| switch (e) {
-                error.NotMounted => break :blk null,
-                else => return e,
-            };
-            break :blk entry.token;
+        const existing: ?cap.Cap.Token = self.linux.caps.page_table.ptnodeGet(self.linux.io, node.cap, node.index, slot) catch |e| switch (e) {
+            error.NotMounted => null,
+            else => return e,
         };
         if (existing) |existing_cap| {
             node = .{ .cap = existing_cap, .index = 0 };
@@ -702,7 +701,7 @@ fn ensurePtNode(self: *Process, va: u64, level: u4) !PtNodeRef {
             const index = self.pt_table.used[child_level];
             self.pt_table.used[child_level] += 1;
             const fresh: PtNodeRef = .{ .cap = pool.cap, .index = index };
-            try self.linux.caps.ptnodePutIndex(self.linux.io, node.cap, node.index, slot, fresh.cap, fresh.index);
+            try self.linux.caps.page_table.ptnodePutIndex(self.linux.io, node.cap, node.index, slot, fresh.cap, fresh.index);
             node = fresh;
         }
     }
@@ -715,13 +714,13 @@ fn leafPtNode(self: *Process, va: u64) ?PtNodeRef {
     var l: u5 = self.pt_table.levels - 1;
     while (l > 0) : (l -= 1) {
         const slot = vpnOf(va, @intCast(l));
-        const existing = self.linux.caps.ptnodeGet(self.linux.io, node.cap, node.index, slot) catch return null;
-        node = .{ .cap = existing.token, .index = 0 };
+        const existing = self.linux.caps.page_table.ptnodeGet(self.linux.io, node.cap, node.index, slot) catch return null;
+        node = .{ .cap = existing, .index = 0 };
     }
     return node;
 }
 
-fn mapLeavesNoFlush(self: *Process, va: u64, tok: cap.Cap.Token, frame_off: u32, count: u64, prot: cap.Prot) !void {
+fn mapLeavesNoFlush(self: *Process, va: u64, tok: cap.Cap.Token, frame_off: u32, count: u64, prot: svc.pagetable.Prot) !void {
     if (count == 0) return;
     try self.ensureDomain();
     var i: u64 = 0;
@@ -730,12 +729,12 @@ fn mapLeavesNoFlush(self: *Process, va: u64, tok: cap.Cap.Token, frame_off: u32,
         const first = vpnOf(at, 0);
         const chunk: u64 = @min(count - i, 512 - @as(u64, first));
         const leaf = try self.ensurePtNode(at, 0);
-        try self.linux.caps.ptnodePutRange(self.linux.io, leaf.cap, leaf.index, first, tok, frame_off + @as(u32, @intCast(i)), @intCast(chunk), prot);
+        try self.linux.caps.page_table.ptnodePutRange(self.linux.io, leaf.cap, leaf.index, first, tok, frame_off + @as(u32, @intCast(i)), @intCast(chunk), prot);
         i += chunk;
     }
 }
 
-fn mapLeavesNoFlushCached(self: *Process, cache: *LeafCache, va: u64, tok: cap.Cap.Token, frame_off: u32, count: u64, prot: cap.Prot) !void {
+fn mapLeavesNoFlushCached(self: *Process, cache: *LeafCache, va: u64, tok: cap.Cap.Token, frame_off: u32, count: u64, prot: svc.pagetable.Prot) !void {
     if (count == 0) return;
     try self.ensureDomain();
     var i: u64 = 0;
@@ -748,7 +747,7 @@ fn mapLeavesNoFlushCached(self: *Process, cache: *LeafCache, va: u64, tok: cap.C
         }
         const first = vpnOf(at, 0);
         const chunk: u64 = @min(count - i, 512 - @as(u64, first));
-        try self.linux.caps.ptnodePutRange(self.linux.io, cache.node.cap, cache.node.index, first, tok, frame_off + @as(u32, @intCast(i)), @intCast(chunk), prot);
+        try self.linux.caps.page_table.ptnodePutRange(self.linux.io, cache.node.cap, cache.node.index, first, tok, frame_off + @as(u32, @intCast(i)), @intCast(chunk), prot);
         i += chunk;
     }
 }
@@ -762,7 +761,7 @@ fn unmapLeavesNoFlush(self: *Process, va: u64, bytes: u64) !void {
         const first = vpnOf(at, 0);
         const chunk: u64 = @min(512 - @as(u64, first), remaining_pages);
         if (self.leafPtNode(at)) |leaf| {
-            self.linux.caps.ptnodeDeleteRange(self.linux.io, leaf.cap, leaf.index, first, @intCast(chunk)) catch |e| switch (e) {
+            self.linux.caps.page_table.ptnodeDeleteRange(self.linux.io, leaf.cap, leaf.index, first, @intCast(chunk)) catch |e| switch (e) {
                 error.NotMounted => {},
                 else => return e,
             };
@@ -773,18 +772,18 @@ fn unmapLeavesNoFlush(self: *Process, va: u64, bytes: u64) !void {
 
 fn flushTlb(self: *Process, va: u64, len: u64) void {
     if (!self.pt_ready or len == 0) return;
-    self.linux.caps.tlbFlush(self.linux.io, va, len) catch {};
+    self.linux.caps.page_table.tlbFlush(self.linux.io, va, len) catch {};
 }
 
 fn flushTlbPage(self: *Process, va: u64) void {
     self.flushTlb(va & ~(page_bytes - 1), page_bytes);
 }
 
-fn mountAllProtNoFlush(self: *Process, dst: cap.MemPrefix, tok: cap.Cap.Token, frame_off_pages: u32, len: u64, prot: cap.Prot) !void {
+fn mountAllProtNoFlush(self: *Process, dst: cap.MemPrefix, tok: cap.Cap.Token, frame_off_pages: u32, len: u64, prot: svc.pagetable.Prot) !void {
     try self.mapLeavesNoFlush(dst.start, tok, frame_off_pages, len / page_bytes, prot);
 }
 
-fn mountAllProt(self: *Process, dst: cap.MemPrefix, tok: cap.Cap.Token, frame_off_pages: u32, len: u64, prot: cap.Prot) !void {
+fn mountAllProt(self: *Process, dst: cap.MemPrefix, tok: cap.Cap.Token, frame_off_pages: u32, len: u64, prot: svc.pagetable.Prot) !void {
     try self.mountAllProtNoFlush(dst, tok, frame_off_pages, len, prot);
     self.flushTlb(dst.start, len);
 }
@@ -869,7 +868,7 @@ fn findCommitted(self: *Process, va: u64) ?*Region {
     return null;
 }
 
-fn chunkProt(shared: bool) cap.Prot {
+fn chunkProt(shared: bool) svc.pagetable.Prot {
     return .{ .read = true, .write = !shared, .execute = true };
 }
 
@@ -1646,7 +1645,7 @@ fn createThread(self: *Process) SyscallError!*Thread {
     const r = try self.allocRun(queue_size);
     t.init(self, r.host[0..queue_size]);
 
-    const config = cap.ECallConfig{
+    const config = svc.kernel.ECallConfig{
         .addr = @intFromPtr(t.queue.ptr),
         .req_queue_len = cfg.req_queue_len,
         .resp_queue_len = cfg.resp_queue_len,
@@ -1661,7 +1660,7 @@ fn createThread(self: *Process) SyscallError!*Thread {
     try self.ensureDomain();
     // Every thread shares the process's one root, so the new environment sees
     // every mapping already made and needs none of its own.
-    const child = self.linux.caps.create(self.linux.io, block.tok, self.pt_table.root, config) catch |e| {
+    const child = self.linux.caps.create(self.linux.io, block.tok, 0, self.pt_table.root, config) catch |e| {
         self.diag("createThread caps.create fail {s}\n", .{@errorName(e)});
         return error.NoMemory;
     };

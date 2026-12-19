@@ -32,23 +32,21 @@ pub const Plan = extern struct {
     /// here, wherever its physical pages happen to be.
     stack_top: u64 = 0x2_0000_0000,
     /// stack_pages is the size of each environment's stack, in pages.
-    stack_pages: u64 = 64,
-    /// time_pipe is where `flag_time` maps the clock pipe. A scenario that also
-    /// maps the DynMem pipe uses an address above it, because the clock pipe is
-    /// several pages.
-    time_pipe: u64 = 0x1_0000_1000,
+    stack_pages: u64 = 512,
+    /// time_pipe is where `flag_time` maps the clock pipe. All scenario service
+    /// pipes sit above the capability service's region (which spans several
+    /// pages at 0x1_0000_8000), each in its own 64 KiB-aligned slot.
+    time_pipe: u64 = 0x1_0002_0000,
     /// wait_mask selects which environments the first process waits on: bit `i`
     /// means environment `i` is expected to halt. The rest may stay parked, and
     /// the run ends when a full pass makes no progress.
     wait_mask: u32 = 0xffff_ffff,
     /// console_pipe is where `flag_console` maps the console pipe, a one-way
     /// byte stream the first process drains to the UART.
-    console_pipe: u64 = 0x1_0001_0000,
+    console_pipe: u64 = 0x1_0002_8000,
     /// random_pipe is where `flag_random` maps the entropy pipe, a two-lane
-    /// service the first process seeds from the boot handoff and serves. It
-    /// sits above the capability service's pipe (`0x1_0000_8000`) and below the
-    /// clock pipe's usual address (`0x1_0002_0000`).
-    random_pipe: u64 = 0x1_0001_8000,
+    /// service the first process seeds from the boot handoff and serves.
+    random_pipe: u64 = 0x1_0002_c000,
     /// num_actions is how many entries of `actions` are live.
     num_actions: u32 = 0,
     /// actions are the host's scripted writes, run once before the first

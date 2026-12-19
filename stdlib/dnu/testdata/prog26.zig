@@ -65,7 +65,7 @@ fn main(init: user.Init) !void {
     const a = init.alloc;
     const me = try caps.whoami(io);
     const root = try caps.getRoot(io, me.cap);
-    var own_table = cap.PageTable.init(caps, io, root, 4);
+    var own_table = svc.pagetable.PageTable.init(&caps.page_table, io, root, 4);
 
     var state: svc.Thread = .{};
     state.setPC(0x1234_5000);
@@ -81,10 +81,10 @@ fn main(init: user.Init) !void {
     };
     const img = launch.Image{ .thread = std.mem.asBytes(&state), .mounts = &mounts };
 
-    var kclient = launch.KernelClient.fromClient(caps, io) catch |err| user.exit(0x5f + @as(u64, @intFromError(err) & 0x1f));
-    const loader = launch.Loader{ .api = kclient.api(), .a = a };
+    var launcher = user.Launcher.Client.fromClient(caps, io) catch |err| user.exit(0x5f + @as(u64, @intFromError(err) & 0x1f));
+    const loader = launch.Loader{ .service = launcher.service(), .a = a };
     _ = loader.load(img) catch |err| user.exit(0x61 + @as(u64, @intFromError(err) & 0x1f));
-    const child = kclient.child orelse user.exit(0x60);
+    const child = launcher.last_child orelse user.exit(0x60);
     const got = caps.getState(io, child.cap) catch |err| user.exit(0x62 + @as(u64, @intFromError(err) & 0x1f));
     check(std.mem.eql(u8, std.mem.asBytes(&got), std.mem.asBytes(&state)), 0x63);
 
@@ -102,7 +102,7 @@ fn main(init: user.Init) !void {
 
     // Reload the saved image and save it again: the second image must match.
     _ = loader.load(saved1) catch |err| user.exit(0x65 + @as(u64, @intFromError(err) & 0x1f));
-    const child2 = kclient.child orelse user.exit(0x5e);
+    const child2 = launcher.last_child orelse user.exit(0x5e);
     const scratch2 = try a.alignedAlloc(u8, .fromByteUnits(page_bytes), page_bytes);
     var saver2 = launch.Saver{
         .caps = caps,

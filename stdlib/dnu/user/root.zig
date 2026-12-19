@@ -10,6 +10,9 @@ const builtin = @import("builtin");
 const faayn = @import("dnu/faayn");
 const svc = @import("dnu/svc");
 const caps = svc.caps;
+const kernel = svc.kernel;
+const pagetable = svc.pagetable;
+const watch_svc = svc.watch;
 const mem = svc.mem;
 const virtiofs = svc.virtiofs;
 const virtio = @import("dnu/dev").virtio;
@@ -17,6 +20,8 @@ const time = svc.time;
 const socket = svc.socket;
 const bytestream = svc.bytestream;
 const launch = @import("dnu/launch");
+/// Launcher is the userspace `svc.kernel.Service` adapter `spawn` drives.
+pub const Launcher = @import("Launcher.zig");
 
 /// ECall and the watch types are the ABI: they live in the faayn module, so
 /// the guest wrappers and the host decoder share one definition.
@@ -94,9 +99,9 @@ pub const Init = struct {
     /// for it: buffered, and the same sink `io.lockStderr` logs into. It is null
     /// when the program has no console, in which case logging is discarded.
     stderr: ?std.Io.Writer = null,
-    /// caps is the capability client the parent wired. Every dnu program has
-    /// one; a root server uses it to mount memory and manage identities.
-    caps: ?*caps.Client = null,
+    /// caps is the kernel service client the parent wired. Every dnu program
+    /// has one; a root server uses it to mount memory and manage identities.
+    caps: ?*kernel.Client = null,
     /// config is the `Config` a dnu parent pointed the last register at. It is
     /// null for the first process, whose handoff is `boot` instead.
     config: ?*const Config = null,
@@ -171,8 +176,11 @@ const Services = struct {
     sock: ?*socket.Client = null,
     fs: ?*virtiofs.Client = null,
 
-    caps_ask: caps.proto.FixedClient(32) = undefined,
-    caps_client: caps.Client = undefined,
+    cap_ask: caps.proto.FixedClient(32) = undefined,
+    pt_ask: pagetable.proto.FixedClient(32) = undefined,
+    wait_ask: kernel.wait_proto.FixedClient(512) = undefined,
+    watch_client: watch_svc.Client = undefined,
+    caps_client: kernel.Client = undefined,
     mem_ask: mem.proto.FixedClient(8) = undefined,
     mem_client: mem.Client = undefined,
     pages: PageAllocator = undefined,
@@ -203,9 +211,19 @@ const Services = struct {
         // programming error rather than a runtime condition: `catch unreachable`
         // is a bug in the parent's Config, not a failure to report.
         if (config.caps_queue) |queue_mem| {
-            const pipe = dev.Pipe.init(queue_mem, &caps.client_lanes) catch unreachable;
-            self.caps_ask = caps.proto.FixedClient(32).initOn(pipe, caps.ask_base) catch unreachable;
-            self.caps_client = .init(self.caps_ask.service(), pipe.lane(caps.notify_lane));
+            const pipe = dev.Pipe.init(queue_mem, &kernel.client_lanes) catch unreachable;
+            self.cap_ask = caps.proto.FixedClient(32).initOn(pipe, kernel.cap_ask_base) catch unreachable;
+            self.pt_ask = pagetable.proto.FixedClient(32).initOn(pipe, kernel.page_table_ask_base) catch unreachable;
+            self.wait_ask = kernel.wait_proto.FixedClient(512).initOn(pipe, kernel.wait_pipe_base + kernel.wait_ask_base) catch unreachable;
+            const watch_view = dev.PipeView{ .pipe = pipe, .lane_offset = kernel.watch_lane_offset };
+            self.watch_client = watch_svc.Client.init(watch_view);
+            self.caps_client = kernel.Client.init(
+                self.cap_ask.service(),
+                self.pt_ask.service(),
+                self.wait_ask.service(),
+                pipe.lane(kernel.wait_pipe_base + kernel.wait_notify_lane),
+                watch_view,
+            );
         }
         if (config.mem_queue) |queue_mem| {
             self.mem_ask = mem.proto.FixedClient(8).init(queue_mem) catch unreachable;
@@ -227,9 +245,17 @@ const Services = struct {
             .time = if (config.time_queue != null) &self.time_client else null,
             .console = if (config.console_queue != null) &self.console_sink else null,
             .caps = if (config.caps_queue != null) &self.caps_client else null,
+            .watch = null,
             .entropy = if (config.random_queue != null) &self.random_client else null,
             .futex_spin_ns = config.futex_spin_ns,
         });
+
+        // Non-kernel service pipes use the watch service for their waits; the
+        // kernel pipe and the watch service's own pipe stay on the syscall path.
+        if (config.mem_queue != null) self.mem_ask.pipe.waiter = self.io_state.waiter();
+        if (config.time_queue != null) self.time_ask.pipe.waiter = self.io_state.waiter();
+        if (config.random_queue != null) self.random_pipe.waiter = self.io_state.waiter();
+        if (config.console_queue != null) self.console_pipe.waiter = self.io_state.waiter();
 
         // Both service queues make a heap; anything less means no heap. The
         // scheduler hands each task a stack from it, so a program with no heap
@@ -244,6 +270,7 @@ const Services = struct {
             if (config.caps_queue == null) exit(0xee);
             self.socket_ask = socket.proto.FixedClient(4).init(queue_mem) catch unreachable;
             self.socket_client = .init(self.socket_ask.service(), &self.caps_client);
+            self.socket_ask.pipe.waiter = self.io_state.waiter();
             self.sock = &self.socket_client;
         }
         if (config.fs_queue) |region| {
@@ -273,11 +300,21 @@ const Services = struct {
         self.alloc = std.mem.Allocator.failing;
         self.sock = null;
         const cap_mount = launch.findTag(&config, launch.TAG_SVC_CAP) orelse unreachable;
-        const queue = @as([*]u8, @ptrFromInt(cap_mount.dst))[0..caps.Client.pipe_config.size()];
-        const pipe = dev.Pipe.init(queue, &caps.client_lanes) catch unreachable;
-        self.caps_ask = caps.proto.FixedClient(32).initOn(pipe, caps.ask_base) catch unreachable;
-        self.caps_client = .init(self.caps_ask.service(), pipe.lane(caps.notify_lane));
-        self.io = initIO(&self.io_state, .{ .caps = &self.caps_client });
+        const queue = @as([*]u8, @ptrFromInt(cap_mount.dst))[0..kernel.pipe_size];
+        const pipe = dev.Pipe.init(queue, &kernel.client_lanes) catch unreachable;
+        self.cap_ask = caps.proto.FixedClient(32).initOn(pipe, kernel.cap_ask_base) catch unreachable;
+        self.pt_ask = pagetable.proto.FixedClient(32).initOn(pipe, kernel.page_table_ask_base) catch unreachable;
+        self.wait_ask = kernel.wait_proto.FixedClient(512).initOn(pipe, kernel.wait_pipe_base + kernel.wait_ask_base) catch unreachable;
+        const watch_view = dev.PipeView{ .pipe = pipe, .lane_offset = kernel.watch_lane_offset };
+        self.watch_client = watch_svc.Client.init(watch_view);
+        self.caps_client = kernel.Client.init(
+            self.cap_ask.service(),
+            self.pt_ask.service(),
+            self.wait_ask.service(),
+            pipe.lane(kernel.wait_pipe_base + kernel.wait_notify_lane),
+            watch_view,
+        );
+        self.io = initIO(&self.io_state, .{ .caps = &self.caps_client, .watch = &self.watch_client });
     }
 };
 
@@ -415,8 +452,15 @@ fn entryFor(comptime main: *const Main, comptime is_boot: bool) type {
 }
 
 /// spawn launches `img` under a new identity through the capability service,
-/// using the userspace `KernelClient` adapter. It returns the child's status.
-pub fn spawn(io: std.Io, cc: *caps.Client, config: launch.Config, img: launch.Image) !u64 {
-    var client = try launch.KernelClient.fromClient(cc, io);
-    return launch.launch(client.api(), config, img);
+/// using the userspace `Launcher` adapter. It returns the child's status.
+pub fn spawn(io: std.Io, cc: *kernel.Client, config: launch.Config, img: launch.Image) !u64 {
+    var client = try Launcher.Client.fromClient(cc, io);
+    return launch.launch(client.service(), client.launchConfig(config), img);
+}
+
+test "spawn is reachable for userspace launchers" {
+    // Keeping `spawn` referenced here keeps the userspace launcher path from
+    // rotting: it is the only caller of `Launcher`.
+    _ = &spawn;
+    _ = &Launcher.Client.fromClient;
 }

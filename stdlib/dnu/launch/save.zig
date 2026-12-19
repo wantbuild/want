@@ -14,6 +14,7 @@ const std = @import("std");
 const mach = @import("dnu/mach");
 const svc = @import("dnu/svc");
 const cap = svc.cap;
+const pagetable = svc.pagetable;
 const image = @import("image.zig");
 
 const Space = mach.Space;
@@ -24,13 +25,13 @@ const page_bytes: u64 = Space.PAGE_BYTES;
 /// table over the saver's own root with a scratch window `save` can map frames
 /// into while copying them.
 pub const Saver = struct {
-    caps: *cap.Client,
+    caps: *svc.kernel.Client,
     io: std.Io,
     a: std.mem.Allocator,
     /// table is the saver's own page-table builder. It must be able to map
     /// `scratch_va` (either the path already exists or its node pools can
     /// allocate it).
-    table: *cap.PageTable,
+    table: *pagetable.PageTable,
     /// scratch_va is a page-aligned virtual address in the saver's own space
     /// reserved for temporary frame mappings.
     scratch_va: u64,
@@ -43,12 +44,14 @@ pub const Saver = struct {
     place_ctx: ?*anyopaque = null,
 
     /// save captures `id` into an Image; see the free function `save`.
-    pub fn save(self: Saver, id: cap.IdentityCap) !image.Image {
+    pub fn save(self: Saver, id: svc.kernel.IdentityCap) !image.Image {
         return saveImpl(self, id);
     }
 };
 
-/// Run is one leaf or block mapping found in the page table.
+/// Run is one leaf or block mapping found in the page table. Adjacent leaf
+/// entries with the same protection are coalesced so a large mapping is saved
+/// as one mount rather than one mount per page.
 const Run = struct {
     va: u64,
     pages: u32,
@@ -57,11 +60,14 @@ const Run = struct {
     /// can be minted when the contents are copied.
     node: cap.Cap.Token,
     slot: u16,
+    /// block is true when the run came from a block entry; its first entry
+    /// names the whole block. Leaf runs are copied one entry at a time.
+    block: bool = false,
 };
 
 /// save captures `id`'s state and memory into a self-contained `Image`.
 /// The identity must already be unscheduled and quiesced by the caller.
-pub fn saveImpl(s: Saver, id: cap.IdentityCap) !image.Image {
+pub fn saveImpl(s: Saver, id: svc.kernel.IdentityCap) !image.Image {
     if (s.scratch_bytes < page_bytes or s.scratch_va & (page_bytes - 1) != 0) return error.InvalidConfig;
 
     const state = try s.caps.getState(s.io, id.cap);
@@ -125,8 +131,8 @@ pub fn deinit(a: std.mem.Allocator, img: image.Image) void {
 fn walk(runs: *std.ArrayListUnmanaged(Run), s: Saver, node: cap.Cap.Token, level: u4, va_base: u64) !void {
     var slot: u16 = 0;
     while (slot < 512) {
-        const count: u16 = @min(cap.list_count, 512 - slot);
-        const result = try s.caps.ptnodeList(s.io, node, 0, slot, count);
+        const count: u16 = @min(pagetable.list_count, 512 - slot);
+        const result = try s.caps.page_table.ptnodeList(s.io, node, 0, slot, count);
         if (result.len != count) return error.BadPageTable;
         for (result.entries[0..count], 0..) |raw, i| {
             const entry: Space.Entry = raw;
@@ -138,18 +144,29 @@ fn walk(runs: *std.ArrayListUnmanaged(Run), s: Saver, node: cap.Cap.Token, level
 
             if (level == 0 or Space.entryIsBlock(entry, level)) {
                 const prot = Space.entryProt(entry);
+                const out_prot: image.Protect = .{ .read = prot.read, .write = prot.write, .execute = prot.execute };
                 const pages: u32 = @as(u32, 1) << @intCast(9 * @as(u32, level));
+                if (level == 0 and runs.items.len != 0) {
+                    const last = &runs.items[runs.items.len - 1];
+                    if (!last.block and last.slot + @as(u16, @intCast(last.pages)) == at_slot and
+                        std.mem.eql(u8, &last.node, &node) and
+                        last.prot.read == out_prot.read and last.prot.write == out_prot.write and last.prot.execute == out_prot.execute)
+                    {
+                        last.pages += pages;
+                        continue;
+                    }
+                }
                 try runs.append(s.a, .{
                     .va = va,
                     .pages = pages,
-                    .prot = .{ .read = prot.read, .write = prot.write, .execute = prot.execute },
+                    .prot = out_prot,
                     .node = node,
                     .slot = at_slot,
+                    .block = level != 0,
                 });
             } else {
-                const child = try s.caps.ptnodeGet(s.io, node, 0, at_slot);
-                if (child.info.kind != .node) return error.BadPageTable;
-                try walk(runs, s, child.token, level - 1, va);
+                const child = try s.caps.page_table.ptnodeGet(s.io, node, 0, at_slot);
+                try walk(runs, s, child, level - 1, va);
             }
         }
         slot += count;
@@ -159,9 +176,26 @@ fn walk(runs: *std.ArrayListUnmanaged(Run), s: Saver, node: cap.Cap.Token, level
 /// copyRun copies a mapping's frame contents into `dst`, mapping the frame in
 /// bounded chunks through the saver's scratch window.
 fn copyRun(s: Saver, run: Run, dst: []u8) !void {
-    const entry = try s.caps.ptnodeGet(s.io, run.node, 0, run.slot);
-    if (entry.info.kind != .frame) return error.BadPageTable;
-    const frame = entry.token;
+    if (!run.block) {
+        const chunk_pages: u32 = @intCast(s.scratch_bytes / page_bytes);
+        var done: u32 = 0;
+        while (done < run.pages) {
+            const n = @min(chunk_pages, run.pages - done);
+            var p: u32 = 0;
+            while (p < n) : (p += 1) {
+                const frame = try s.caps.page_table.ptnodeGet(s.io, run.node, 0, run.slot + @as(u16, @intCast(done + p)));
+                try s.table.mapLeaves(s.scratch_va, frame, 0, 1, .{ .read = true, .write = true, .execute = true });
+                const src = @as([*]const u8, @ptrFromInt(s.scratch_va))[0..@as(usize, @intCast(page_bytes))];
+                const off: usize = @as(usize, @intCast(done + p)) * @as(usize, @intCast(page_bytes));
+                @memcpy(dst[off..][0..src.len], src);
+                s.table.unmapRange(s.scratch_va, page_bytes) catch {};
+            }
+            done += n;
+        }
+        return;
+    }
+    const entry = try s.caps.page_table.ptnodeGet(s.io, run.node, 0, run.slot);
+    const frame = entry;
 
     const chunk_pages: u32 = @intCast(s.scratch_bytes / page_bytes);
     var done: u32 = 0;

@@ -32,6 +32,11 @@ pub const CACHE_LINE_BYTES: usize = 64;
 
 base: [*]u8,
 lanes: []const LaneSpec,
+/// waiter, when set, replaces the `std.Io` futex pair for this pipe's lanes:
+/// every lane wait and wake goes through it. It is null for the syscall-backed
+/// path (the kernel pipe and the watch service's own pipe); a userspace layer
+/// installs a watch-service-backed waiter for the rest.
+waiter: ?Waiter = null,
 
 /// InitError is why a buffer cannot back a `Pipe`.
 pub const InitError = error{
@@ -64,7 +69,9 @@ pub fn memory(self: Pipe) []u8 {
 }
 
 pub fn lane(self: Pipe, i: usize) Lane {
-    return laneAt(self.base, self.lanes, i);
+    var l = laneAt(self.base, self.lanes, i);
+    l.waiter = self.waiter;
+    return l;
 }
 
 /// laneAt views lane `i` of a pipe whose regions start at `base`. A fixed
@@ -309,6 +316,19 @@ pub const LaneSpec = struct {
 /// cancelation, plus a malformed element size or an undersized buffer.
 pub const IoError = std.Io.Cancelable || error{ BadElementSize, BufferTooSmall };
 
+/// Waiter is the pluggable wait/wake pair a pipe uses when it is not on the
+/// raw syscall path. `ctx` is the waiter's state (for the watch-service waiter,
+/// the `std.Io` userspace state); `io` is still passed so the waiter can block
+/// on its own backing pipe through the syscall path.
+pub const Waiter = struct {
+    ctx: *anyopaque,
+    /// wait parks until the word at `ptr` leaves `expect`, or fails with a
+    /// cancelation.
+    wait: *const fn (ctx: *anyopaque, io: std.Io, ptr: *const u32, expect: u32) std.Io.Cancelable!void,
+    /// wake wakes up to `max_waiters` waiters on `ptr`.
+    wake: *const fn (ctx: *anyopaque, io: std.Io, ptr: *const u32, max_waiters: u32) void,
+};
+
 /// Lane is one ring buffer in a `Pipe`. Its head and tail are separate cursors,
 /// each on its own cache line and page.
 pub const Lane = struct {
@@ -316,6 +336,8 @@ pub const Lane = struct {
     tail: *u64,
     buf: []u8,
     spec: LaneSpec,
+    /// waiter is the pipe's wait strategy, or null for the syscall path.
+    waiter: ?Waiter = null,
 
     pub fn buffer(self: Lane) []u8 {
         return self.buf;
@@ -443,18 +465,22 @@ pub const Lane = struct {
     /// advanced value and park even though the lane changed. It is a
     /// cancelation point.
     fn waitIO(self: Lane, io: std.Io, expect: u64) std.Io.Cancelable!void {
-        switch (self.spec.direction) {
-            .consumer => try io.futexWait(u32, @ptrCast(self.head), @truncate(expect)),
-            .producer => try io.futexWait(u32, @ptrCast(self.tail), @truncate(expect)),
-        }
+        const ptr: *const u32 = switch (self.spec.direction) {
+            .consumer => @ptrCast(self.head),
+            .producer => @ptrCast(self.tail),
+        };
+        if (self.waiter) |w| return w.wait(w.ctx, io, ptr, @truncate(expect));
+        return io.futexWait(u32, ptr, @truncate(expect));
     }
 
     /// wakeIO announces to the peer end, through `io`, that the lane changed.
     fn wakeIO(self: Lane, io: std.Io) void {
-        switch (self.spec.direction) {
-            .consumer => io.futexWake(u32, @ptrCast(self.tail), 1),
-            .producer => io.futexWake(u32, @ptrCast(self.head), 1),
-        }
+        const ptr: *const u32 = switch (self.spec.direction) {
+            .consumer => @ptrCast(self.tail),
+            .producer => @ptrCast(self.head),
+        };
+        if (self.waiter) |w| return w.wake(w.ctx, io, ptr, 1);
+        io.futexWake(u32, ptr, 1);
     }
 
     /// produce waits through `io` until the lane has room and then wakes the
@@ -502,11 +528,19 @@ pub const Lane = struct {
             .consumer => {
                 const expect = self.loadHead();
                 if (self.loadHead() != self.loadTail()) return;
+                if (self.waiter) |w| {
+                    w.wait(w.ctx, io, @ptrCast(self.head), @truncate(expect)) catch {};
+                    return;
+                }
                 io.futexWaitUncancelable(u32, @ptrCast(self.head), @truncate(expect));
             },
             .producer => {
                 const expect = self.loadTail();
                 if (self.loadHead() -% self.loadTail() < self.capacity()) return;
+                if (self.waiter) |w| {
+                    w.wait(w.ctx, io, @ptrCast(self.tail), @truncate(expect)) catch {};
+                    return;
+                }
                 io.futexWaitUncancelable(u32, @ptrCast(self.tail), @truncate(expect));
             },
         }
@@ -514,10 +548,12 @@ pub const Lane = struct {
 
     /// wake announces to the peer end, through `io`, that the lane changed.
     pub fn wake(self: Lane, io: std.Io) void {
-        switch (self.spec.direction) {
-            .consumer => io.futexWake(u32, @ptrCast(self.tail), std.math.maxInt(u32)),
-            .producer => io.futexWake(u32, @ptrCast(self.head), std.math.maxInt(u32)),
-        }
+        const ptr: *const u32 = switch (self.spec.direction) {
+            .consumer => @ptrCast(self.tail),
+            .producer => @ptrCast(self.head),
+        };
+        if (self.waiter) |w| return w.wake(w.ctx, io, ptr, std.math.maxInt(u32));
+        io.futexWake(u32, ptr, std.math.maxInt(u32));
     }
 
     fn writeRing(self: Lane, off: u64, bytes: []const u8) void {

@@ -148,6 +148,23 @@ pub const Schedule = struct {
         return null;
     }
 
+    /// ownedSlice returns the first span owned by `id` that starts at or after
+    /// `from`, clamped so a query inside a span returns the remainder. It is how
+    /// a caller enumerates every span an identity owns: advance `from` to the
+    /// returned slice's end and call again until it reports null.
+    pub fn ownedSlice(self: *const Schedule, id: ID, from: u32) ?TimeSlice {
+        if (self.tree.predecessor(from)) |p| {
+            if (p.value.iden == id and @as(u64, p.key) + p.value.len > from) {
+                return .{ .phase = from, .len = @intCast(@as(u64, p.key) + p.value.len - from) };
+            }
+        }
+        var node = self.tree.lowerBound(from);
+        while (node) |n| : (node = Tree.nextNode(n)) {
+            if (n.value.iden == id) return .{ .phase = n.key, .len = n.value.len };
+        }
+        return null;
+    }
+
     /// set schedules `id` over `ts`. It overwrites overlapping segments only as
     /// much as needed: an existing segment keeps its non-overlapping prefix and
     /// suffix, so one identity may be left holding two spans.

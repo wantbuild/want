@@ -68,6 +68,14 @@ pub const ByteSink = bytestream.Sink;
 pub const ByteSource = bytestream.Source;
 
 pub const socket = @import("socket.zig");
+
+pub const kernel = @import("kernel.zig");
+
+/// pagetable is the page-table service split out of the capability service.
+pub const pagetable = @import("pagetable.zig");
+/// watch is the asynchronous wait service split out of the capability service.
+pub const watch = @import("watch.zig");
+
 /// virtiofs is the FUSE protocol over a virtio split ring: a `Client` driver,
 /// a `Server` device, and the `Service` a filesystem implements.
 pub const virtiofs = @import("virtiofs.zig");

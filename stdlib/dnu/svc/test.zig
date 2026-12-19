@@ -17,26 +17,6 @@ const blobcache = @import("blobcache.zig");
 const random = @import("random.zig");
 const testing = std.testing;
 
-/// TestSpace is a capability handler over a raw `Space`: enough to test
-/// mint_space/mount/unmount and a trivial `create` without an environment.
-/// waitForStub stubs the blocking capability operation: the tests report an
-/// immediate halt, so nothing blocks on it.
-fn waitForStub(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!?cap.Stop {
-    _ = ctx;
-    _ = caller_id;
-    _ = target;
-    return .{ .kind = .exited, .code = 0 };
-}
-
-/// irqBindStub stubs the kernel's interrupt routing in the service-layer tests;
-/// they never bind an IRQ.
-fn irqBindStub(ctx: ?*anyopaque, caller_id: cap.Identity, irq: u32, word: u64) cap.Error!void {
-    _ = ctx;
-    _ = caller_id;
-    _ = irq;
-    _ = word;
-}
-
 /// TNode is one page-table node in TestSpace: the virtual base it covers and
 /// its radix level. Node 0 is the root at level 3.
 const TNode = struct { va: u64 = 0, level: u8 = 0 };
@@ -68,7 +48,24 @@ fn tsNodeId(node: cap.PttNode, index: u16) u32 {
     return @as(u32, @intCast(node.base)) + index;
 }
 
-fn getRootStub(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!cap.NodeInfo {
+/// whoami seals an all-permissions identity capability for the server's own
+/// identity under the secret the test seeded into `TestSpace`.
+fn whoamiStub(ctx: ?*anyopaque, caller_id: cap.Identity) cap.Error!svc.kernel.IdentityCap {
+    const self = ts(ctx);
+    const c: cap.Cap = .{ .target = .{ .iden = .{
+        .id = caller_id,
+        .exec = true,
+        .mount = true,
+        .unmount = true,
+        .get_state = true,
+        .set_state = true,
+        .destroy = true,
+        .root = true,
+    } }, .tag = .iden };
+    return .{ .id = caller_id, .cap = c.encrypt(&cap.deriveKey(&self.secret, caller_id)) };
+}
+
+fn getRootStub(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!svc.pagetable.NodeInfo {
     _ = caller_id;
     _ = target;
     const self = ts(ctx);
@@ -82,8 +79,8 @@ fn setRootStub(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, 
     _ = root;
     return error.NotMapped;
 }
-fn ptnodeCreateStub(ctx: ?*anyopaque, caller_id: cap.Identity, memory: cap.MemPrefix, count: u16, level: u8) cap.Error!cap.NodeInfo {
-    _ = caller_id;
+fn ptnodeCreateStub(ctx: ?*anyopaque, memory: cap.MemPrefix, count: u16, level: u8, frame_off: u32) cap.Error!svc.pagetable.NodeInfo {
+    _ = frame_off;
     _ = memory;
     const self = ts(ctx);
     const first: u32 = @intCast(self.node_count);
@@ -91,15 +88,13 @@ fn ptnodeCreateStub(ctx: ?*anyopaque, caller_id: cap.Identity, memory: cap.MemPr
     while (i < count) : (i += 1) _ = tsNewNode(self, 0, level);
     return .{ .base = first, .count = count, .level = level };
 }
-fn ptnodeDestroyStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode) cap.Error!cap.MemPrefix {
+fn ptnodeDestroyStub(ctx: ?*anyopaque, node: cap.PttNode) cap.Error!cap.MemPrefix {
     _ = ctx;
-    _ = caller_id;
     _ = node;
     return error.NotMapped;
 }
-fn ptnodePutEntryStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, prot: cap.Prot) cap.Error!void {
+fn ptnodePutEntryStub(ctx: ?*anyopaque, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, prot: svc.pagetable.Prot) cap.Error!void {
     const self = ts(ctx);
-    _ = caller_id;
     _ = prot;
     const p = self.nodes[tsNodeId(node, index)];
     const va = p.va + @as(u64, slot) * Space.PAGE_BYTES;
@@ -110,9 +105,8 @@ fn ptnodePutEntryStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNo
     }
     self.space.mount(va, phys, Space.PAGE_BYTES) catch |e| return cap.initSpace(e);
 }
-fn ptnodePutRangeStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, count: u16, prot: cap.Prot) cap.Error!void {
+fn ptnodePutRangeStub(ctx: ?*anyopaque, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, count: u16, prot: svc.pagetable.Prot) cap.Error!void {
     const self = ts(ctx);
-    _ = caller_id;
     _ = prot;
     const p = self.nodes[tsNodeId(node, index)];
     const va = p.va + @as(u64, slot) * Space.PAGE_BYTES;
@@ -123,9 +117,8 @@ fn ptnodePutRangeStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNo
     }
     self.space.mount(va, phys, @as(u64, count) * Space.PAGE_BYTES) catch |e| return cap.initSpace(e);
 }
-fn ptnodePutBlockStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, level: u8, prot: cap.Prot) cap.Error!void {
+fn ptnodePutBlockStub(ctx: ?*anyopaque, node: cap.PttNode, index: u16, slot: u16, frame: cap.MemPrefix, frame_off: u32, level: u8, prot: svc.pagetable.Prot) cap.Error!void {
     const self = ts(ctx);
-    _ = caller_id;
     _ = prot;
     const p = self.nodes[tsNodeId(node, index)];
     const sh: u6 = @intCast(9 * @as(u32, level));
@@ -138,8 +131,7 @@ fn ptnodePutBlockStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNo
     }
     self.space.mount(va, phys, pages * Space.PAGE_BYTES) catch |e| return cap.initSpace(e);
 }
-fn ptnodePutIndexStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16, child: cap.PttNode, child_index: u16) cap.Error!void {
-    _ = caller_id;
+fn ptnodePutIndexStub(ctx: ?*anyopaque, node: cap.PttNode, index: u16, slot: u16, child: cap.PttNode, child_index: u16) cap.Error!void {
     const self = ts(ctx);
     const pid = tsNodeId(node, index);
     const cid = tsNodeId(child, child_index);
@@ -148,25 +140,30 @@ fn ptnodePutIndexStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNo
     self.nodes[cid] = .{ .va = p.va + (@as(u64, slot) << sh), .level = if (p.level > 0) p.level - 1 else 0 };
     tsLink(self, pid, slot, cid);
 }
-fn ptnodeGetStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16) cap.Error!cap.EntryInfo {
-    _ = caller_id;
+fn ptnodeGetStub(ctx: ?*anyopaque, node: cap.PttNode, index: u16, slot: u16) cap.Error!svc.pagetable.EntryInfo {
     const self = ts(ctx);
-    if (self.frame_entry) |entry| return entry;
     const pid = tsNodeId(node, index);
-    const cid = tsChild(self, pid, slot) orelse return error.NotMounted;
-    return .{ .kind = .node, .phys = cid, .count = 1, .level = self.nodes[cid].level, .read = true, .write = true, .execute = true };
+    if (tsChild(self, pid, slot)) |cid| {
+        return .{ .kind = .node, .phys = cid, .count = 1, .level = self.nodes[cid].level, .read = true, .write = true, .execute = true };
+    }
+    // No index entry: at the leaf level the mapping is a frame the mock `space`
+    // already holds, so a `ptnode_get`/mint finds it. Above the leaf level a
+    // hole is a hole.
+    const p = self.nodes[pid];
+    if (p.level != 0) return error.NotMounted;
+    const va = p.va + @as(u64, slot) * Space.PAGE_BYTES;
+    const page = self.space.loadPage(va) catch return error.NotMounted;
+    return .{ .kind = .frame, .phys = @intFromPtr(page), .read = true, .write = true, .execute = true };
 }
-fn ptnodeListStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, offset: u16, count: u16) cap.Error!cap.ListResult {
+fn ptnodeListStub(ctx: ?*anyopaque, node: cap.PttNode, index: u16, offset: u16, count: u16) cap.Error!svc.pagetable.ListResult {
     _ = ctx;
-    _ = caller_id;
     _ = node;
     _ = index;
     _ = offset;
     _ = count;
     return error.NotMapped;
 }
-fn ptnodeDeleteStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16) cap.Error!void {
-    _ = caller_id;
+fn ptnodeDeleteStub(ctx: ?*anyopaque, node: cap.PttNode, index: u16, slot: u16) cap.Error!void {
     const self = ts(ctx);
     const p = self.nodes[tsNodeId(node, index)];
     const va = p.va + @as(u64, slot) * Space.PAGE_BYTES;
@@ -177,23 +174,74 @@ fn ptnodeDeleteStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode
     }
     self.space.unmount(va, Space.PAGE_BYTES) catch |e| return cap.initSpace(e);
 }
-
-/// blockToken seals a one-page memory capability for `iden`, the shape the
-/// capability service requires a `create` to carry.
-fn tlbFlushStub(ctx: ?*anyopaque, caller_id: cap.Identity, addr: u64, len: u64) cap.Error!void {
+fn tlbFlushStub(ctx: ?*anyopaque, addr: u64, len: u64) cap.Error!void {
     _ = ctx;
-    _ = caller_id;
     _ = addr;
     _ = len;
 }
-
-fn ptnodeDeleteRangeStub(ctx: ?*anyopaque, caller_id: cap.Identity, node: cap.PttNode, index: u16, slot: u16, count: u16) cap.Error!void {
+fn ptnodeDeleteRangeStub(ctx: ?*anyopaque, node: cap.PttNode, index: u16, slot: u16, count: u16) cap.Error!void {
     var i: u16 = 0;
     while (i < count) : (i += 1) {
-        try ptnodeDeleteStub(ctx, caller_id, node, index, slot + i);
+        try ptnodeDeleteStub(ctx, node, index, slot + i);
     }
 }
+fn refcountStub(ctx: ?*anyopaque, frame: cap.MemPrefix) cap.Error!i64 {
+    _ = frame;
+    const self = ts(ctx);
+    return self.frame_refcount;
+}
 
+fn getSpanStub(ctx: ?*anyopaque, node: cap.PttNode, addr: u64, len: u64) cap.Error!cap.MemPrefix {
+    _ = node;
+    const self = ts(ctx);
+    return cap.span(self.space, addr, len);
+}
+fn computeInStub(ctx: ?*anyopaque, _: cap.Identity, target: cap.Identity, core: u32, offset: u32, len: u32) cap.Error!cap.ComputeSlice {
+    const self = ts(ctx);
+    // Only the identity that currently owns the scheduled span may be read.
+    if (!self.scheduled or self.scheduled_id != target or self.scheduled_slice.core != core) return error.NoComputeFound;
+    const s = self.scheduled_slice.slice;
+    const lo = @max(s.phase, offset);
+    const hi = @min(s.phase +% s.len, offset +% len);
+    if (lo >= hi) return error.NoComputeFound;
+    return .{ .core = core, .slice = .{ .phase = lo, .len = hi - lo } };
+}
+
+fn waitForStub(ctx: ?*anyopaque, _: cap.Identity, target: cap.Identity) cap.Error!?svc.kernel.Stop {
+    _ = ctx;
+    _ = target;
+    return .{ .kind = .exited, .code = 0 };
+}
+fn irqBindStub(ctx: ?*anyopaque, _: cap.Identity, irq: u32, word: u64) cap.Error!void {
+    _ = ctx;
+    _ = irq;
+    _ = word;
+}
+fn watchRefuse(ctx: ?*anyopaque, _: cap.Identity, w: svc.watch.WatchAny) anyerror!void {
+    _ = ctx;
+    _ = w;
+    return error.PermissionDenied;
+}
+fn watchIgnore(ctx: ?*anyopaque, _: cap.Identity, w: svc.watch.WatchAny) anyerror!void {
+    _ = ctx;
+    _ = w;
+}
+fn giveRefuse(ctx: ?*anyopaque, _: cap.Identity, prefix: cap.MemPrefix) anyerror!u64 {
+    _ = ctx;
+    _ = prefix;
+    return error.PermissionDenied;
+}
+fn takeRefuse(ctx: ?*anyopaque, _: cap.Identity, pages: u32) anyerror!cap.MemPrefix {
+    _ = ctx;
+    _ = pages;
+    return error.NoEmptyPages;
+}
+fn resetIgnore(ctx: ?*anyopaque, _: cap.Identity) anyerror!void {
+    _ = ctx;
+}
+
+/// blockToken seals a one-page memory capability for `iden`, the shape a
+/// `create` request carries a control block in.
 fn blockToken(secret: *[32]u8, iden: cap.Identity, prefix: cap.MemPrefix) cap.Cap.Token {
     const c: cap.Cap = .{ .target = .{ .shared = .{
         .prefix = prefix,
@@ -204,8 +252,13 @@ fn blockToken(secret: *[32]u8, iden: cap.Identity, prefix: cap.MemPrefix) cap.Ca
     return c.encrypt(&cap.deriveKey(secret, iden));
 }
 
+/// TestSpace is the environment's side of the service layer: it implements the
+/// page-table, kernel, watch, and async handlers over a raw `Space`, so the
+/// tests can drive the real clients over a real pipe.
 const TestSpace = struct {
     space: *Space,
+    /// secret is the key `whoami` seals under; it must match the server's.
+    secret: [32]u8 = @splat(0),
     next: cap.Identity = 1,
     /// state is the last hart state `setState` installed.
     state: mach.Thread = .{},
@@ -219,20 +272,15 @@ const TestSpace = struct {
     notified_waiter: u32 = 0,
     /// destroyed is whether `destroy` was asked for.
     destroyed: bool = false,
-    /// frame_refcount is the value `space_refcount` reports.
+    /// frame_refcount is the value `refcount` reports.
     frame_refcount: u32 = 1,
-    /// frame_entry, when set, overrides `ptnode_get` so a test can describe a
-    /// frame or block entry without building a full node tree.
-    frame_entry: ?cap.EntryInfo = null,
     /// block is the last control block `create` was handed.
     block: cap.MemPrefix = .{ .start = 0, .log_size = Space.PAGE_LOG_BYTES },
     /// ecall_config is the last config `create` was handed, or null when the
     /// request asked to inherit.
-    ecall_config: ?cap.ECallConfig = null,
+    ecall_config: ?svc.kernel.ECallConfig = null,
     /// host_map, when set, makes `mount` alias this memfd into the host process
     /// at the requested address instead of mapping into the emulated `space`.
-    /// It is how a host test drives a usermode-style server, which reaches its
-    /// mounts through ordinary pointers rather than through a `Space`.
     host_map: ?std.posix.fd_t = null,
     /// nodes and links are the mock page table: node 0 is the root at level 3.
     nodes: [64]TNode = undefined,
@@ -240,22 +288,8 @@ const TestSpace = struct {
     links: [256]TLink = undefined,
     link_count: usize = 0,
 
-    const vtable: cap.Service(mach.Thread).VTable = .{
-        .mint_space = mint_space,
-        .create = create,
-        .getState = getState,
-        .waitFor = waitForStub,
-        .setState = setState,
-        .destroy = destroy,
-        .space_refcount = space_refcount,
-        .schedSet = schedSet,
-        .schedGet = schedGet,
-        .schedUnset = schedUnset,
-        .notify = notify,
-        .currentSlice = currentSlice,
-        .irq_bind = irqBindStub,
-        .get_root = getRootStub,
-        .set_root = setRootStub,
+    const cap_vtable: svc.cap.Service.VTable = .{};
+    const page_table_vtable: svc.pagetable.Service.VTable = .{
         .ptnode_create = ptnodeCreateStub,
         .ptnode_destroy = ptnodeDestroyStub,
         .ptnode_put_entry = ptnodePutEntryStub,
@@ -267,21 +301,58 @@ const TestSpace = struct {
         .ptnode_delete = ptnodeDeleteStub,
         .ptnode_delete_range = ptnodeDeleteRangeStub,
         .tlb_flush = tlbFlushStub,
+        .refcount = refcountStub,
+        .getSpan = getSpanStub,
+    };
+    const kernel_vtable: svc.kernel.Service.VTable = .{
+        .whoami = whoamiStub,
+        .create = create,
+        .destroy = destroy,
+        .setState = setState,
+        .getState = getState,
+        .irq_bind = irqBindStub,
+        .get_root = getRootStub,
+        .set_root = setRootStub,
+        .currentSlice = currentSlice,
+        .schedSet = schedSet,
+        .schedGet = schedGet,
+        .schedUnset = schedUnset,
+        .getComputeByCore = computeInStub,
+    };
+    const watch_vtable: svc.watch.Handler.VTable = .{
+        .watch = watchRefuse,
+        .subscribe = watchRefuse,
+        .unsubscribe = watchIgnore,
+        .give = giveRefuse,
+        .take = takeRefuse,
+        .reset = resetIgnore,
+    };
+    const async_vtable: svc.kernel.AsyncService.VTable = .{
+        .waitFor = waitForStub,
+        .notify = notify,
     };
 
-    fn handler(self: *TestSpace) cap.Service(mach.Thread) {
-        return .{ .ctx = self, .vtable = &vtable };
+    fn service(self: *TestSpace) svc.kernel.Service {
+        return .{
+            .cap = svc.cap.Service.init(self, &cap_vtable),
+            .page_table = svc.pagetable.Service.init(self, &page_table_vtable),
+            .watch = svc.watch.Handler.init(self, &watch_vtable),
+            .async = svc.kernel.AsyncService.init(self, &async_vtable),
+            .ctx = self,
+            .vtable = &kernel_vtable,
+        };
     }
 
-    fn mint_space(ctx: ?*anyopaque, caller_id: cap.Identity, addr: u64, len: u64) cap.Error!cap.MemPrefix {
-        _ = caller_id;
-        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
-        return cap.span(self.space, addr, len);
+    /// pageTableService erases just the page-table half, so a test can drive a
+    /// `pagetable.Server` without the rest of the aggregate.
+    fn pageTableService(self: *TestSpace) svc.pagetable.Service {
+        return .init(self, &page_table_vtable);
     }
-    fn create(ctx: ?*anyopaque, caller_id: cap.Identity, control_block: cap.MemPrefix, root: ?cap.PttNode, config: ?cap.ECallConfig) cap.Error!cap.Identity {
+
+    fn create(ctx: ?*anyopaque, _: cap.Identity, control_block: cap.MemPrefix, control_block_off: u32, root: ?cap.PttNode, config: ?svc.kernel.ECallConfig) cap.Error!cap.Identity {
+        _ = control_block_off;
         _ = root;
-        _ = caller_id;
-        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+            const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         self.block = control_block;
         self.ecall_config = config;
         const next_id = self.next;
@@ -306,47 +377,71 @@ const TestSpace = struct {
         self.destroyed = true;
         return self.block;
     }
-    fn space_refcount(ctx: ?*anyopaque, caller_id: cap.Identity, frame: cap.MemPrefix) cap.Error!i64 {
-        _ = caller_id;
-        _ = frame;
-        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
-        return self.frame_refcount;
-    }
-    fn schedSet(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, slice: cap.ComputeSlice) cap.Error!void {
-        _ = caller_id;
-        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+    fn schedSet(ctx: ?*anyopaque, _: cap.Identity, target: cap.Identity, slice: cap.ComputeSlice) cap.Error!void {
+            const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         self.scheduled = true;
         self.scheduled_id = target;
         self.scheduled_slice = slice;
     }
-    fn schedGet(ctx: ?*anyopaque, caller_id: cap.Identity, slice: cap.ComputeSlice) cap.Error!?cap.Identity {
-        _ = caller_id;
-        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+    fn schedGet(ctx: ?*anyopaque, _: cap.Identity, slice: cap.ComputeSlice) cap.Error!?cap.Identity {
+            const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         if (!self.scheduled) return null;
         if (@as(u96, @bitCast(self.scheduled_slice)) != @as(u96, @bitCast(slice))) return null;
         return self.scheduled_id;
     }
-    fn schedUnset(ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, slice: cap.ComputeSlice) cap.Error!void {
-        _ = caller_id;
-        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+    fn schedUnset(ctx: ?*anyopaque, _: cap.Identity, target: cap.Identity, slice: cap.ComputeSlice) cap.Error!void {
+            const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         if (!self.scheduled or self.scheduled_id != target or
             @as(u96, @bitCast(self.scheduled_slice)) != @as(u96, @bitCast(slice)))
             return error.NotScheduled;
         self.scheduled = false;
     }
-    fn currentSlice(ctx: ?*anyopaque, caller_id: cap.Identity) cap.Error!cap.ComputeSlice {
-        _ = caller_id;
-        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+    fn currentSlice(ctx: ?*anyopaque, _: cap.Identity) cap.Error!cap.ComputeSlice {
+            const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         if (!self.scheduled) return error.NotScheduled;
         return self.scheduled_slice;
     }
-    fn notify(ctx: ?*anyopaque, caller_id: cap.Identity, addr: u64, num_waiter: u32) cap.Error!void {
-        _ = caller_id;
-        const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+    fn notify(ctx: ?*anyopaque, _: cap.Identity, addr: u64, num_waiter: u32) cap.Error!void {
+            const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         self.notified = addr;
         self.notified_waiter = num_waiter;
     }
 };
+
+/// TestKernel is the guest-side client of the aggregate kernel service: one
+/// pipe, split into the cap, page-table, and wait sub-transports the kernel
+/// client composes. It holds the fixed in-flight tables, so a test can build
+/// it on the stack and hand out the `caps` client.
+const TestKernel = struct {
+    cap_ask: svc.cap.proto.FixedClient(32) = undefined,
+    pt_ask: svc.pagetable.proto.FixedClient(32) = undefined,
+    wait_ask: svc.kernel.wait_proto.FixedClient(64) = undefined,
+    watch: svc.watch.Client = undefined,
+    caps: svc.kernel.Client = undefined,
+
+    fn init(self: *TestKernel, queue_mem: []const u8) void {
+        const pipe = dev.Pipe.init(queue_mem, &svc.kernel.client_lanes) catch unreachable;
+        self.cap_ask = svc.cap.proto.FixedClient(32).initOn(pipe, svc.kernel.cap_ask_base) catch unreachable;
+        self.pt_ask = svc.pagetable.proto.FixedClient(32).initOn(pipe, svc.kernel.page_table_ask_base) catch unreachable;
+        self.wait_ask = svc.kernel.wait_proto.FixedClient(64).initOn(pipe, svc.kernel.wait_pipe_base + svc.kernel.wait_ask_base) catch unreachable;
+        const watch_view = dev.PipeView{ .pipe = pipe, .lane_offset = svc.kernel.watch_lane_offset };
+        self.watch = svc.watch.Client.init(watch_view);
+        self.caps = svc.kernel.Client.init(
+            self.cap_ask.service(),
+            self.pt_ask.service(),
+            self.wait_ask.service(),
+            pipe.lane(svc.kernel.wait_pipe_base + svc.kernel.wait_notify_lane),
+            watch_view,
+        );
+    }
+};
+
+/// drainKernel serves every pending request the aggregate kernel server has
+/// without blocking, so a test can pre-post its requests and then run the
+/// server to completion.
+fn drainKernel(server: *svc.kernel.Server) void {
+    while (server.serveOneNB()) {}
+}
 
 /// TestCompute is a compute handler with a trivial schedule: it hands out a
 /// whole core per request, counting cores as it goes, and mints the
@@ -490,11 +585,11 @@ test "Client and Server expose the pipe config" {
     // Each service forwards the same view, so a caller can size a mapping
     // without knowing which end it will run.
     try std.testing.expectEqual(cap.pipe_size, cap.Client.pipe_config.size());
-    try std.testing.expectEqual(cap.pipe_size, cap.Server(mach.Thread).pipe_config.size());
+    try std.testing.expectEqual(cap.pipe_size, cap.Server.pipe_config.size());
 
     // A buffer of exactly that size is what the constructor accepts.
-    var queue_mem: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    _ = try dev.Pipe.init(&queue_mem, cap.Server(mach.Thread).pipe_config.lanes);
+    var queue_mem: [cap.Server.pipe_config.size()]u8 align(4096) = @splat(0);
+    _ = try dev.Pipe.init(&queue_mem, cap.Server.pipe_config.lanes);
 }
 
 test "WireUnion tags an extern union with an enum" {
@@ -705,21 +800,23 @@ test "Asker client matches replies out of order" {
 /// can use a `cap.Client` that blocks for its answers.
 const CapThread = struct {
     stop: std.atomic.Value(bool) = .init(false),
-    /// pipe is the server's view of the queue memory. It lives in the thread
-    /// struct, not in `start`'s frame, because the thread outlives the call.
-    pipe: dev.Pipe = undefined,
     thread: std.Thread = undefined,
 
-    fn run(cs: *cap.Server(mach.Thread), pipe: *const dev.Pipe, stop: *std.atomic.Value(bool), io: std.Io) void {
+    fn run(cs: *svc.kernel.Server, stop: *std.atomic.Value(bool), io: std.Io) void {
         while (!stop.load(.acquire)) {
-            if (pipe.lane(cap.ask_base).peek() != null) cs.serveOne(io) catch {};
+            // `serveOneNB` posts replies with `tryProduce`, which does not
+            // wake a parked peer, so the thread does it after each request.
+            if (cs.serveOneNB()) {
+                cs.pipe.lane(svc.kernel.cap_ask_base + 1).wake(io);
+                cs.pipe.lane(svc.kernel.page_table_ask_base + 1).wake(io);
+                cs.pipe.lane(svc.kernel.wait_pipe_base + svc.kernel.wait_ask_base + 1).wake(io);
+            }
             std.Thread.yield() catch {};
         }
     }
 
-    fn start(self: *CapThread, cs: *cap.Server(mach.Thread), queue_mem: []const u8, io: std.Io) !void {
-        self.pipe = try cap.serverPipe(queue_mem);
-        self.thread = try std.Thread.spawn(.{}, run, .{ cs, &self.pipe, &self.stop, io });
+    fn start(self: *CapThread, cs: *svc.kernel.Server, io: std.Io) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{ cs, &self.stop, io });
     }
 
     fn join(self: *CapThread) void {
@@ -731,10 +828,8 @@ const CapThread = struct {
 test "socket server works through capabilities, not addresses" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var secret: [32]u8 = @splat(3);
-    // The caller mints as itself; the socket service is the identity tokens are
-    // transferred to.
-    const caller_id: cap.Identity = 1;
+    const secret: [32]u8 = @splat(3);
+    // The socket service is the identity tokens are sealed for.
     const socket_id: cap.Identity = 7;
 
     // A connected pair of sockets stands in for a real connection: the service
@@ -748,8 +843,6 @@ test "socket server works through capabilities, not addresses" {
 
     // The caller's buffer: real pages backed by a memfd, so the usermode-style
     // server's mount can alias them into its own half of the host address space.
-    var caller_space = Space.init(a);
-    defer caller_space.deinit();
     const size = 2 * Space.PAGE_BYTES;
     const caller_fd = try std.posix.memfd_create("socket-test", 0);
     defer _ = std.os.linux.close(caller_fd);
@@ -758,53 +851,37 @@ test "socket server works through capabilities, not addresses" {
     const buf = try std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, caller_fd, 0);
     defer std.posix.munmap(buf);
     @memset(buf, 0);
-    const caller_at: u64 = @intFromPtr(buf.ptr);
-    try caller_space.mapPagesAt(caller_at, std.mem.bytesAsSlice(Space.Page, buf));
 
-    // Two capability servers share the secret: one owns the caller's space and
-    // mints for it, the other aliases the caller's memfd into the socket
-    // service's half of the host address space.
-    var caller_queue: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var caller_h = TestSpace{ .space = &caller_space };
-    var caller_server = try cap.Server(mach.Thread).init(&secret, caller_id, &caller_queue, caller_h.handler());
-    var caller_thread: CapThread = .{};
-    try caller_thread.start(&caller_server, &caller_queue, io);
-    defer caller_thread.join();
-    var caller_pipe = try dev.Pipe.init(&caller_queue, &cap.client_lanes);
-    var caller_ask = try cap.proto.Client.initOn(a, caller_pipe, cap.ask_base);
-    defer caller_ask.deinit();
-    var caller_caps = cap.Client.init(caller_ask.service(), caller_pipe.lane(cap.notify_lane));
-
+    // The socket service's own environment: a kernel server over a shared pipe,
+    // with the caller's memfd aliased into its half of the host address space.
     var socket_space = Space.init(a);
     defer socket_space.deinit();
-    var socket_queue: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var socket_h = TestSpace{ .space = &socket_space, .host_map = caller_fd };
-    var socket_cap_server = try cap.Server(mach.Thread).init(&secret, socket_id, &socket_queue, socket_h.handler());
+    var socket_queue: [svc.kernel.pipe_size]u8 align(4096) = @splat(0);
+    var socket_h = TestSpace{ .space = &socket_space, .host_map = caller_fd, .secret = secret };
+    var socket_server = try svc.kernel.Server.init(&socket_h.secret, socket_id, &socket_queue, socket_h.service());
     var socket_thread: CapThread = .{};
-    try socket_thread.start(&socket_cap_server, &socket_queue, io);
+    try socket_thread.start(&socket_server, io);
     defer socket_thread.join();
-    var socket_pipe = try dev.Pipe.init(&socket_queue, &cap.client_lanes);
-    var socket_ask = try cap.proto.Client.initOn(a, socket_pipe, cap.ask_base);
-    defer socket_ask.deinit();
-    var socket_caps = cap.Client.init(socket_ask.service(), socket_pipe.lane(cap.notify_lane));
-    var socket_pt = cap.PageTable.init(&socket_caps, io, try socket_caps.getRoot(io, (try socket_caps.whoami(io)).cap), 4);
-    const socket_pool_mem = blockToken(&secret, socket_id, .{ .start = @intCast(@intFromPtr(buf.ptr)), .log_size = 12 });
-    socket_pt.setPool(2, try socket_caps.ptnodeCreate(io, socket_pool_mem, 4, 2), 4);
-    socket_pt.setPool(1, try socket_caps.ptnodeCreate(io, socket_pool_mem, 8, 1), 8);
-    socket_pt.setPool(0, try socket_caps.ptnodeCreate(io, socket_pool_mem, 16, 0), 16);
+    var socket_k: TestKernel = .{};
+    socket_k.init(&socket_queue);
+    var socket_pt = svc.pagetable.PageTable.init(&socket_k.caps.page_table, io, try socket_k.caps.getRoot(io, (try socket_k.caps.whoami(io)).cap), 4);
+    const socket_pool_mem = blockToken(&socket_h.secret, socket_id, .{ .start = @intCast(@intFromPtr(buf.ptr)), .log_size = 12 });
+    socket_pt.setPool(2, try socket_k.caps.page_table.ptnodeCreate(io, socket_pool_mem, 4, 2, 0), 4);
+    socket_pt.setPool(1, try socket_k.caps.page_table.ptnodeCreate(io, socket_pool_mem, 8, 1, 0), 8);
+    socket_pt.setPool(0, try socket_k.caps.page_table.ptnodeCreate(io, socket_pool_mem, 16, 0, 0), 16);
 
     var queue: [socket.proto.pipe_size]u8 align(4096) = @splat(0);
     var network = socket.Network.init(a);
     defer network.deinit(io);
-    var server = try socket.Server.init(a, network.service(), &socket_caps, &socket_pt, .{}, &queue);
+    var server = try socket.Server.init(a, network.service(), &socket_k.caps, &socket_pt, .{}, &queue);
     defer server.deinit(io);
     try network.conns.put(1, stream);
     network.next_handle = 2;
 
-    // The caller mints a capability over its buffer and transfers it to the
-    // service; only the token goes over the wire.
-    const mine = try caller_caps.mint_space(io, caller_at, 2 * Space.PAGE_BYTES);
-    const tok = try caller_caps.transfer(io, mine, socket_id);
+    // The test plays the capability granter: it seals the buffer's real pages
+    // directly for the socket service, exactly what a guest's page-table `get`
+    // plus `transfer` would hand over.
+    const tok = blockToken(&socket_h.secret, socket_id, .{ .start = @intCast(@intFromPtr(buf.ptr)), .log_size = 13 });
 
     // identify tells a client which identity to transfer to.
     try q_send(io, &queue, 1, .{ .tag = .identify, .data = .{ .identify = {} } });
@@ -998,16 +1075,13 @@ fn blobRecv(io: std.Io, queue_mem: []const u8, resp: *blobcache.Response) !void 
 test "blobcache stores and fetches blobs through capabilities" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var secret: [32]u8 = @splat(3);
-    const caller_id: cap.Identity = 1;
+    const secret: [32]u8 = @splat(3);
     const blob_id: cap.Identity = 7;
 
     // The caller's four pages (a capability names a power-of-two run): the
     // post source, the get destination, and an array of CIDs. The pages live in
     // a memfd so the server's usermode-style mount can alias them into its own
     // half of the host address space.
-    var caller_space = Space.init(a);
-    defer caller_space.deinit();
     const size = 4 * Space.PAGE_BYTES;
     const caller_fd = try std.posix.memfd_create("blobcache-test", 0);
     defer _ = std.os.linux.close(caller_fd);
@@ -1016,53 +1090,37 @@ test "blobcache stores and fetches blobs through capabilities" {
     const buf = try std.posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, caller_fd, 0);
     defer std.posix.munmap(buf);
     @memset(buf, 0);
-    const caller_at: u64 = @intFromPtr(buf.ptr);
-    try caller_space.mapPagesAt(caller_at, std.mem.bytesAsSlice(Space.Page, buf));
 
     // The service's own space: unused, because `blob_h` aliases the memfd
     // instead of mapping into an emulated space.
     var blob_space = Space.init(a);
     defer blob_space.deinit();
 
-    // Two capability servers share the secret: one mints over the caller's
-    // space, the other mounts into the service's.
-    var caller_queue: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var caller_h = TestSpace{ .space = &caller_space };
-    var caller_server = try cap.Server(mach.Thread).init(&secret, caller_id, &caller_queue, caller_h.handler());
-    var caller_thread: CapThread = .{};
-    try caller_thread.start(&caller_server, &caller_queue, io);
-    defer caller_thread.join();
-    var caller_pipe = try dev.Pipe.init(&caller_queue, &cap.client_lanes);
-    var caller_ask = try cap.proto.Client.initOn(a, caller_pipe, cap.ask_base);
-    defer caller_ask.deinit();
-    var caller_caps = cap.Client.init(caller_ask.service(), caller_pipe.lane(cap.notify_lane));
-
-    var blob_queue: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var blob_h = TestSpace{ .space = &blob_space, .host_map = caller_fd };
-    var blob_cap_server = try cap.Server(mach.Thread).init(&secret, blob_id, &blob_queue, blob_h.handler());
+    // The blob service's own environment: a kernel server over a shared pipe.
+    var blob_queue: [svc.kernel.pipe_size]u8 align(4096) = @splat(0);
+    var blob_h = TestSpace{ .space = &blob_space, .host_map = caller_fd, .secret = secret };
+    var blob_server = try svc.kernel.Server.init(&blob_h.secret, blob_id, &blob_queue, blob_h.service());
     var blob_thread: CapThread = .{};
-    try blob_thread.start(&blob_cap_server, &blob_queue, io);
+    try blob_thread.start(&blob_server, io);
     defer blob_thread.join();
-    var blob_pipe = try dev.Pipe.init(&blob_queue, &cap.client_lanes);
-    var blob_ask = try cap.proto.Client.initOn(a, blob_pipe, cap.ask_base);
-    defer blob_ask.deinit();
-    var blob_caps = cap.Client.init(blob_ask.service(), blob_pipe.lane(cap.notify_lane));
-    var blob_pt = cap.PageTable.init(&blob_caps, io, try blob_caps.getRoot(io, (try blob_caps.whoami(io)).cap), 4);
-    const blob_pool_mem = blockToken(&secret, blob_id, .{ .start = @intCast(@intFromPtr(buf.ptr)), .log_size = 12 });
-    blob_pt.setPool(2, try blob_caps.ptnodeCreate(io, blob_pool_mem, 4, 2), 4);
-    blob_pt.setPool(1, try blob_caps.ptnodeCreate(io, blob_pool_mem, 8, 1), 8);
-    blob_pt.setPool(0, try blob_caps.ptnodeCreate(io, blob_pool_mem, 16, 0), 16);
+    var blob_k: TestKernel = .{};
+    blob_k.init(&blob_queue);
+    var blob_pt = svc.pagetable.PageTable.init(&blob_k.caps.page_table, io, try blob_k.caps.getRoot(io, (try blob_k.caps.whoami(io)).cap), 4);
+    const blob_pool_mem = blockToken(&blob_h.secret, blob_id, .{ .start = @intCast(@intFromPtr(buf.ptr)), .log_size = 12 });
+    blob_pt.setPool(2, try blob_k.caps.page_table.ptnodeCreate(io, blob_pool_mem, 4, 2, 0), 4);
+    blob_pt.setPool(1, try blob_k.caps.page_table.ptnodeCreate(io, blob_pool_mem, 8, 1, 0), 8);
+    blob_pt.setPool(0, try blob_k.caps.page_table.ptnodeCreate(io, blob_pool_mem, 16, 0, 0), 16);
 
     // The store and the blobcache server over it.
     var store = BlobStore.init(a);
     defer store.deinit();
     var queue: [blobcache.pipe_size]u8 align(4096) = @splat(0);
-    var server = try blobcache.Server.init(a, store.service(), &blob_caps, &blob_pt, .{}, &queue);
+    var server = try blobcache.Server.init(a, store.service(), &blob_k.caps, &blob_pt, .{}, &queue);
     defer server.deinit(io);
 
-    // One capability over all four pages, sealed for the blob service.
-    const mine = try caller_caps.mint_space(io, caller_at, 4 * Space.PAGE_BYTES);
-    const tok = try caller_caps.transfer(io, mine, blob_id);
+    // The test plays the capability granter: one capability over all four
+    // pages, sealed for the blob service.
+    const tok = blockToken(&blob_h.secret, blob_id, .{ .start = @intCast(@intFromPtr(buf.ptr)), .log_size = 14 });
     var resp: blobcache.Response = undefined;
 
     // identify tells a client which identity to transfer to.
@@ -1192,37 +1250,31 @@ test "blobcache stores and fetches blobs through capabilities" {
 test "cache keeps the least recently used mounts and drops the rest" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var secret: [32]u8 = @splat(3);
+    const secret: [32]u8 = @splat(3);
 
     // Three pages of the caller, so three capabilities can be minted.
-    var caller_space = Space.init(a);
-    defer caller_space.deinit();
     const buf = try a.alignedAlloc(u8, .of(Space.Page), 3 * Space.PAGE_BYTES);
     defer a.free(buf);
     @memset(buf, 0);
-    const caller_at: u64 = 0x1_0000_0000;
-    try caller_space.mapPagesAt(caller_at, std.mem.bytesAsSlice(Space.Page, buf));
 
-    // The mounter's space, and a capability server over it.
+    // The mounter's space, and a kernel server over it.
     var space = Space.init(a);
     defer space.deinit();
-    var queue: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var h = TestSpace{ .space = &space };
-    var server = try cap.Server(mach.Thread).init(&secret, 7, &queue, h.handler());
+    var queue: [svc.kernel.pipe_size]u8 align(4096) = @splat(0);
+    var h = TestSpace{ .space = &space, .secret = secret };
+    var server = try svc.kernel.Server.init(&h.secret, 7, &queue, h.service());
     var thread: CapThread = .{};
-    try thread.start(&server, &queue, io);
+    try thread.start(&server, io);
     defer thread.join();
-    var ask_pipe = try dev.Pipe.init(&queue, &cap.client_lanes);
-    var ask = try cap.proto.Client.initOn(a, ask_pipe, cap.ask_base);
-    defer ask.deinit();
-    var client = cap.Client.init(ask.service(), ask_pipe.lane(cap.notify_lane));
+    var tk: TestKernel = .{};
+    tk.init(&queue);
     // The mounter's page table: a root and node pools, which the test server
     // hands out through the ptnode messages.
-    var pt = cap.PageTable.init(&client, io, try client.getRoot(io, (try client.whoami(io)).cap), 4);
-    const pool_mem = blockToken(&secret, 7, .{ .start = @intCast(@intFromPtr(buf.ptr)), .log_size = 12 });
-    pt.setPool(2, try client.ptnodeCreate(io, pool_mem, 4, 2), 4);
-    pt.setPool(1, try client.ptnodeCreate(io, pool_mem, 8, 1), 8);
-    pt.setPool(0, try client.ptnodeCreate(io, pool_mem, 16, 0), 16);
+    var pt = svc.pagetable.PageTable.init(&tk.caps.page_table, io, try tk.caps.getRoot(io, (try tk.caps.whoami(io)).cap), 4);
+    const pool_mem = blockToken(&h.secret, 7, .{ .start = @intCast(@intFromPtr(buf.ptr)), .log_size = 12 });
+    pt.setPool(2, try tk.caps.page_table.ptnodeCreate(io, pool_mem, 4, 2, 0), 4);
+    pt.setPool(1, try tk.caps.page_table.ptnodeCreate(io, pool_mem, 8, 1, 0), 8);
+    pt.setPool(0, try tk.caps.page_table.ptnodeCreate(io, pool_mem, 16, 0, 0), 16);
 
     // Three capabilities, each naming one page of the caller's buffer and
     // sealed for the mounter (identity 7). The test plays the granter here: it
@@ -1235,7 +1287,7 @@ test "cache keeps the least recently used mounts and drops the rest" {
             .write = true,
             .execute = false,
         } }, .tag = .mem };
-        tok.* = plain.encrypt(&cap.deriveKey(server.secret, 7));
+        tok.* = plain.encrypt(&cap.deriveKey(&h.secret, 7));
     }
 
     var c = try svc.cache.Cache.init(a, &pt, 0x8000_0000_0000, .{ .entries = 2 });
@@ -1529,13 +1581,13 @@ test "cap server reports a frame refcount and gates it on permission" {
     var space = Space.init(a);
     defer space.deinit();
 
-    var buf: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
+    var buf: [svc.pagetable.server_config.size()]u8 align(4096) = @splat(0);
     var secret: [32]u8 = @splat(17);
     var h = TestSpace{ .space = &space, .frame_refcount = 3 };
-    var server = try cap.Server(mach.Thread).init(&secret, 5, &buf, h.handler());
-    const q = try cap.serverPipe(&buf);
+    var server = try svc.pagetable.Server.init(&secret, 5, &buf, h.pageTableService());
+    const q = try dev.Pipe.init(&buf, &svc.pagetable.server_lanes);
     const io = std.Io.failing;
-    var resp: cap.Response = undefined;
+    var resp: svc.pagetable.Response = undefined;
 
     // A frame capability that carries the refcount permission.
     const frame = cap.Cap{ .target = .{ .shared = .{
@@ -1545,27 +1597,27 @@ test "cap server reports a frame refcount and gates it on permission" {
         .execute = false,
         .refcount = true,
     } }, .tag = .mem };
-    const frame_tok = frame.encrypt(&cap.deriveKey(server.secret, 5));
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
+    const frame_tok = frame.encrypt(&cap.deriveKey(&secret, 5));
+    try q.lane(0).produce(io, std.mem.asBytes(&svc.pagetable.Request{
         .req_id = 1,
-        .body = .{ .tag = .space_refcount, .data = .{ .space_refcount = .{ .frame = frame_tok } } },
+        .body = .{ .tag = .refcount, .data = .{ .refcount = .{ .frame = frame_tok } } },
     }));
     try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.space_refcount.err);
-    try testing.expectEqual(@as(i64, 3), resp.body.space_refcount.payload);
+    _ = try q.lane(1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.OK, resp.body.refcount.err);
+    try testing.expectEqual(@as(i64, 3), resp.body.refcount.payload);
 
     // Without the permission bit the same frame is refused.
     var no_perm: cap.Cap = frame;
     no_perm.target.shared.refcount = false;
-    const no_perm_tok = no_perm.encrypt(&cap.deriveKey(server.secret, 5));
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
+    const no_perm_tok = no_perm.encrypt(&cap.deriveKey(&secret, 5));
+    try q.lane(0).produce(io, std.mem.asBytes(&svc.pagetable.Request{
         .req_id = 2,
-        .body = .{ .tag = .space_refcount, .data = .{ .space_refcount = .{ .frame = no_perm_tok } } },
+        .body = .{ .tag = .refcount, .data = .{ .refcount = .{ .frame = no_perm_tok } } },
     }));
     try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.PermissionDenied, resp.body.space_refcount.err);
+    _ = try q.lane(1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.PermissionDenied, resp.body.refcount.err);
 
     // A capability that does not name memory is rejected outright.
     const iden = cap.Cap{ .target = .{ .iden = .{
@@ -1577,155 +1629,61 @@ test "cap server reports a frame refcount and gates it on permission" {
         .set_state = false,
         .destroy = false,
     } }, .tag = .iden };
-    const iden_tok = iden.encrypt(&cap.deriveKey(server.secret, 5));
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
+    const iden_tok = iden.encrypt(&cap.deriveKey(&secret, 5));
+    try q.lane(0).produce(io, std.mem.asBytes(&svc.pagetable.Request{
         .req_id = 3,
-        .body = .{ .tag = .space_refcount, .data = .{ .space_refcount = .{ .frame = iden_tok } } },
+        .body = .{ .tag = .refcount, .data = .{ .refcount = .{ .frame = iden_tok } } },
     }));
     try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.CapDecryptFailed, resp.body.space_refcount.err);
+    _ = try q.lane(1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.CapDecryptFailed, resp.body.refcount.err);
 }
 
-test "cap server sizes a block frame capability from the entry level" {
+test "page-table get mints a mapped frame and mem_size reports it" {
     const a = std.testing.allocator;
     var space = Space.init(a);
     defer space.deinit();
 
-    var buf: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var secret: [32]u8 = @splat(19);
-    var h = TestSpace{ .space = &space, .frame_entry = .{
-        .kind = .frame,
-        .level = 1,
-        .phys = 0x4000_0000,
-        .read = true,
-        .write = true,
-        .execute = false,
-    } };
-    var server = try cap.Server(mach.Thread).init(&secret, 5, &buf, h.handler());
-    const q = try cap.serverPipe(&buf);
-    const io = std.Io.failing;
-    var resp: cap.Response = undefined;
-
-    const node_cap: cap.Cap = .{ .target = .{ .ptnode = .{
-        .base = 0,
-        .count = 1,
-        .level = 1,
-        .read = true,
-        .write = true,
-        .execute = true,
-    } }, .tag = .ptnode };
-    const node_tok = node_cap.encrypt(&cap.deriveKey(&secret, 5));
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 1,
-        .body = .{ .tag = .ptnode_get, .data = .{ .ptnode_get = .{ .node = node_tok, .index = 0, .slot = 0 } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.ptnode_get.err);
-    const entry = resp.body.ptnode_get.payload;
-    try testing.expectEqual(cap.EntryKind.frame, entry.info.kind);
-    try testing.expectEqual(@as(u8, 1), entry.info.level);
-    try testing.expectEqual(@as(u64, 0x4000_0000), entry.info.phys);
-
-    // Level 1 names a 2 MiB block: log_size is 12 + 9.
-    const opened = try cap.Cap.decrypt(&cap.deriveKey(&secret, 5), entry.token);
-    try testing.expectEqual(cap.Cap.Type.mem, opened.tag);
-    try testing.expectEqual(@as(u64, 0x4000_0000), opened.target.shared.prefix.start);
-    try testing.expectEqual(@as(u6, 21), opened.target.shared.prefix.log_size);
-    try testing.expect(opened.target.shared.read and opened.target.shared.write);
-    try testing.expect(!opened.target.shared.execute);
-}
-
-test "cap server mints hardware spans and mounts them as one mount" {
-    const a = std.testing.allocator;
-    var space = Space.init(a);
-    defer space.deinit();
-
-    var buf: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var secret: [32]u8 = @splat(7);
-    var h = TestSpace{ .space = &space };
-    var server = try cap.Server(mach.Thread).init(&secret, 5, &buf, h.handler());
-    const q = try cap.serverPipe(&buf);
-    const io = std.Io.failing;
-
-    // whoami returns the identity the server associates with this client.
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 1,
-        .body = .{ .tag = .whoami, .data = .{ .whoami = {} } },
-    }));
-    try server.serveOne(io);
-    var resp: cap.Response = undefined;
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(@as(cap.Identity, 5), resp.body.whoami.id);
-
-    // The client's memory is real host memory mapped into its space. mint_space takes
-    // the address the client can name and puts the *hardware* pages in the
-    // token.
     const host_buf = try a.alignedAlloc(u8, .of(Space.Page), 2 * Space.PAGE_BYTES);
     defer a.free(host_buf);
     @memset(host_buf, 0);
-    const client_at: u64 = 0x1_0000_0000;
-    try space.mapPagesAt(client_at, std.mem.bytesAsSlice(Space.Page, host_buf));
 
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 2,
-        .body = .{
-            .tag = .mint_space,
-            .data = .{ .mint_space = .{ .addr = client_at + 0x40, .len = Space.PAGE_BYTES + 0x40 } },
-        },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.mint_space.err);
-    const tok = resp.body.mint_space.payload;
+    var buf: [svc.kernel.pipe_size]u8 align(4096) = @splat(0);
+    const secret: [32]u8 = @splat(7);
+    var h = TestSpace{ .space = &space, .secret = secret };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var server = try svc.kernel.Server.init(&h.secret, 5, &buf, h.service());
+    var thread: CapThread = .{};
+    try thread.start(&server, io);
+    defer thread.join();
+    var tk: TestKernel = .{};
+    tk.init(&buf);
 
-    // The token names the two hardware pages, not the client address.
-    const opened = try cap.Cap.decrypt(&cap.deriveKey(server.secret, 5), tok);
-    try testing.expectEqual(cap.Cap.Type.mem, opened.tag);
-    try testing.expectEqual(
-        @as(cap.MemPrefix, .{
-            .start = @intCast(@intFromPtr(host_buf.ptr)),
-            .log_size = 13, // two 4 KiB pages
-        }),
-        opened.target.shared.prefix,
-    );
+    const me = try tk.caps.whoami(io);
+    const root = try tk.caps.getRoot(io, me.cap);
+    var table = svc.pagetable.PageTable.init(&tk.caps.page_table, io, root, 4);
+    const pool = blockToken(&h.secret, 5, .{ .start = @intCast(@intFromPtr(host_buf.ptr)), .log_size = 12 });
+    table.setPool(2, try tk.caps.page_table.ptnodeCreate(io, pool, 4, 2, 0), 4);
+    table.setPool(1, try tk.caps.page_table.ptnodeCreate(io, pool, 8, 1, 0), 8);
+    table.setPool(0, try tk.caps.page_table.ptnodeCreate(io, pool, 16, 0, 0), 16);
 
-    // MintSpaceing a range that is not mapped is rejected rather than minting
-    // something arbitrary.
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 5,
-        .body = .{
-            .tag = .mint_space,
-            .data = .{ .mint_space = .{ .addr = 0x9_0000_0000, .len = Space.PAGE_BYTES } },
-        },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.NotMapped, resp.body.mint_space.err);
+    const at: u64 = 0x1_0000_0000;
+    const frame = cap.Cap{ .target = .{ .shared = .{
+        .prefix = .{ .start = @intCast(@intFromPtr(host_buf.ptr)), .log_size = 12 },
+        .read = true,
+        .write = true,
+        .execute = false,
+    } }, .tag = .mem };
+    const frame_tok = frame.encrypt(&cap.deriveKey(&h.secret, 5));
+    try table.mapLeaves(at, frame_tok, 0, 1, .{ .read = true, .write = true, .execute = false });
 
-    // MintSpaceing a range whose pages are not next to each other in hardware is
-    // rejected: one span cannot name them.
-    const apart = try a.alignedAlloc(u8, .of(Space.Page), Space.PAGE_BYTES);
-    defer a.free(apart);
-    @memset(apart, 0);
-    try space.mapPagesAt(client_at + 2 * Space.PAGE_BYTES, std.mem.bytesAsSlice(Space.Page, apart));
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 6,
-        .body = .{
-            .tag = .mint_space,
-            .data = .{ .mint_space = .{ .addr = client_at, .len = 3 * Space.PAGE_BYTES } },
-        },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.NotContiguous, resp.body.mint_space.err);
+    // The page-table `get` mints the leaf, and `mem_size` reports its width:
+    // the address the client named became the hardware frame in the token.
+    const minted = try table.mint(at, 0);
+    try testing.expectEqual(@as(u64, Space.PAGE_BYTES), try tk.caps.page_table.memSize(io, minted));
 
-    // A tampered token fails authentication.
-    var bad = tok;
-    bad[0] ^= 1;
-    try testing.expectError(error.AuthenticationFailed, cap.Cap.decrypt(&cap.deriveKey(server.secret, 5), bad));
-
+    // A range with no mapping has no entry to mint.
+    try testing.expectError(error.NotMounted, table.mint(at + Space.PAGE_BYTES, 0));
 }
 
 test "cap server create names a new identity with every identity permission" {
@@ -1733,57 +1691,38 @@ test "cap server create names a new identity with every identity permission" {
     var space = Space.init(a);
     defer space.deinit();
 
-    var buf: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var secret: [32]u8 = @splat(11);
+    var buf: [svc.kernel.pipe_size]u8 align(4096) = @splat(0);
+    const secret: [32]u8 = @splat(11);
+    var h = TestSpace{ .space = &space, .secret = secret };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var server = try svc.kernel.Server.init(&h.secret, 5, &buf, h.service());
+    var thread: CapThread = .{};
+    try thread.start(&server, io);
+    defer thread.join();
+    var tk: TestKernel = .{};
+    tk.init(&buf);
 
-    // The handler is the environment's side of the service: it hands out the
-    // identities that `create` names.
-    var h = TestSpace{ .space = &space };
-    var server = try cap.Server(mach.Thread).init(&secret, 5, &buf, h.handler());
-    const q = try cap.serverPipe(&buf);
-    const io = std.Io.failing;
+    const cb = blockToken(&h.secret, 5, .{ .start = 0x3_0000_0000, .log_size = Space.PAGE_LOG_BYTES });
 
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 1,
-        .body = .{ .tag = .create, .data = .{ .create = .{
-            .control_block = blockToken(&secret, 5, .{ .start = 0x3_0000_0000, .log_size = Space.PAGE_LOG_BYTES }),
-            .ecall = .{},
-        } } },
-    }));
-    try server.serveOne(io);
-    var resp: cap.Response = undefined;
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.create.err);
-
-    const made = resp.body.create.payload;
-    try testing.expectEqual(@as(cap.Identity, 1), made.id);
     // A zero `addr` is the inherit case, so the service sees no override.
+    const made = try tk.caps.create(io, cb, 0, @splat(0), null);
+    try testing.expectEqual(@as(cap.Identity, 1), made.id);
     try testing.expect(h.ecall_config == null);
 
-    // The token is sealed for the server's own identity, so the server that
-    // made it is the one that can name it in a later `mount`; it grants all
+    // The token is sealed for the server's own identity, and it grants the
     // three identity permissions.
-    const opened = try cap.Cap.decrypt(&cap.deriveKey(server.secret, 5), made.cap);
+    const opened = try cap.Cap.decrypt(&cap.deriveKey(&h.secret, 5), made.cap);
     try testing.expectEqual(cap.Cap.Type.iden, opened.tag);
     try testing.expectEqual(made.id, opened.target.iden.id);
     try testing.expect(opened.target.iden.exec);
     try testing.expect(opened.target.iden.mount);
     try testing.expect(opened.target.iden.unmount);
 
-    // A non-zero `addr` overrides: the service sees the whole config, and the
-    // wire needed no tag to carry it.
-    const config = cap.ECallConfig{ .addr = 0xdead_0000, .req_queue_len = 8, .resp_queue_len = 4 };
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 2,
-        .body = .{ .tag = .create, .data = .{ .create = .{
-            .control_block = blockToken(&secret, 5, .{ .start = 0x4_0000_0000, .log_size = Space.PAGE_LOG_BYTES }),
-            .ecall = config,
-        } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.create.err);
-    try testing.expectEqual(@as(cap.Identity, 2), resp.body.create.payload.id);
+    // A non-zero `addr` overrides: the service sees the whole config.
+    const config = svc.kernel.ECallConfig{ .addr = 0xdead_0000, .req_queue_len = 8, .resp_queue_len = 4 };
+    const cb2 = blockToken(&h.secret, 5, .{ .start = 0x4_0000_0000, .log_size = Space.PAGE_LOG_BYTES });
+    const made2 = try tk.caps.create(io, cb2, 0, @splat(0), config);
+    try testing.expectEqual(@as(cap.Identity, 2), made2.id);
     try testing.expectEqual(config, h.ecall_config.?);
 }
 
@@ -1792,55 +1731,33 @@ test "cap server reads and destroys an identity only with permission" {
     var space = Space.init(a);
     defer space.deinit();
 
-    var buf: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var secret: [32]u8 = @splat(11);
-    var h = TestSpace{ .space = &space };
-    var server = try cap.Server(mach.Thread).init(&secret, 5, &buf, h.handler());
-    const q = try cap.serverPipe(&buf);
-    const io = std.Io.failing;
-    var resp: cap.Response = undefined;
+    var buf: [svc.kernel.pipe_size]u8 align(4096) = @splat(0);
+    const secret: [32]u8 = @splat(11);
+    var h = TestSpace{ .space = &space, .secret = secret };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var server = try svc.kernel.Server.init(&h.secret, 5, &buf, h.service());
+    var thread: CapThread = .{};
+    try thread.start(&server, io);
+    defer thread.join();
+    var tk: TestKernel = .{};
+    tk.init(&buf);
 
     // whoami's capability grants every identity permission.
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 1,
-        .body = .{ .tag = .whoami, .data = .{ .whoami = {} } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    const local = resp.body.whoami.cap;
+    const local = try tk.caps.whoami(io);
 
     // setState installs a hart state, and getState reads it back.
-    var thread: mach.Thread = .{};
-    thread.regs[0] = 0x1234;
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 2,
-        .body = .{ .tag = .setState, .data = .{ .setState = .{ .iden = local, .state = thread } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.setState.err);
-
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 3,
-        .body = .{ .tag = .getState, .data = .{ .getState = .{ .iden = local } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.getState.err);
-    try testing.expectEqual(@as(u64, 0x1234), resp.body.getState.payload.regs[0]);
+    var state: mach.Thread = .{};
+    state.regs[0] = 0x1234;
+    try tk.caps.setState(io, local.cap, state);
+    const got = try tk.caps.getState(io, local.cap);
+    try testing.expectEqual(@as(u64, 0x1234), got.regs[0]);
 
     // The identity is scheduled and holds a mapping, so destroy has something
     // to tear down.
     const slice: cap.ComputeSlice = cap.ComputeSlice.all(0);
     const slice_cap: cap.Cap = .{ .target = .{ .time = .{ .slice = slice, .read = true, .write = true } }, .tag = .time };
-    const slice_tok = slice_cap.encrypt(&cap.deriveKey(server.secret, 5));
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 7,
-        .body = .{ .tag = .sched_set, .data = .{ .sched_set = .{ .slice = slice_tok, .iden = local } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.sched_set.err);
+    const slice_tok = slice_cap.encrypt(&cap.deriveKey(&h.secret, 5));
+    try tk.caps.schedSet(io, slice_tok, local.cap);
     try testing.expect(h.scheduled);
 
     const page = try a.alignedAlloc(u8, .fromByteUnits(Space.PAGE_BYTES), Space.PAGE_BYTES);
@@ -1852,41 +1769,23 @@ test "cap server reads and destroys an identity only with permission" {
 
     // A capability without the permission bit is refused, even though it
     // authenticates.
-    const opened = try cap.Cap.decrypt(&cap.deriveKey(server.secret, 5), local);
+    const opened = try cap.Cap.decrypt(&cap.deriveKey(&h.secret, 5), local.cap);
     var no_get: cap.Cap = opened;
     no_get.target.iden.get_state = false;
-    const no_get_tok = no_get.encrypt(&cap.deriveKey(server.secret, 5));
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 4,
-        .body = .{ .tag = .getState, .data = .{ .getState = .{ .iden = no_get_tok } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.PermissionDenied, resp.body.getState.err);
+    const no_get_tok = no_get.encrypt(&cap.deriveKey(&h.secret, 5));
+    try testing.expectError(error.PermissionDenied, tk.caps.getState(io, no_get_tok));
 
     // Destroy is gated too; the ungated capability never reaches the handler.
     var no_destroy: cap.Cap = opened;
     no_destroy.target.iden.destroy = false;
-    const no_destroy_tok = no_destroy.encrypt(&cap.deriveKey(server.secret, 5));
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 5,
-        .body = .{ .tag = .destroy, .data = .{ .destroy = .{ .iden = no_destroy_tok } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.PermissionDenied, resp.body.destroy.err);
+    const no_destroy_tok = no_destroy.encrypt(&cap.deriveKey(&h.secret, 5));
+    try testing.expectError(error.PermissionDenied, tk.caps.destroy(io, no_destroy_tok));
     try testing.expect(!h.destroyed);
 
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 6,
-        .body = .{ .tag = .destroy, .data = .{ .destroy = .{ .iden = local } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.destroy.err);
+    const returned_tok = try tk.caps.destroy(io, local.cap);
     try testing.expect(h.destroyed);
     // The reply names the control block page so the caller can reclaim it.
-    const returned = try cap.Cap.decrypt(&cap.deriveKey(server.secret, 5), resp.body.destroy.payload);
+    const returned = try cap.Cap.decrypt(&cap.deriveKey(&h.secret, 5), returned_tok);
     try testing.expectEqual(cap.Cap.Type.mem, returned.tag);
     try testing.expectEqual(h.block, returned.target.shared.prefix);
     // Destroy unscheduled the identity and dropped its whole address space.
@@ -1899,55 +1798,34 @@ test "cap server schedules and unschedules an identity at a timeslice" {
     var space = Space.init(a);
     defer space.deinit();
 
-    var buf: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var secret: [32]u8 = @splat(13);
-    var h = TestSpace{ .space = &space };
-    var server = try cap.Server(mach.Thread).init(&secret, 5, &buf, h.handler());
-    const q = try cap.serverPipe(&buf);
-    const io = std.Io.failing;
-    var resp: cap.Response = undefined;
+    var buf: [svc.kernel.pipe_size]u8 align(4096) = @splat(0);
+    const secret: [32]u8 = @splat(13);
+    var h = TestSpace{ .space = &space, .secret = secret };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var server = try svc.kernel.Server.init(&h.secret, 5, &buf, h.service());
+    var thread: CapThread = .{};
+    try thread.start(&server, io);
+    defer thread.join();
+    var tk: TestKernel = .{};
+    tk.init(&buf);
 
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 1,
-        .body = .{ .tag = .whoami, .data = .{ .whoami = {} } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    const local = resp.body.whoami.cap;
+    const local = try tk.caps.whoami(io);
 
     // A capability naming a timeslice, sealed for the server.
     const slice: cap.ComputeSlice = .{ .core = 2, .slice = .{ .phase = 3, .len = 10 } };
     const slice_cap: cap.Cap = .{ .target = .{ .time = .{ .slice = slice, .read = true, .write = true } }, .tag = .time };
-    const slice_tok = slice_cap.encrypt(&cap.deriveKey(server.secret, 5));
+    const slice_tok = slice_cap.encrypt(&cap.deriveKey(&h.secret, 5));
 
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 2,
-        .body = .{ .tag = .sched_set, .data = .{ .sched_set = .{ .slice = slice_tok, .iden = local } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.sched_set.err);
+    try tk.caps.schedSet(io, slice_tok, local.cap);
 
     // Unschedule hands back a fresh capability to the same timeslice.
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 3,
-        .body = .{ .tag = .sched_unset, .data = .{ .sched_unset = .{ .iden = local, .slice = slice_tok } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.OK, resp.body.sched_unset.err);
-    const got = try cap.Cap.decrypt(&cap.deriveKey(server.secret, 5), resp.body.sched_unset.payload);
+    const got_tok = try tk.caps.schedUnset(io, local.cap, slice_tok);
+    const got = try cap.Cap.decrypt(&cap.deriveKey(&h.secret, 5), got_tok);
     try testing.expectEqual(cap.Cap.Type.time, got.tag);
     try testing.expectEqual(@as(u96, @bitCast(slice)), @as(u96, @bitCast(got.target.time.slice)));
 
     // It is no longer scheduled there.
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
-        .req_id = 4,
-        .body = .{ .tag = .sched_unset, .data = .{ .sched_unset = .{ .iden = local, .slice = slice_tok } } },
-    }));
-    try server.serveOne(io);
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
-    try testing.expectEqual(cap.WireError.NotScheduled, resp.body.sched_unset.err);
+    try testing.expectError(error.NotScheduled, tk.caps.schedUnset(io, local.cap, slice_tok));
 }
 
 test "cap server drains a one-way notify off its own lane" {
@@ -1956,35 +1834,35 @@ test "cap server drains a one-way notify off its own lane" {
     defer space.deinit();
 
     // The notify lane comes first; the request and reply lanes follow it.
-    try testing.expectEqual(@as(usize, 0), cap.notify_lane);
-    try testing.expectEqual(@as(usize, 1), cap.ask_base);
+    try testing.expectEqual(@as(usize, 0), svc.kernel.wait_notify_lane);
+    try testing.expectEqual(@as(usize, 1), svc.kernel.wait_ask_base);
 
-    var buf: [cap.Server(mach.Thread).pipe_config.size()]u8 align(4096) = @splat(0);
-    var secret: [32]u8 = @splat(13);
-    var h = TestSpace{ .space = &space };
-    var server = try cap.Server(mach.Thread).init(&secret, 5, &buf, h.handler());
-    const q = try cap.serverPipe(&buf);
+    var buf: [svc.kernel.wait_pipe_size]u8 align(4096) = @splat(0);
+    const secret: [32]u8 = @splat(13);
+    var h = TestSpace{ .space = &space, .secret = secret };
+    const pipe = try dev.Pipe.init(&buf, &svc.kernel.wait_server_lanes);
+    var async = svc.kernel.AsyncServer.initOn(&h.secret, 5, pipe, svc.kernel.wait_ask_base, h.service());
+    const q = try dev.Pipe.init(&buf, &svc.kernel.wait_server_lanes);
     const io = std.Io.failing;
 
     // The notification is a small struct on its own lane, not a request.
-    const note: cap.Notify = .{ .addr = 0xdead_beef, .num_waiter = 3 };
-    try q.lane(cap.notify_lane).produce(io, std.mem.asBytes(&note));
+    const note: svc.kernel.Notify = .{ .addr = 0xdead_beef, .num_waiter = 3 };
+    try q.lane(svc.kernel.wait_notify_lane).produce(io, std.mem.asBytes(&note));
 
-    // A request behind it gives `serveOne` something to block on after it has
-    // drained the notification.
-    try q.lane(cap.ask_base).produce(io, std.mem.asBytes(&cap.Request{
+    // A request behind it gives `serveOne` something to do after it has drained
+    // the notification.
+    try q.lane(svc.kernel.wait_ask_base).produce(io, std.mem.asBytes(&svc.kernel.wait_proto.Request{
         .req_id = 1,
         .body = .{ .tag = .whoami, .data = .{ .whoami = {} } },
     }));
-    try server.serveOne(io);
+    try async.serveOne(io);
 
-    var resp: cap.Response = undefined;
-    _ = try q.lane(cap.ask_base + 1).consume(io, std.mem.asBytes(&resp));
+    var resp: svc.kernel.wait_proto.Response = undefined;
+    _ = try q.lane(svc.kernel.wait_ask_base + 1).consume(io, std.mem.asBytes(&resp));
     try testing.expectEqual(@as(cap.Identity, 5), resp.body.whoami.id);
     try testing.expectEqual(@as(u64, 0xdead_beef), h.notified);
     try testing.expectEqual(@as(u32, 3), h.notified_waiter);
 }
-
 test "compute server hands out a time-slice capability per core" {
     var buf: [compute.Server.pipe_config.size()]u8 align(4096) = @splat(0);
     var h = TestCompute{};

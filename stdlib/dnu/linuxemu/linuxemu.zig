@@ -29,12 +29,14 @@ const std = @import("std");
 const user = @import("dnu/user");
 const svc = @import("dnu/svc");
 const cap = svc.cap;
+const kernel = svc.kernel;
+const pagetable = svc.pagetable;
 
 /// max_wait_for is how many live guest tasks the emulator tracks with
 /// asynchronous waitFor requests at once. The capability client's in-flight
 /// table has cap.client_inflight_capacity slots; leave headroom for the
 /// synchronous capability calls the emulator makes alongside them.
-const max_wait_for = cap.client_inflight_capacity - 32;
+const max_wait_for = kernel.client_inflight_capacity - 32;
 
 /// max_compute_bookings bounds guest compute-slot bookings. Every core can be
 /// split into up to 63 pieces at the kernel's minimum slice size, so eight
@@ -119,7 +121,7 @@ pub const Linux = struct {
     /// caps is the capability client the emulator uses to talk to the kernel:
     /// it creates the guest's environments, mints and mounts their memory, and
     /// schedules them.
-    caps: *cap.Client,
+    caps: *kernel.Client,
     /// io is the dnu I/O interface the emulator runs on.
     io: std.Io,
     /// alloc backs the guest's host pages: every page the guest sees is a
@@ -181,7 +183,7 @@ pub const Linux = struct {
     /// from its root. Unmounting never allocates nodes, so it needs no pools:
     /// it is only used to drop the emulator's own mappings (the pages it hands
     /// the kernel, for instance).
-    own_table: ?cap.PageTable = null,
+    own_table: ?pagetable.PageTable = null,
     /// run_refs tracks host runs shared across forked processes.
     run_refs: std.AutoHashMapUnmanaged(usize, u32) = .empty,
 
@@ -192,7 +194,7 @@ pub const Linux = struct {
     /// environment. It does not spawn the guest: `run` fills in `root` and runs
     /// it.
     pub fn init(
-        caps: *cap.Client,
+        caps: *kernel.Client,
         io: std.Io,
         alloc: std.mem.Allocator,
         console: ?*std.Io.Writer,
@@ -262,8 +264,12 @@ pub const Linux = struct {
         const min_slice_units: u64 = 1 << 26;
         const total: u64 = @intCast(cap.ThreadSlice.all().len);
         if (self.compute_tokens.len == 0) {
-            const full = self.caps.mint_compute(self.io) catch return false;
-            const full_len = self.caps.currentCompute(self.io) catch return false;
+            // The boot scheduled the emulator on core 0, so its own slice is
+            // read back from there, plaintext and capability together.
+            const me = self.caps.whoami(self.io) catch return false;
+            const found = self.caps.getComputeByCore(self.io, me.cap, 0, 0, std.math.maxInt(u32)) catch return false;
+            const full = found.cap;
+            const full_len: u64 = found.slice.len;
             const slot_count: usize = @intCast(@min(@as(u64, 64), @as(u64, full_len) / min_slice_units));
             if (slot_count < 2) return false;
             const slots = self.alloc.alloc(cap.Cap.Token, slot_count) catch return false;
@@ -425,11 +431,11 @@ pub const Linux = struct {
 
     /// ownTable returns the page table of the emulator's own space, building
     /// it from the root on first use.
-    pub fn ownTable(self: *Linux) ?*cap.PageTable {
+    pub fn ownTable(self: *Linux) ?*pagetable.PageTable {
         if (self.own_table == null) {
             const me = self.ownIdentity() orelse return null;
             const root = self.caps.getRoot(self.io, me) catch return null;
-            self.own_table = cap.PageTable.init(self.caps, self.io, root, 4);
+            self.own_table = pagetable.PageTable.init(&self.caps.page_table, self.io, root, 4);
         }
         return &self.own_table.?;
     }

@@ -12,6 +12,9 @@ const svc = @import("dnu/svc");
 const kernel = @import("kernel.zig");
 pub const Kernel = kernel.Kernel;
 pub const ID = kernel.ID;
+/// service is the kernel's implementation of `svc.kernel.Service`, so the boot
+/// can drive the launcher directly with the machine kernel behind it.
+pub const service = @import("service.zig");
 pub const Env = kernel.Env;
 pub const Ctx = kernel.Ctx;
 pub const LockedAllocator = @import("LockedAllocator.zig").LockedAllocator;

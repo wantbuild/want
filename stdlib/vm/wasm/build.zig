@@ -1,5 +1,10 @@
 //! build.zig builds the dnu/userspace wasm shim: a small sandbox-root guest
 //! that embeds zwasm and runs a module from its mounted filesystem.
+//!
+//! The dnu modules come from the `dnu` package dependency, not from local
+//! `createModule` calls: that keeps the shim's module graph identical to every
+//! other dnu consumer, so a new import on a dnu module never has to be
+//! mirrored here.
 
 const std = @import("std");
 
@@ -10,49 +15,15 @@ pub fn build(b: *std.Build) void {
         .cpu_model = .baseline,
     });
 
+    const dnu = b.dependency("dnu", .{ .target = target });
+    const user = dnu.module("dnu/user");
+    const svc = dnu.module("dnu/svc");
+
     const zwasm_dep = b.dependency("zwasm", .{
         .target = target,
         .optimize = .ReleaseSmall,
     });
     const zwasm = zwasm_dep.module("zwasm");
-
-    const mach = b.createModule(.{ .root_source_file = b.path("../../mach/mach.zig") });
-    const faayn = b.createModule(.{ .root_source_file = b.path("../../faayn/faayn.zig") });
-    const dev = b.createModule(.{ .root_source_file = b.path("../../dnu/dev/root.zig") });
-    const svc = b.createModule(.{
-        .root_source_file = b.path("../../dnu/svc/root.zig"),
-        .imports = &.{
-            .{ .name = "dnu/dev", .module = dev },
-            .{ .name = "dnu/mach", .module = mach },
-        },
-    });
-    const launch = b.createModule(.{
-        .root_source_file = b.path("../../dnu/launch/launch.zig"),
-        .imports = &.{
-            .{ .name = "dnu/mach", .module = mach },
-            .{ .name = "dnu/dev", .module = dev },
-            .{ .name = "dnu/svc", .module = svc },
-        },
-    });
-    const boot = b.createModule(.{
-        .root_source_file = b.path("../../dnu/boot/root.zig"),
-        .imports = &.{
-            .{ .name = "dnu/svc", .module = svc },
-            .{ .name = "dnu/mach", .module = mach },
-            .{ .name = "dnu/launch", .module = launch },
-        },
-    });
-    const user = b.createModule(.{
-        .root_source_file = b.path("../../dnu/user/root.zig"),
-        .imports = &.{
-            .{ .name = "dnu/mach", .module = mach },
-            .{ .name = "dnu/dev", .module = dev },
-            .{ .name = "dnu/svc", .module = svc },
-            .{ .name = "dnu/boot", .module = boot },
-            .{ .name = "dnu/launch", .module = launch },
-            .{ .name = "dnu/faayn", .module = faayn },
-        },
-    });
 
     const exe = b.addExecutable(.{
         .name = "wasm",

@@ -9,7 +9,6 @@
 
 pub const std = @import("std");
 pub const dev = @import("dnu/dev");
-const Space = @import("dnu/mach").Space;
 pub const svc = @import("root.zig");
 
 /// Tag names the DynMem operation a request asks for.
@@ -196,93 +195,6 @@ pub const Server = struct {
                 return .{ .alloc = .{ .payload = @splat(0), .err = 0 } };
             },
             else => return .{ .alloc = .{ .payload = @splat(0), .err = 1 } },
-        }
-    }
-};
-
-/// Pool is one page-aligned host allocation handed out by `SpaceService`, plus
-/// the address it is staged at in the service's own space.
-const Pool = struct {
-    buf: []align(Space.PAGE_BYTES) u8,
-    reg: Space.Region,
-};
-
-/// staging_base is where the first pool is staged in a `SpaceService`'s space.
-/// It holds nothing else, so any free address does.
-const staging_base: u64 = 0x7000_0000_0000;
-
-/// SpaceService is the emulator-side `Service`: it stages each pool in a
-/// `Space` of the caller's and mints through a capability client. The
-/// kernel path does not use it; a service that owns its own memory mints
-/// directly and needs no staging space.
-pub const SpaceService = struct {
-    a: std.mem.Allocator,
-    caps: *svc.cap.Client,
-    space: *Space,
-    io: std.Io,
-    /// next is the staging address the next pool lands at.
-    next: u64 = staging_base,
-    pools: std.AutoHashMap(svc.Cap.Token, Pool),
-
-    /// init returns a `SpaceService` using `space` for staging and `caps` to
-    /// mint. The caller keeps both alive as long as the service.
-    pub fn init(a: std.mem.Allocator, caps: *svc.cap.Client, space: *Space, io: std.Io) SpaceService {
-        return .{
-            .a = a,
-            .caps = caps,
-            .space = space,
-            .io = io,
-            .pools = std.AutoHashMap(svc.Cap.Token, Pool).init(a),
-        };
-    }
-
-    /// deinit releases every pool still staged and the table.
-    pub fn deinit(self: *SpaceService) void {
-        var it = self.pools.valueIterator();
-        while (it.next()) |pool| {
-            self.space.unmount(pool.reg.start(), pool.reg.bytes()) catch {};
-            self.a.free(pool.buf);
-        }
-        self.pools.deinit();
-    }
-
-    /// service erases this implementation for a `Server`.
-    pub fn service(self: *SpaceService) Service {
-        return .{ .ctx = self, .vtable = &vtable };
-    }
-
-    const vtable = Service.VTable{ .alloc = allocFn, .free = freeFn };
-
-    fn allocFn(ctx: *anyopaque, io: std.Io, pages: u64) anyerror!svc.Cap.Token {
-        _ = io;
-        const self: *SpaceService = @ptrCast(@alignCast(ctx));
-        const bytes = std.math.mul(u64, pages, Space.PAGE_BYTES) catch return error.OutOfMemory;
-        // The pool must be page-aligned: a capability names whole pages, and a
-        // canonical address is that page's start.
-        const buf = try self.a.alignedAlloc(u8, .fromByteUnits(Space.PAGE_BYTES), @intCast(bytes));
-        errdefer self.a.free(buf);
-        @memset(buf, 0);
-
-        // Stage the pool in this service's own space, so `mint_space` can
-        // resolve the address it is given to the hardware pages behind it.
-        const at = self.next;
-        const reg = try Space.Region.init(at, pages);
-        try self.space.mount(at, @intFromPtr(buf.ptr), bytes);
-        errdefer self.space.unmount(at, bytes) catch {};
-
-        const tok = try self.caps.mint_space(self.io, at, bytes);
-        errdefer _ = self.pools.remove(tok);
-        try self.pools.put(tok, .{ .buf = buf, .reg = reg });
-        self.next += bytes;
-        return tok;
-    }
-
-    fn freeFn(ctx: *anyopaque, io: std.Io, tok: svc.Cap.Token) void {
-        _ = io;
-        const self: *SpaceService = @ptrCast(@alignCast(ctx));
-        if (self.pools.fetchRemove(tok)) |kv| {
-            self.space.unmount(kv.value.reg.start(), kv.value.reg.bytes()) catch {};
-            self.a.free(kv.value.buf);
         }
     }
 };

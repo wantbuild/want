@@ -23,10 +23,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const user = @import("root.zig");
+const dev = @import("dnu/dev");
 const bytestream = @import("dnu/svc").bytestream;
-const caps = @import("dnu/svc").caps;
+const kernel = @import("dnu/svc").kernel;
 const random_svc = @import("dnu/svc").random;
 const time = @import("dnu/svc").time;
+const watch = @import("dnu/svc").watch;
 
 const WatchAny = user.WatchAny;
 
@@ -34,8 +36,17 @@ const WatchAny = user.WatchAny;
 /// stack from the caller's allocator, so it is deliberately small.
 pub const max_fibers = 16;
 /// max_watches is the size of the AWAIT_ANY set. A blocked task registers one
-/// watch per word it waits on; a futex with a deadline registers two.
+/// watch per word it waits on; a futex with a deadline registers two. Tasks
+/// parked in the watch service do not consume a slot here; their registration
+/// lives in memory the program lends, and the fire cursor costs one slot.
 pub const max_watches = 32;
+
+/// root_owner is the park-table owner for the root task; a fiber uses its own
+/// index instead.
+const root_owner: u16 = std.math.maxInt(u16);
+
+/// WatchPark records one watch-service registration and the task parked on it.
+const WatchPark = struct { addr: usize, owner: u16 };
 /// fiber_stack_bytes is the stack each task runs on.
 pub const fiber_stack_bytes = 16 * 1024;
 /// default_futex_spin_ns is the default busy wait before a futex await ecall.
@@ -103,10 +114,15 @@ pub const IO = struct {
     /// Its own buffer holds the output between chunks; the writer is built on
     /// first use (`stderrFile`).
     console: ?*bytestream.Sink = null,
-    /// caps, when given, is the capability client `futexWake` notifies through,
-    /// so a wake reaches waiters by way of the trusted server rather than the
-    /// raw syscall. Without one the raw syscall is used.
-    caps: ?*caps.Client = null,
+    /// caps, when given, is the kernel client `futexWake` notifies through, so
+    /// a wake reaches waiters by way of the trusted server rather than the raw
+    /// syscall. Without one the raw syscall is used.
+    caps: ?*kernel.Client = null,
+    /// watch, when given, is the watch service pipe waits register with, so a
+    /// task's real watches live in memory the program lends rather than in the
+    /// bounded syscall set. The watch service's own pipe must stay on the raw
+    /// syscall path.
+    watch: ?*watch.Client = null,
     /// entropy, when given, is the random service client `random` and
     /// `randomSecure` draw from. Without one `randomSecure` reports
     /// `EntropyUnavailable` and `random` fills zeros, as in `std.Io.failing`.
@@ -148,6 +164,12 @@ pub const IO = struct {
     watches: [max_watches]WatchAny = undefined,
     watch_owner: [max_watches]u16 = undefined,
     watch_len: u16 = 0,
+    /// watch_parks maps watch-service registrations to the task parked on each,
+    /// so the root can route a fired watch back to the task that registered it.
+    watch_parks: [max_fibers]WatchPark = undefined,
+    watch_park_len: usize = 0,
+    /// root_fired is set when a fire routed to the root's own watch-park entry.
+    root_fired: bool = false,
     current: ?u16 = null,
     /// sched_ctx is where a task's yield lands: the root saves its state here
     /// when it switches into a task and the task restores it to come back.
@@ -163,9 +185,12 @@ pub const IO = struct {
         /// console, when given, is the bytestream sink `lockStderr` writes
         /// through. Its own buffer holds the output between chunks.
         console: ?*bytestream.Sink = null,
-        /// caps, when given, is the capability client wakes go through instead
-        /// of the raw syscall.
-        caps: ?*caps.Client = null,
+        /// caps, when given, is the kernel client wakes go through instead of
+        /// the raw syscall.
+        caps: ?*kernel.Client = null,
+        /// watch, when given, is the watch service pipe waits register with.
+        /// Its own pipe must be built on the raw syscall path.
+        watch: ?*watch.Client = null,
         /// entropy, when given, is the random service client the random
         /// methods draw from.
         entropy: ?*random_svc.Client256 = null,
@@ -182,6 +207,7 @@ pub const IO = struct {
             .time = options.time,
             .console = options.console,
             .caps = options.caps,
+            .watch = options.watch,
             .entropy = options.entropy,
             .futex_spin_ns = options.futex_spin_ns,
         };
@@ -307,12 +333,11 @@ pub const IO = struct {
     /// back to the raw syscall so it is not lost.
     pub fn futexWake(self: *IO, ptr: *const u32, max_waiters: u32) void {
         if (max_waiters == 0) return;
-        if (self.caps) |client| {
-            client.notify(self.io(), @intFromPtr(ptr), max_waiters) catch {
-                user.notify(@intFromPtr(ptr), max_waiters);
-            };
-            return;
-        }
+        _ = self;
+        // The wake is the raw notify: the kernel publishes it through its
+        // PubSub, which wakes both syscall and watch-service waiters. The old
+        // capability-client routing is superseded by `svc.kernel.Client`; this
+        // is repointed when the userspace clients are migrated.
         user.notify(@intFromPtr(ptr), max_waiters);
     }
 
@@ -539,6 +564,8 @@ pub const IO = struct {
         self.ready_head = 0;
         self.ready_len = 0;
         self.watch_len = 0;
+        self.watch_park_len = 0;
+        self.root_fired = false;
         self.sched_ready = true;
     }
 
@@ -668,19 +695,163 @@ pub const IO = struct {
     /// so a wake that makes several watches ready costs one trap rather than one
     /// per watch.
     fn park(self: *IO) void {
-        if (self.watch_len == 0) return;
+        if (self.watch_len == 0 and self.watch_park_len == 0) return;
         if (self.firstChanged()) |owner| {
             self.removeWatches(owner);
             self.makeReady(owner);
             return;
         }
-        const idx = user.await(self.watches[0..self.watch_len]);
+        // Route any watch-service event that already arrived; if it readied a
+        // task, runReady will pick it up next.
+        if (self.drainWatchFires()) return;
+
+        // The syscall await set is the local watches plus, when any task is
+        // parked in the watch service, the service's fire cursor as one extra
+        // watch. However many tasks are watch-parked, that costs one slot.
+        var ws: [max_watches + 1]WatchAny = undefined;
+        var n: usize = 0;
+        for (self.watches[0..self.watch_len]) |w| {
+            ws[n] = w;
+            n += 1;
+        }
+        var fire_index: ?usize = null;
+        if (self.watch_park_len != 0) {
+            if (self.watch) |client| {
+                fire_index = n;
+                const fire = client.fireWake();
+                ws[n] = user.Watch64.init(@constCast(fire), fire.*).any();
+                n += 1;
+            }
+        }
+        if (n == 0) return;
+
+        const idx = user.await(ws[0..n]);
         // The host refuses a set it cannot hold. It should never happen, but a
         // refused index must not become an out-of-bounds owner lookup.
-        if (idx >= self.watch_len) return;
+        if (idx >= n) return;
+        if (fire_index) |fi| {
+            if (idx == fi) {
+                _ = self.drainWatchFires();
+                return;
+            }
+        }
         const owner = self.watch_owner[idx];
         self.removeWatches(owner);
         self.makeReady(owner);
+    }
+
+    /// drainWatchFires routes every already-fired watch-service event to its
+    /// task without blocking, returning whether it readied anything.
+    fn drainWatchFires(self: *IO) bool {
+        const client = self.watch orelse return false;
+        var progressed = false;
+        while (client.tryAwait()) |fired| {
+            if (self.routeFire(fired)) progressed = true;
+        }
+        return progressed;
+    }
+
+    /// routeFire readies the task parked on `w`'s address, or marks the root
+    /// fired, returning whether the address had a park entry.
+    fn routeFire(self: *IO, w: WatchAny) bool {
+        const addr = w.address();
+        var i: usize = 0;
+        while (i < self.watch_park_len) {
+            if (self.watch_parks[i].addr == addr) {
+                const owner = self.watch_parks[i].owner;
+                self.watch_park_len -= 1;
+                self.watch_parks[i] = self.watch_parks[self.watch_park_len];
+                if (owner == root_owner) {
+                    self.root_fired = true;
+                } else {
+                    self.makeReady(owner);
+                }
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    fn addWatchPark(self: *IO, addr: usize, owner: u16) void {
+        self.watch_parks[self.watch_park_len] = .{ .addr = addr, .owner = owner };
+        self.watch_park_len += 1;
+    }
+
+    fn removeWatchPark(self: *IO, addr: usize, owner: u16) void {
+        var i: usize = 0;
+        while (i < self.watch_park_len) {
+            if (self.watch_parks[i].addr == addr and self.watch_parks[i].owner == owner) {
+                self.watch_park_len -= 1;
+                self.watch_parks[i] = self.watch_parks[self.watch_park_len];
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// waiter returns the pipe wait strategy over this state. It registers pipe
+    /// waits with the watch service and parks the task; the root drives the
+    /// service's fire lane.
+    pub fn waiter(self: *IO) dev.Waiter {
+        return .{ .ctx = self, .wait = watchWait, .wake = watchWake };
+    }
+
+    /// watchPipe installs this state's waiter on `pipe` when a watch service is
+    /// wired, and returns the pipe unchanged otherwise. The kernel pipe and the
+    /// watch service's own pipe must stay on the raw syscall path.
+    pub fn watchPipe(self: *IO, pipe: dev.Pipe) dev.Pipe {
+        var p = pipe;
+        if (self.watch != null) p.waiter = self.waiter();
+        return p;
+    }
+
+    /// watchWait is the `dev.Waiter.wait` function: it registers `ptr`'s word
+    /// with the watch service and parks until it fires. Without a watch client
+    /// it falls back to the raw futex wait.
+    fn watchWait(ctx: *anyopaque, iface: std.Io, ptr: *const u32, expect: u32) std.Io.Cancelable!void {
+        const self: *IO = @ptrCast(@alignCast(ctx));
+        const client = self.watch orelse return iface.futexWait(u32, ptr, expect);
+        const word = wordAt(ptr);
+        if (@as(u32, @truncate(word)) != expect) return;
+        const w = watchFrom(ptr, word);
+        // A pipe wait is one-shot but may be abandoned by cancelation, so use a
+        // level subscription and always drop it on the way out; a one-shot
+        // `watch` abandoned before it fires would linger in the kernel store.
+        client.subscribe(self.io(), w) catch return iface.futexWait(u32, ptr, expect);
+        defer client.unsubscribe(self.io(), w) catch {};
+        if (self.current) |idx| {
+            self.addWatchPark(w.address(), idx);
+            defer self.removeWatchPark(w.address(), idx);
+            self.blockOn(&.{});
+            try self.checkCancel();
+        } else {
+            try self.watchWaitRoot(client, w.address());
+        }
+    }
+
+    /// watchWake is the `dev.Waiter.wake` function. The wake is the ordinary
+    /// notify, which the kernel publishes to both syscall and watch waiters.
+    fn watchWake(ctx: *anyopaque, iface: std.Io, ptr: *const u32, max_waiters: u32) void {
+        _ = ctx;
+        iface.futexWake(u32, ptr, max_waiters);
+    }
+
+    /// watchWaitRoot parks the root on the watch service's fire lane until
+    /// `addr` fires, routing other tasks' events as they arrive.
+    fn watchWaitRoot(self: *IO, client: *watch.Client, addr: usize) std.Io.Cancelable!void {
+        self.root_fired = false;
+        self.addWatchPark(addr, root_owner);
+        defer self.removeWatchPark(addr, root_owner);
+        while (!self.root_fired) {
+            if (self.drainWatchFires()) continue;
+            const fired = client.await(self.io()) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => return,
+            };
+            _ = self.routeFire(fired);
+        }
+        try self.checkCancel();
     }
 
     /// firstChanged is the owner of the first watch whose word already differs
@@ -701,7 +872,7 @@ pub const IO = struct {
         while (self.fibers[idx].state != .done) {
             self.runReady();
             if (self.fibers[idx].state == .done) return;
-            if (self.watch_len == 0) return; // every task is waiting on a task: deadlock
+            if (self.watch_len == 0 and self.watch_park_len == 0) return; // every task is waiting on a task: deadlock
             self.park();
         }
     }
@@ -1205,9 +1376,9 @@ fn waitWordOrSleep(clock: *time.Client, io: std.Io, ptr: *const u32, word: u64, 
 }
 
 /// waitPair waits for either of two watches and then settles the parked sleep.
-fn waitPair(clock: *time.Client, io: std.Io, watch: user.WatchAny, reply_watch: user.WatchAny, id: u64) void {
+fn waitPair(clock: *time.Client, io: std.Io, word_watch: user.WatchAny, reply_watch: user.WatchAny, id: u64) void {
     while (true) {
-        if (watch.changed(wordAtAddr(watch.address()))) {
+        if (word_watch.changed(wordAtAddr(word_watch.address()))) {
             // The word moved, so the deadline no longer matters: drop the parked
             // sleep. If it was answered anyway, `cancel` collects that reply.
             clock.cancel(io, id) catch clock.forget(id);
@@ -1219,7 +1390,7 @@ fn waitPair(clock: *time.Client, io: std.Io, watch: user.WatchAny, reply_watch: 
             return;
         }
         // A spurious wakeup is expected: re-check both words and wait again.
-        _ = user.await2(watch, reply_watch);
+        _ = user.await2(word_watch, reply_watch);
     }
 }
 

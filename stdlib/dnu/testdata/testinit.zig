@@ -43,7 +43,7 @@ const scenario_va: u64 = 0x6_0000_0000;
 /// child stacks, service pipes, and heaps are carved from this window.
 const mem_va: u64 = 0x7_0000_0000;
 /// mem_pipe_va is where a scenario's DynMem pipe is mapped in each child.
-const mem_pipe_va: u64 = 0x1_0000_4000;
+const mem_pipe_va: u64 = 0x1_0002_4000;
 
 /// server_pool backs the small maps the hosted service servers own. `testinit`
 /// has no heap of its own -- it is the one that would hand one out -- so its own
@@ -96,13 +96,13 @@ const em_expected: u16 = switch (builtin.cpu.arch) {
 /// is sealed for `testinit`, so it reseals it for the client with `transfer`:
 /// the client's own capability server is the one that must open it.
 const MemService = struct {
-    caps: *cap.Client,
+    caps: *svc.kernel.Client,
     io: std.Io,
     /// child is the identity the minted capabilities are resealed for.
     child: cap.Identity,
     /// table is `testinit`'s page table, so the service drops its own mapping
     /// once the client owns the pages.
-    table: *cap.PageTable,
+    table: *svc.pagetable.PageTable,
     /// next and limit bound the scratch run this service hands out.
     next: u64,
     limit: u64,
@@ -116,17 +116,22 @@ const MemService = struct {
     fn allocFn(ctx: *anyopaque, io: std.Io, pages: u64) anyerror!cap.Cap.Token {
         _ = io;
         const self: *MemService = @ptrCast(@alignCast(ctx));
-        const bytes = std.math.mul(u64, pages, page_bytes) catch return error.OutOfMemory;
+        if (pages == 0) return error.OutOfMemory;
+        // A capability names a power-of-two run of pages, so allocate the
+        // smallest such run covering the request. The caller maps only the
+        // pages it asked for; the tail is padding.
+        const alloc_pages = std.math.ceilPowerOfTwoAssert(u64, pages);
+        const bytes = std.math.mul(u64, alloc_pages, page_bytes) catch return error.OutOfMemory;
         const at = self.next;
         if (at + bytes > self.limit) return error.OutOfMemory;
         self.next = at + bytes;
         // The client sees memory it never wrote before, so clear it.
         @memset(@as([*]u8, @ptrFromInt(at))[0..@intCast(bytes)], 0);
-        const mine = try self.caps.mint_space(self.io, at, bytes);
-        const tok = try self.caps.transfer(self.io, mine, self.child);
+        const mine = try self.table.mintRun(at, bytes);
+        const tok = try self.caps.cap.transfer(self.io, mine.tok, self.child);
         // The client is the page's only user now. Drop the scratch mapping so
         // a page it later hands to `create` is exclusive to its environment.
-        self.table.unmapLeavesRange(at, bytes) catch {};
+        self.table.unmapRange(at, bytes) catch {};
         return tok;
     }
 
@@ -190,7 +195,7 @@ fn reportStatus(status: u64) void {
 /// is its EXIT: the parent records the status in the child's `a0` and destroys
 /// it. Every other operation is answered with `op + a0`.
 const EcallService = struct {
-    caps: *cap.Client,
+    caps: *svc.kernel.Client,
     io: std.Io,
     child: cap.Identity = 0,
     child_cap: cap.Cap.Token = @splat(0),
@@ -313,12 +318,21 @@ fn serveRandom(io: std.Io, server: *random.Server256, pipe: *const dev.Pipe) voi
     take.wake(io);
 }
 
+/// mintRun names the pages covering `[at, at + bytes)` in testinit's own
+/// space. Reading testinit's page table is the mint; the boot mapped the pages
+/// at the addresses it names.
+fn mintRun(caps: *svc.kernel.Client, io: std.Io, me: svc.kernel.IdentityCap, at: u64, bytes: u64) !svc.pagetable.PageTable.Run {
+    const root = try caps.getRoot(io, me.cap);
+    var table = svc.pagetable.PageTable.init(&caps.page_table, io, root, 4);
+    return table.mintRun(at, bytes);
+}
+
 fn main(init: user.Init) !void {
     const boot_cfg = init.boot orelse user.exit(0xee);
     const caps = init.caps orelse user.exit(0xee);
     // The capability queue is the pipe mount tagged `TAG_SVC_CAP`.
     const cap_mount = launch.findTag(boot_cfg, launch.TAG_SVC_CAP) orelse user.exit(0xef);
-    const caps_queue = @as([*]u8, @ptrFromInt(cap_mount.dst))[0..cap.Client.pipe_config.size()];
+    const caps_queue = @as([*]u8, @ptrFromInt(cap_mount.dst))[0..svc.kernel.pipe_size];
 
     // Map the memory capability the boot granted. The child stacks, service
     // pipes, and heaps are carved from this window.
@@ -353,7 +367,16 @@ fn main(init: user.Init) !void {
     // DynMem pipe, one clock pipe, and one entropy pipe per environment, then
     // one forwarded-ecall queue per environment, then one heap per environment.
     const stack_len = p.stack_pages * page_bytes;
-    var at = std.mem.alignForward(u64, scratch_va + n * stack_len, page_bytes);
+    // The bootstrap page-table pools go first, at a block-aligned address, so
+    // each child's pools are minted from one block instead of straddling
+    // blocks or landing in a leaf-mapped tail token.
+    const ptt_pool_pages: u16 = 64;
+    const ptt_pool_bytes: u64 = @as(u64, ptt_pool_pages) * page_bytes;
+    const ptt_len: u64 = 1 << 21;
+    const ptt_at = std.mem.alignForward(u64, scratch_va, ptt_len);
+    var at = std.mem.alignForward(u64, ptt_at + n * ptt_len, page_bytes);
+    const stack_base = at;
+    at = std.mem.alignForward(u64, at + n * stack_len, page_bytes);
     // The shared region is shared by every environment, so it must be a
     // power-of-two page run: the capability that carries it names one.
     const shared_pages: u64 = if (p.shared_pages == 0) 1 else p.shared_pages;
@@ -376,11 +399,6 @@ fn main(init: user.Init) !void {
     // is the page's only user.
     const blocks_at = std.mem.alignForward(u64, at, page_bytes);
     at = blocks_at + n * page_bytes;
-    const ptt_pool_pages: u16 = 64;
-    const ptt_pool_bytes: u64 = @as(u64, ptt_pool_pages) * page_bytes;
-    const ptt_len: u64 = 1 << 20;
-    const ptt_at = std.mem.alignForward(u64, at, page_bytes);
-    at = ptt_at + n * ptt_len;
     const heaps_at = std.mem.alignForward(u64, at, page_bytes);
     const scratch_end = scratch_va + scratch_len;
     if (heaps_at >= scratch_end) user.exit(0xb2);
@@ -389,6 +407,21 @@ fn main(init: user.Init) !void {
     // gets a large heap and a small scenario still gets a usable one.
     const heap_len = std.mem.alignBackward(u64, (scratch_end - heaps_at) / n, page_bytes);
     if (heap_len < page_bytes) user.exit(0xb2);
+
+    // Zero each loadable segment's trailing bytes past `p_filesz` once,
+    // before any child exists. The segment pages are shared by every child
+    // environment, so doing this inside the per-child setup would wipe an
+    // already-scheduled child's `.bss` and heap.
+    for (0..eh.e_phnum) |j| {
+        const ph: *const ProgramHeader = @ptrFromInt(elf_base + eh.e_phoff + j * eh.e_phentsize);
+        if (ph.p_type != pt_load) continue;
+        if (ph.p_memsz > ph.p_filesz) {
+            const bss_off = ph.p_offset + ph.p_filesz;
+            const bss_len = ph.p_memsz - ph.p_filesz;
+            const bss_dst: [*]u8 = @ptrFromInt(elf_base + bss_off);
+            @memset(bss_dst[0..@intCast(bss_len)], 0);
+        }
+    }
 
     var idens: [max_envs]cap.Cap.Token = undefined;
     var services: [max_envs]MemService = undefined;
@@ -423,7 +456,7 @@ fn main(init: user.Init) !void {
     var rest_len: [max_cores]u32 = undefined;
     for (0..ncores) |c| {
         rest[c] = if (c == 0)
-            caps.mint_compute(init.io) catch user.exit(0xa5)
+            (caps.getComputeByCore(init.io, me.cap, 0, 0, std.math.maxInt(u32)) catch user.exit(0xa5)).cap
         else
             comp_tokens[c];
         rest_len[c] = std.math.maxInt(u32);
@@ -432,7 +465,7 @@ fn main(init: user.Init) !void {
         // A forwarded-ecall queue lives in our own space and the kernel reaches
         // it there; the child never sees it. Build our server side first, then
         // name the queue in the create so the kernel can attach it.
-        var config: ?cap.ECallConfig = null;
+        var config: ?svc.kernel.ECallConfig = null;
         if (ecall_on) {
             const pipe_at = ecall_pipes_at + i * ecall_pipe_len;
             ecall_lanes[i] = ecall.serverLanes(ecall_req_len, ecall_resp_len);
@@ -442,34 +475,33 @@ fn main(init: user.Init) !void {
             config = .{ .addr = pipe_at, .req_queue_len = ecall_req_len, .resp_queue_len = ecall_resp_len };
         }
         const block_at = blocks_at + i * page_bytes;
-        const block_tok = caps.mint_space(init.io, block_at, page_bytes) catch user.exit(0xa2);
+        const block_run = mintRun(caps, init.io, me, block_at, page_bytes) catch user.exit(0xa2);
         // Drop our own mapping before handing the page to the kernel: a page
         // that still has a userspace reference cannot be claimed as a control
         // block. The token keeps naming the hardware page after the unmount.
-        init_table.unmapLeavesRange(block_at, page_bytes) catch {};
+        init_table.unmapRange(block_at, page_bytes) catch {};
         const pt_base = ptt_at + i * ptt_len;
-        const root_tok = caps.mint_space(init.io, pt_base, page_bytes) catch user.exit(0xa3);
-        const p0_tok = caps.mint_space(init.io, pt_base + page_bytes, ptt_pool_bytes) catch user.exit(0xa3);
-        const p1_tok = caps.mint_space(init.io, pt_base + page_bytes + ptt_pool_bytes, ptt_pool_bytes) catch user.exit(0xa3);
-        const p2_tok = caps.mint_space(init.io, pt_base + page_bytes + 2 * ptt_pool_bytes, ptt_pool_bytes) catch user.exit(0xa3);
-        init_table.unmapLeavesRange(pt_base, 1 << 20) catch {};
-        const pt_root = caps.ptnodeCreate(init.io, root_tok, 1, 3) catch user.exit(0xa3);
-        const pt0 = caps.ptnodeCreate(init.io, p0_tok, ptt_pool_pages, 0) catch user.exit(0xa3);
-        const pt1 = caps.ptnodeCreate(init.io, p1_tok, ptt_pool_pages, 1) catch user.exit(0xa3);
-        const pt2 = caps.ptnodeCreate(init.io, p2_tok, ptt_pool_pages, 2) catch user.exit(0xa3);
-        var child_table = cap.PageTable.init(caps, init.io, pt_root, 4);
+        const root_run = mintRun(caps, init.io, me, pt_base, page_bytes) catch user.exit(0xa3);
+        const p0_run = mintRun(caps, init.io, me, pt_base + page_bytes, ptt_pool_bytes) catch user.exit(0xa3);
+        const p1_run = mintRun(caps, init.io, me, pt_base + page_bytes + ptt_pool_bytes, ptt_pool_bytes) catch user.exit(0xa3);
+        const p2_run = mintRun(caps, init.io, me, pt_base + page_bytes + 2 * ptt_pool_bytes, ptt_pool_bytes) catch user.exit(0xa3);
+        init_table.unmapRange(pt_base, 1 << 20) catch {};
+        const pt_root = caps.page_table.ptnodeCreate(init.io, root_run.tok, 1, 3, root_run.off) catch user.exit(0xa3);
+        const pt0 = caps.page_table.ptnodeCreate(init.io, p0_run.tok, ptt_pool_pages, 0, p0_run.off) catch user.exit(0xa3);
+        const pt1 = caps.page_table.ptnodeCreate(init.io, p1_run.tok, ptt_pool_pages, 1, p1_run.off) catch user.exit(0xa3);
+        const pt2 = caps.page_table.ptnodeCreate(init.io, p2_run.tok, ptt_pool_pages, 2, p2_run.off) catch user.exit(0xa3);
+        var child_table = svc.pagetable.PageTable.init(&caps.page_table, init.io, pt_root, 4);
         child_table.setPool(0, pt0, ptt_pool_pages);
         child_table.setPool(1, pt1, ptt_pool_pages);
         child_table.setPool(2, pt2, ptt_pool_pages);
-        child_table.ensureRange(@intFromPtr(caps_queue.ptr), cap.Client.pipe_config.size()) catch user.exit(0xa3);
+        child_table.ensureRange(@intFromPtr(caps_queue.ptr), svc.kernel.pipe_size) catch user.exit(0xa3);
         if (mem_on) child_table.ensureRange(0x4_0000_0000, heap_len) catch user.exit(0xa3);
-        const child = caps.create(init.io, block_tok, pt_root, config) catch user.exit(0xa2);
+        const child = caps.create(init.io, block_run.tok, block_run.off, pt_root, config) catch user.exit(0xa2);
         idens[i] = child.cap;
         if (ecall_on) {
             ecall_services[i].child = child.id;
             ecall_services[i].child_cap = child.cap;
         }
-
         // Map each loadable segment from the scenario region. `p_offset` and
         // `p_vaddr` are congruent modulo a page, so the page run that holds the
         // segment in the file is the page run that holds it in memory.
@@ -483,28 +515,25 @@ fn main(init: user.Init) !void {
             const first = std.mem.alignBackward(u64, ph.p_offset, page_bytes);
             const last = std.mem.alignForward(u64, ph.p_offset + ph.p_memsz, page_bytes);
             const len = ceilPow2((last - first) / page_bytes) * page_bytes;
-            const tok = caps.mint_space(init.io, elf_base + first, len) catch user.exit(0xa3);
+            const elf_run = mintRun(caps, init.io, me, elf_base + first, len) catch user.exit(0xa3);
             // Map only the segment's own bytes, not the capability's rounded
             // width: a mount refuses to clobber, and the rounding would cover
             // the next segment's first page.
-            child_table.mapLeaves(std.mem.alignBackward(u64, ph.p_vaddr, page_bytes), tok, 0, (last - first) / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
+            child_table.mapLeaves(std.mem.alignBackward(u64, ph.p_vaddr, page_bytes), elf_run.tok, elf_run.off, (last - first) / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
         }
-
         // A private stack at the same virtual address in every environment.
-        const stack_tok = caps.mint_space(init.io, scratch_va + i * stack_len, stack_len) catch user.exit(0xa3);
-        child_table.mapLeaves(p.stack_top - stack_len, stack_tok, 0, stack_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
-
+        const stack_run = mintRun(caps, init.io, me, stack_base + i * stack_len, stack_len) catch user.exit(0xa3);
+        child_table.mapLeaves(p.stack_top - stack_len, stack_run.tok, stack_run.off, stack_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
         if (shared_on) {
-            const shared_tok = caps.mint_space(init.io, shared_phys, shared_len) catch user.exit(0xa3);
-            child_table.mapLeaves(p.shared_addr, shared_tok, 0, shared_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
+            const shared_run = mintRun(caps, init.io, me, shared_phys, shared_len) catch user.exit(0xa3);
+            child_table.mapLeaves(p.shared_addr, shared_run.tok, shared_run.off, shared_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
         }
-
         // The DynMem pipe is one buffer both ends write: mapped into the child
         // at the fixed address, and driven from here at its scratch address.
         if (mem_on) {
             const pipe_at = mem_pipes_at + i * mem_pipe_len;
-            const pipe_tok = caps.mint_space(init.io, pipe_at, mem_pipe_len) catch user.exit(0xa3);
-            child_table.mapLeaves(mem_pipe_va, pipe_tok, 0, mem_pipe_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
+            const pipe_run = mintRun(caps, init.io, me, pipe_at, mem_pipe_len) catch user.exit(0xa3);
+            child_table.mapLeaves(mem_pipe_va, pipe_run.tok, pipe_run.off, mem_pipe_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
             const buf = @as([*]u8, @ptrFromInt(pipe_at))[0..mem_pipe_size];
             services[i] = .{
                 .caps = caps,
@@ -521,8 +550,8 @@ fn main(init: user.Init) !void {
         // address the scenario uses, driven here at its scratch address.
         if (time_on) {
             const pipe_at = time_pipes_at + i * time_pipe_len;
-            const pipe_tok = caps.mint_space(init.io, pipe_at, time_pipe_len) catch user.exit(0xa3);
-            child_table.mapLeaves(p.time_pipe, pipe_tok, 0, time_pipe_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
+            const pipe_run = mintRun(caps, init.io, me, pipe_at, time_pipe_len) catch user.exit(0xa3);
+            child_table.mapLeaves(p.time_pipe, pipe_run.tok, pipe_run.off, time_pipe_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
             clock_services[i] = time.Clock.init(0);
             clocks[i] = time.Server.init(@as([*]u8, @ptrFromInt(pipe_at))[0..time_pipe_size], clock_services[i].service()) catch user.exit(0xa7);
         }
@@ -531,8 +560,8 @@ fn main(init: user.Init) !void {
         // this process writes it.
         if (console_on) {
             const pipe_at = console_pipes_at + i * console_pipe_len;
-            const pipe_tok = caps.mint_space(init.io, pipe_at, console_pipe_len) catch user.exit(0xa3);
-            child_table.mapLeaves(p.console_pipe, pipe_tok, 0, console_pipe_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
+            const pipe_run = mintRun(caps, init.io, me, pipe_at, console_pipe_len) catch user.exit(0xa3);
+            child_table.mapLeaves(p.console_pipe, pipe_run.tok, pipe_run.off, console_pipe_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
             consoles[i] = dev.Pipe.init(@as([*]u8, @ptrFromInt(pipe_at))[0..console_pipe_size], &bytestream.source_lanes) catch user.exit(0xa7);
         }
 
@@ -544,8 +573,8 @@ fn main(init: user.Init) !void {
         // credited from a few identities to stand in for them.
         if (random_on) {
             const pipe_at = random_pipes_at + i * random_pipe_len;
-            const pipe_tok = caps.mint_space(init.io, pipe_at, random_pipe_len) catch user.exit(0xa3);
-            child_table.mapLeaves(p.random_pipe, pipe_tok, 0, random_pipe_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
+            const pipe_run = mintRun(caps, init.io, me, pipe_at, random_pipe_len) catch user.exit(0xa3);
+            child_table.mapLeaves(p.random_pipe, pipe_run.tok, pipe_run.off, random_pipe_len / page_bytes, .{ .read = true, .write = true, .execute = true }) catch user.exit(0xa3);
             random_pipes[i] = dev.Pipe.init(@as([*]u8, @ptrFromInt(pipe_at))[0..random_pipe_size], &random.server_lanes) catch user.exit(0xa7);
             randoms[i] = .{};
             for (0..4) |k| {
@@ -558,7 +587,7 @@ fn main(init: user.Init) !void {
         // register at it. The child names nothing of its own.
         const cfg_span = 256;
         const cfg_va = p.stack_top - cfg_span;
-        const cfg: *user.Config = @ptrFromInt(scratch_va + (i + 1) * stack_len - cfg_span);
+        const cfg: *user.Config = @ptrFromInt(stack_base + (i + 1) * stack_len - cfg_span);
         cfg.* = .{
             .caps_queue = caps_queue,
             .mem_queue = if (mem_on) @as([*]const u8, @ptrFromInt(mem_pipe_va))[0..mem.Client.pipe_config.size()] else null,
@@ -570,14 +599,12 @@ fn main(init: user.Init) !void {
         var state: svc.Thread = .{};
         svc.mach.setEntry(&state, eh.e_entry, cfg_va, cfg_va, p.roles[i], 0);
         caps.setState(init.io, child.cap, state) catch user.exit(0xa4);
-
         const c = i % ncores;
         const parts = caps.split_compute(init.io, rest[c], rest_len[c] - part_len) catch user.exit(0xa5);
         caps.schedSet(init.io, parts[1], child.cap) catch user.exit(0xa6);
         rest[c] = parts[0];
         rest_len[c] -= part_len;
     }
-
     // Run the scripted host writes once, before waiting. A word written before
     // a fiber parks still reads as changed when it does, so the wake is not
     // lost.
@@ -608,38 +635,10 @@ fn main(init: user.Init) !void {
 
     var done: [max_envs]bool = @splat(false);
     while (remaining > 0 or ecall_remaining > 0) {
-        // Drain anything already available before parking, so the beliefs are
-        // fresh and no reply is missed between the check and the wait.
-        for (0..n) |i| {
-            if (wait_mask & (@as(u32, 1) << @intCast(i)) == 0) continue;
-            if (!done[i] and caps.tryWaitFor(wait_ids[i]) != null) {
-                done[i] = true;
-                remaining -= 1;
-            }
-        }
-        if (remaining == 0 and ecall_remaining == 0) break;
-        if (mem_on) for (0..n) |i| {
-            if (done[i]) continue;
-            while (servers[i].pipe.lane(0).peek() != null) servers[i].serveOne(init.io) catch break;
-        };
-        if (time_on) for (0..n) |i| {
-            if (done[i]) continue;
-            if (clocks[i].pipe.lane(0).peek() != null) clocks[i].serveOne(init.io) catch {};
-            if (clocks[i].earliest()) |deadline| clocks[i].advance(init.io, deadline) catch {};
-        };
-        if (random_on) for (0..n) |i| {
-            if (done[i]) continue;
-            serveRandom(init.io, &randoms[i], &random_pipes[i]);
-        };
-        if (ecall_on) for (0..n) |i| {
-            if (ecall_services[i].done) continue;
-            while (ecall_servers[i].serveReady(init.io) catch false) {}
-            if (ecall_services[i].done) ecall_remaining -= 1;
-        };
-
-        // Watch the reply lane and every pending service lane. `kinds` records
-        // which service each watch belongs to, so the changed index routes back
-        // to the pipe that has work.
+        // Capture wait beliefs BEFORE checking or servicing pending work. If a
+        // request or reply arrives while the watches are being prepared, the
+        // checks below see it and loop; if it arrives after they run, the
+        // cursor differs from the belief and the kernel wakes the await.
         // The reply lane plus up to five service lanes per environment.
         var watches: [1 + 5 * max_envs]user.WatchAny = undefined;
         var kinds: [1 + 5 * max_envs]u8 = undefined;
@@ -696,6 +695,54 @@ fn main(init: user.Init) !void {
             owners[count] = @intCast(i);
             count += 1;
         };
+
+        // Drain anything already available before parking, now that the
+        // beliefs are captured. If work was done, rebuild the beliefs before
+        // awaiting so a concurrent arrival cannot hide behind a fresh belief.
+        var progressed = false;
+        for (0..n) |i| {
+            if (wait_mask & (@as(u32, 1) << @intCast(i)) == 0) continue;
+            if (!done[i] and caps.tryWaitFor(wait_ids[i]) != null) {
+                done[i] = true;
+                remaining -= 1;
+                progressed = true;
+            }
+        }
+        if (remaining == 0 and ecall_remaining == 0) break;
+        if (mem_on) for (0..n) |i| {
+            if (done[i]) continue;
+            while (servers[i].pipe.lane(0).peek() != null) {
+                progressed = true;
+                servers[i].serveOne(init.io) catch break;
+            }
+        };
+        if (time_on) for (0..n) |i| {
+            if (done[i]) continue;
+            if (clocks[i].pipe.lane(0).peek() != null) {
+                progressed = true;
+                clocks[i].serveOne(init.io) catch {};
+            }
+            if (clocks[i].earliest()) |deadline| clocks[i].advance(init.io, deadline) catch {};
+        };
+        if (console_on) for (0..n) |i| {
+            var buf: [bytestream.max_chunk]u8 = undefined;
+            while (consoles[i].lane(0).peek() != null) {
+                const len = consoles[i].lane(0).consume(init.io, &buf) catch break;
+                uart.write(buf[0..len]);
+                progressed = true;
+            }
+        };
+        if (random_on) for (0..n) |i| {
+            if (done[i]) continue;
+            serveRandom(init.io, &randoms[i], &random_pipes[i]);
+        };
+        if (ecall_on) for (0..n) |i| {
+            if (ecall_services[i].done) continue;
+            while (ecall_servers[i].serveReady(init.io) catch false) progressed = true;
+            if (ecall_services[i].done) ecall_remaining -= 1;
+        };
+        if (progressed) continue;
+
         const changed = user.await(watches[0..count]);
         if (changed == 0) continue;
         const i = owners[changed];
@@ -732,7 +779,6 @@ fn main(init: user.Init) !void {
             uart.write(buf[0..len]);
         }
     };
-
     user.exit(0);
 }
 
