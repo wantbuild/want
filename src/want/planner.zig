@@ -876,12 +876,16 @@ fn topologize(self: *Self, alloc: std.mem.Allocator, targets: []models.Target, s
 
 /// Region is the set of module-frame paths one path spec covers once resolved
 /// against the frame it was written in: a single file, a directory subtree,
-/// or the paths under a root that end in a suffix. Needs are computed by
-/// intersecting one target's input regions with another's output regions.
+/// a raw path prefix, or the paths under a root that end in a suffix. Needs
+/// are computed by intersecting one target's input regions with another's
+/// output regions.
 const Region = union(enum) {
     none,
     file: []const u8,
     subtree: []const u8,
+    /// prefix is a PathSet.prefix's byte prefix, which need not end in a
+    /// slash (e.g. "build/" or "build"): membership is startsWith.
+    prefix: []const u8,
     suffix: Suffix,
 
     const Suffix = struct {
@@ -892,7 +896,7 @@ const Region = union(enum) {
     fn deinit(self: Region, alloc: std.mem.Allocator) void {
         switch (self) {
             .none => {},
-            .file, .subtree => |p| alloc.free(p),
+            .file, .subtree, .prefix => |p| alloc.free(p),
             .suffix => |s| {
                 alloc.free(s.root);
                 alloc.free(s.suf);
@@ -914,7 +918,7 @@ fn specRegion(alloc: std.mem.Allocator, frame: []const u8, unit_target: bool, sp
             const full = try joinedPath(alloc, frame, p);
             break :blk if (unit_target) Region{ .subtree = full } else Region{ .file = full };
         },
-        .prefix => |p| .{ .subtree = try joinedPath(alloc, frame, p) },
+        .prefix => |p| .{ .prefix = try joinedPath(alloc, frame, p) },
         .suffix => |s| blk: {
             const root = try alloc.dupe(u8, frame);
             errdefer alloc.free(root);
@@ -941,18 +945,28 @@ fn regionsMeet(a: Region, b: Region) bool {
             .none => false,
             .file => |p| std.mem.eql(u8, q, p),
             .subtree => |r| within(r, q),
+            .prefix => |p| std.mem.startsWith(u8, q, p),
             .suffix => |s| unitUnderSuffix(s.root, s.suf, q),
         },
         .subtree => |q| switch (b) {
             .none => false,
             .file => |p| within(q, p),
             .subtree => |r| prefixRelated(q, r),
+            .prefix => |p| prefixRelated(q, p),
+            .suffix => |s| subtreeMeetsSuffix(q, s.root),
+        },
+        .prefix => |q| switch (b) {
+            .none => false,
+            .file => |p| std.mem.startsWith(u8, p, q),
+            .subtree => |r| prefixRelated(q, r),
+            .prefix => |p| prefixRelated(q, p),
             .suffix => |s| subtreeMeetsSuffix(q, s.root),
         },
         .suffix => |s| switch (b) {
             .none => false,
             .file => |p| unitUnderSuffix(s.root, s.suf, p),
             .subtree => |r| subtreeMeetsSuffix(r, s.root),
+            .prefix => |p| subtreeMeetsSuffix(p, s.root),
             // Two suffix regions share a path only when their roots can name
             // the same directory and one suffix ends in the other.
             .suffix => |t| prefixRelated(s.root, t.root) and
@@ -970,8 +984,10 @@ fn within(dir: []const u8, path: []const u8) bool {
     return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
 }
 
-/// prefixRelated reports whether two subtree roots can share a path: one is a
-/// byte prefix of the other (PathSet.prefix's semantics).
+/// prefixRelated reports whether two roots/prefixes can share a path: one is
+/// a byte prefix of the other (PathSet.prefix's semantics). It is
+/// conservative for directory subtrees, where only a path-boundary prefix
+/// shares paths, which is fine: a true may over-approximate.
 fn prefixRelated(a: []const u8, b: []const u8) bool {
     return std.mem.startsWith(u8, a, b) or std.mem.startsWith(u8, b, a);
 }

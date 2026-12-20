@@ -1452,6 +1452,71 @@ fn checkPlanSelectsTargets() anyerror!void {
     }
 }
 
+fn checkPlanPrefixQueryMatchesMultiOutput() anyerror!void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // A multi wantfile in a subdirectory with concrete outputs (unit and
+    // prefix) alongside a similarly named sibling. `want ls dir` queries the
+    // directory with a trailing-slash prefix, so that prefix must match the
+    // multi targets' outputs beneath it and only those.
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
+        .{ .path = "sub/gen.wants", .data =
+        \\paths = (#import "want:build/paths")
+        \\ns = (#import "core:ns")
+        \\.targets = [
+        \\  {.input = [] .output = [(paths.unit "dist/gen.txt")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }},
+        \\  {.input = [] .output = [(paths.unit "distractor.txt")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }},
+        \\  {.input = [] .output = [(paths.prefix "out/")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }},
+        \\  {.input = [] .output = [(paths.unit "other/file.txt")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}
+        \\]
+        \\
+        },
+    });
+    defer f.deinit();
+
+    const plan = try f.plan(alloc);
+    try std.testing.expectEqual(@as(usize, 4), plan.targets.len);
+
+    // A trailing-slash prefix (the form `want ls` sends) selects the concrete
+    // multi output under that directory, not its similarly-prefixed sibling
+    // or targets elsewhere.
+    {
+        const selected = try want.Planner.selectTargets(alloc, plan.targets, &.{.{ .prefix = "sub/dist/" }});
+        defer alloc.free(selected);
+        try std.testing.expectEqualSlices(bool, &.{ true, false, false, false }, selected);
+    }
+    // A prefix output is selected directly as well.
+    {
+        const selected = try want.Planner.selectTargets(alloc, plan.targets, &.{.{ .prefix = "sub/out/" }});
+        defer alloc.free(selected);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, true, false }, selected);
+    }
+    // A raw prefix without a trailing slash (PathSet.prefix's byte-prefix
+    // semantics, as in `sub/dist*`) matches both the concrete file and the
+    // sibling whose path starts with those bytes.
+    {
+        const selected = try want.Planner.selectTargets(alloc, plan.targets, &.{.{ .prefix = "sub/dist" }});
+        defer alloc.free(selected);
+        try std.testing.expectEqualSlices(bool, &.{ true, true, false, false }, selected);
+    }
+    // The parent directory prefix selects every target under it.
+    {
+        const selected = try want.Planner.selectTargets(alloc, plan.targets, &.{.{ .prefix = "sub/" }});
+        defer alloc.free(selected);
+        try std.testing.expectEqualSlices(bool, &.{ true, true, true, true }, selected);
+    }
+    // A file's own trailing-slash prefix names paths beneath the file, not the
+    // file itself, and an unrelated prefix selects nothing.
+    {
+        const selected = try want.Planner.selectTargets(alloc, plan.targets, &.{.{ .prefix = "sub/dist/gen.txt/" }});
+        defer alloc.free(selected);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, false, false }, selected);
+    }
+}
+
 fn checkPlanCycle() anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1788,6 +1853,7 @@ test "plan" {
         .{ .name = "failed dep proc", .run = checkPlanFailedDepProc },
         .{ .name = "computes needs", .run = checkPlanComputesNeeds },
         .{ .name = "selects targets", .run = checkPlanSelectsTargets },
+        .{ .name = "prefix query matches multi output", .run = checkPlanPrefixQueryMatchesMultiOutput },
         .{ .name = "cycle of needs", .run = checkPlanCycle },
         .{ .name = "submodule needs", .run = checkPlanSubmoduleNeeds },
         .{ .name = "submodule input specs", .run = checkPlanInputSpecs },

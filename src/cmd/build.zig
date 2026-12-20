@@ -1185,7 +1185,15 @@ fn fileQuery(alloc: std.mem.Allocator, path: []const u8) ![]want.PathSet {
 fn listQuery(alloc: std.mem.Allocator, path: []const u8) ![]want.PathSet {
     const out = try alloc.alloc(want.PathSet, 1);
     errdefer alloc.free(out);
-    out[0] = if (path.len == 0) .all else .{ .prefix = try std.fmt.allocPrint(alloc, "{s}/", .{path}) };
+    if (path.len == 0) {
+        out[0] = .all;
+        return out;
+    }
+    const prefix = if (std.mem.endsWith(u8, path, "/"))
+        try alloc.dupe(u8, path)
+    else
+        try std.fmt.allocPrint(alloc, "{s}/", .{path});
+    out[0] = .{ .prefix = prefix };
     return out;
 }
 
@@ -1997,6 +2005,91 @@ test "generate writes a built file into the worktree" {
 
     const data = try module_tmp.dir.readFileAlloc(io, "hello.txt", alloc, .unlimited);
     try std.testing.expectEqualStrings("hi from disk\n", data);
+}
+
+// buildWantsLsSnippet is a multi wantfile with two concrete outputs under
+// "dist/" and a sibling target whose output, "distractor.txt", would match a
+// slashless "dist" prefix and which would fail if selected. It exercises
+// `want ls dist`: the build must use the "dist/" prefix, running only the dist
+// target (including its children), not the sibling.
+const buildWantsLsSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\paths = (#import "want:build/paths")
+    \\.targets = [
+    \\  {.input = [(paths.unit "input.txt")]
+    \\   .output = [(paths.unit "dist/a.txt") (paths.unit "dist/sub/b.txt")]
+    \\   .do = \(ctx: build.Ctx) build.FS {
+    \\     jc = ctx.jobs
+    \\     (build.fsAssemble jc [
+    \\       (build.ent "dist/a.txt" (build.pick jc ctx.input "input.txt"))
+    \\       (build.ent "dist/sub/b.txt" (build.pick jc ctx.input "input.txt"))
+    \\     ])
+    \\   }},
+    \\  {.input = [(paths.unit "missing.txt")]
+    \\   .output = [(paths.unit "distractor.txt")]
+    \\   .do = \(ctx: build.Ctx) build.FS {
+    \\     jc = ctx.jobs
+    \\     (build.pick jc ctx.input "missing.txt")
+    \\   }}
+    \\]
+    \\
+;
+
+test "ls builds only the queried path and lists a .wants target's output" {
+    const io = std.testing.io;
+    const sio = sys.testIo();
+
+    var module_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer module_tmp.cleanup();
+    try module_tmp.dir.writeFile(io, .{ .sub_path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}\n" });
+    try module_tmp.dir.writeFile(io, .{ .sub_path = ".wantignore", .data = "dist/\n" });
+    try module_tmp.dir.writeFile(io, .{ .sub_path = "input.txt", .data = "built\n" });
+    try module_tmp.dir.writeFile(io, .{ .sub_path = "gen.wants", .data = buildWantsLsSnippet });
+    // Generated files already on disk, ignored by .wantignore: they must not
+    // be part of the source snapshot, and the build's own outputs replace them.
+    try module_tmp.dir.createDirPath(io, "dist/sub");
+    try module_tmp.dir.writeFile(io, .{ .sub_path = "dist/a.txt", .data = "stale\n" });
+    try module_tmp.dir.writeFile(io, .{ .sub_path = "dist/sub/b.txt", .data = "stale\n" });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var state_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer state_tmp.cleanup();
+    var system = try sys.System.initTest(state_tmp.dir, try exec.Executor.create(sio, alloc));
+    defer system.deinit();
+
+    const path = "dist";
+    const query = try listQuery(alloc, path);
+    const out = try buildForQuery(sio, module_tmp.dir, alloc, &system, .{ .enabled = false, .color = false }, query, null);
+    const ro = system.store.rw().ro();
+
+    // The build ran for the path's subtree and produced both declared files.
+    const a = try wantfs.readFileAlloc(sio, alloc, ro, out, "dist/a.txt");
+    try std.testing.expectEqualStrings("built\n", a);
+    const b = try wantfs.readFileAlloc(sio, alloc, ro, out, "dist/sub/b.txt");
+    try std.testing.expectEqualStrings("built\n", b);
+
+    // The sibling target ("distractor.txt") was not built, so its (failing)
+    // proc never ran: the listQuery prefix ends in "/" and matches only paths
+    // under "dist/".
+    try std.testing.expectError(error.MissingInfoEntry, wantfs.readFileAlloc(sio, alloc, ro, out, "distractor.txt"));
+
+    // Listing the path finds its immediate children: the file and the
+    // subdirectory holding the deeper output.
+    var it = try wantfs.Iter.init(sio, alloc, ro, out, .{});
+    defer it.deinit();
+    var saw_a = false;
+    var saw_sub = false;
+    while (try it.next(sio)) |entry| {
+        const p = entry.key.path;
+        if (std.mem.eql(u8, p, "dist/a.txt")) saw_a = true;
+        if (std.mem.eql(u8, p, "dist/sub/") or std.mem.eql(u8, p, "dist/sub/b.txt")) saw_sub = true;
+    }
+    try std.testing.expect(saw_a);
+    try std.testing.expect(saw_sub);
 }
 
 test "parseExportArgs parses pairs, flags, and splits at the first colon" {
