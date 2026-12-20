@@ -1,15 +1,16 @@
 // Exercises build.collectJobLogs end to end: a container writes a known line
 // to stdout and another to stderr, then the target reads both streams back
 // through the job port and asserts exact equality with #check. The container
-// is spawned directly (rather than via linux.run) so the target owns the child
+// is spawned directly (rather than via linux.amd64) so the target owns the child
 // JobID that the log read needs.
 //
 // The bytes are exact: printf is given explicit \n, and the shell script is a
 // raw backtick string so Spore does not interpret the escapes. Run it twice to
-// exercise the cached-producer path (a warm cache serves the linux.cspawn
-// result, so the log comes from the job that actually produced it).
+// exercise the cached-producer path (a warm cache serves the vm.amd64 result,
+// so the log comes from the job that actually produced it).
 build  = (#import "want:build")
 linux  = (#import "want:linux")
+vm     = (#import "want:vm")
 alpine = (#import "want:linux/dist/alpine")
 
 // The container's command. Raw so the shell sees a literal \n.
@@ -37,8 +38,8 @@ script = (String `printf 'OUT-LINE\n'; printf 'ERR-LINE\n' 1>&2`)
 		.stderr  = (linux.outputLog)
 	})
 	id     = (build.spawn jc (build.budget jc)
-		(build.SmallString "linux.cspawn") (#anyValue cspec))
-	res    = (#unwrap linux.CSpawnResult (build.await jc id))
+		(build.SmallString "vm.amd64") (#anyValue (linux.amd64Task jc cspec)))
+	res    = (#unwrap vm.VmResult (build.await jc id))
 	_ = (#check (res 0) (B8 0))
 	_ = (#check (build.collectJobLogs jc id (build.SmallString "stdout")) "OUT-LINE\n")
 	_ = (#check (build.collectJobLogs jc id (build.SmallString "stderr")) "ERR-LINE\n")

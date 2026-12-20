@@ -11,7 +11,7 @@ qemu  = (#import "want:vm/qemu")
 // qemuHash pins the Alpine QEMU snapshot's checksum, so a moved release or a
 // changed package set faults instead of slipping through. Move it when
 // stdlib/vm/qemu's install script or the pinned Alpine release changes.
-qemuHash = (B256 @6ebee876ef2808c7967ab4a4f09a25508e630a29a1f62b61176d36fc60822104)
+qemuHash = (B256 @0575ac086a27b4516c9b8250b7c62a0dbfec92abc43dd8b16d05dae0a7cedeb1)
 
 // The source `zig build test` reads. Neither `tool/` nor `build/` is needed:
 // the tool scripts are compiled by tool/smoke.want in the real build, and the

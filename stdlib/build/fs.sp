@@ -22,7 +22,7 @@ mkPickTask = \(root: FS, path: String) PickTask {
 
 /// pick selects a single path out of an FS and re-roots it through the host
 /// want.pick op: the file at path becomes the root of a fresh single-file
-/// FS (the shape linux.cspawn's executable wants), or a directory's subtree
+/// FS (the shape a single-file executable init wants), or a directory's subtree
 /// becomes the new root.
 .pick = \(jc: JobCtx, root: FS, path: String) FS {
 	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "want.pick")

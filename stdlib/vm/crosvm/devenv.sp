@@ -3,10 +3,10 @@ linux  = (#import "linux")
 alpine = (#import "linux/dist/alpine")
 
 /// installBudget bounds the offline package install: it is I/O-bound, so one
-/// core and 1.5 GiB are enough. The enclosing target's timeout still bounds
-/// the step.
+/// core and 2 GiB are enough, including the VM's host overhead. The enclosing
+/// target's timeout still bounds the step.
 installBudget = (b.Cost {
-	.memory  = 1610612736
+	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0
 })
@@ -85,7 +85,7 @@ rm -rf /env/lib/apk /env/etc/apk /env/var/cache/apk /env/var/log/apk.log
 fetchDevenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap RootPin pin)
 	jc  = dc.jobs
-	res = (linux.amd64_cspawn jc (b.budget jc) {
+	res = (linux.amd64 jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", installScript]
 		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]

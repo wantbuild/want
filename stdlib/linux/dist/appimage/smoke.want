@@ -27,7 +27,7 @@ grep -qx appimage-smoke-ok /tmp/report.txt
 // for the fixture. The wantfile's VM session runs under the build's full
 // budget; only the containers it spawns get less.
 smokeBudget = (build.Cost {
-	.memory  = 1073741824
+	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0
 })
@@ -55,7 +55,7 @@ smokeBudget = (build.Cost {
 	})
 	deb   = (debian.rootfsWith jc smokeBudget)
 	tools = (build.fsAssemble jc ((#List build.AssembleEnt) [(build.ent "smoke.AppImage" img)]))
-	res   = (linux.amd64_cspawn jc smokeBudget {
+	res   = (linux.amd64 jc smokeBudget {
 		.init = (linux.initPath "/bin/sh")
 		.args = ["/bin/sh", "-c", runScript]
 		.env  = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]

@@ -137,12 +137,28 @@ host  = (#import "host")
 /// ShmRegion is a shared-memory region device.
 .ShmRegion = (#Struct {.size = B64})
 
+/// CharDeviceBackend is where one guest-visible character device is connected.
+/// The VM layer assigns no process meaning to the backend; the guest decides
+/// what to do with the port.
+.CharDeviceBackend = (#TaggedUnion {
+	.discard = Unit
+	.log     = String
+	.port    = (#Port Unit Unit)
+})
+
+/// CharDevice is one guest-visible character device (a virtio-serial port).
+.CharDevice = (#Struct {
+	.name    = String
+	.backend = CharDeviceBackend
+})
+
 /// Device is one kind of device attached to a machine.
 .Device = (#TaggedUnion {
 	.virtiofs = VirtioFS
 	.net      = Network
 	.block    = Block
 	.shm      = ShmRegion
+	.chardev  = CharDevice
 })
 
 /// DeviceMount is one device in a machine's device list.
@@ -217,6 +233,11 @@ host  = (#import "host")
 /// becomes one virtiofs device; the executor serves them from one backend.
 .fsDevice = \(mounts: (#List FSMount)) (#List DeviceMount) {
 	(#map mounts \(m: FSMount) DeviceMount {(DeviceMount {.backend = (Device {.virtiofs = m})})})
+}
+
+/// charDevice wraps one guest-visible character device as a device.
+.charDevice = \(name: String, backend: CharDeviceBackend) DeviceMount {
+	(DeviceMount {.backend = (Device {.chardev = (CharDevice {.name = name .backend = backend})})})
 }
 
 /// netInternet builds a Network backed by an internet capability port.

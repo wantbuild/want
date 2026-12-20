@@ -26,6 +26,7 @@ fn importTmpFile(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.I
 }
 
 test "linux.cspawn imports payload, executes, and returns exit code" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -86,6 +87,7 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
 }
 
 test "linux.cspawn enforces the memory budget" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     // Enforcement runs through a systemd user scope; without a user bus the
     // spawner downgrades to an uncapped container, so skip rather than assert.
@@ -136,6 +138,7 @@ test "linux.cspawn enforces the memory budget" {
 }
 
 test "linux.cspawn enforces the cpu budget" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     // Like the memory test, enforcement runs through a systemd user scope;
     // without a user bus the spawner downgrades to an uncapped container, so
@@ -212,6 +215,7 @@ test "linux.cspawn enforces the cpu budget" {
 }
 
 test "linux.cspawn snapshot mount materializes wantfs root into container" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -281,6 +285,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
 }
 
 test "linux.cspawn output mount captures container dir into wantfs root" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -343,6 +348,7 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
 }
 
 test "linux.cspawn maps subordinate ids when the host has them" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -397,6 +403,7 @@ test "linux.cspawn maps subordinate ids when the host has them" {
 }
 
 test "linux.cspawn binds port-backed stdin/stdout" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -463,6 +470,7 @@ test "linux.cspawn binds port-backed stdin/stdout" {
 }
 
 test "linux.cspawn container is killed when the job is cancelled" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -572,6 +580,7 @@ test "linux.cspawn container is killed when the job is cancelled" {
 }
 
 test "linux.cspawn job is cancelled after exceeding timeout" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -641,6 +650,7 @@ fn dirGone(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
 }
 
 test "linux.cspawn drive mounts are host-backed and cleaned up" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -752,6 +762,7 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
 }
 
 test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -844,6 +855,7 @@ fn runPayload(system: *System, root: wantfs.Segment, mounts: []linux.CSpawnTask.
 }
 
 test "linux.cspawn cache mounts persist in dirty mode and reset in empty mode" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -890,6 +902,7 @@ test "linux.cspawn cache mounts persist in dirty mode and reset in empty mode" {
 }
 
 test "linux.cspawn overlay mount round-trips through the marshaller" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
@@ -914,6 +927,7 @@ test "linux.cspawn overlay mount round-trips through the marshaller" {
 }
 
 test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -981,6 +995,7 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
 }
 
 test "linux.cspawn proxies outbound TCP through a tun interface" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     // The test needs the host's TUN device; skip where it is unavailable.
     {
@@ -1077,6 +1092,7 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
 }
 
 test "linux.cspawn log backend summarizes packets and forwards nothing" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     {
         var tun = std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/net/tun", .{}) catch return error.SkipZigTest;
@@ -1143,6 +1159,7 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
 }
 
 test "linux.cspawn wires no network unless --net is set" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     {
         var tun = std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/net/tun", .{}) catch return error.SkipZigTest;
@@ -1193,6 +1210,7 @@ test "linux.cspawn wires no network unless --net is set" {
 }
 
 test "linux.cspawn names the tun interface from the task" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     {
         var tun = std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/net/tun", .{}) catch return error.SkipZigTest;
@@ -1247,6 +1265,7 @@ test "linux.cspawn names the tun interface from the task" {
 }
 
 test "linux.cspawn loopback needs no port but must be named lo" {
+    if (!exec_root.linux_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;

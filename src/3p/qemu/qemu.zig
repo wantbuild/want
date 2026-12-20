@@ -1,9 +1,9 @@
 //! qemu.zig builds the command line for a QEMU system emulator invocation. It
 //! owns everything specific to QEMU's CLI: resolving the arch's binary,
 //! checking KVM, the shared-memory backend that vhost-user devices need, the
-//! block and virtio-fs argument shapes, and the virtio-serial ports that carry
-//! the guest's stdout and stderr. The vm executor owns staging, the
-//! task/result contract, the vhost-user backends, and process management.
+//! block and virtio-fs argument shapes, and virtio-serial character devices.
+//! The vm executor owns staging, the task/result contract, the vhost-user
+//! backends, and process management.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -113,6 +113,20 @@ pub const Share = struct {
     num_request_queues: u16 = 1,
 };
 
+/// CharDevice is one guest-visible character device attached over virtio-serial.
+/// The name is passed through to the guest verbatim; QEMU has no notion of what
+/// the guest uses the port for.
+pub const CharDevice = struct {
+    name: []const u8,
+    backend: Backend,
+
+    pub const Backend = union(enum) {
+        null_device: void,
+        file: []const u8,
+        fd: i32,
+    };
+};
+
 /// RunSpec describes one QEMU invocation. Paths are built from `job_dir`,
 /// which must be absolute: the child inherits want's working directory, not
 /// the job dir, so relative names would resolve elsewhere.
@@ -139,20 +153,10 @@ pub const RunSpec = struct {
     /// connects each as a virtio-net device frontend (`-netdev vhost-user`).
     /// The backend, not QEMU, drives the queues.
     nets: []const []const u8 = &.{},
-    /// stdout_path and stderr_path are the job log files a pair of
-    /// virtio-serial ports carries the guest process's stdout and stderr to.
-    /// They are the QEMU equivalent of crosvm's vhost-user-console backend: a
-    /// virtio-serial device with two named ports, whose chardevs write
-    /// straight to the logs. Either may be null to omit that port.
-    stdout_path: ?[]const u8 = null,
-    stderr_path: ?[]const u8 = null,
-    /// stdout_fd/stderr_fd, if set, are inherited socket fds QEMU writes the
-    /// guest process streams to instead of a log file (a host stdio port).
-    stdout_fd: ?i32 = null,
-    stderr_fd: ?i32 = null,
-    /// stdin_fd, if set, is an inherited socket fd QEMU reads guest stdin from
-    /// (a virtio-serial port named stdin).
-    stdin_fd: ?i32 = null,
+    /// chardevs are guest-visible character devices, each attached as a named
+    /// virtio-serial port. Every device has its own chardev backend (discard,
+    /// file, or inherited fd).
+    chardevs: []const CharDevice = &.{},
     /// console_path is the job log file the guest kernel's serial console
     /// writes to, if any.
     console_path: ?[]const u8 = null,
@@ -257,39 +261,29 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
         try argv.append(alloc, "-serial");
         try argv.append(alloc, "chardev:console");
     }
-    // Guest stdout and stderr: one virtio-serial device with a named port
-    // each, so the guest's /dev/vportXpY devices carry the names the vmzig
-    // init looks for. The chardevs write to the job logs.
-    if (spec.stdout_path != null or spec.stderr_path != null or spec.stdout_fd != null or spec.stderr_fd != null or spec.stdin_fd != null) {
+    // Character devices: one virtio-serial controller with one named port per
+    // device. The guest discovers the ports by name and decides what they mean.
+    if (spec.chardevs.len > 0) {
         try argv.append(alloc, "-device");
-        try argv.append(alloc, "virtio-serial-pci");
-        if (spec.stdout_fd) |fd| {
-            try argv.append(alloc, "-chardev");
-            try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id=cout,fd={d}", .{fd}));
+        try argv.append(alloc, if (arch.fsIsMmio()) "virtio-serial-device" else "virtio-serial-pci");
+        for (spec.chardevs, 0..) |dev, i| {
+            const id = try std.fmt.allocPrint(alloc, "ch{d}", .{i});
+            switch (dev.backend) {
+                .null_device => {
+                    try argv.append(alloc, "-chardev");
+                    try argv.append(alloc, try std.fmt.allocPrint(alloc, "null,id={s}", .{id}));
+                },
+                .file => |path| {
+                    try argv.append(alloc, "-chardev");
+                    try argv.append(alloc, try std.fmt.allocPrint(alloc, "file,id={s},path={s}", .{ id, path }));
+                },
+                .fd => |fd| {
+                    try argv.append(alloc, "-chardev");
+                    try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id={s},fd={d}", .{ id, fd }));
+                },
+            }
             try argv.append(alloc, "-device");
-            try argv.append(alloc, "virtserialport,chardev=cout,name=stdout");
-        } else if (spec.stdout_path) |path| {
-            try argv.append(alloc, "-chardev");
-            try argv.append(alloc, try std.fmt.allocPrint(alloc, "file,id=cout,path={s}", .{path}));
-            try argv.append(alloc, "-device");
-            try argv.append(alloc, "virtserialport,chardev=cout,name=stdout");
-        }
-        if (spec.stderr_fd) |fd| {
-            try argv.append(alloc, "-chardev");
-            try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id=cerr,fd={d}", .{fd}));
-            try argv.append(alloc, "-device");
-            try argv.append(alloc, "virtserialport,chardev=cerr,name=stderr");
-        } else if (spec.stderr_path) |path| {
-            try argv.append(alloc, "-chardev");
-            try argv.append(alloc, try std.fmt.allocPrint(alloc, "file,id=cerr,path={s}", .{path}));
-            try argv.append(alloc, "-device");
-            try argv.append(alloc, "virtserialport,chardev=cerr,name=stderr");
-        }
-        if (spec.stdin_fd) |fd| {
-            try argv.append(alloc, "-chardev");
-            try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id=cin,fd={d}", .{fd}));
-            try argv.append(alloc, "-device");
-            try argv.append(alloc, "virtserialport,chardev=cin,name=stdin");
+            try argv.append(alloc, try std.fmt.allocPrint(alloc, "virtserialport,chardev={s},name={s}", .{ id, dev.name }));
         }
     }
 
@@ -385,7 +379,7 @@ fn checkKvm(io: std.Io) !void {
     // exposes it but rejects KVM_CREATE_VM, so QEMU would start and then fail.
     // KVM_CREATE_VM is the check that actually proves a VM can be made.
     const vm_fd = std.os.linux.ioctl(f.handle, kvm_create_vm, 0);
-    if (std.posix.errno(vm_fd) != .SUCCESS) return error.KvmUnavailable;
+    if (std.os.linux.errno(vm_fd) != .SUCCESS) return error.KvmUnavailable;
     _ = std.os.linux.close(@intCast(vm_fd));
 }
 

@@ -73,7 +73,7 @@ poweroff -f
 // instead of inheriting the build's whole ceiling (which on a big host is a
 // multi-GiB guest).
 vmBudget = (build.Cost {
-	.memory  = 536870912
+	.memory  = 1073741824
 	.cpu     = 1000000
 	.timeout = 600
 })

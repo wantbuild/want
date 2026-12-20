@@ -2,10 +2,10 @@ build = (#import "build")
 linux = (#import "linux")
 
 /// unpackBudget is the ceiling rootfs unpacking runs under: it is I/O-bound,
-/// so one core and 1.5 GiB are enough. The enclosing target's timeout still
-/// bounds the step.
+/// so one core and 2 GiB are enough, including the VM's host overhead. The
+/// enclosing target's timeout still bounds the step.
 unpackBudget = (build.Cost {
-	.memory  = 1610612736
+	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0
 })
@@ -20,7 +20,7 @@ unpackBudget = (build.Cost {
 
 /// umoci downloads the pinned umoci release binary through the download
 /// executor, returning it as a flat single-file FS (the executable at the
-/// root, the shape linux.cspawn's init wants).
+/// root, the shape linux.initMemfd wants).
 umoci = \(jc: build.JobCtx) build.FS {
 	(build.downloadFile jc {
 		.urls        = ["https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.amd64"]
@@ -42,7 +42,7 @@ umoci = \(jc: build.JobCtx) build.FS {
 /// machine.
 .rootfsWith = \(jc: build.JobCtx, budget: build.Cost, img: build.FS) build.FS {
 	umi = (umoci jc)
-	res = (linux.amd64_cspawn jc budget {
+	res = (linux.amd64 jc budget {
 		.init    = (linux.initMemfd umi)
 		.args    = ["umoci", "raw", "unpack", "--rootless", "--image", "/image:latest", "/out"]
 		.env     = ["PATH=/usr/bin"]

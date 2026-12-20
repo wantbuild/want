@@ -2,20 +2,21 @@ b     = (#import "build")
 linux = (#import "linux")
 
 /// downloadBudget is the ceiling the Go plugin fetch's rootfs unpack runs
-/// under: it is I/O-bound, so one core and 1.5 GiB are enough. The enclosing
-/// target's timeout still bounds the step.
+/// under: it is I/O-bound, so one core and 2 GiB are enough, including the
+/// VM's host overhead. The enclosing target's timeout still bounds the step.
 downloadBudget = (b.Cost {
-	.memory  = 1610612736
+	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0
 })
 
 /// pluginBudget bounds a `go install` plugin build. Unlike a pure fetch, it
 /// compiles a real dependency graph (grpc is large), so it gets several cores
-/// and more memory; a single core makes the protobuf smoke crawl. The
-/// enclosing target's timeout still bounds it.
+/// and 4 GiB, covering the guest's heap plus the VM's host overhead; a single
+/// core makes the protobuf smoke crawl. The enclosing target's timeout still
+/// bounds it.
 pluginBudget = (b.Cost {
-	.memory  = 3221225472
+	.memory  = 4294967296
 	.cpu     = 4000000
 	.timeout = 0
 })
@@ -134,7 +135,7 @@ baseArgs = ((#List String) ["protoc", "-I/src", "-I/protoc/include"])
 /// are statically linked, so the container root is empty apart from the
 /// mounts and has no network; ctx.env is prepended to a minimal environment.
 .cmd = \(ctx: Ctx, src: b.FS, plugins: (#List Plugin), args: (#List String)) linux.CSpawnResult {
-	(linux.amd64_cspawn ctx.jc ctx.budget {
+	(linux.amd64 ctx.jc ctx.budget {
 		.init    = (linux.initMemfd (protoc ctx))
 		.args    = (#concat baseArgs (#concat (pluginFlags plugins) args))
 		.env     = (#concat ctx.env ((#List String) [

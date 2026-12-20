@@ -5,19 +5,20 @@ rust   = (#import "lang/rust")
 debian = (#import "linux/dist/debian")
 
 /// downloadBudget bounds the toolchain-distribution fetches: they are
-/// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
-/// timeout still bounds the step.
+/// I/O-bound, so one core and 2 GiB are enough, including the VM's host
+/// overhead. The enclosing target's timeout still bounds the step.
 downloadBudget = (b.Cost {
-	.memory  = 1610612736
+	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0
 })
 
 /// vendorBudget bounds the crate vendoring. Its vendor tree is large enough
 /// that importing it needs more headroom than downloadBudget leaves, so this
-/// is four cores and 4 GiB. The enclosing target's timeout still bounds it.
+/// is four cores and 5 GiB, including the VM's host overhead. The enclosing
+/// target's timeout still bounds it.
 vendorBudget = (b.Cost {
-	.memory  = 4294967296
+	.memory  = 5368709120
 	.cpu     = 4000000
 	.timeout = 0
 })
@@ -108,7 +109,7 @@ vendorEnv = ((#List String) [
 fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap VendorPin pin)
 	jc  = dc.jobs
-	res = (linux.amd64_cspawn jc (b.budget jc) {
+	res = (linux.amd64 jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", vendorScript]
 		.env     = vendorEnv
@@ -216,7 +217,7 @@ buildEnv = ((#List String) [
 	rctx  = (rust.new jc (b.budget jc) rust.x86_64_linux rust.LATEST)
 	rootf = (rust.rustcDist rctx)
 	cargo = (rust.cargoDist rctx)
-	res   = (linux.amd64_cspawn jc (b.budget jc) {
+	res   = (linux.amd64 jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", buildScript]
 		.env     = buildEnv

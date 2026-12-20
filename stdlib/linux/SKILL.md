@@ -1,6 +1,6 @@
 ---
 name: want-linux
-description: Run isolated Linux commands with explicit filesystems, captured outputs, logs, and network capabilities.
+description: Run isolated Linux commands in a machine-mode VM with explicit filesystems, captured outputs, logs, and network capabilities.
 ---
 
 # Run a Linux command
@@ -19,7 +19,7 @@ debian = (#import "want:linux/dist/debian")
 .input = []
 .do = \(ctx: build.Ctx) build.FS {
 	root = (debian.rootfs ctx.jobs)
-	res = (linux.amd64_cspawn ctx.jobs (build.budget ctx.jobs) {
+	res = (linux.amd64 ctx.jobs (build.budget ctx.jobs) {
 		.init = (linux.initPath "/bin/sh")
 		.args = ["sh", "-c", "printf 'hello\n' > /out/report.txt"]
 		.env = ["PATH=/usr/bin:/bin"]
@@ -42,11 +42,13 @@ debian = (#import "want:linux/dist/debian")
 want cat report.txt
 ```
 
-`amd64_cspawn` runs the container backend with an explicit resource budget.
-Its result is an exit code and an optional output tree: `((res 1) 1)` unwraps
-the tree when an output mount was declared. Always check the status before
-accepting output. `linux.amd64` accepts the same `CSpec` through the
-[machine-mode VM backend](./../vm/SKILL.md).
+`amd64` runs the container through the machine-mode VM backend with an explicit
+resource budget; `amd64Task` exposes the underlying `vm.AMD64Task` for callers
+that need the job ID. Its result is an exit code and an optional output tree:
+`((res 1) 1)` unwraps the tree when an output mount was declared. Always check
+the status before accepting output. Container stdio is carried to the guest as
+named VM character devices; the guest init wires them to the process fds. See
+the [machine-mode VM backend](./../vm/SKILL.md).
 
 ## Mount sources and scratch space
 

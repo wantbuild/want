@@ -21,18 +21,17 @@ pub const Outcome = enum(u8) {
 /// event arrives or the connection closes. It returns success on a guest
 /// shutdown, failure on a reset/panic/watchdog event, and unknown if the
 /// connection ends without one.
-pub fn watch(io: std.Io, path: []const u8) Outcome {
-    const fd = connectRetry(io, path) catch return .unknown;
+pub fn watch(path: []const u8) Outcome {
+    const fd = connectRetry(path) catch return .unknown;
     defer _ = linux.close(fd);
 
-    var buf: [4096]u8 = undefined;
-    var len: usize = 0;
+    var reader = LineReader{ .fd = fd };
     // The greeting is the first line; discard it, then enable capabilities so
     // QEMU sends events.
-    _ = nextLine(fd, &buf, &len);
+    _ = reader.next();
     if (!sendAll(fd, "{\"execute\":\"qmp_capabilities\"}\n")) return .unknown;
 
-    while (nextLine(fd, &buf, &len)) |line| {
+    while (reader.next()) |line| {
         if (classify(line)) |outcome| return outcome;
     }
     return .unknown;
@@ -54,13 +53,15 @@ fn classify(line: []const u8) ?Outcome {
 }
 
 /// connectRetry connects to the unix socket at `path`, retrying while QEMU
-/// finishes creating it.
-fn connectRetry(io: std.Io, path: []const u8) !i32 {
+/// finishes creating it. It runs on a raw OS thread, so it sleeps with a plain
+/// nanosleep instead of routing through the system's async Io runtime.
+fn connectRetry(path: []const u8) !i32 {
+    const req: linux.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
     for (0..1000) |_| {
         if (connect(path)) |fd| {
             return fd;
         } else |_| {}
-        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+        _ = linux.nanosleep(&req, null);
     }
     return error.ConnectTimeout;
 }
@@ -79,28 +80,47 @@ fn connect(path: []const u8) !i32 {
     return fd;
 }
 
-/// nextLine returns the next newline-terminated line from `fd`, draining it
-/// from the persistent buffer `buf`/`len`. It returns null on EOF or error.
-fn nextLine(fd: i32, buf: []u8, len: *usize) ?[]const u8 {
-    while (true) {
-        if (std.mem.indexOfScalar(u8, buf[0..len.*], '\n')) |nl| {
-            const line = buf[0..nl];
-            const rest = len.* - nl - 1;
-            std.mem.copyForwards(u8, buf[0..rest], buf[nl + 1 .. len.*]);
-            len.* = rest;
-            return line;
+/// LineReader reads newline-terminated QMP lines from a socket without
+/// invalidating a returned line until the next call. A single read can contain
+/// several events, so compacting the buffer before the caller consumes the
+/// current line would corrupt it.
+const LineReader = struct {
+    fd: i32,
+    buf: [4096]u8 = undefined,
+    start: usize = 0,
+    end: usize = 0,
+
+    /// next returns the next line, or null on EOF/error/overlong line.
+    fn next(self: *LineReader) ?[]const u8 {
+        while (true) {
+            if (std.mem.indexOfScalar(u8, self.buf[self.start..self.end], '\n')) |rel| {
+                const nl = self.start + rel;
+                const line = self.buf[self.start..nl];
+                self.start = nl + 1;
+                if (self.start == self.end) {
+                    self.start = 0;
+                    self.end = 0;
+                }
+                return line;
+            }
+            if (self.start > 0) {
+                const n = self.end - self.start;
+                std.mem.copyForwards(u8, self.buf[0..n], self.buf[self.start..self.end]);
+                self.start = 0;
+                self.end = n;
+            }
+            if (self.end == self.buf.len) return null; // line too long: give up
+            const n = linux.read(self.fd, self.buf[self.end..].ptr, self.buf.len - self.end);
+            switch (linux.errno(n)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return null,
+            }
+            if (n == 0) return null;
+            self.end += n;
         }
-        if (len.* == buf.len) return null; // line too long: give up
-        const n = linux.read(fd, buf[len.*..].ptr, buf.len - len.*);
-        switch (linux.errno(n)) {
-            .SUCCESS => {},
-            .INTR => continue,
-            else => return null,
-        }
-        if (n == 0) return null;
-        len.* += n;
     }
-}
+};
 
 fn sendAll(fd: i32, data: []const u8) bool {
     var off: usize = 0;

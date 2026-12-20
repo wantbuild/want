@@ -121,6 +121,12 @@ const MemRegion = struct {
 const MAX_QUEUE_NUM: usize = 2;
 const MAX_MEM_REGIONS: usize = 32;
 
+/// Received frames that cannot enter the guest's RX ring yet are queued here
+/// until the guest offers more buffers. The queue is only touched by the proxy
+/// thread; the service loop wakes that thread when the guest kicks RX.
+const RX_QUEUE_LEN: usize = 256;
+const MAX_RX_FRAME: usize = 2048;
+
 /// Vring is one split virtqueue: its geometry in guest physical addresses, the
 /// eventfds crosvm handed us, and our cursor into the available ring.
 const Vring = struct {
@@ -151,9 +157,14 @@ const Backend = struct {
     cfg: Config,
     mem: std.ArrayListUnmanaged(MemRegion) = .empty,
     vrings: [MAX_QUEUE_NUM]Vring = .{ .{}, .{} },
-    /// notify_fd is signalled when the transmit kick fires; it is the fd usnet
-    /// watches for ingress.
+    /// notify_fd is signalled when either virtqueue kick fires; it is the fd
+    /// usnet watches for ingress and RX-buffer wakeups.
     notify_fd: i32,
+    /// rx_slab backs the pending RX frame queue, one MAX_RX_FRAME slot each.
+    rx_slab: []u8,
+    rx_lens: [RX_QUEUE_LEN]u16 = @splat(0),
+    rx_head: usize = 0,
+    rx_tail: usize = 0,
     /// tx_lock serializes the proxy thread draining the transmit queue; only
     /// that thread touches it, so it is effectively uncontended, but the
     /// connection thread reads the kick.
@@ -169,6 +180,7 @@ const Backend = struct {
             if (v.call_fd >= 0) _ = linux.close(v.call_fd);
         }
         _ = linux.close(self.notify_fd);
+        self.alloc.free(self.rx_slab);
     }
 
     /// regionForGpa translates a guest physical address to a host pointer, or
@@ -454,34 +466,70 @@ fn sendArpReply(self: *Backend, req: []const u8) void {
     @memcpy(frame[6..12], &gateway_mac);
     std.mem.writeInt(u16, frame[12..14], 0x0806, .big);
     @memcpy(frame[14..42], &arp);
-    _ = writeRx(self, frame[0..]);
+    deliverRx(self, frame[0..]);
 }
 
-/// writeRx writes one Ethernet frame into the receive vring (index 0). It
-/// drops the frame when the guest has offered no buffer; TCP retransmits.
-fn writeRx(self: *Backend, eth: []const u8) bool {
+const RxResult = enum { sent, no_buffer, invalid };
+
+/// writeRx writes one Ethernet frame into the receive vring (index 0), or
+/// reports why it could not. no_buffer is transient and means the guest has
+/// not posted an RX descriptor yet; invalid means this frame can never fit.
+fn writeRx(self: *Backend, eth: []const u8) RxResult {
     const v = &self.vrings[0];
-    if (!v.enabled or v.num == 0 or v.avail_addr == 0 or v.desc_addr == 0) return false;
-    const avail = self.regionForUser(v.avail_addr) orelse return false;
+    if (!v.enabled or v.num == 0) return .no_buffer;
+    if (v.avail_addr == 0 or v.desc_addr == 0) return .invalid;
+    const avail = self.regionForUser(v.avail_addr) orelse return .invalid;
     const avail_idx = readU16(avail, 2);
-    if (v.last_avail == avail_idx) return false;
+    if (v.last_avail == avail_idx) return .no_buffer;
 
     const ring_off = 4 + @as(usize, v.last_avail % @as(u16, @intCast(v.num))) * 2;
     const head = readU16(avail, ring_off);
 
-    const d = self.ptrAtUser(v.desc_addr + @as(u64, head) * @sizeOf(VringDesc), VringDesc) orelse return false;
-    if (d.flags & VRING_DESC_F_WRITE == 0) return false;
-    const dst = self.regionForGpa(d.addr) orelse return false;
+    const d = self.ptrAtUser(v.desc_addr + @as(u64, head) * @sizeOf(VringDesc), VringDesc) orelse return .invalid;
+    if (d.flags & VRING_DESC_F_WRITE == 0) return .invalid;
+    const dst = self.regionForGpa(d.addr) orelse return .invalid;
 
     const hdr_len: usize = 12; // virtio_net_hdr_v1
     const total = hdr_len + eth.len;
-    if (total > d.len) return false;
+    if (total > d.len) return .invalid;
     @memset(dst[0..hdr_len], 0);
     @memcpy(dst[hdr_len..total], eth);
 
     v.last_avail +%= 1;
     addUsed(self, v, head, @intCast(total));
-    return true;
+    return .sent;
+}
+
+/// flushRx drains queued RX frames into the guest's receive ring, stopping at
+/// the first frame that has no descriptor available yet.
+fn flushRx(self: *Backend) void {
+    while (self.rx_head != self.rx_tail) {
+        const slot = self.rx_head % RX_QUEUE_LEN;
+        const frame = self.rx_slab[slot * MAX_RX_FRAME ..][0..self.rx_lens[slot]];
+        switch (writeRx(self, frame)) {
+            .no_buffer => return,
+            .sent, .invalid => self.rx_head = (self.rx_head + 1) % RX_QUEUE_LEN,
+        }
+    }
+}
+
+/// deliverRx preserves frame order: if earlier frames are waiting for guest RX
+/// buffers, this one queues behind them; otherwise it is written directly.
+fn deliverRx(self: *Backend, frame: []const u8) void {
+    flushRx(self);
+    if (self.rx_head == self.rx_tail) {
+        switch (writeRx(self, frame)) {
+            .sent, .invalid => return,
+            .no_buffer => {},
+        }
+    }
+    if (frame.len > MAX_RX_FRAME) return;
+    const next = (self.rx_tail + 1) % RX_QUEUE_LEN;
+    if (next == self.rx_head) return; // full: TCP retransmits data
+    const slot = self.rx_tail % RX_QUEUE_LEN;
+    @memcpy(self.rx_slab[slot * MAX_RX_FRAME ..][0..frame.len], frame);
+    self.rx_lens[slot] = @intCast(frame.len);
+    self.rx_tail = next;
 }
 
 /// sendIp wraps an IPv4 packet in a virtio-net frame and hands it to the guest.
@@ -492,7 +540,7 @@ fn sendIp(self: *Backend, pkt: []const u8) void {
     @memcpy(frame[6..12], &gateway_mac);
     std.mem.writeInt(u16, frame[12..14], 0x0800, .big);
     @memcpy(frame[14 .. 14 + pkt.len], pkt);
-    _ = writeRx(self, frame[0 .. 14 + pkt.len]);
+    deliverRx(self, frame[0 .. 14 + pkt.len]);
 }
 
 // ---- usnet transport ------------------------------------------------------
@@ -502,6 +550,7 @@ fn transportRecv(ctx: ?*anyopaque, fd: std.posix.fd_t, buf: []u8) anyerror!?usiz
     // Drain the notify eventfd (non-blocking); EAGAIN means no edge pending.
     var count: u64 = 0;
     _ = linux.read(fd, std.mem.asBytes(&count).ptr, 8);
+    flushRx(self);
     return popTx(self, buf);
 }
 
@@ -509,6 +558,11 @@ fn transportSend(ctx: ?*anyopaque, fd: std.posix.fd_t, pkt: []const u8) void {
     _ = fd;
     const self: *Backend = @ptrCast(@alignCast(ctx.?));
     sendIp(self, pkt);
+}
+
+fn transportFlush(ctx: ?*anyopaque) void {
+    const self: *Backend = @ptrCast(@alignCast(ctx.?));
+    flushRx(self);
 }
 
 // ---- negotiation ----------------------------------------------------------
@@ -520,10 +574,14 @@ pub fn serve(alloc: std.mem.Allocator, listener_fd: i32, cfg: Config, stop_fd: i
     const conn = (try waitAccept(listener_fd, stop_fd)) orelse return;
     defer _ = linux.close(conn);
 
+    const notify_fd = try makeEventfd();
+    errdefer _ = linux.close(notify_fd);
+    const rx_slab = try alloc.alloc(u8, RX_QUEUE_LEN * MAX_RX_FRAME);
     var backend = Backend{
         .alloc = alloc,
         .cfg = cfg,
-        .notify_fd = try makeEventfd(),
+        .notify_fd = notify_fd,
+        .rx_slab = rx_slab,
     };
     defer backend.deinit();
 
@@ -626,6 +684,7 @@ fn spawnProxy(backend: *Backend, stop_fd: i32, cfg: Config) !std.Thread {
         .fd = backend.notify_fd,
         .recvFn = transportRecv,
         .sendFn = transportSend,
+        .flushFn = transportFlush,
     };
     const ucfg = usnet.Config{
         .ip = cfg.ip,
@@ -646,7 +705,9 @@ fn serviceLoop(conn: i32, backend: *Backend, stop_fd: i32) !void {
     try epollAdd(epfd, conn, linux.EPOLL.IN);
     try epollAdd(epfd, stop_fd, linux.EPOLL.IN);
     const tx_kick = backend.vrings[1].kick_fd;
+    const rx_kick = backend.vrings[0].kick_fd;
     if (tx_kick >= 0) try epollAdd(epfd, tx_kick, linux.EPOLL.IN);
+    if (rx_kick >= 0 and rx_kick != tx_kick) try epollAdd(epfd, rx_kick, linux.EPOLL.IN);
 
     var events: [8]linux.epoll_event = undefined;
     while (true) {
@@ -657,9 +718,9 @@ fn serviceLoop(conn: i32, backend: *Backend, stop_fd: i32) !void {
         while (i < n) : (i += 1) {
             const fd = events[i].data.fd;
             if (fd == stop_fd) return;
-            if (fd == tx_kick) {
+            if (fd == tx_kick or fd == rx_kick) {
                 var count: u64 = 0;
-                _ = linux.read(tx_kick, std.mem.asBytes(&count).ptr, 8);
+                _ = linux.read(fd, std.mem.asBytes(&count).ptr, 8);
                 var one: u64 = 1;
                 _ = linux.write(backend.notify_fd, std.mem.asBytes(&one).ptr, 8);
                 continue;

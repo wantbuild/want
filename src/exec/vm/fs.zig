@@ -403,13 +403,17 @@ pub const Overlay = struct {
 
     // -- upper layer ---------------------------------------------------------
 
-    fn openUpper(self: *Overlay, rel: []const u8, read_mode: bool, write_mode: bool, trunc: bool, create: bool) !?std.Io.File {
+    fn openUpper(self: *Overlay, rel: []const u8, write_mode: bool, trunc: bool, create: bool) !?std.Io.File {
         const upper = self.upper orelse return null;
-        const mode: std.Io.Dir.OpenFileOptions.Mode = if (read_mode and write_mode) .read_write else if (write_mode) .write_only else .read_only;
+        // Writable upper files are opened read-write even for O_WRONLY guest
+        // opens: with FUSE writeback caching the kernel may issue a READ on a
+        // write-only handle to fill a partial page before writing it back, and
+        // a write-only host fd would fail that read with EIO.
+        const mode: std.Io.Dir.OpenFileOptions.Mode = if (write_mode) .read_write else .read_only;
         const host = upper.openFile(self.io, rel, .{ .mode = mode }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => {
                 if (!create) return null;
-                return try self.createUpper(rel, read_mode);
+                return try self.createUpper(rel);
             },
             else => return err,
         };
@@ -417,7 +421,7 @@ pub const Overlay = struct {
         return host;
     }
 
-    fn createUpper(self: *Overlay, rel: []const u8, read_mode: bool) !std.Io.File {
+    fn createUpper(self: *Overlay, rel: []const u8) !std.Io.File {
         const upper = self.upper.?;
         if (std.fs.path.dirname(rel)) |parent| {
             upper.createDirPath(self.io, parent) catch |err| switch (err) {
@@ -425,12 +429,14 @@ pub const Overlay = struct {
                 else => return err,
             };
         }
-        return upper.createFile(self.io, rel, .{ .read = read_mode, .truncate = true });
+        // Keep the host file readable: FUSE writeback may READ an O_WRONLY
+        // handle to fill a page before modifying it.
+        return upper.createFile(self.io, rel, .{ .read = true, .truncate = true });
     }
 
     /// copyUp creates the upper file for `rel` and fills it with `data`.
     fn copyUp(self: *Overlay, rel: []const u8, data: []const u8, trunc: bool) !std.Io.File {
-        const host = try self.createUpper(rel, true);
+        const host = try self.createUpper(rel);
         errdefer host.close(self.io);
         if (!trunc and data.len > 0) try host.writePositionalAll(self.io, data, 0);
         return host;
@@ -457,7 +463,6 @@ pub const Overlay = struct {
         defer self.alloc.free(abs);
         if (abs.len == 0) return -Errno.NOENT;
         const rel = relOf(abs);
-        const read_mode = flags & O.ACCMODE != O.WRONLY;
         const write_mode = flags & O.ACCMODE != O.RDONLY;
         if (rel.len == 0) {
             if (write_mode) return -Errno.ISDIR;
@@ -480,7 +485,7 @@ pub const Overlay = struct {
         }
 
         if (self.upper != null) {
-            const host = self.openUpper(rel, read_mode, write_mode, trunc, create) catch |err| return openErrno(err);
+            const host = self.openUpper(rel, write_mode, trunc, create) catch |err| return openErrno(err);
             if (host) |h| {
                 const off: u64 = if (flags & O.APPEND != 0) hostSize(io, h) else 0;
                 return self.fdFor(io, abs, .{ .host = h, .offset = off, .writable = write_mode });
@@ -971,7 +976,7 @@ pub const Overlay = struct {
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
         const rel = relOf(abs);
-        const host = self.openUpper(rel, true, true, false, false) catch |err| return openErrno(err);
+        const host = self.openUpper(rel, true, false, false) catch |err| return openErrno(err);
         if (host) |h| {
             h.setLength(io, len) catch {
                 h.close(io);
@@ -2247,4 +2252,42 @@ test "overlay upper stats preserve host inode and timestamps" {
     try std.testing.expectEqual(m.sec, st.mtime);
     try std.testing.expectEqual(m.nsec, st.mtimensec);
     try std.testing.expectEqual(@as(u64, 5), st.size);
+}
+
+test "overlay allows reads on write-only handles for FUSE writeback" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ovl = try Overlay.init(a, io, mem.ro(), null, tmp.dir);
+    defer ovl.deinit();
+
+    // Create through an O_WRONLY handle, write, then read the same write-only
+    // handle. Writeback caching issues READ on write-only handles to fill a
+    // partial page before an O_APPEND write; failing that returns EIO and
+    // breaks append semantics.
+    const fd1 = ovl.openRel("f", O.WRONLY | O.CREAT | O.TRUNC);
+    try std.testing.expect(fd1 >= 0);
+    try std.testing.expectEqual(@as(i64, 3), ovl.writeRel(fd1, "abc", 0));
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(i64, 3), ovl.readRel(fd1, &buf, 0));
+    try std.testing.expectEqualStrings("abc", buf[0..3]);
+    try std.testing.expectEqual(@as(i64, 0), ovl.closeRel(fd1));
+
+    // O_APPEND opens on a handoff from a previous handle can read the prior
+    // content, then write a combined page back at the kernel-chosen offset.
+    const fd2 = ovl.openRel("f", O.WRONLY | O.APPEND);
+    try std.testing.expect(fd2 >= 0);
+    try std.testing.expectEqual(@as(i64, 3), ovl.readRel(fd2, &buf, 0));
+    try std.testing.expectEqualStrings("abc", buf[0..3]);
+    try std.testing.expectEqual(@as(i64, 5), ovl.writeRel(fd2, "abcde", 0));
+    try std.testing.expectEqual(@as(i64, 0), ovl.closeRel(fd2));
+
+    const fd3 = ovl.openRel("f", O.RDONLY);
+    try std.testing.expect(fd3 >= 0);
+    try std.testing.expectEqual(@as(i64, 5), ovl.readRel(fd3, &buf, 0));
+    try std.testing.expectEqualStrings("abcde", buf[0..5]);
+    try std.testing.expectEqual(@as(i64, 0), ovl.closeRel(fd3));
 }

@@ -45,10 +45,10 @@ const mtasks = @import("mtasks.zig");
 /// callers reach for most often.
 pub const Device = mtasks.Device;
 pub const DeviceMount = mtasks.DeviceMount;
+pub const CharDevice = mtasks.CharDevice;
 pub const ShmRegion = mtasks.ShmRegion;
 pub const MachineTask = mtasks.MachineTask;
-/// NetBackend is the backend of one `Device.Network`, mirrored from
-/// `linux.cspawn`'s.
+/// NetBackend is the backend of one `Device.Network`.
 pub const NetBackend = mtasks.Device.Network.Backend;
 pub const LogSink = mtasks.MachineTask.LogSink;
 pub const Output = mtasks.VmResult.Output;

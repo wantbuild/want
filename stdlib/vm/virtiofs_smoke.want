@@ -14,7 +14,7 @@ vm    = (#import "want:vm")
 // vmBudget is the ceiling the smoke's VM runs under: the guest just mounts and
 // copies a file, so it needs one core and only a little RAM.
 vmBudget = (build.Cost {
-	.memory  = 536870912
+	.memory  = 1073741824
 	.cpu     = 1000000
 	.timeout = 600
 })

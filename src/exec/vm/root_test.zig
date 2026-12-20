@@ -48,6 +48,23 @@ fn devices(
     return list.toOwnedSlice(alloc);
 }
 
+/// devicesWithChars builds a device list with the given character devices
+/// appended after the shares/blocks/nets.
+fn devicesWithChars(
+    alloc: std.mem.Allocator,
+    shares: []const vm.Device.VirtioFS,
+    blocks: []const vm.Device.Block,
+    nets: []const vm.Device.Network,
+    chars: []const vm.CharDevice,
+) ![]const vm.DeviceMount {
+    var list: std.ArrayListUnmanaged(vm.DeviceMount) = .empty;
+    for (shares) |v| try list.append(alloc, .{ .backend = .{ .virtiofs = v } });
+    for (blocks) |b| try list.append(alloc, .{ .backend = .{ .block = b } });
+    for (nets) |n| try list.append(alloc, .{ .backend = .{ .net = n } });
+    for (chars) |c| try list.append(alloc, .{ .backend = .{ .chardev = c } });
+    return list.toOwnedSlice(alloc);
+}
+
 /// machineTask fills the fields every test's machine task shares: no extra
 /// kernel args, no output selection, and QEMU's own logs in the vmm log.
 fn machineTask(kernel: wantfs.Segment, initrd: ?wantfs.Segment, devs: []const vm.DeviceMount) vm.MachineTask {
@@ -344,6 +361,41 @@ test "vm.amd64 rejects task output violations" {
     }
 }
 
+test "vm.amd64 rejects invalid character devices before booting" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "vmlinuz", .data = "kernel-bytes" });
+    const kernel = try importTmpFile(io, alloc, wo, tmp.dir, "vmlinuz");
+
+    var dev_arena = std.heap.ArenaAllocator.init(alloc);
+    defer dev_arena.deinit();
+    const da = dev_arena.allocator();
+
+    const bad = [_]vm.CharDevice{.{ .name = "bad,name", .backend = .{ .discard = {} } }};
+    const bad_task = machineTask(kernel, null, try devicesWithChars(da, &.{}, &.{}, &.{}, bad[0..]));
+    const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, bad_task), .{});
+    try expectFailureCode(io, rw.ro(), spawned[1], "InvalidCharDeviceName");
+
+    const dup = [_]vm.CharDevice{
+        .{ .name = "port", .backend = .{ .discard = {} } },
+        .{ .name = "port", .backend = .{ .log = "port" } },
+    };
+    const dup_task = machineTask(kernel, null, try devicesWithChars(da, &.{}, &.{}, &.{}, dup[0..]));
+    const dup_spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, dup_task), .{});
+    try expectFailureCode(io, rw.ro(), dup_spawned[1], "DuplicateCharDeviceName");
+}
+
 test "vm.amd64 reports a missing qemu as an application error" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -410,6 +462,38 @@ test "qemu.command selects the arch's emulator, machine, and console" {
         // RESET the executor can classify; the default is to spin forever.
         try std.testing.expect(std.mem.indexOf(u8, append, "panic=1") != null);
     }
+}
+
+test "qemu.command attaches character devices as named virtio-serial ports" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const chardevs = [_]qemu.CharDevice{
+        .{ .name = "one", .backend = .{ .null_device = {} } },
+        .{ .name = "two", .backend = .{ .file = "/tmp/two.log" } },
+        .{ .name = "three", .backend = .{ .fd = 9 } },
+    };
+    const cmd = try qemu.command(alloc, io, .{
+        .explicit_path = "/bin/sh",
+        .job_dir = "/tmp",
+        .kernel = "kernel",
+        .chardevs = chardevs[0..],
+    });
+    const hasArg = struct {
+        fn call(argv: []const []const u8, want: []const u8) bool {
+            for (argv) |arg| if (std.mem.eql(u8, arg, want)) return true;
+            return false;
+        }
+    }.call;
+    try std.testing.expect(hasArg(cmd.argv, "virtio-serial-pci"));
+    try std.testing.expect(hasArg(cmd.argv, "virtserialport,chardev=ch0,name=one"));
+    try std.testing.expect(hasArg(cmd.argv, "virtserialport,chardev=ch1,name=two"));
+    try std.testing.expect(hasArg(cmd.argv, "virtserialport,chardev=ch2,name=three"));
+    try std.testing.expect(hasArg(cmd.argv, "null,id=ch0"));
+    try std.testing.expect(hasArg(cmd.argv, "file,id=ch1,path=/tmp/two.log"));
+    try std.testing.expect(hasArg(cmd.argv, "socket,id=ch2,fd=9"));
 }
 
 test "vm.arm64 and vm.riscv64 accept the shared task" {
@@ -501,10 +585,12 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     // environment and a real QEMU to run (qemu-system-x86_64 under WANT_QEMU,
     // or on PATH). Shares are served in-process, so no virtiofsd is needed.
     const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
-    const initrd_env = std.c.getenv("WANT_TEST_VM_INITRD") orelse return error.SkipZigTest;
+    const hold_env = std.c.getenv("WANT_TEST_VM_HOLD_INITRD");
+    const initrd_env = hold_env orelse std.c.getenv("WANT_TEST_VM_INITRD") orelse return error.SkipZigTest;
     if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
     const kernel_path = std.mem.span(kernel_env);
     const initrd_path = std.mem.span(initrd_env);
+    const hold_marker = "want-hold-ready";
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -558,7 +644,14 @@ test "vm.amd64 boots a real guest, stages its shares, and dies when cancelled" {
     for (0..600) |_| {
         var buf: [1 << 18]u8 = undefined;
         if (std.Io.Dir.cwd().readFile(io, stdout_path, &buf)) |data| {
-            if (looksLikeKernelLog(data)) {
+            // The normal initramfs powers off after boot, so its kernel
+            // timestamp proves the boot completed. The hold initramfs stays
+            // up under quiet loglevel=3 and writes an explicit marker instead.
+            const ready = if (hold_env != null)
+                std.mem.indexOf(u8, data, hold_marker) != null
+            else
+                looksLikeKernelLog(data);
+            if (ready) {
                 booted = true;
                 break;
             }
@@ -648,6 +741,57 @@ test "vm.amd64 reports a clean poweroff as success" {
     const vres = try exec_root.task_marshaller.unwrapAnyValue(vm.VmResult, io, alloc, rw.ro(), ok.value);
     try std.testing.expectEqual(@as(u8, 0), vres.exit_code);
     try std.testing.expectEqual(@as(usize, 0), vres.outputs.len);
+}
+
+test "vm.amd64 captures named character-device logs from a guest" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const kernel_env = std.c.getenv("WANT_TEST_VM_KERNEL") orelse return error.SkipZigTest;
+    const initrd_env = std.c.getenv("WANT_TEST_VM_CONSOLE_INITRD") orelse return error.SkipZigTest;
+    if (!hasQemu(io) or !hasKvm(io)) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const wo = rw.wo();
+
+    const chars = [_]vm.CharDevice{
+        .{ .name = "stdout", .backend = .{ .log = "portout" } },
+        .{ .name = "stderr", .backend = .{ .log = "porterr" } },
+    };
+    const vtask = machineTask(
+        try wantfs.importPath(io, alloc, wo, std.mem.span(kernel_env)),
+        try wantfs.importPath(io, alloc, wo, std.mem.span(initrd_env)),
+        try devicesWithChars(alloc, &.{}, &.{}, &.{}, chars[0..]),
+    );
+    const spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, vtask), .{
+        .memory = 512 << 20,
+        .cpu = sys.cpu_per_core,
+        .timeout = 120,
+    });
+    const res = try spawned[1].await();
+    const ok = switch (res) {
+        .ok => |ok| ok,
+        .err => return error.UnexpectedFailure,
+    };
+    _ = try exec_root.task_marshaller.unwrapAnyValue(vm.VmResult, io, alloc, rw.ro(), ok.value);
+
+    const job_abs = try jobDirPath(io, alloc, tmp.dir, spawned[0]);
+    var buf: [256]u8 = undefined;
+    const out_path = try std.fs.path.join(alloc, &.{ job_abs, "log/portout" });
+    const got_out = try std.Io.Dir.cwd().readFile(io, out_path, &buf);
+    try std.testing.expectEqualStrings("stdout-line\n", got_out);
+    const err_path = try std.fs.path.join(alloc, &.{ job_abs, "log/porterr" });
+    const got_err = try std.Io.Dir.cwd().readFile(io, err_path, &buf);
+    try std.testing.expectEqualStrings("stderr-line\n", got_err);
 }
 
 test "vm.amd64 reports a panicking guest as a failure without waiting for the ceiling" {
@@ -1118,14 +1262,19 @@ test "vm.arm64 mounts a virtio-fs share over virtio-mmio" {
 // zig-out/bin/, so they need no container or network. They skip when those or
 // QEMU are absent.
 
-/// usermodeElf imports the installed ELF at zig-out/bin/`name` as a flat
-/// segment, or returns null when it is not present.
+/// usermodeElf imports the installed ELF at zig-out/bin/`name` (or the
+/// container's /out/bin when --prefix is overridden) as a flat segment, or
+/// returns null when it is not present.
 fn usermodeElf(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, name: []const u8) !?wantfs.Segment {
-    const rel = try std.fmt.allocPrint(alloc, "zig-out/bin/{s}", .{name});
-    defer alloc.free(rel);
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = std.Io.Dir.cwd().realPathFile(io, rel, &buf) catch return null;
-    return try wantfs.importPath(io, alloc, wo, buf[0..n]);
+    const prefixes = [_][]const u8{ "zig-out/bin/", "/out/bin/" };
+    for (prefixes) |prefix| {
+        const rel = try std.fmt.allocPrint(alloc, "{s}{s}", .{ prefix, name });
+        defer alloc.free(rel);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = std.Io.Dir.cwd().realPathFile(io, rel, &buf) catch continue;
+        return try wantfs.importPath(io, alloc, wo, buf[0..n]);
+    }
+    return null;
 }
 
 /// The boot layout the dnu usermode adapters share (see `stdlib/vm/utask.sp`).

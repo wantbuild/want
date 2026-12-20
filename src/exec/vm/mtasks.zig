@@ -1,8 +1,7 @@
 //! mtasks.zig is the machine-mode task API: the shape a full-machine
-//! `vm.<arch>` task carries (its devices and stdio), the results a run
-//! produces, and the op names and environment the executor routes. The task
-//! itself is `MachineTask`; the executor that consumes it lives in
-//! `Executor.zig`.
+//! `vm.<arch>` task carries (its devices), the results a run produces, and
+//! the op names and environment the executor routes. The task itself is
+//! `MachineTask`; the executor that consumes it lives in `Executor.zig`.
 const sys = @import("sys");
 const wantfs = @import("wantfs");
 const qemu = @import("qemu");
@@ -63,12 +62,33 @@ pub const DeviceMount = struct {
 
 const FS = @import("root.zig").FS;
 
+/// CharDevice is one guest-visible character device (a virtio-serial port).
+/// The VM layer does not assign any process meaning to the name; the guest
+/// decides what a port named `foo` is for.
+pub const CharDevice = struct {
+    /// name is the guest-visible port name.
+    name: []const u8,
+    backend: Backend,
+
+    pub const Backend = union(enum) {
+        /// discard: the port exists, and anything written to it is dropped.
+        discard: void,
+        /// log: guest writes are appended to the named job log.
+        log: []const u8,
+        /// port: the port is connected to a host byte-stream capability. A
+        /// bytes_in port feeds the guest; a bytes_out port consumes guest
+        /// writes.
+        port: sys.System.MycPort,
+    };
+};
+
 /// Device is one kind of device attached to a machine.
 pub const Device = union(enum) {
     virtiofs: VirtioFS,
     net: Network,
     block: Block,
     shm: ShmRegion,
+    chardev: CharDevice,
 
     pub const VirtioFS = struct {
         // the virtio name

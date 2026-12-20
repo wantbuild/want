@@ -8,6 +8,10 @@ const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 
 pub const linux = @import("linux/linux.zig");
+/// linux_enabled gates the legacy linux.cspawn executor route. Its code and
+/// tests stay in the tree so the backend can be re-enabled in one place, but
+/// production builds do not register linux.cspawn or open its state dir.
+pub const linux_enabled = false;
 pub const mvm = @import("mvm/mvm.zig");
 pub const io_exec = @import("io/io.zig");
 pub const spore = @import("spore/spore.zig");
@@ -81,6 +85,7 @@ const OpRoute = struct { cid: stores.CID, kind: ExecutorKind };
 const op_route_count = blk: {
     var n: usize = 0;
     for (sub_executors) |e| {
+        if (!linux_enabled and e.kind == .linux) continue;
         n += e.Exec.op_names.len;
     }
     break :blk n;
@@ -91,6 +96,7 @@ fn buildOpRoutes() [op_route_count]OpRoute {
     var routes: [op_route_count]OpRoute = undefined;
     var i: usize = 0;
     for (sub_executors) |e| {
+        if (!linux_enabled and e.kind == .linux) continue;
         for (e.Exec.op_names) |name| {
             routes[i] = .{ .cid = stores.hash(0, name), .kind = e.kind };
             i += 1;
@@ -275,8 +281,10 @@ pub const Executor = struct {
 
         self.state_dir = state_dir;
         errdefer self.state_dir.close(io);
-        self.linux = Linux.Executor.init(try subStateDir(io, state_dir, "linux"));
-        errdefer self.linux.state_dir.close(io);
+        if (comptime linux_enabled) {
+            self.linux = Linux.Executor.init(try subStateDir(io, state_dir, "linux"));
+            errdefer self.linux.state_dir.close(io);
+        }
         self.mvm = Mvm.Executor.init(try subStateDir(io, state_dir, "mvm"), self.alloc);
         errdefer self.mvm.state_dir.close(io);
         const io_dir = try subStateDir(io, state_dir, "io");
@@ -301,7 +309,7 @@ pub const Executor = struct {
     }
 
     fn deinitState(self: *Executor) void {
-        self.linux.state_dir.close(self.io);
+        if (comptime linux_enabled) self.linux.state_dir.close(self.io);
         self.mvm.deinit();
         self.mvm.state_dir.close(self.io);
         self.io_exec.deinit();
@@ -325,7 +333,7 @@ pub const Executor = struct {
         for (op_routes) |r| {
             if (r.cid != cid) continue;
             const result = switch (r.kind) {
-                .linux => self.linux.exec(jc, task),
+                .linux => if (comptime linux_enabled) self.linux.exec(jc, task) else error.UnknownOp,
                 .mvm => self.mvm.exec(jc, task),
                 .io => self.io_exec.exec(system, jc, task),
                 .spore => self.spore.exec(jc, task),
@@ -364,8 +372,10 @@ pub const ALLOW_NON_HERMETIC = true;
 // reusing a prior result (or storing this one for later) is unsound. The
 // linux.cspawn and vm.amd64 tasks carry mounts; every other op returns false.
 fn taskUsesCache(jc: *sys.Ctx, op: []const u8, task: sys.Task) bool {
-    if (std.mem.eql(u8, op, Linux.Executor.OP_CSPAWN)) {
-        return Linux.taskUsesCache(jc.io, jc.allocator, jc.store.ro(), task);
+    if (comptime linux_enabled) {
+        if (std.mem.eql(u8, op, Linux.Executor.OP_CSPAWN)) {
+            return Linux.taskUsesCache(jc.io, jc.allocator, jc.store.ro(), task);
+        }
     }
     if (std.mem.eql(u8, op, Vm.OP_AMD64) or std.mem.eql(u8, op, Vm.OP_AMD64_U)) {
         return Vm.taskUsesCache(jc.io, jc.allocator, jc.store.ro(), task);

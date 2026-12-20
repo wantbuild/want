@@ -97,7 +97,7 @@ pub fn recvMessage(sock: i32, buf: []u8, fds: []i32) !struct { n: usize, nfds: u
             .flags = 0,
         };
         const n = linux.recvmsg(sock, &msg, 0);
-        switch (std.posix.errno(n)) {
+        switch (linux.errno(n)) {
             .SUCCESS => {},
             .INTR => continue,
             .CONNREFUSED, .CONNRESET => return error.PeerClosed,
@@ -138,7 +138,7 @@ pub fn readExact(sock: i32, buf: []u8) !void {
     var off: usize = 0;
     while (off < buf.len) {
         const n = linux.read(sock, buf[off..].ptr, buf.len - off);
-        switch (std.posix.errno(n)) {
+        switch (linux.errno(n)) {
             .SUCCESS => {},
             .INTR => continue,
             .CONNREFUSED, .CONNRESET => return error.PeerClosed,
@@ -163,7 +163,7 @@ pub fn sendMessage(sock: i32, buf: []const u8) !void {
     };
     while (true) {
         const n = linux.sendmsg(sock, &msg, 0);
-        switch (std.posix.errno(n)) {
+        switch (linux.errno(n)) {
             .SUCCESS => return,
             .INTR => continue,
             else => return error.SendFailed,
@@ -343,7 +343,7 @@ pub fn writeU16(p: [*]u8, off: usize, v: u16) void {
 
 pub fn makeEventfd() !i32 {
     const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-    if (std.posix.errno(rc) != .SUCCESS) return error.EventfdFailed;
+    if (linux.errno(rc) != .SUCCESS) return error.EventfdFailed;
     return @intCast(rc);
 }
 
@@ -363,7 +363,7 @@ pub fn wake(fd: i32) void {
 /// caller passes the returned fd to the backend and closes it when done.
 pub fn listenUnix(path: []const u8) !i32 {
     const raw = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-    if (std.posix.errno(raw) != .SUCCESS) return error.SocketFailed;
+    if (linux.errno(raw) != .SUCCESS) return error.SocketFailed;
     const fd: i32 = @intCast(raw);
     errdefer _ = linux.close(fd);
 
@@ -371,15 +371,15 @@ pub fn listenUnix(path: []const u8) !i32 {
     if (path.len >= addr.path.len) return error.PathTooLong;
     @memcpy(addr.path[0..path.len], path);
     const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len);
-    if (std.posix.errno(linux.bind(fd, @ptrCast(&addr), len)) != .SUCCESS) return error.BindFailed;
-    if (std.posix.errno(linux.listen(fd, 4)) != .SUCCESS) return error.ListenFailed;
+    if (linux.errno(linux.bind(fd, @ptrCast(&addr), len)) != .SUCCESS) return error.BindFailed;
+    if (linux.errno(linux.listen(fd, 4)) != .SUCCESS) return error.ListenFailed;
     return fd;
 }
 
 fn acceptFd(listener: i32) !i32 {
     while (true) {
         const rc = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC);
-        switch (std.posix.errno(rc)) {
+        switch (linux.errno(rc)) {
             .SUCCESS => return @intCast(rc),
             .INTR => continue,
             else => return error.AcceptFailed,
@@ -397,7 +397,7 @@ pub fn waitAccept(listener: i32, stop_fd: i32) !?i32 {
     };
     while (true) {
         const n = linux.poll(&fds, fds.len, -1);
-        switch (std.posix.errno(n)) {
+        switch (linux.errno(n)) {
             .SUCCESS => {},
             .INTR => continue,
             else => return error.PollFailed,
@@ -408,7 +408,7 @@ pub fn waitAccept(listener: i32, stop_fd: i32) !?i32 {
 }
 
 pub fn checkRc(rc: usize) !i32 {
-    if (std.posix.errno(rc) != .SUCCESS) return error.SystemCallFailed;
+    if (linux.errno(rc) != .SUCCESS) return error.SystemCallFailed;
     return @intCast(rc);
 }
 

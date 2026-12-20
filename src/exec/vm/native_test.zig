@@ -143,8 +143,19 @@ const HostPipe = struct {
 };
 
 fn readGuestElf(io: std.Io, alloc: std.mem.Allocator) ![]u8 {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "zig-out/bin/pipeguest-amd64", alloc, .limited(16 << 20));
-    return bytes;
+    const candidates = [_][]const u8{
+        "zig-out/bin/pipeguest-amd64",
+        "/out/bin/pipeguest-amd64",
+    };
+    var last: anyerror = error.FileNotFound;
+    for (candidates) |path| {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(16 << 20)) catch |err| {
+            last = err;
+            continue;
+        };
+        return bytes;
+    }
+    return last;
 }
 
 test "host<->userspace Pipe over direct KVM" {
@@ -242,7 +253,7 @@ test "host<->userspace Pipe over direct KVM" {
     // Shared guest RAM: the KVM VM and the host Pipe server both map it.
     const ram_fd = std.posix.memfd_create("dnu-native-pipe-test", 0) catch return error.MmapFailed;
     defer _ = std.os.linux.close(ram_fd);
-    if (std.posix.errno(std.os.linux.ftruncate(ram_fd, @intCast(ram_bytes))) != .SUCCESS) return error.MmapFailed;
+    if (std.os.linux.errno(std.os.linux.ftruncate(ram_fd, @intCast(ram_bytes))) != .SUCCESS) return error.MmapFailed;
     const ram = std.posix.mmap(
         null,
         @intCast(ram_bytes),

@@ -7,10 +7,10 @@ paths  = (#import "build/paths")
 host   = (#import "host")
 
 /// downloadBudget is the ceiling a fetch or a rootfs unpack runs under: it is
-/// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
-/// timeout still bounds the step.
+/// I/O-bound, so one core and 2 GiB are enough, including the VM's host
+/// overhead. The enclosing target's timeout still bounds the step.
 downloadBudget = (b.Cost {
-	.memory  = 1610612736
+	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0
 })
@@ -131,7 +131,7 @@ Pin = (#Struct {
 fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap Pin pin)
 	jc  = dc.jobs
-	res = (linux.amd64_cspawn_tree jc (b.budget jc) {
+	res = (linux.amd64 jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", pkgFetchScript]
 		.env     = [
@@ -170,7 +170,7 @@ fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	})
 	// The output-only API evaluates the uncached network container once;
 	// download.checked rejects a failed or partial tree by its content hash.
-	res
+	((res 1) 1)
 }
 
 /// pkg fetches the Zig dependencies declared by the build.zig.zon in the
@@ -241,7 +241,7 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 	tool = (dist ctx)
 	gitt = (git.tool ctx.jc)
 
-	(linux.amd64_cspawn ctx.jc ctx.budget {
+	(linux.amd64 ctx.jc ctx.budget {
 		.init    = (linux.initPath "/zig/zig")
 		.args    = args
 		.env     = (#concat ctx.env ((#List String) [
@@ -347,7 +347,7 @@ zigFailed = \(av: AnyValue) Unit {
 	jc   = (b.jobctx ctx)
 	zctx = (new jc (b.budget jc) x86_64_linux LATEST)
 	tool = (dist zctx)
-	res  = (linux.amd64_cspawn jc zctx.budget {
+	res  = (linux.amd64 jc zctx.budget {
 		.init    = (linux.initPath "/zig")
 		.args    = (#concat ((#List String) ["/zig"]) args)
 		.env     = ["PATH=/usr/bin", "HOME=/root"]
@@ -389,7 +389,7 @@ StdIO = (#Port Unit Unit)
 	zctx = (new jc (b.budget jc) x86_64_linux LATEST)
 	deb  = (debian.rootfsWith jc zctx.budget)
 	tool = (dist zctx)
-	res  = (linux.amd64_cspawn jc zctx.budget {
+	res  = (linux.amd64 jc zctx.budget {
 		.init    = (linux.initPath "/zig/zig")
 		.args    = ["/zig/zig", "build", "--watch"]
 		.env     = [

@@ -60,7 +60,7 @@ cd /out
 	src  = (b.fsAssemble jc ((#List b.AssembleEnt) [
 		(b.ent "appimagetool.AppImage" tool),
 	]))
-	res  = (linux.amd64_cspawn jc budget {
+	res  = (linux.amd64 jc budget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", extractionScript]
 		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]
@@ -132,7 +132,7 @@ chmod 755 /out/$FILE
 		(b.ent "runtime" rt),
 		(b.ent "mksquashfs" mks),
 	]))
-	res   = (linux.amd64_cspawn jc budget {
+	res   = (linux.amd64 jc budget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", packageScript]
 		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", (#concat "FILE=" spec.file)]

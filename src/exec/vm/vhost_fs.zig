@@ -90,6 +90,7 @@ const err_ok: i32 = virtiofs.Errno.ok;
 const err_perm: i32 = virtiofs.Errno.perm;
 const err_noent: i32 = virtiofs.Errno.noent;
 const err_io: i32 = virtiofs.Errno.io;
+const err_nomem: i32 = virtiofs.Errno.nomem;
 const err_badf: i32 = virtiofs.Errno.badf;
 const err_acces: i32 = virtiofs.Errno.acces;
 const err_notdir: i32 = virtiofs.Errno.notdir;
@@ -108,11 +109,14 @@ const fuse_parallel_dirops: u32 = virtiofs.Flags.parallel_dirops;
 const fuse_cache_symlinks: u32 = virtiofs.Flags.cache_symlinks;
 
 /// supported_flags is what the backend offers the guest in INIT. The writeback
-/// cache lets the kernel coalesce dirty pages into large sequential flushes
+/// cache lets the kernel coalesce dirty pages into larger sequential flushes
 /// instead of one FUSE_WRITE per small write, which is the dominant write cost
 /// for a build; the rest remove round trips from repeated metadata and direct
 /// I/O. Each is only correct because the FUSE service writes through to the
 /// host as it goes (FLUSH/FSYNC are no-ops over data that is already durable).
+/// Writeback may issue READ on O_WRONLY handles to fill partial pages before
+/// flushing writes; the overlay opens writable upper files read-write so
+/// those reads succeed.
 const supported_flags: u32 = fuse_big_writes | fuse_max_pages |
     fuse_do_readdirplus | fuse_readdirplus_auto | fuse_async_dio |
     fuse_writeback_cache | fuse_parallel_dirops | fuse_cache_symlinks;
@@ -208,6 +212,11 @@ const Fs = struct {
     nodes: std.AutoHashMapUnmanaged(u64, *Node) = .empty,
     /// by_path indexes the names currently attached to nodes.
     by_path: std.StringHashMapUnmanaged(u64) = .empty,
+    /// sockets records paths created as AF_UNIX sockets. FUSE has no native
+    /// socket inode type, so the host side holds a regular placeholder while
+    /// the guest sees a socket inode. The guest kernel keeps the bound socket
+    /// state in the inode, so a stable node id is all lookup/connect need.
+    sockets: std.StringHashMapUnmanaged(void) = .empty,
     /// files maps a FUSE file handle to the mount that owns it and the overlay
     /// descriptor it names.
     files: std.AutoHashMapUnmanaged(u64, FileHandle) = .empty,
@@ -292,6 +301,9 @@ const Fs = struct {
         }
         self.nodes.deinit(self.alloc);
         self.by_path.deinit(self.alloc);
+        var sit = self.sockets.keyIterator();
+        while (sit.next()) |k| self.alloc.free(k.*);
+        self.sockets.deinit(self.alloc);
         self.files.deinit(self.alloc);
         var dit = self.dirs.valueIterator();
         while (dit.next()) |d| {
@@ -473,7 +485,14 @@ const Fs = struct {
         // be able to stat and traverse the root to reach them.
         if (self.route(path)) |r| {
             const rc = self.entries[r.entry].ovl.statRel(r.rel, out);
-            if (rc == 0) return 0;
+            if (rc == 0) {
+                if (self.sockets.contains(path)) {
+                    out.kind = 6;
+                    out.mode = 0o140000 | (out.mode & 0o7777);
+                    out.size = 0;
+                }
+                return 0;
+            }
             if (rc != err_noent) return rc;
         }
         // A mount point's ancestors may be absent from the root layer (e.g. a
@@ -520,6 +539,18 @@ const Fs = struct {
     /// entries plus the immediate names of any submount rooted under it.
     fn listPath(self: *Fs, path: []const u8, names: *std.ArrayListUnmanaged([]const u8), kinds: *std.StringHashMapUnmanaged(u8)) !void {
         if (self.route(path)) |r| try self.entries[r.entry].ovl.listRelTyped(r.rel, names, kinds, null, false);
+        var sit = self.sockets.keyIterator();
+        while (sit.next()) |k| {
+            const key = k.*;
+            const child = if (path.len == 0)
+                key
+            else if (key.len > path.len and std.mem.startsWith(u8, key, path) and key[path.len] == '/')
+                key[path.len + 1 ..]
+            else
+                continue;
+            if (std.mem.indexOfScalar(u8, child, '/') != null) continue;
+            try kinds.put(self.alloc, child, 6);
+        }
         for (self.entries) |e| {
             if (e.prefix.len == 0) continue;
             if (path.len == 0) {
@@ -551,7 +582,9 @@ const Fs = struct {
     }
     fn unlinkPath(self: *Fs, path: []const u8) i32 {
         const r = self.route(path) orelse return err_noent;
-        return self.entries[r.entry].ovl.unlinkRel(r.rel);
+        const rc = self.entries[r.entry].ovl.unlinkRel(r.rel);
+        if (rc == 0) self.unmarkSocket(path);
+        return rc;
     }
     fn rmdirPath(self: *Fs, path: []const u8) i32 {
         const r = self.route(path) orelse return err_noent;
@@ -561,7 +594,29 @@ const Fs = struct {
         const ro = self.route(old) orelse return err_noent;
         const rn = self.route(new) orelse return err_noent;
         if (ro.entry != rn.entry) return err_nosys; // cross-mount rename: unsupported
-        return self.entries[ro.entry].ovl.renameRel(ro.rel, rn.rel);
+        const rc = self.entries[ro.entry].ovl.renameRel(ro.rel, rn.rel);
+        if (rc == 0) self.renameSocket(old, new);
+        return rc;
+    }
+
+    fn markSocket(self: *Fs, path: []const u8) !void {
+        if (self.sockets.contains(path)) return;
+        const key = try self.alloc.dupe(u8, path);
+        errdefer self.alloc.free(key);
+        try self.sockets.put(self.alloc, key, {});
+    }
+
+    fn unmarkSocket(self: *Fs, path: []const u8) void {
+        if (self.sockets.fetchRemove(path)) |kv| self.alloc.free(kv.key);
+    }
+
+    fn renameSocket(self: *Fs, old: []const u8, new: []const u8) void {
+        const had_old = self.sockets.contains(old);
+        if (self.sockets.fetchRemove(new)) |kv| self.alloc.free(kv.key);
+        if (!had_old) return;
+        if (self.sockets.fetchRemove(old)) |kv| self.alloc.free(kv.key);
+        const key = self.alloc.dupe(u8, new) catch return;
+        self.sockets.put(self.alloc, key, {}) catch self.alloc.free(key);
     }
     fn linkPath(self: *Fs, old: []const u8, new: []const u8) i32 {
         const ro = self.route(old) orelse return err_noent;
@@ -596,8 +651,12 @@ const Fs = struct {
             6 => 0o140000, // socket
             else => 0o100000, // regular
         };
+        // Report the overlay's inode (the host inode for upper files, a
+        // stable content-derived value for lower files). The node table gives
+        // each path its own FUSE node id, but hard-linked paths share this
+        // inode, so stat-based clients (git clone) observe a real hardlink.
         return .{
-            .ino = ino,
+            .ino = if (st.ino != 0) st.ino else ino,
             .size = if (st.kind == 1) 0 else st.size,
             .blocks = (st.size + 511) / 512,
             .nlink = st.nlink,
@@ -1153,8 +1212,11 @@ const Backend = struct {
                 if (args.len < @sizeOf(MknodIn)) return .{ .err = err_inval };
                 const mi = get(MknodIn, args, 0);
                 const name = cstr(args, @sizeOf(MknodIn)) orelse return .{ .err = err_inval };
-                // Only regular files are created; devices/fifos are out of scope.
-                if ((mi.mode & 0o170000) != 0o100000) return .{ .err = err_nosys };
+                // Regular files and AF_UNIX sockets are supported; devices,
+                // fifos, and block specials are out of scope.
+                const type_bits = mi.mode & 0o170000;
+                const is_socket = type_bits == 0o140000;
+                if (type_bits != 0o100000 and !is_socket) return .{ .err = err_nosys };
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
@@ -1168,14 +1230,20 @@ const Backend = struct {
                     return .{ .err = @intCast(fd) };
                 }
                 _ = self.fs.entries[cr.entry].ovl.closeRel(fd);
+                if (is_socket) self.fs.markSocket(path) catch {
+                    self.fs.alloc.free(path);
+                    return .{ .err = err_nomem };
+                };
                 _ = self.fs.setModePath(path, mi.mode);
                 var st: fs.Stat = .{};
                 const sr = self.fs.statPath(path, &st);
                 if (sr != 0) {
+                    if (is_socket) self.fs.unmarkSocket(path);
                     self.fs.alloc.free(path);
                     return .{ .err = sr };
                 }
                 const id = self.fs.register(path) catch |e| {
+                    if (is_socket) self.fs.unmarkSocket(path);
                     self.fs.alloc.free(path);
                     return .{ .err = errnoOf(e) };
                 };
@@ -2206,6 +2274,7 @@ test "serves lookup, read, create, write, and readdir over a directory" {
     const entry = get(EntryOut, sc.out_buf, out_header_bytes);
     try std.testing.expectEqual(@as(u64, 8), entry.attr.size);
     const file_id = entry.nodeid;
+    const file_ino = entry.attr.ino;
 
     // OPEN then READ the whole file.
     const oi = OpenIn{};
@@ -2301,5 +2370,56 @@ test "serves lookup, read, create, write, and readdir over a directory" {
     try std.testing.expectEqual(err_ok, r.err);
     r = backend.dispatch(&sc, .getattr, .{ .nodeid = file_id, .unique = 11 }, &.{});
     try std.testing.expectEqual(err_ok, r.err);
-    try std.testing.expectEqual(file_id, get(AttrOut, sc.out_buf, out_header_bytes).attr.ino);
+    try std.testing.expectEqual(file_ino, get(AttrOut, sc.out_buf, out_header_bytes).attr.ino);
+}
+
+// FUSE has no socket inode type; the backend keeps a regular placeholder and
+// reports S_IFSOCK so the guest kernel can bind and connect AF_UNIX paths.
+test "mknod creates a socket node and unlink removes it" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+    var backend = try Backend.init(a, io, .{ .mounts = &.{.{ .dst = "/", .upper_path = path_buf[0..n] }}, .ro = mem.ro(), .tag = "fs0" });
+    defer backend.deinit();
+    var sc = try Scratch.init(a);
+    defer sc.deinit(a);
+    sc.out_cap = sc.out_buf.len;
+
+    var mknod_args: [64]u8 = @splat(0);
+    put(MknodIn, &mknod_args, 0, .{ .mode = 0o140700 });
+    @memcpy(mknod_args[@sizeOf(MknodIn)..][0..5], "sock\x00");
+    var r = backend.dispatch(&sc, .mknod, .{ .nodeid = root_nodeid, .unique = 1 }, mknod_args[0 .. @sizeOf(MknodIn) + 5]);
+    try std.testing.expectEqual(err_ok, r.err);
+    const made = get(EntryOut, sc.out_buf, out_header_bytes);
+    try std.testing.expectEqual(@as(u32, 0o140000), made.attr.mode & 0o170000);
+
+    // A second lookup returns the same inode with socket type, which is what
+    // the guest kernel needs to connect to the bound path.
+    var lookup_args: [8]u8 = @splat(0);
+    @memcpy(lookup_args[0..5], "sock\x00");
+    r = backend.dispatch(&sc, .lookup, .{ .nodeid = root_nodeid, .unique = 2 }, lookup_args[0..5]);
+    try std.testing.expectEqual(err_ok, r.err);
+    const found = get(EntryOut, sc.out_buf, out_header_bytes);
+    try std.testing.expectEqual(made.nodeid, found.nodeid);
+    try std.testing.expectEqual(@as(u32, 0o140000), found.attr.mode & 0o170000);
+
+    // READDIR reports the socket type as well.
+    r = backend.dispatch(&sc, .opendir, .{ .nodeid = root_nodeid, .unique = 3 }, std.mem.asBytes(&OpenIn{}));
+    try std.testing.expectEqual(err_ok, r.err);
+    const dir = get(OpenOut, sc.out_buf, out_header_bytes);
+    r = backend.dispatch(&sc, .readdir, .{ .nodeid = root_nodeid, .unique = 4 }, std.mem.asBytes(&ReadIn{ .fh = dir.fh, .offset = 0, .size = 1024 }));
+    try std.testing.expectEqual(err_ok, r.err);
+    try std.testing.expect(std.mem.indexOf(u8, sc.out_buf[out_header_bytes..][0..r.len], "sock") != null);
+    _ = backend.dispatch(&sc, .releasedir, .{ .nodeid = root_nodeid }, std.mem.asBytes(&ReleaseIn{ .fh = dir.fh }));
+
+    r = backend.dispatch(&sc, .unlink, .{ .nodeid = root_nodeid, .unique = 5 }, lookup_args[0..5]);
+    try std.testing.expectEqual(err_ok, r.err);
+    r = backend.dispatch(&sc, .lookup, .{ .nodeid = root_nodeid, .unique = 6 }, lookup_args[0..5]);
+    try std.testing.expectEqual(err_noent, r.err);
 }

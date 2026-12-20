@@ -9,9 +9,10 @@ linuxemu = (#import "dnu/linuxemu")
 vm       = (#import "vm")
 
 /// downloadBudget bounds fetching and unpacking the Debian rootfs and the Zig
-/// distribution; both are I/O-bound and shared with other test targets.
+/// distribution; both are I/O-bound and shared with other test targets, so
+/// leave room for the VM's host overhead.
 downloadBudget = (build.Cost {
-	.memory  = 1610612736
+	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0
 })

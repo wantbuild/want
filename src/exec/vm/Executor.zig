@@ -228,7 +228,7 @@ pub const Executor = struct {
         if (comptime builtin.os.tag == .linux) {
             const fd = std.posix.memfd_create("dnu-ram", 0) catch return error.MmapFailed;
             ram_fd = fd;
-            if (std.posix.errno(linux.ftruncate(fd, @intCast(ram_bytes))) != .SUCCESS) return error.MmapFailed;
+            if (linux.errno(linux.ftruncate(fd, @intCast(ram_bytes))) != .SUCCESS) return error.MmapFailed;
             ram_path = try std.fmt.allocPrint(alloc, "/proc/{d}/fd/{d}", .{ linux.getpid(), fd });
         } else {
             const ram_rel = "ram.bin";
@@ -522,7 +522,7 @@ pub const Executor = struct {
         // The guest is gone, so return its budget before capturing the output:
         // the import is host scratch that can exceed the reserve
         // executorClaim leaves under the job budget, and should run under the
-        // whole job budget, as linux.cspawn's import does.
+        // whole job budget, as the container import does.
         jc.release(budget);
         guest_claimed = false;
 
@@ -613,7 +613,6 @@ pub const Executor = struct {
         // The kernel serial console writes to log/console, so boot and panic
         // output does not interleave with the VMM's. Opening the vmm log
         // creates the log directory before QEMU does.
-        // Opening the vmm log creates the log directory before QEMU does.
         _ = jc.openLog(sys.logName("vmm"));
         const console_path = try std.fs.path.join(alloc, &.{ job_abs, "log/console" });
         // QEMU's QMP monitor classifies a stop: a guest shutdown is the success
@@ -642,11 +641,75 @@ pub const Executor = struct {
         const BlockEntry = struct { index: usize, dev: Device.Block };
         var block_devs: std.ArrayList(BlockEntry) = .empty;
         var net_devs: std.ArrayList(Device.Network) = .empty;
+        const CharEntry = struct {
+            dev: qemu.CharDevice,
+            pump: ?Pump = null,
+            qemu_fd: i32 = -1,
+            pump_started: bool = false,
+        };
+        var chardevs: std.ArrayList(CharEntry) = .empty;
+        defer for (chardevs.items) |*c| {
+            if (c.qemu_fd >= 0) _ = linux.close(c.qemu_fd);
+            if (c.pump) |p| {
+                if (!c.pump_started) _ = linux.close(p.fd);
+                if (p.stop_fd >= 0) _ = linux.close(p.stop_fd);
+            }
+        };
         for (task.devices, 0..) |d, i| switch (d.backend) {
             .virtiofs => |v| try appendVirtioFs(jc, alloc, io, ro, self, job_dir, job_abs, i, v, &fs_mounts, &staged),
             .block => |b| try block_devs.append(alloc, .{ .index = i, .dev = b }),
             .net => |n| try net_devs.append(alloc, n),
             .shm => return error.ShmNotSupported,
+            .chardev => |cd| {
+                try validateCharDeviceName(cd.name);
+                for (chardevs.items) |existing| {
+                    if (std.mem.eql(u8, existing.dev.name, cd.name)) return error.DuplicateCharDeviceName;
+                }
+                const name = try alloc.dupe(u8, cd.name);
+                switch (cd.backend) {
+                    .discard => try chardevs.append(alloc, .{ .dev = .{ .name = name, .backend = .null_device } }),
+                    .log => |log_name| {
+                        const ln = myccanon.SmallString.init(log_name) catch return error.InvalidLogName;
+                        if (ln.len == 0) return error.InvalidLogName;
+                        _ = jc.openLog(ln);
+                        const path = try std.fs.path.join(alloc, &.{ job_abs, "log", log_name });
+                        try chardevs.append(alloc, .{ .dev = .{ .name = name, .backend = .{ .file = path } } });
+                    },
+                    .port => |token| {
+                        const port = jc.lookupPort(token) orelse return error.UnknownPort;
+                        const pair = try makeSocketpair();
+                        clearCloexec(pair[0]);
+                        const pump: Pump = switch (port) {
+                            .bytes_in => |reader| blk: {
+                                if (maybeFileOfReader(reader)) |file| {
+                                    const stop_fd = vhost_user.makeWakeFd() catch |err| {
+                                        _ = linux.close(pair[0]);
+                                        _ = linux.close(pair[1]);
+                                        return err;
+                                    };
+                                    break :blk .{ .fd = pair[1], .reader_fd = @intCast(file.handle), .stop_fd = stop_fd };
+                                }
+                                break :blk .{ .fd = pair[1], .reader = reader };
+                            },
+                            .bytes_out => |writer| .{ .fd = pair[1], .writer = writer },
+                            else => {
+                                _ = linux.close(pair[0]);
+                                _ = linux.close(pair[1]);
+                                return error.InvalidCharDevicePort;
+                            },
+                        };
+                        chardevs.append(alloc, .{
+                            .dev = .{ .name = name, .backend = .{ .fd = pair[0] } },
+                            .pump = pump,
+                            .qemu_fd = pair[0],
+                        }) catch |err| {
+                            _ = linux.close(pair[0]);
+                            _ = linux.close(pair[1]);
+                            return err;
+                        };
+                    },
+                }
+            },
         };
 
         // Every virtio-fs share is served by one in-process vhost-user-fs
@@ -715,28 +778,36 @@ pub const Executor = struct {
         // the fixed addressing the userspace stack (usnet) expects: guest
         // 10.0.2.15, gateway 10.0.2.2.
         var net_socks: std.ArrayList([]const u8) = .empty;
-        for (net_devs.items, 0..) |n, i| {
+        for (net_devs.items) |n| {
             if (n.name.len == 0) return error.InvalidInterfaceName;
-            const forward = switch (n.backend) {
-                .loopback, .private => false,
-                .internet => |token| blk: {
+            if (std.meta.activeTag(n.backend) == .loopback) {
+                // Loopback is internal to the guest: no host device is attached;
+                // the guest brings its own `lo` interface up.
+                if (!std.mem.eql(u8, n.name, "lo")) return error.LoopbackNameMismatch;
+                continue;
+            }
+            var forward = false;
+            var log_fd: i32 = -1;
+            switch (n.backend) {
+                .loopback => unreachable,
+                .private => {},
+                .internet => |token| {
                     const port = jc.lookupPort(token) orelse return error.UnknownPort;
                     switch (port) {
                         .internet => {},
                         else => return error.InvalidInternetPort,
                     }
-                    break :blk true;
+                    forward = true;
                 },
-                .log => |token| blk: {
+                .log => |token| {
                     const port = jc.lookupPort(token) orelse return error.UnknownPort;
-                    switch (port) {
-                        .bytes_out => {},
+                    log_fd = switch (port) {
+                        .bytes_out => |w| @intCast(fileOfWriter(w).handle),
                         else => return error.InvalidLogPort,
-                    }
-                    break :blk false;
+                    };
                 },
-            };
-            const sock_path = try std.fmt.allocPrint(alloc, "{s}/net-{d}.sock", .{ sock_dir.?, i });
+            }
+            const sock_path = try std.fmt.allocPrint(alloc, "{s}/net-{d}.sock", .{ sock_dir.?, net_socks.items.len });
             const listen_fd = try vhost_user.listenUnix(sock_path);
             try sock_listeners.append(alloc, listen_fd);
             const stop_fd = try vhost_user.makeWakeFd();
@@ -744,13 +815,16 @@ pub const Executor = struct {
             const net_cfg = vhost_net.Config{
                 .ip = .{ 10, 0, 2, 15 },
                 .peer = .{ 10, 0, 2, 2 },
-                .log_fd = -1,
+                .log_fd = log_fd,
                 .forward = forward,
             };
             const th = try std.Thread.spawn(.{}, serveNet, .{ jc.allocator, listen_fd, net_cfg, stop_fd });
             try sock_threads.append(alloc, th);
             try net_socks.append(alloc, sock_path);
         }
+
+        var qemu_chardevs: std.ArrayList(qemu.CharDevice) = .empty;
+        for (chardevs.items) |c| try qemu_chardevs.append(alloc, c.dev);
 
         // Resolve QEMU now that the task is known to be well-formed. A
         // malformed task (a tree handed in as a file, two outputs, ...) must
@@ -767,6 +841,7 @@ pub const Executor = struct {
             .blocks = block_specs.items,
             .shares = shares.items,
             .nets = net_socks.items,
+            .chardevs = qemu_chardevs.items,
             .console_path = console_path,
             .qmp_socket = qmp_path,
             .kargs = task.kargs,
@@ -785,10 +860,39 @@ pub const Executor = struct {
             else => return err,
         };
 
-        // The child inherited its copies of the log files; the parent only
-        // needs the socket ends for the port pumps, which the pumps own.
+        // The child inherited its copies of the log files and character-device
+        // fds; the parent only needs the socket ends for the port pumps, which
+        // the pumps own.
         qemu_stdout.closeParent(io);
         qemu_stderr.closeParent(io);
+        for (chardevs.items) |*c| {
+            if (c.qemu_fd >= 0) {
+                _ = linux.close(c.qemu_fd);
+                c.qemu_fd = -1;
+            }
+        }
+        var char_threads: std.ArrayList(std.Thread) = .empty;
+        defer for (char_threads.items) |th| th.join();
+        defer for (chardevs.items) |c| {
+            if (c.pump) |p| {
+                if (p.stop_fd >= 0) vhost_user.wake(p.stop_fd);
+            }
+        };
+        for (chardevs.items) |*c| {
+            if (c.pump) |p| {
+                try char_threads.ensureUnusedCapacity(alloc, 1);
+                const th = if (p.writer) |w|
+                    try std.Thread.spawn(.{}, pumpFdToWriter, .{ p.fd, w })
+                else if (p.reader_fd >= 0)
+                    try std.Thread.spawn(.{}, pumpFileReaderToFd, .{ p.reader_fd, p.fd, p.stop_fd })
+                else if (p.reader) |r|
+                    try std.Thread.spawn(.{}, pumpReaderToFd, .{ r, p.fd })
+                else
+                    unreachable;
+                c.pump_started = true;
+                char_threads.appendAssumeCapacity(th);
+            }
+        }
 
         // Register the VM's process group so cancellation (a cancelled job,
         // or the CLI's signal handler) can kill it. The wait is an async
@@ -800,7 +904,7 @@ pub const Executor = struct {
         // from a reset or panic (failure). The watcher stops QEMU once it has
         // an answer, which releases the wait below.
         var qmp_outcome = std.atomic.Value(u8).init(@backingInt(qemu.qmp.Outcome.unknown));
-        const qmp_thread = try std.Thread.spawn(.{}, qmpWatch, .{ io, qmp_path, &qmp_outcome, child.pid });
+        const qmp_thread = try std.Thread.spawn(.{}, qmpWatch, .{ qmp_path, &qmp_outcome, child.pid });
         defer qmp_thread.join();
 
         const term = child.wait(io) catch |err| {
@@ -833,7 +937,7 @@ pub const Executor = struct {
         // The guest is gone, so return its budget before capturing the output:
         // the import is host scratch that can exceed the reserve
         // executorClaim leaves under the job budget, and should run under the
-        // whole job budget, as linux.cspawn's import does.
+        // whole job budget, as the container import does.
         jc.release(budget);
         guest_claimed = false;
 
@@ -1052,12 +1156,23 @@ fn serveUsermodeFs(io: std.Io, server: *virtiofs.Server) std.Io.Cancelable!void 
     // take milliseconds each; spinning while the guest is actively issuing
     // requests keeps the service responsive, and backing off once the guest
     // is busy computing keeps idle mounts from burning cores.
+    //
+    // Yield to the runtime periodically even when requests keep arriving.
+    // Otherwise a busy filesystem share monopolizes its executor until the
+    // guest pauses, and several concurrent usermode tasks can occupy every
+    // executor with their shares so the parent's child wait never runs.
     var spins: u32 = 0;
+    var served_since_yield: u32 = 0;
     while (true) {
         var served = false;
         while (server.tryServeOne(io)) {
             served = true;
             spins = 0;
+            served_since_yield += 1;
+            if (served_since_yield >= 32) {
+                served_since_yield = 0;
+                std.Io.sleep(io, std.Io.Duration.fromNanoseconds(0), .awake) catch return error.Canceled;
+            }
         }
         if (served) continue;
         if (spins < 200_000) {
@@ -1187,6 +1302,11 @@ const Pump = struct {
     fd: i32,
     writer: ?*std.Io.Writer = null,
     reader: ?*std.Io.Reader = null,
+    /// reader_fd is the host file descriptor behind `reader` when it is a
+    /// File.Reader; the pump can then poll it alongside stop_fd instead of
+    /// blocking forever in a read after the VM has exited.
+    reader_fd: i32 = -1,
+    stop_fd: i32 = -1,
 };
 
 /// ResolvedSink is one QEMU log stream after resolving the task's `LogSink`:
@@ -1236,6 +1356,81 @@ fn resolveLogSink(jc: *sys.Ctx, io: std.Io, sink: mtasks.MachineTask.LogSink) !R
             return .{ .file = .{ .handle = pair[0], .flags = .{ .nonblocking = false } }, .owned = true, .pump = .{ .fd = pair[1], .writer = writer } };
         },
     }
+}
+
+/// validateCharDeviceName rejects names QEMU's virtserialport property parser
+/// or the guest's port-name lookup cannot express safely.
+fn validateCharDeviceName(name: []const u8) !void {
+    if (name.len == 0 or name.len > 63) return error.InvalidCharDeviceName;
+    for (name) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.';
+        if (!ok) return error.InvalidCharDeviceName;
+    }
+}
+
+/// fileOfWriter returns the std.Io.File behind a byte-stream capability writer.
+/// `w` must point at the `interface` field of a live std.Io.File.Writer.
+fn fileOfWriter(w: *std.Io.Writer) std.Io.File {
+    std.debug.assert(w.vtable.drain == &std.Io.File.Writer.drain);
+    const fw: *std.Io.File.Writer = @alignCast(@fieldParentPtr("interface", w));
+    return fw.file;
+}
+
+/// maybeFileOfReader returns the std.Io.File behind a byte-stream capability
+/// reader when it is a File.Reader, or null for any other reader
+/// implementation.
+fn maybeFileOfReader(r: *std.Io.Reader) ?std.Io.File {
+    const ref = std.Io.File.Reader.initInterface(undefined);
+    if (r.vtable != ref.vtable) return null;
+    const fr: *std.Io.File.Reader = @alignCast(@fieldParentPtr("interface", r));
+    return fr.file;
+}
+
+/// pumpFileReaderToFd copies host input from the file descriptor `src_fd` to
+/// the guest socket `dst_fd` until EOF, an error, or `stop_fd` becomes
+/// readable. Polling both descriptors lets the pump exit when the VM stops
+/// without waiting for more host input. It closes `dst_fd` on the way out.
+fn pumpFileReaderToFd(src_fd: i32, dst_fd: i32, stop_fd: i32) void {
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        var fds = [_]linux.pollfd{
+            .{ .fd = src_fd, .events = linux.POLL.IN },
+            .{ .fd = stop_fd, .events = linux.POLL.IN },
+        };
+        const rc = linux.poll(&fds, fds.len, -1);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => break,
+        }
+        if (fds[1].revents != 0) break;
+        if (fds[0].revents & (linux.POLL.ERR | linux.POLL.NVAL) != 0) break;
+        if (fds[0].revents & (linux.POLL.IN | linux.POLL.HUP) == 0) continue;
+        const n = linux.read(src_fd, &buf, buf.len);
+        switch (linux.errno(n)) {
+            .SUCCESS => {
+                if (n == 0) break;
+                var off: usize = 0;
+                const total: usize = @intCast(n);
+                var failed = false;
+                while (off < total) {
+                    const w = linux.write(dst_fd, buf[off..].ptr, total - off);
+                    switch (linux.errno(w)) {
+                        .SUCCESS => off += @intCast(w),
+                        .INTR => continue,
+                        else => {
+                            failed = true;
+                            break;
+                        },
+                    }
+                }
+                if (failed) break;
+            },
+            .INTR, .AGAIN => continue,
+            else => break,
+        }
+    }
+    _ = linux.close(dst_fd);
 }
 
 /// clearCloexec makes `fd` survive the exec into QEMU.
@@ -1304,8 +1499,8 @@ fn serveFs(alloc: std.mem.Allocator, io: std.Io, listen_fd: i32, cfg: vhost_fs.C
 /// qmpWatch reads QEMU's QMP monitor and records why the VM stopped, then stops
 /// QEMU so the executor's child wait returns. It always stops QEMU, so a
 /// monitor that cannot be reached does not leave a guest-shutdown VM running.
-fn qmpWatch(io: std.Io, socket_path: []const u8, outcome: *std.atomic.Value(u8), pid: linux.pid_t) void {
-    const result = qemu.qmp.watch(io, socket_path);
+fn qmpWatch(socket_path: []const u8, outcome: *std.atomic.Value(u8), pid: linux.pid_t) void {
+    const result = qemu.qmp.watch(socket_path);
     outcome.store(@backingInt(result), .release);
     _ = linux.kill(-pid, linux.SIG.TERM);
 }

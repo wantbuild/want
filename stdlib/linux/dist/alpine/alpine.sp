@@ -77,7 +77,7 @@ libgccApk = \(jc: build.JobCtx) build.FS {
 .libgccWith = \(jc: build.JobCtx, budget: build.Cost) build.FS {
 	rootfs = (rootfs jc)
 	in     = (build.fsAssemble jc [(build.ent "libgcc.apk" (libgccApk jc))])
-	res    = (linux.amd64_cspawn jc budget {
+	res    = (linux.amd64 jc budget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", "set -e; mkdir -p /out; tar -xzf /in/libgcc.apk -C /out"]
 		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]

@@ -5,10 +5,10 @@ alpine = (#import "linux/dist/alpine")
 debian = (#import "linux/dist/debian")
 
 /// downloadBudget is the ceiling a fetch or an unpack runs under: it is
-/// I/O-bound, so one core and 1.5 GiB are enough. The enclosing target's
-/// timeout still bounds the step.
+/// I/O-bound, so one core and 2 GiB are enough, including the VM's host
+/// overhead. The enclosing target's timeout still bounds the step.
 downloadBudget = (b.Cost {
-	.memory  = 1610612736
+	.memory  = 2147483648
 	.cpu     = 1000000
 	.timeout = 0
 })
@@ -165,7 +165,7 @@ fetchEnv = ((#List String) [
 fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap Pin pin)
 	jc  = dc.jobs
-	res = (linux.amd64_cspawn jc (b.budget jc) {
+	res = (linux.amd64 jc (b.budget jc) {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", fetchScript]
 		.env     = (#concat p.env fetchEnv)
@@ -275,7 +275,7 @@ spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CS
 	rustcTool = (rustcDist ctx)
 	cargoTool = (cargoDist ctx)
 
-	(linux.amd64_cspawn ctx.jc ctx.budget {
+	(linux.amd64 ctx.jc ctx.budget {
 		.init    = (linux.initPath init_path)
 		.args    = args
 		.env     = (#concat ctx.env cmdEnv)

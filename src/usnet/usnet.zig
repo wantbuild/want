@@ -58,6 +58,9 @@ pub const Transport = struct {
     /// send delivers one raw IPv4 packet toward the guest. Best-effort: a full
     /// queue drops the packet.
     sendFn: *const fn (ctx: ?*anyopaque, fd: std.posix.fd_t, pkt: []const u8) void,
+    /// flushFn, when set, retries queued guest-bound packets (for transports
+    /// that queue rather than drop when the guest has no RX buffers).
+    flushFn: ?*const fn (ctx: ?*anyopaque) void = null,
 
     fn recv(self: Transport, buf: []u8) anyerror!?usize {
         return self.recvFn(self.ctx, self.fd, buf);
@@ -65,6 +68,10 @@ pub const Transport = struct {
 
     fn send(self: Transport, pkt: []const u8) void {
         self.sendFn(self.ctx, self.fd, pkt);
+    }
+
+    fn flush(self: Transport) void {
+        if (self.flushFn) |f| f(self.ctx);
     }
 };
 
@@ -325,6 +332,8 @@ const TcpFlow = struct {
     host_eof: bool = false,
     guest_fin: bool = false,
     fin_sent: bool = false,
+    fin_acked: bool = false,
+    fin_seq: u32 = 0,
     host_write_shutdown: bool = false,
     last_send_ms: i64 = 0,
     rto_ms: i64 = RTO_INIT_MS,
@@ -409,6 +418,7 @@ const Proxy = struct {
     fn loop(self: *Proxy) !void {
         var events: [64]linux.epoll_event = undefined;
         while (true) {
+            self.transport.flush();
             const n = linux.epoll_wait(self.epfd, &events, events.len, 200);
             if (linux.errno(n) == .INTR) continue;
             try check(n);
@@ -630,6 +640,7 @@ const Proxy = struct {
                 try f.to_host.appendSlice(self.alloc, payload);
                 f.rcv_nxt +%= @intCast(payload.len);
                 try self.flushToHost(f);
+                if (f.state == .closed) return;
                 try self.sendTcpFlags(f, TCP_ACK, f.snd_nxt, f.rcv_nxt);
             } else {
                 // Retransmit or out-of-order: re-acknowledge what we have.
@@ -644,6 +655,7 @@ const Proxy = struct {
                 f.rcv_nxt +%= 1;
                 f.guest_fin = true;
                 try self.flushToHost(f);
+                if (f.state == .closed) return;
                 try self.sendTcpFlags(f, TCP_ACK, f.snd_nxt, f.rcv_nxt);
                 try self.maybeFinish(f);
             }
@@ -684,10 +696,12 @@ const Proxy = struct {
     }
 
     fn processAck(self: *Proxy, f: *TcpFlow, ack: u32) !void {
+        if (f.state == .closed) return;
         if (seqBefore(ack, f.snd_una) or seqBefore(f.snd_nxt, ack)) return;
         const acked: usize = @intCast(ack -% f.snd_una);
         if (acked == 0) return;
         f.snd_una = ack;
+        if (f.fin_sent and !seqBefore(ack, f.fin_seq +% 1)) f.fin_acked = true;
         f.tx_start += acked;
         if (f.tx_start >= f.tx.items.len) {
             f.tx.clearRetainingCapacity();
@@ -702,7 +716,7 @@ const Proxy = struct {
     }
 
     fn flushToHost(self: *Proxy, f: *TcpFlow) !void {
-        if (!f.host_connected) return;
+        if (f.state == .closed or !f.host_connected) return;
         while (f.to_host_start < f.to_host.items.len) {
             const data = f.to_host.items[f.to_host_start..];
             const n = linux.write(f.host_fd, data.ptr, data.len);
@@ -727,6 +741,7 @@ const Proxy = struct {
     /// buffer within the guest's advertised window, then transmits any bytes
     /// that have not yet been sent.
     fn pumpHostToGuest(self: *Proxy, f: *TcpFlow) anyerror!void {
+        if (f.state == .closed) return;
         const window: usize = @max(@as(usize, f.guest_wnd), 1);
         var consumed: usize = 0;
         while (f.from_host.items.len - consumed > 0) {
@@ -768,20 +783,27 @@ const Proxy = struct {
     }
 
     fn maybeFinish(self: *Proxy, f: *TcpFlow) !void {
+        if (f.state == .closed) return;
         if (f.guest_fin and !f.host_write_shutdown and f.to_host.items.len == f.to_host_start) {
             _ = linux.shutdown(f.host_fd, linux.SHUT.WR);
             f.host_write_shutdown = true;
         }
-        if (f.host_eof and !f.fin_sent and f.tx.items.len == f.tx_start) {
+        if (f.host_eof and !f.fin_sent and f.tx.items.len == f.tx_start and f.from_host.items.len == 0) {
+            const seq = f.snd_nxt;
             f.snd_nxt +%= 1;
-            try self.sendTcpFlags(f, TCP_FIN | TCP_ACK, f.snd_nxt -% 1, f.rcv_nxt);
+            f.fin_seq = seq;
+            f.fin_acked = false;
+            try self.sendTcpFlags(f, TCP_FIN | TCP_ACK, seq, f.rcv_nxt);
             f.snd_sent = f.snd_nxt;
             f.fin_sent = true;
+            f.last_send_ms = self.now;
+            f.rto_ms = RTO_INIT_MS;
             f.state = .fin_wait;
         }
     }
 
     fn onTcpHostEvent(self: *Proxy, f: *TcpFlow, events: u32) !void {
+        if (f.state == .closed) return;
         if ((events & linux.EPOLL.OUT) != 0) {
             if (!f.host_connected) {
                 var err: i32 = 0;
@@ -791,6 +813,7 @@ const Proxy = struct {
                 f.host_connected = true;
             }
             try self.flushToHost(f);
+            if (f.state == .closed) return;
         }
         if ((events & (linux.EPOLL.IN | linux.EPOLL.HUP | linux.EPOLL.ERR)) != 0) {
             try self.readHost(f);
@@ -810,7 +833,7 @@ const Proxy = struct {
     }
 
     fn readHost(self: *Proxy, f: *TcpFlow) anyerror!void {
-        if (f.read_paused or f.in_read_host) return;
+        if (f.state == .closed or f.read_paused or f.in_read_host) return;
         f.in_read_host = true;
         defer f.in_read_host = false;
 
@@ -829,9 +852,9 @@ const Proxy = struct {
                         stop = true;
                         break;
                     },
-                    else => return self.abortTcp(f, false),
+                    else => return self.abortTcp(f, true),
                 }
-                if (n > buf.len) return self.abortTcp(f, false);
+                if (n > buf.len) return self.abortTcp(f, true);
                 if (n == 0) {
                     // EOF: nothing more will ever arrive; do not loop again.
                     f.host_eof = true;
@@ -864,6 +887,7 @@ const Proxy = struct {
         f.state = .closed;
         _ = self.by_fd.remove(f.host_fd);
         _ = linux.close(f.host_fd);
+        f.host_fd = -1;
         _ = self.tcp.remove(f.key);
         self.dead.append(self.alloc, f) catch {
             freeTcp(self.alloc, f);
@@ -893,6 +917,10 @@ const Proxy = struct {
                     try self.sendTcpData(f, f.snd_una +% @as(u32, @intCast(off)), f.rcv_nxt, seg);
                     off += seg.len;
                 }
+                f.last_send_ms = self.now;
+                f.rto_ms = @min(f.rto_ms * 2, RTO_MAX_MS);
+            } else if (f.fin_sent and !f.fin_acked and self.now - f.last_send_ms >= f.rto_ms) {
+                try self.sendTcpFlags(f, TCP_FIN | TCP_ACK, f.fin_seq, f.rcv_nxt);
                 f.last_send_ms = self.now;
                 f.rto_ms = @min(f.rto_ms * 2, RTO_MAX_MS);
             }

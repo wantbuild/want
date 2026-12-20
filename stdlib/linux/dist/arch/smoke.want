@@ -47,7 +47,7 @@ echo smoke ok >> $out
 // for the fixture. The wantfile's VM session runs under the build's full
 // budget; only the containers it spawns get less.
 smokeBudget = (build.Cost {
-	.memory  = 2147483648
+	.memory  = 3221225472
 	.cpu     = 1000000
 	.timeout = 0
 })
@@ -81,7 +81,7 @@ smokeBudget = (build.Cost {
 	// Build the package, then validate it with pacman in a second Arch
 	// container.  A failure in either container faults the target.
 	pkg = (arch.packageWith jc smokeBudget m)
-	res = (linux.amd64_cspawn jc smokeBudget {
+	res = (linux.amd64 jc smokeBudget {
 		.init    = (linux.initPath "/usr/bin/bash")
 		.args    = ["bash", "-c", smokeScript]
 		.env     = [

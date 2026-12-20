@@ -116,14 +116,18 @@ The PathSet constructors used in `.input` and `.output`:
 - `suffix s -> Set`: every path ending in `s`.
 
 ## `linux`
-The Linux container executor (`stdlib/linux`).
+The Linux container facade over the machine-mode VM executor (`stdlib/linux`).
+Container process streams are attached as named VM character devices.
 
-- `run jc cspec -> CSpawnResult`: run a container described by `cspec`, and
-  return its exit code plus the tree captured from its output mount.
+- `amd64 jc budget cspec -> CSpawnResult`: run a container described by `cspec`
+  through `vm.amd64`, and return its exit code plus the tree captured from its
+  output mount.
+- `amd64Task jc cspec -> vm.AMD64Task`: build the underlying VM task for a
+  caller that spawns it directly (for example to collect its job logs).
 - `CSpec`: the container description: `init`, `args`, `env`, `wd`, `mounts`,
   `network`, `stdin`, `stderr`, `stdout`.
-- `initMemfd fs`: run an executable from a flat single-file FS (copied into an
-  anonymous memfd).
+- `initMemfd fs`: run an executable from a flat single-file FS (copied into a
+  writable tmpfs inside the guest).
 - `initPath p`: run the executable already at path `p` inside the container.
 - Mount sources: `snapshot fs` (read-only), `output`, `emptyDir`, `tmpfs n`,
   `drive n`, `overlay rlayer wlayer` (lower may be a `snapshot`/`drive`; upper
@@ -131,8 +135,8 @@ The Linux container executor (`stdlib/linux`).
   `cgroup2fs`, `devpts`.
 - `mount dst src -> Mount`: pin a source at a container path.
 - `net name backend`, `loopback`, `private`, `internet cap`: network interfaces.
-- stdio: `stdinNull`, `stdin ctx`, `stdout ctx`, `stderr ctx`, `outputLog`,
-  `outputClosed`, `stdinClosed`.
+- process streams: `stdinNull`, `stdin ctx`, `stdout ctx`, `stderr ctx`,
+  `outputLog`, `outputClosed`, `stdinClosed`.
 - `fileAtPath jc root path -> FS`: pull a file out of a container tree.
 
 ## `linux/dist/alpine`
@@ -405,30 +409,25 @@ package): `Version`, `LATEST`, `v1_99_1`, `Platform`, `x86_64_linux`,
 `tarballName`, `topDir`, `url`, `rustcDist`, `cargoDist`, and `stdDist`.
 
 ## `vm`
-Boots hardware virtual machines through the `vm.amd64` executor
-(see `doc/23_Executors.md`).  Runs need a KVM host and QEMU
+Boots hardware virtual machines through QEMU via `vm.amd64`, `vm.arm64`, and
+`vm.riscv64` (see `doc/23_Executors.md`). Runs need a KVM host matching the
+guest architecture (other architectures use TCG emulation) and QEMU
 (the `WANT_QEMU` directory or `PATH`).
 
-- `run jc task -> VmResult`: boot an `AMD64Task` and return crosvm's status
-  and the run's output.  A non-zero status faults the build instead of
-  returning a result, so a failed run is never cached.
-- `AMD64Task`: `kernel` and `initrd` (flat single-file trees; `some fs` wraps
-  an initrd), `kargs` (extra kernel command line arguments), `block` devices
-  (`.raw` / `.qcow2` / `.output`), and `fs` shares (`.snapshot` / `.output`).
-  The guest sees disks as `vda`, `vdb`, ... and shares tagged `fs0`, `fs1`,
-  ... in list order; a read-write input device is a fresh copy per run.
-- A task may declare at most one output, created empty for the run:
-  `outputDisk size` attaches a fresh disk, `outputShare size` a fresh
-  directory.  When the guest stops, `run` captures it as
-  `Output{ block = FS | virtiofs = FS | none }`: a disk image or a tree,
-  content-addressed like any other FS.
-- Every run attaches a vhost-user-console device whose ports are named
-  `stdout` and `stderr`.  A guest init that opens the named ports (the `vmzig`
-  init does) gets the process's two streams in the job's `stdout` and `stderr`
-  logs; the kernel serial console and crosvm's diagnostics go to `console` and
-  `vmm`.
-- `snapshotShare fs` shares a stored tree read-only.
-- `stdlib/vm/smoke.want` boots a downloaded kernel end to end (see DEV.md).
+- `amd64 jc budget task`, `arm64 ...`, `riscv64 ... -> VmResult`: boot a VM from
+  an `AMD64Task`-shaped machine task and return its status and captured outputs.
+- `AMD64Task`: `kernel`, `kargs`, `initrd`, `devices`, `qemu_stdout`,
+  `qemu_stderr`, and `outputs`. Devices are `fsDevice` (`virtiofs` shares over
+  the unified `FS` spec), `netDevice`, block devices, shared memory, and
+  `charDevice` named character devices backed by a log, discard, or host port.
+- `FS`: `scratch size`, `snapshot fs`, `overlayFS lower write`, `port p`,
+  `cacheFS name max_size`, with helpers `snapshot`, `output`, `drive`, `cache`,
+  and `port`.
+- A task may select writable devices in `.outputs`; a captured virtiofs share
+  becomes a tree via `vm.outputTree res i`, while a block output is a flat disk
+  segment.
+- `linux.kernel` supplies a pinned amd64 kernel; `linux.minimalInitrd` combines
+  a caller overlay with busybox. See the [VM skill](./../stdlib/vm/SKILL.md).
 
 ## `vm/wasm`
 Runs an arbitrary WebAssembly program inside the dnu usermode guest

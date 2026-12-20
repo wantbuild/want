@@ -73,9 +73,10 @@ done
 /// cached input; a whole-budget claim here would make the parent target's
 /// claim sum (this fetch plus the zig container's whole-budget claim) exceed
 /// the root budget and fail admission with ResourceLimitExceeded. A small,
-/// non-zero claim is enough because the install is bounded and cached.
+/// non-zero claim is enough because the install is bounded and cached; 3 GiB
+/// leaves the guest room for apk plus the VM's host overhead.
 snapshotBudget = (b.Cost {
-	.memory  = 2147483648
+	.memory  = 3221225472
 	.cpu     = 8000000
 	.timeout = 0
 })
@@ -88,7 +89,7 @@ snapshotBudget = (b.Cost {
 .fetchQemu = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	p   = (#unwrap Pin pin)
 	jc  = dc.jobs
-	res = (linux.amd64_cspawn jc snapshotBudget {
+	res = (linux.amd64 jc snapshotBudget {
 		.init    = (linux.initPath "/bin/sh")
 		.args    = ["/bin/sh", "-c", installScript]
 		.env     = ["PATH=/sbin:/usr/sbin:/bin:/usr/bin", "HOME=/tmp", "TMPDIR=/tmp"]

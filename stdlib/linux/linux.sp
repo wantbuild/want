@@ -170,12 +170,23 @@ mount -t devtmpfs dev /dev 2>/dev/null
 poweroff -f
 `)
 
+holdInit = (String `#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sys /sys 2>/dev/null
+mount -t devtmpfs dev /dev 2>/dev/null
+echo "want-hold-ready" > /dev/console 2>/dev/null || echo "want-hold-ready"
+exec sleep 3600
+`)
+
 consoleInit = (String `#!/bin/busybox sh
 /bin/busybox --install -s /bin
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sys /sys 2>/dev/null
 mount -t devtmpfs dev /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm /dev/mqueue 2>/dev/null
 for m in virtio virtio_ring virtio_pci virtio_console; do modprobe $m 2>/dev/null; done
 stdin_dev=; stdout_dev=; stderr_dev=
 for a in 1 2 3 4 5 6 7 8 9 10; do
@@ -244,6 +255,7 @@ overlayOf = \(jc: build.JobCtx, script: String) build.FS {
 	files = (build.fsAssemble jc [
 		(build.ent "vmlinuz" (kernel jc)),
 		(build.ent "initramfs" (initrd jc (overlayOf jc poweroffInit))),
+		(build.ent "hold-initramfs" (initrd jc (overlayOf jc holdInit))),
 		(build.ent "console-initramfs" (initrd jc (overlayOf jc consoleInit))),
 		(build.ent "net-initramfs" (initrd jc (overlayOf jc netInit))),
 		(build.ent "arm64-vmlinuz" (arm64Kernel jc)),
@@ -253,6 +265,7 @@ overlayOf = \(jc: build.JobCtx, script: String) build.FS {
 	env   = [
 		(#concat "WANT_TEST_VM_KERNEL=" (#concat dir "/vmlinuz")),
 		(#concat "WANT_TEST_VM_INITRD=" (#concat dir "/initramfs")),
+		(#concat "WANT_TEST_VM_HOLD_INITRD=" (#concat dir "/hold-initramfs")),
 		(#concat "WANT_TEST_VM_CONSOLE_INITRD=" (#concat dir "/console-initramfs")),
 		(#concat "WANT_TEST_VM_NET_INITRD=" (#concat dir "/net-initramfs")),
 		(#concat "WANT_TEST_VM_ARM64_KERNEL=" (#concat dir "/arm64-vmlinuz")),
@@ -597,7 +610,7 @@ runScript = \(cspec: CSpec) String {
 		env,
 		prep,
 		"set --", args, "\n",
-		"shift 2>/dev/null || true\n",
+		"shift 1 2>/dev/null || true\n",
 		"exec ", (shellQuote arg0), " \"$@\"\n",
 	]))
 }
@@ -657,11 +670,13 @@ rootFS = \(jc: build.JobCtx, cspec: CSpec) build.FS {
 vmPrelude = (String `#!/bin/busybox sh
 /bin/busybox --install -s /bin
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mkdir -p /proc /sys /dev /tmp /run
 mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sys /sys 2>/dev/null
 mount -t devtmpfs dev /dev 2>/dev/null
 for m in virtio virtio_ring virtio_pci virtio_console virtio_net virtiofs fuse overlay; do modprobe $m 2>/dev/null; done
-echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null
+{ echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6; } 2>/dev/null
+ip link set lo up 2>/dev/null
 ip link set eth0 up 2>/dev/null
 ip addr add 10.0.2.15/24 dev eth0 2>/dev/null
 ip route add default via 10.0.2.2 2>/dev/null
@@ -670,30 +685,45 @@ for a in 1 2 3 4 5 6 7 8 9 10; do
   for p in /sys/class/virtio-ports/*; do [ -e "$p/name" ] || continue; n=$(cat "$p/name" 2>/dev/null) || continue; case "$n" in stdin) stdin_dev="/dev/${p##*/}";; stdout) stdout_dev="/dev/${p##*/}";; stderr) stderr_dev="/dev/${p##*/}";; esac; done
   [ -n "$stdout_dev" ] && [ -n "$stderr_dev" ] && break; sleep 0.1
 done
-[ -n "$stdin_dev" ] && exec 0<"$stdin_dev"
-[ -n "$stdout_dev" ] && exec 1>"$stdout_dev"
-[ -n "$stderr_dev" ] && exec 2>"$stderr_dev"
+if [ -n "$stdin_dev" ]; then exec 0<"$stdin_dev"; else exec 0</dev/null; fi
+if [ -n "$stdout_dev" ]; then exec 1>"$stdout_dev"; else exec 1>/dev/null; fi
+if [ -n "$stderr_dev" ]; then exec 2>"$stderr_dev"; else exec 2>/dev/null; fi
 mkdir -p /newroot
-mount -t virtiofs -o writeback root /newroot 2>/dev/null || mount -t virtiofs root /newroot || echo "prelude: root mount FAILED"
-mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/dev/pts /newroot/tmp /newroot/run
-mount --move /proc /newroot/proc 2>/dev/null
-mount --move /sys /newroot/sys 2>/dev/null
+if ! mount -t virtiofs -o writeback root /newroot 2>/dev/null; then
+  if ! mount -t virtiofs root /newroot 2>/dev/null; then
+    printf 'WANT-EXIT:125\n' > /dev/console 2>/dev/null || printf 'WANT-EXIT:125\n' > /dev/ttyS0
+    sync
+    poweroff -f
+  fi
+fi
+mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/dev/pts /newroot/dev/shm /newroot/dev/mqueue /newroot/tmp /newroot/run /newroot/etc /newroot/sys/fs/cgroup /newroot/.oldroot
+mount --bind /proc /newroot/proc 2>/dev/null
+mount --bind /sys /newroot/sys 2>/dev/null
 mount --bind /dev /newroot/dev 2>/dev/null
 mount -t devpts devpts /newroot/dev/pts 2>/dev/null
-mount -t tmpfs tmpfs /newroot/tmp 2>/dev/null
-mount -t tmpfs tmpfs /newroot/run 2>/dev/null
+mount -t tmpfs tmpfs /newroot/dev/shm 2>/dev/null
+mount -t cgroup2 none /newroot/sys/fs/cgroup 2>/dev/null
+mount -t mqueue mqueue /newroot/dev/mqueue 2>/dev/null
 if [ -f /newroot/init.bin ]; then cp /newroot/init.bin /newroot/tmp/.want-init 2>/dev/null; chmod 755 /newroot/tmp/.want-init 2>/dev/null; fi
-mkdir -p /newroot/etc 2>/dev/null
 rm -f /newroot/etc/resolv.conf 2>/dev/null
 printf 'nameserver 1.1.1.1\n' > /newroot/etc/resolv.conf 2>/dev/null
+# Keep the initramfs busybox reachable for sync/poweroff, then pivot_root
+# rather than chroot: a chrooted root cannot unshare a user namespace, which
+# breaks nested containers (nnc spawn, podman-in-container).
+exec 8< /
+mount --make-rprivate / 2>/dev/null
 cd /newroot
-chroot . /run.sh
+pivot_root . .oldroot
+umount -l /.oldroot 2>/dev/null
+rmdir /.oldroot 2>/dev/null
+BB=/proc/self/fd/8/bin/busybox
+/bin/sh /run.sh &
+child=$!
+wait "$child"
 status=$?
-if [ "$status" = "0" ]; then
-	sync
-	poweroff -f
-fi
-exit "$status"
+printf 'WANT-EXIT:%s\n' "$status" > /dev/console 2>/dev/null || printf 'WANT-EXIT:%s\n' "$status" > /dev/ttyS0
+$BB sync 2>/dev/null || sync 2>/dev/null
+$BB poweroff -f 2>/dev/null || poweroff -f
 `)
 
 isGuestMount = \(m: Mount) #Bit {
@@ -712,6 +742,8 @@ fsMountOf = \(jc: build.JobCtx, m: Mount) (#List vm.FSMount) {
 		0  => [(vm.mount m.dst (vm.snapshot (src 0)))],
 		1  => [(vm.mount m.dst (vm.output (vm.none) (B64 8589934592)))],
 		2  => [(vm.mount m.dst (vm.port (src 2)))],
+		3  => [(vm.mount m.dst (vm.drive (vm.none) (B64 0)))],
+		8  => [(vm.mount m.dst (vm.drive (vm.none) (B64 4294967296)))],
 		11 => [(vm.mount m.dst (vm.drive (vm.none) (src 11)))],
 		12 => [(vm.mount m.dst (vm.cache (vm.none) (src 12)))],
 		13 => [(vm.mount m.dst (vm.drive (srcFS (#unwrap MountSrc ((src 13) 0))) (B64 8589934592)))],
@@ -738,6 +770,74 @@ vmNetDevices = \(net: (#List NetworkConfig)) (#List vm.DeviceMount) {
 	(#map net \(n: NetworkConfig) vm.DeviceMount {(vm.netDevice (vmNet n))})
 }
 
+vmCharIn = \(i: Input) (#List vm.DeviceMount) {
+	(#match (#which i) {
+		1 => [(vm.charDevice "stdin" {.port = (i 1)})],
+		2 => [(vm.charDevice "stdin" {.port = (i 2)})],
+		_ => [],
+	})
+}
+
+vmCharOut = \(name: String, o: Output) (#List vm.DeviceMount) {
+	(#match (#which o) {
+		1 => [(vm.charDevice name {.log = name})],
+		2 => [(vm.charDevice name {.port = (o 2)})],
+		_ => [],
+	})
+}
+
+vmCharDevices = \(cspec: CSpec) (#List vm.DeviceMount) {
+	(#concat
+		(vmCharIn cspec.stdin)
+		(#concat
+			(vmCharOut "stdout" cspec.stdout)
+			(vmCharOut "stderr" cspec.stderr)))
+}
+
+digitOf = \(b: Byte) B32 {
+	(#match b {
+		48 => 0, 49 => 1, 50 => 2, 51 => 3, 52 => 4,
+		53 => 5, 54 => 6, 55 => 7, 56 => 8, 57 => 9,
+		_  => 255,
+	})
+}
+
+mul10 = \(x: B32) B32 {
+	x2 = (#add x x)
+	x4 = (#add x2 x2)
+	x8 = (#add x4 x4)
+	(#add x8 x2)
+}
+
+parseDigits = \(s: String, i: B32, n: B32, acc: B32) B32 {
+	(#match i {
+		n => acc,
+		_ => {
+			d = (digitOf (s i))
+			(#match d {
+				255 => acc,
+				_ => (#apply self ((#Product String B32 B32 B32) {s, (#add i 1), n, (#add (mul10 acc) d)})),
+			})
+		},
+	})
+}
+
+parseExit = \(s: String) B8 {
+	marker = "WANT-EXIT:"
+	idx    = (str.index s marker)
+	code   = (#match (#which idx) {
+		1 => {
+			start = (#add (idx 1) (str.len marker))
+			(parseDigits s start (str.len s) 0)
+		},
+		_ => (B32 1),
+	})
+	(#match code {
+		0 => (B8 0),
+		_ => (B8 1),
+	})
+}
+
 vmResultRoot = \(cspec: CSpec, vres: vm.VmResult) OutputRoot {
 	outs = (#filter cspec.mounts \(m: Mount) #Bit {
 		src = m.src
@@ -746,8 +846,8 @@ vmResultRoot = \(cspec: CSpec, vres: vm.VmResult) OutputRoot {
 	})
 
 	(#match (#listlen outs) {
-		0 => {.none = {}},
-		_ => {.root = (vm.outputTree vres 0)},
+		0 => (OutputRoot {.none = {}}),
+		_ => (OutputRoot {.root = (vm.outputTree vres 0)}),
 	})
 }
 
@@ -782,40 +882,45 @@ vmOutputs = \(mounts: (#List Mount)) (#List vm.Output) {
 }
 
 vmTask = \(jc: build.JobCtx, cspec: CSpec) vm.AMD64Task {
-	{.kernel = (kernel jc) .kargs = [] .initrd = (vm.some (minimalInitrd jc (build.fsAssemble jc [(build.ent "init" (build.file jc vmPrelude 0o100755))]))) .devices = (#concat (vm.fsDevice (#concat [(vm.mount "/" (vm.drive (vm.some (build.merge jc [(rootFS jc cspec), (specTree jc cspec)])) (B64 0)))] (vmDiskMounts jc cspec.mounts))) (vmNetDevices cspec.network)) .qemu_stdout = {.log = "vmm"} .qemu_stderr = {.log = "vmm"} .outputs = (vmOutputs cspec.mounts)}
+	devs = (#concat
+		(#concat
+			(vm.fsDevice (#concat [(vm.mount "/" (vm.drive (vm.some (build.merge jc [(rootFS jc cspec), (specTree jc cspec)])) (B64 0)))] (vmDiskMounts jc cspec.mounts)))
+			(vmNetDevices cspec.network))
+		(vmCharDevices cspec))
+	{.kernel = (kernel jc) .kargs = [] .initrd = (vm.some (minimalInitrd jc (build.fsAssemble jc [(build.ent "init" (build.file jc vmPrelude 0o100755))]))) .devices = devs .qemu_stdout = {.log = "vmm"} .qemu_stderr = {.log = "vmm"} .outputs = (vmOutputs cspec.mounts)}
 }
 
-/// amd64_cspawn runs an amd64 container through the legacy linux.cspawn
-/// executor. The op and task ABI are unchanged; this explicit name separates
-/// it from the machine-mode VM backend.
-.amd64_cspawn = \(jc: build.JobCtx, budget: build.Cost, cspec: CSpec) CSpawnResult {
-	(#unwrap CSpawnResult (build.await
-		jc
-		(build.spawn jc budget
-		(build.SmallString "linux.cspawn")
-		(#anyValue cspec)
-		)
-	))
-}
-
-/// amd64_cspawn_tree returns only the legacy container's output tree. It is
-/// intended for download.checked, whose content audit is the acceptance test.
-.amd64_cspawn_tree = \(jc: build.JobCtx, budget: build.Cost, cspec: CSpec) build.FS {
-	res = (#unwrap CSpawnResult (build.await
-		jc
-		(build.spawn jc budget
-		(build.SmallString "linux.cspawn")
-		(#anyValue cspec)
-		)
-	))
-	((res 1) 1)
+/// amd64Task builds the machine-mode VM task for cspec, for callers that need
+/// to spawn it directly (for example to collect its job logs).
+.amd64Task = \(jc: build.JobCtx, cspec: CSpec) vm.AMD64Task {
+	(vmTask jc cspec)
 }
 
 /// amd64 runs an amd64 container through the machine-mode VM executor.
 .amd64 = \(jc: build.JobCtx, budget: build.Cost, cspec: CSpec) CSpawnResult {
-	vres = (vm.amd64 jc budget (vmTask jc cspec))
+	task    = (vmTask jc cspec)
+	id      = (build.spawn jc budget (build.SmallString "vm.amd64") (#anyValue task))
+	vres    = (#unwrap vm.VmResult (build.await jc id))
+	// Force the await before reading the job's console: Spore bindings are
+	// lazy, and the result fields are evaluated in declaration order.
+	_ = vres
+	console = (build.collectJobLogs jc id (build.SmallString "console"))
 
-	{.exit_code = (vres 0) .output = (vmResultRoot cspec vres)}
+	(CSpawnResult {
+		.exit_code = (parseExit console)
+		.output    = (vmResultRoot cspec vres)
+	})
+}
+
+/// amd64_cspawn is the legacy name for amd64, kept as an alias.
+.amd64_cspawn = \(jc: build.JobCtx, budget: build.Cost, cspec: CSpec) CSpawnResult {
+	(amd64 jc budget cspec)
+}
+
+/// amd64_cspawn_tree is the legacy output-tree-only name for amd64.
+.amd64_cspawn_tree = \(jc: build.JobCtx, budget: build.Cost, cspec: CSpec) build.FS {
+	res = (amd64 jc budget cspec)
+	((res 1) 1)
 }
 
 /// fileAtPath pulls a single file out of a container FS/rootfs as a flat

@@ -696,7 +696,7 @@ fn testNode(state: State, op: []const u8, children: []const Node) Node {
 test "snapshot counts every node at every depth" {
     var kids = [_]Node{
         testNode(.ok, "want.pick", &.{}),
-        testNode(.failed, "linux.cspawn", &.{}),
+        testNode(.failed, "vm.amd64", &.{}),
     };
     var roots = [_]Node{
         testNode(.spawned, "want.init", &.{}),
