@@ -269,6 +269,7 @@ export fn bootMain() callconv(.c) noreturn {
     };
     const config = Config{
         .arena = @alignCast(arena[arena_used..]),
+        .arena_zeroed = true,
         .page_bytes = mach.Space.PAGE_BYTES,
         .max_cores = max_cores,
         .devices = &devices,

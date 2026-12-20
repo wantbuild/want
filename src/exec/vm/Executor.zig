@@ -14,6 +14,7 @@ const stores = @import("stores");
 const myccanon = @import("myccanon");
 const wantfs = @import("wantfs");
 const qemu = @import("qemu");
+const kvm = @import("kvm");
 const cache_dir = @import("../cache_dir.zig");
 const vhost_net = @import("vhost_net.zig");
 const vhost_fs = @import("vhost_fs.zig");
@@ -358,6 +359,26 @@ pub const Executor = struct {
             break :blk 0;
         } else 0;
 
+        // Give usermode tasks one virtual core per core in their CPU budget,
+        // capped by the board's hart count; other architectures keep one.
+        const guest_cores: u32 = if (boot_arch == .amd64) blk: {
+            const cpu_budget = if (budget.cpu == 0) sys.cpu_per_core else budget.cpu;
+            break :blk @intCast(std.math.clamp(cpu_budget / sys.cpu_per_core, 1, boot.max_cores));
+        } else 1;
+
+        // A native single-core amd64 usermode guest can boot directly under
+        // KVM when QEMU was not explicitly forced. The KVM backend is amd64
+        // only, so arm64/riscv64 guests (and non-x86-64 hosts) stay on QEMU;
+        // multi-vCPU AP bring-up is not ported yet either.
+        const kvm_arch: ?kvm.GuestArch = switch (boot_arch) {
+            .amd64 => .amd64,
+            .riscv64 => .riscv64,
+            else => null,
+        };
+        const use_direct = self.qemu_path == null and guest_cores == 1 and
+            (if (kvm_arch) |a| kvm.availableFor(io, a) else false);
+        const result_phys: u64 = if (use_direct) ram_top - 4096 else 0;
+
         // Fold in the boot handoff: a usermode program reaches the resources
         // the boot owns through `launch.InitConfig`, and never names its
         // address.
@@ -375,31 +396,10 @@ pub const Executor = struct {
             .scratch_bytes = scratch_bytes,
             .high_scratch_bytes = high_scratch_bytes,
             .entropy = std.mem.readInt(u64, &entropy_bytes, .little),
+            .cores = guest_cores,
+            .result_phys = result_phys,
         });
         const user_image = try boot.userImage(alloc, boot_arch, configured, boot.handoff_va);
-        // Give usermode tasks one virtual core per core in their CPU budget,
-        // capped by the board's hart count; other architectures keep one.
-        const guest_cores: u32 = if (boot_arch == .amd64) blk: {
-            const cpu_budget = if (budget.cpu == 0) sys.cpu_per_core else budget.cpu;
-            break :blk @intCast(std.math.clamp(cpu_budget / sys.cpu_per_core, 1, boot.max_cores));
-        } else 1;
-        const image = try boot.createBootImage(boot_elf, user_image, .{
-            .arch = boot_arch,
-            .ram_bytes = ram_bytes,
-            .shared_ram = ram_path,
-            .serial = serial_arg,
-            .cores = guest_cores,
-        });
-        const qemu_bin = try qemu.resolveBinary(alloc, io, arch, self.qemu_path);
-        const argv = try image.qemuArgs(alloc, job_dir, io, qemu_bin);
-        const vmm_log = jc.openLog(sys.logName("vmm")).file_writer.file;
-        const child = proc.spawnChild(io, alloc, argv, vmm_log, vmm_log) catch |err| switch (err) {
-            error.FileNotFound => return error.QemuNotFound,
-            else => return err,
-        };
-        jc.kill_pgid().store(child.pid, .seq_cst);
-        defer jc.kill_pgid().store(0, .seq_cst);
-
         const ram_handle: std.posix.fd_t = ram_fd orelse (ram_file orelse return error.MmapFailed).handle;
         const ram = std.posix.mmap(null, @intCast(ram_bytes), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, ram_handle, 0) catch return error.MmapFailed;
         defer std.posix.munmap(ram);
@@ -437,21 +437,87 @@ pub const Executor = struct {
         for (servers.items) |*srv| group.async(io, serveUsermodeFs, .{ io, srv });
         for (http_servers.items) |*srv| group.async(io, http_dev.serveHttp, .{ io, srv });
 
-        const term = try child.wait(io);
-        group.cancel(io);
-        group.await(io) catch {};
-
-        // The boot's shutdown hook framed the final thread on the serial file.
         var final: UThread = .{};
-        {
+        if (use_direct) {
+            // Prepare the guest RAM in the parent, then fork a child that
+            // creates the VM in its own address space (KVM rejects a VM created
+            // in another process's mm). The child shares the RAM mapping the
+            // parent serves device regions from, only issues raw KVM ioctls,
+            // and writes the serial stream to serial.log. Its process group is
+            // the job's cancellation handle.
+            var mem = try kvm.Memory.init(ram, ram_bytes);
+            const entry = try mem.loadElf(alloc, boot_elf, true);
+            const plan = try launch.encodeLayout(alloc, user_image);
+            defer alloc.free(plan);
+            try mem.writePhys(cfg.plan_addr, plan);
+            for (user_image.mounts) |m| switch (m.src) {
+                .seeded => |s| try mem.writePhys(s.phys, s.data),
+                else => {},
+            };
+
+            var serial_file = try job_dir.createFile(io, serial_rel, .{ .truncate = true });
+            const child_ctx = KvmChildCtx{
+                .ram = ram,
+                .ram_bytes = ram_bytes,
+                .entry = entry,
+                .serial_fd = serial_file.handle,
+            };
+            const child = proc.spawnFork(io, &child_ctx, kvmChildMain) catch |err| {
+                serial_file.close(io);
+                return err;
+            };
+            serial_file.close(io);
+            jc.kill_pgid().store(child.pid, .seq_cst);
+            defer jc.kill_pgid().store(0, .seq_cst);
+            const term = try child.wait(io);
+            group.cancel(io);
+            group.await(io) catch {};
+            var found = false;
+            if (result_phys != 0) {
+                if (mem.readPhys(result_phys, 4096)) |wire| {
+                    found = findResult(UThread, wire, &final);
+                } else |_| {}
+            }
+            if (!found) {
+                const wire = job_dir.readFileAlloc(io, serial_rel, alloc, .unlimited) catch |err| switch (err) {
+                    error.FileNotFound => return error.BadResult,
+                    else => return err,
+                };
+                defer alloc.free(wire);
+                if (!findResult(UThread, wire, &final)) return error.BadResult;
+            }
+            _ = term;
+        } else {
+            const image = try boot.createBootImage(boot_elf, user_image, .{
+                .arch = boot_arch,
+                .ram_bytes = ram_bytes,
+                .shared_ram = ram_path,
+                .serial = serial_arg,
+                .cores = guest_cores,
+            });
+            const qemu_bin = try qemu.resolveBinary(alloc, io, arch, self.qemu_path);
+            const argv = try image.qemuArgs(alloc, job_dir, io, qemu_bin);
+            const vmm_log = jc.openLog(sys.logName("vmm")).file_writer.file;
+            const child = proc.spawnChild(io, alloc, argv, vmm_log, vmm_log) catch |err| switch (err) {
+                error.FileNotFound => return error.QemuNotFound,
+                else => return err,
+            };
+            jc.kill_pgid().store(child.pid, .seq_cst);
+            defer jc.kill_pgid().store(0, .seq_cst);
+
+            const term = try child.wait(io);
+            group.cancel(io);
+            group.await(io) catch {};
+
+            // The boot's shutdown hook framed the final thread on the serial file.
             const wire = job_dir.readFileAlloc(io, serial_rel, alloc, .unlimited) catch |err| switch (err) {
                 error.FileNotFound => return error.BadResult,
                 else => return err,
             };
             defer alloc.free(wire);
             if (!findResult(UThread, wire, &final)) return error.BadResult;
+            _ = term;
         }
-        _ = term;
 
         // The guest is gone, so return its budget before capturing the output:
         // the import is host scratch that can exceed the reserve
@@ -808,6 +874,30 @@ pub const Executor = struct {
         return .{ .ok = .{ .value = value } };
     }
 };
+
+/// KvmChildCtx is what the forked direct-KVM child needs: the prepared guest
+/// RAM, the boot entry, and the serial log fd. It must stay allocation-free
+/// inside the child.
+const KvmChildCtx = struct {
+    ram: []align(4096) u8,
+    ram_bytes: u64,
+    entry: u64,
+    serial_fd: linux.fd_t,
+};
+
+/// kvmChildMain is the forked KVM child's entry. It opens /dev/kvm with raw
+/// syscalls, builds the VM in the child's mm, boots the guest, and exits 0 on
+/// poweroff. No allocation or std.Io may be used here.
+fn kvmChildMain(ctx: *const KvmChildCtx) u8 {
+    const rc = linux.open("/dev/kvm", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return 11;
+    const kvm_fd: linux.fd_t = @intCast(rc);
+    var kvm_boot = kvm.Boot.initWithFd(std.heap.page_allocator, kvm_fd, ctx.ram, ctx.ram_bytes, .{ .cores = 1 }) catch return 12;
+    kvm_boot.start(ctx.entry) catch return 13;
+    const result = kvm_boot.runFd(ctx.serial_fd) catch return 14;
+    if (!result.powered_off) return 15;
+    return 0;
+}
 
 /// findResult scans `wire` for the boot's framed final thread and, on the first
 /// valid frame, copies the `mach.Thread` bytes into `out`.

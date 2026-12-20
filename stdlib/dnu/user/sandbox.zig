@@ -77,7 +77,7 @@ pub const Sandbox = struct {
         const mem_region = @as([*]const u8, @ptrFromInt(mem_mount.dst))[0 .. @as(usize, mem_mount.len) * 4096];
         const ptt_mount = launch.findSource(boot_cfg, .cap_ptt) orelse return error.MissingRegion;
         const ptt_region = @as([*]const u8, @ptrFromInt(ptt_mount.dst))[0 .. @as(usize, ptt_mount.len) * 4096];
-        const scratch_len = launch.mountMemory(caps, io, me.cap, launch.runTokens(mem_region), launch.runTokens(ptt_region), mem_va) catch return error.MemMountFailed;
+        const scratch_len = launch.mountMemory(caps, io, me.cap, launch.runTokens(mem_region), launch.runTokens(ptt_region), boot_cfg.ptt_pages, mem_va) catch return error.MemMountFailed;
         self.pool = Pool.init((@as([*]u8, @ptrFromInt(mem_va)))[0..@intCast(scratch_len)]);
 
         self.has_fs = cfg.fs_len != 0;

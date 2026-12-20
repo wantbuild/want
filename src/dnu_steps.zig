@@ -18,6 +18,7 @@ pub const Payloads = struct {
     httpguest_riscv64: *std.Build.Step,
     github_guest_amd64: *std.Build.Step,
     cloudflare_guest_amd64: *std.Build.Step,
+    pipeguest_amd64: *std.Build.Step,
 };
 
 pub fn add(
@@ -26,6 +27,7 @@ pub fn add(
     zio: *std.Build.Module,
     exec_mod: *std.Build.Module,
     elf_mod: *std.Build.Module,
+    kvm_mod: *std.Build.Module,
     test_step: *std.Build.Step,
     test_fast_step: *std.Build.Step,
     check_step: *std.Build.Step,
@@ -457,6 +459,59 @@ pub fn add(
     const install_httpguest_amd64 = b.addInstallFile(httpguest_amd64_exe.getEmittedBin(), "bin/httpguest-amd64");
     const install_httpguest_riscv64 = b.addInstallFile(httpguest_riscv64_exe.getEmittedBin(), "bin/httpguest-riscv64");
 
+    // The pipeguest is the guest half of the direct-KVM host<->userspace Pipe
+    // test: it uses only the normal dev.Pipe API and never an IRQ capability.
+    const pipeguest_amd64_exe = b.addExecutable(.{
+        .name = "faayn-amd64-pipeguest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/dnu/testdata/pipeguest.zig"),
+            .target = amd64_user_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dnu/user", .module = user },
+                .{ .name = "dnu/svc", .module = svc },
+                .{ .name = "dnu/launch", .module = launch_mod },
+            },
+        }),
+    });
+    guest_steps.append(b.allocator, &pipeguest_amd64_exe.step) catch @panic("OOM");
+    const install_pipeguest_amd64 = b.addInstallFile(pipeguest_amd64_exe.getEmittedBin(), "bin/pipeguest-amd64");
+
+    // The boot benchmark's two guests: a minimal dnu root program and a
+    // minimal static Linux ELF it hosts through linuxemu.
+    const bootguest_amd64_exe = b.addExecutable(.{
+        .name = "faayn-amd64-bootguest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/dnu/testdata/bootguest.zig"),
+            .target = amd64_user_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{
+                .{ .name = "dnu/user", .module = user },
+                .{ .name = "dnu/svc", .module = svc },
+                .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
+            },
+        }),
+    });
+    guest_steps.append(b.allocator, &bootguest_amd64_exe.step) catch @panic("OOM");
+    const linuxboot_amd64_exe = b.addExecutable(.{
+        .name = "linuxboot-amd64",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("stdlib/dnu/testdata/linuxboot.zig"),
+            .target = linux_guest_target_amd64,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    guest_steps.append(b.allocator, &linuxboot_amd64_exe.step) catch @panic("OOM");
+    const boot_bench_wf = b.addWriteFiles();
+    _ = boot_bench_wf.addCopyFile(bootguest_amd64_exe.getEmittedBin(), "bootguest");
+    _ = boot_bench_wf.addCopyFile(linuxboot_amd64_exe.getEmittedBin(), "linuxboot");
+    const boot_bench_guests = b.addModule("bench_boot_guests", .{
+        .root_source_file = boot_bench_wf.add("bench_boot_guests.zig", "pub const dnu_amd64 = @embedFile(\"bootguest\");\n" ++
+            "pub const linux_amd64 = @embedFile(\"linuxboot\");\n"),
+        .target = target,
+    });
+
     // The GitHub release-upload guest: a pure dnu program (only `dnu/user`)
     // installed for the com/github spore package to run. It reads a request
     // and assets from the fs mount and uploads through the http device.
@@ -653,6 +708,9 @@ pub fn add(
                 .{ .name = "testinit_image_arm64", .module = testinit_image_arm64 },
                 .{ .name = "user_guest_arm64", .module = user_guest_arm64 },
                 .{ .name = "elf", .module = elf_mod },
+                .{ .name = "kvm", .module = kvm_mod },
+                .{ .name = "linuxemu_testdata", .module = linuxemu_testdata },
+                .{ .name = "bench_boot_guests", .module = boot_bench_guests },
             },
         });
         const bench_exe = b.addExecutable(.{
@@ -865,6 +923,7 @@ pub fn add(
         .httpguest_riscv64 = &install_httpguest_riscv64.step,
         .github_guest_amd64 = &install_github_guest_amd64.step,
         .cloudflare_guest_amd64 = &install_cloudflare_guest_amd64.step,
+        .pipeguest_amd64 = &install_pipeguest_amd64.step,
     };
 }
 

@@ -56,6 +56,10 @@ pub const Error = error{
 pub const Segment = struct {
     /// vaddr is the segment's virtual address (`p_vaddr`).
     vaddr: u64,
+    /// paddr is the segment's load address (`p_paddr`); equal to vaddr for
+    /// ordinary images, and distinct for kernels linked at a high VMA with a
+    /// low physical load address.
+    paddr: u64,
     /// offset and filesz are the file-backed slice.
     offset: u64,
     filesz: u64,
@@ -113,6 +117,7 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) Error!Image {
         if (n == maxSegments) return error.TooManySegments;
         segments[n] = .{
             .vaddr = ph.vaddr,
+            .paddr = ph.paddr,
             .offset = ph.offset,
             .filesz = ph.filesz,
             .memsz = ph.memsz,

@@ -32,7 +32,7 @@ pub const findSource = handoff.findSource;
 pub const mountMemoryTable = handoff.mountMemoryTable;
 pub const MountedMemory = handoff.MountedMemory;
 pub const ptt_slots = handoff.ptt_slots;
-pub const ptt_pages = handoff.ptt_pages;
+pub const max_ptt_pages = handoff.max_ptt_pages;
 pub const max_memory_pieces = handoff.max_memory_pieces;
 pub const memory_slots = handoff.memory_slots;
 pub const cap_token_bytes = handoff.cap_token_bytes;
@@ -140,6 +140,10 @@ const identityResolve = load_mod.identityResolve;
 pub const Config = struct {
     /// arena is the RAM the launcher carves fill and capability mounts from.
     arena: []align(4096) u8 = &.{},
+    /// arena_zeroed says the arena is known to be freshly zeroed (boot RAM),
+    /// so a zero-byte `.fill` need not touch every page before the guest uses
+    /// it. Userspace launchers must leave this false.
+    arena_zeroed: bool = false,
     /// high_base/high_len name an optional second contiguous physical RAM
     /// range (above the amd64 PCI hole) minted into the memory capability run
     /// ahead of the low arena's tail.
@@ -294,6 +298,7 @@ pub fn launch(service: svc.kernel.Service, config: Config, image: Image) !u64 {
     if (config.max_cores == 0 or config.cores == 0 or config.cores > config.max_cores) return error.InvalidConfig;
     arena = config.arena;
     cursor = 0;
+    const ptt_pages = handoff.pttPagesFor(@as(u64, config.arena.len) + config.high_len);
 
     const mounts = image.mounts;
     const thread = image.thread;
@@ -310,11 +315,11 @@ pub fn launch(service: svc.kernel.Service, config: Config, image: Image) !u64 {
     const root_span = try allocSpan(page_bytes);
     const root_node = try ctx.ptnodeCreate(config.resolve(config.resolve_ctx, @intFromPtr(root_span.ptr)), 1, 3);
     ctx.mapper = svc.pagetable.Mapper.init(service.page_table, root_node, 4);
-    // The mapper needs node pools before the first mapping. The initial mounts
-    // are small, so a few hundred nodes cover them; taking the child's whole
-    // 16 MiB bootstrap pool here would keep it out of the child's memory
-    // window.
-    const mapper_pool_pages = [3]u16{ 256, 8, 8 };
+    // The mapper needs node pools before the first mapping. Size them from
+    // the mounts this image actually maps, leaving a little headroom for the
+    // handoff span and device pages; a tiny guest should not fault in hundreds
+    // of unused node pages.
+    const mapper_pool_pages = mapperPoolPages(mounts);
     for (0..mapper_pool_pages.len) |lvl| {
         const pool_pages = mapper_pool_pages[lvl];
         const pool_span = try allocSpan(@as(u64, pool_pages) * page_bytes);
@@ -331,8 +336,12 @@ pub fn launch(service: svc.kernel.Service, config: Config, image: Image) !u64 {
         .mem => |s| try ctx.mount(id, m.dst, s.phys, @as(u64, m.len) * page_bytes),
         .fill => |f| {
             const bytes = @as(u64, m.len) * page_bytes;
-            const span = try allocSpan(bytes);
-            @memset(span, f.byte);
+            const block_align: u64 = 2 << 20;
+            // A large, block-aligned fill (the 8 MiB stack) can be mapped with
+            // 2 MiB block entries instead of one leaf per 4 KiB page.
+            const span_align: u64 = if (bytes >= block_align and std.mem.isAligned(m.dst, block_align)) block_align else page_bytes;
+            const span = try allocSpanAligned(bytes, span_align);
+            if (!(config.arena_zeroed and f.byte == 0)) @memset(span, f.byte);
             try ctx.mount(id, m.dst, config.resolve(config.resolve_ctx, @intFromPtr(span.ptr)), bytes);
         },
         .dev_pipe => |p| if (!isCapPipe(m)) try ctx.mount(id, m.dst, p.phys, @as(u64, m.len) * page_bytes),
@@ -343,7 +352,7 @@ pub fn launch(service: svc.kernel.Service, config: Config, image: Image) !u64 {
 
     // Then the first process's bootstrap resources.
     for (mounts) |m| switch (m.src) {
-        .handoff => try handOffBoot(&ctx, id, config, caps_addr, m.dst, image),
+        .handoff => try handOffBoot(&ctx, id, config, caps_addr, m.dst, image, ptt_pages),
         else => {},
     };
 
@@ -374,7 +383,7 @@ pub fn launch(service: svc.kernel.Service, config: Config, image: Image) !u64 {
 /// device interrupt run, the capability queue, and the mounts the child will
 /// see. The handoff is laid out in a span mounted at `dst`, with every pointer
 /// it carries made a guest address.
-fn handOffBoot(ctx: *Ctx, id: ID, config: Config, caps_addr: u64, dst: u64, image: Image) !void {
+fn handOffBoot(ctx: *Ctx, id: ID, config: Config, caps_addr: u64, dst: u64, image: Image, ptt_pages: [3]u16) !void {
     const core_n: usize = config.cores;
     const virtio = virtioDevice(config.devices);
 
@@ -435,13 +444,13 @@ fn handOffBoot(ctx: *Ctx, id: ID, config: Config, caps_addr: u64, dst: u64, imag
         try ctx.mount(id, m.dst, config.resolve(config.resolve_ctx, @intFromPtr(span.ptr)), map_len);
         const out: [*]cap.Cap.Token = @ptrFromInt(@intFromPtr(span.ptr) + run_header_bytes);
         var lvl_i: u32 = 0;
-        while (lvl_i < handoff.ptt_pages.len) : (lvl_i += 1) {
-            const pages = handoff.ptt_pages[lvl_i];
+        while (lvl_i < ptt_pages.len) : (lvl_i += 1) {
+            const pages = ptt_pages[lvl_i];
             const ptt_span = try allocSpan(@as(u64, pages) * page_bytes);
             const tok = try ctx.ptnodeCreate(config.resolve(config.resolve_ctx, @intFromPtr(ptt_span.ptr)), pages, @intCast(lvl_i));
             out[lvl_i] = try ctx.pass(tok, id);
         }
-        std.mem.writeInt(u32, span[0..4], @intCast(handoff.ptt_pages.len), .little);
+        std.mem.writeInt(u32, span[0..4], @intCast(ptt_pages.len), .little);
     }
 
     // Interrupt run: the virtio device's lines, at a fixed handoff address.
@@ -487,7 +496,7 @@ fn handOffBoot(ctx: *Ctx, id: ID, config: Config, caps_addr: u64, dst: u64, imag
             const s = try allocSpan(span_len);
             var fba = std.heap.FixedBufferAllocator.init(s);
             const child_image = Image{ .thread = image.thread, .mounts = child_mounts };
-            built = handoff.Handoff.initSave(fba.allocator(), s.ptr, child_image, deriveHandoffEntropy(entropy)) catch |err| switch (err) {
+            built = handoff.Handoff.initSave(fba.allocator(), s.ptr, child_image, deriveHandoffEntropy(entropy), ptt_pages) catch |err| switch (err) {
                 error.OutOfMemory => {
                     span_len *= 2;
                     continue;
@@ -636,11 +645,51 @@ fn deriveHandoffEntropy(draw: [32]u8) [32]u8 {
 
 /// allocSpan carves a page-aligned, contiguous span of `len` bytes.
 fn allocSpan(len: u64) ![]u8 {
-    const aligned = std.mem.alignForward(usize, cursor, @as(usize, @intCast(page_bytes)));
+    return allocSpanAligned(len, page_bytes);
+}
+
+/// allocSpanAligned carves a contiguous span whose address is aligned to
+/// `alignment`.
+fn allocSpanAligned(len: u64, alignment: u64) ![]u8 {
+    const base = @intFromPtr(arena.ptr);
+    const aligned_addr = std.mem.alignForward(usize, base + cursor, @as(usize, @intCast(alignment)));
+    const aligned = aligned_addr - base;
     if (aligned + len > arena.len) return error.OutOfMemory;
     const span = arena[aligned..][0..@as(usize, @intCast(len))];
     cursor = aligned + @as(usize, @intCast(len));
     return span;
+}
+
+/// mapperPoolPages returns the page-table node pool sizes the launcher's
+/// mapper needs for the image's initial mounts. The level-0 bound assumes
+/// every mount can need leaf mappings; large block-aligned mounts use fewer.
+fn mapperPoolPages(mounts: []const Mount) [3]u16 {
+    var pages: u64 = 0;
+    var entries: u64 = 0;
+    for (mounts) |m| switch (m.src) {
+        .handoff => {},
+        else => {
+            pages += m.len;
+            entries += 1;
+        },
+    };
+    // Handoff/capability/device spans mapped by handOffBoot and launch, not
+    // listed as memory mounts in the task image.
+    pages += 64;
+    entries += 16;
+    const l0_need = (pages + 511) / 512 + entries + 1;
+    const l0 = nextPow2Clamp(l0_need, 256);
+    // Sparse initial-mount regions each need their own interior node at
+    // levels 1 and 2; keep enough headroom for the fixed handoff/device spans.
+    const l1 = nextPow2Clamp(entries + 2, 8);
+    const l2 = 2;
+    return .{ l0, l1, l2 };
+}
+
+fn nextPow2Clamp(n: u64, limit: u16) u16 {
+    var p: u64 = 1;
+    while (p < n and p < limit) p <<= 1;
+    return @intCast(@min(p, @as(u64, limit)));
 }
 
 /// capDevice finds the capability-service pipe among the machine's devices.

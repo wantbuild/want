@@ -63,6 +63,15 @@ The QEMU binary is the architecture's `qemu-system-*` resolved under the
 `WANT_QEMU` directory, then on PATH. A guest matching the host runs under KVM;
 others run under TCG emulation.
 
+The usermode ops (`vm.amd64_u`, `vm.riscv64_u`) use the same task shapes, but a
+native amd64 usermode task with a single vCPU boots directly under KVM through
+`src/3p/kvm` instead of spawning QEMU. It shares guest RAM and the device
+service regions with the host process, forks a child that creates the KVM VM
+and runs its vCPU (so the job's process-group cancellation still works), and
+falls back to QEMU when KVM is unavailable, QEMU is forced with `qemu_path`,
+or the task asks for more than one vCPU. Machine-mode ops and non-native
+architectures always use QEMU.
+
 ## Linux Executor
 The Linux executor is removed; Linux workloads run on the VM executor.
 `stdlib/linux` builds a `MachineTask` with a single filesystem device and

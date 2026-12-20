@@ -28,10 +28,33 @@ pub const memory_slots: u32 = max_memory_pieces;
 /// page-table pool run: one slot per level (0, 1, 2).
 pub const ptt_slots: u32 = 3;
 
-/// ptt_pages is how many page-table nodes each bootstrap pool holds (levels 0,
-/// 1, 2). The launcher mints them into the handoff so the first process can map
-/// its own scratch with the ptnode primitives.
-pub const ptt_pages: [3]u16 = .{ 4096, 32, 32 };
+/// max_ptt_pages bounds each bootstrap page-table node pool (levels 0, 1, 2).
+/// The launcher sizes the pools to the memory window and records the actual
+/// counts in the Handoff; this bound keeps the old 8 GiB supported envelope.
+pub const max_ptt_pages: [3]u16 = .{ 4096, 32, 32 };
+
+/// pttPagesFor returns bootstrap page-table node counts for a memory window of
+/// `total_bytes`, clamped to `max_ptt_pages`. Each level-0 node covers 512
+/// leaves (2 MiB), each level-1 node covers 512 level-0 nodes (1 GiB), and one
+/// level-2 node covers the whole supported window. The memory window starts at
+/// a 2 MiB- and 1 GiB-aligned address, so no partial leaf table is needed.
+pub fn pttPagesFor(total_bytes: u64) [3]u16 {
+    const l0_bytes: u64 = 512 * page_bytes;
+    const l1_bytes: u64 = 512 * l0_bytes;
+    const l0_need = @max(@as(u64, 1), std.math.divCeil(u64, total_bytes, l0_bytes) catch std.math.maxInt(u64));
+    const l1_need = @max(@as(u64, 1), std.math.divCeil(u64, total_bytes, l1_bytes) catch std.math.maxInt(u64));
+    return .{
+        nextPow2U16(l0_need, max_ptt_pages[0]),
+        nextPow2U16(l1_need, max_ptt_pages[1]),
+        1,
+    };
+}
+
+fn nextPow2U16(n: u64, limit: u16) u16 {
+    var p: u64 = 1;
+    while (p < n and p < limit) p <<= 1;
+    return @intCast(@min(p, @as(u64, limit)));
+}
 
 /// run_header_bytes is the head of a capability run: a u32 live-token count
 /// followed by the tokens. The launcher writes runs into the regions the
@@ -62,8 +85,8 @@ pub fn runTokens(region: []const u8) []const cap.Cap.Token {
 /// power-of-two prefixes (a capability names nothing else), but taken together
 /// they cover the whole region the boot granted, not just the largest prefix
 /// that fits.
-pub fn mountMemory(caps: *svc.kernel.Client, io: std.Io, id: cap.Cap.Token, tokens: []const cap.Cap.Token, ptt: []const cap.Cap.Token, base: u64) !u64 {
-    return (try mountMemoryTable(caps, io, id, tokens, ptt, base)).end;
+pub fn mountMemory(caps: *svc.kernel.Client, io: std.Io, id: cap.Cap.Token, tokens: []const cap.Cap.Token, ptt: []const cap.Cap.Token, ptt_pages: [3]u16, base: u64) !u64 {
+    return (try mountMemoryTable(caps, io, id, tokens, ptt, ptt_pages, base)).end;
 }
 
 /// MountedMemory is what `mountMemoryTable` returns: the byte length mapped and
@@ -74,7 +97,7 @@ pub const MountedMemory = struct { end: u64, table: svc.pagetable.PageTable };
 /// mountMemoryTable is `mountMemory` but hands back the table it built. `ptt`
 /// are the bootstrap page-table node pools (levels 0, 1, 2) the launcher minted
 /// for `id`; the table draws its interior nodes from them.
-pub fn mountMemoryTable(caps: *svc.kernel.Client, io: std.Io, id: cap.Cap.Token, tokens: []const cap.Cap.Token, ptt: []const cap.Cap.Token, base: u64) !MountedMemory {
+pub fn mountMemoryTable(caps: *svc.kernel.Client, io: std.Io, id: cap.Cap.Token, tokens: []const cap.Cap.Token, ptt: []const cap.Cap.Token, ptt_pages: [3]u16, base: u64) !MountedMemory {
     const root = try caps.getRoot(io, id);
     var table = svc.pagetable.PageTable.init(&caps.page_table, io, root, 4);
     if (ptt.len >= 3) {
@@ -101,6 +124,9 @@ pub fn mountMemoryTable(caps: *svc.kernel.Client, io: std.Io, id: cap.Cap.Token,
 pub const Handoff = extern struct {
     mounts: Slice(Mount),
     entropy: [32]u8,
+    /// ptt_pages are the actual node counts the launcher minted for the
+    /// bootstrap page-table pools (levels 0, 1, 2).
+    ptt_pages: [3]u16,
 
     /// Mount describes what the child should expect to see.
     /// It does not include hardware addresses or other information only visible to the caller.
@@ -143,11 +169,11 @@ pub const Handoff = extern struct {
     /// child rebuilds real pointers from its own view of `base` with
     /// `initLoad`. The first allocation is the handoff's own header, so the
     /// caller copies the returned struct to `base` after init.
-    pub fn initSave(a: std.mem.Allocator, base: [*]u8, img: image.Image, entropy: [32]u8) !Handoff {
+    pub fn initSave(a: std.mem.Allocator, base: [*]u8, img: image.Image, entropy: [32]u8, ptt_pages: [3]u16) !Handoff {
         _ = try a.alloc(u8, @sizeOf(Handoff));
         const mounts = try a.alloc(Mount, img.mounts.len);
         for (img.mounts, mounts) |src, *dst| dst.* = try mountOf(a, base, src);
-        var h = Handoff{ .mounts = Slice(Mount).init(mounts), .entropy = entropy };
+        var h = Handoff{ .mounts = Slice(Mount).init(mounts), .entropy = entropy, .ptt_pages = ptt_pages };
         if (h.mounts.ptr) |p| h.mounts.ptr = offsetPtr(base, p);
         return h;
     }

@@ -80,6 +80,9 @@ pub const Client = struct {
     /// `launch.Config` asks for.
     pub fn launchConfig(self: *Client, base: launcher.Config) launcher.Config {
         var cfg = base;
+        // A userspace launcher cannot promise its arena is zeroed; boot RAM is
+        // the only caller that can, and it calls the generic launcher directly.
+        cfg.arena_zeroed = false;
         cfg.encrypt = seal;
         cfg.encrypt_ctx = self;
         cfg.decrypt = open;

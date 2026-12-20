@@ -17,6 +17,8 @@ pub const ID = kernel.ID;
 pub const service = @import("service.zig");
 pub const Env = kernel.Env;
 pub const Ctx = kernel.Ctx;
+pub const DeviceRegion = kernel.DeviceRegion;
+pub const LineOps = kernel.LineOps;
 pub const LockedAllocator = @import("LockedAllocator.zig").LockedAllocator;
 
 const mach = @import("dnu/mach");

@@ -341,7 +341,7 @@ fn main(init: user.Init) !void {
     const mem_region = @as([*]const u8, @ptrFromInt(mem_mount.dst))[0 .. @as(usize, mem_mount.len) * page_bytes];
     const ptt_mount = launch.findSource(boot_cfg, .cap_ptt) orelse user.exit(0xef);
     const ptt_region = @as([*]const u8, @ptrFromInt(ptt_mount.dst))[0 .. @as(usize, ptt_mount.len) * page_bytes];
-    const mounted = launch.mountMemoryTable(caps, init.io, me.cap, launch.runTokens(mem_region), launch.runTokens(ptt_region), mem_va) catch user.exit(0xa1);
+    const mounted = launch.mountMemoryTable(caps, init.io, me.cap, launch.runTokens(mem_region), launch.runTokens(ptt_region), boot_cfg.ptt_pages, mem_va) catch user.exit(0xa1);
     const scratch_len = mounted.end;
     var init_table = mounted.table;
     const scratch_va = mem_va;

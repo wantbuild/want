@@ -130,6 +130,31 @@ pub fn spawnChild(
     return .{ .pid = child_pid };
 }
 
+/// spawnFork forks a child that runs `childMain(ctx)` and exits with its return
+/// code, without exec. The child leads its own process group and dies with
+/// this process through PR_SET_PDEATHSIG, like spawnChild. `childMain` must be
+/// async-signal-safe (no allocation, no std.Io, raw syscalls only): it runs
+/// after fork in a multithreaded process. The parent also sets the child's
+/// process group before returning so cancellation cannot race the child's own
+/// setpgid.
+pub fn spawnFork(io: std.Io, ctx: anytype, comptime childMain: fn (@TypeOf(ctx)) u8) !Proc {
+    _ = io;
+    const rc = linux.fork();
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        else => |e| return errnoError(e),
+    }
+    if (rc == 0) {
+        var err = linux.errno(linux.setpgid(0, 0));
+        if (err == .SUCCESS) err = linux.errno(linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0));
+        const code: u8 = if (err != .SUCCESS) 127 else childMain(ctx);
+        linux.exit_group(code);
+    }
+    const child_pid: linux.pid_t = @intCast(rc);
+    _ = linux.setpgid(child_pid, child_pid);
+    return .{ .pid = child_pid };
+}
+
 /// dupStdio makes `new` a copy of `old`, clearing CLOEXEC on the copy so it
 /// survives the exec. dup2 is a no-op when the numbers already match (and
 /// would leave CLOEXEC set), so that case clears the flag directly.

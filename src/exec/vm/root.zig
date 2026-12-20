@@ -155,6 +155,7 @@ pub const FS = union(enum) {
 
 test {
     _ = @import("root_test.zig");
+    _ = @import("native_test.zig");
     _ = @import("vhost_net.zig");
     _ = @import("fs.zig");
 }

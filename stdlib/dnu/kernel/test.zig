@@ -318,6 +318,39 @@ test "ptnode create, put, get, list, delete, destroy" {
     try testing.expectEqual(@as(u64, node_hw), back.start);
 }
 
+test "ptnodeCreate zeroes node pages lazily before exposure" {
+    var k = try testKernel(testing.allocator);
+    defer k.deinit();
+
+    var parent_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0xaa);
+    var child_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0xaa);
+    const parent_mem: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&parent_buf)), .log_size = Space.PAGE_LOG_BYTES };
+    const child_mem: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&child_buf)), .log_size = Space.PAGE_LOG_BYTES };
+    const parent_info = try k.ptnodeCreate(ctx(), parent_mem, 1, 1);
+    const child_info = try k.ptnodeCreate(ctx(), child_mem, 1, 0);
+    const parent: svc.cap.PttNode = .{ .base = @intCast(parent_info.base), .count = 1, .level = 1 };
+    const child: svc.cap.PttNode = .{ .base = @intCast(child_info.base), .count = 1, .level = 0 };
+
+    // Reading a fresh node clears the dirty page before reporting entries.
+    const list = try k.ptnodeList(ctx(), child, 0, 0, 1);
+    try testing.expect(!Space.entryPresent(list.entries[0]));
+    for (std.mem.bytesAsSlice(u64, &child_buf)) |entry| try testing.expectEqual(@as(u64, 0), entry);
+
+    // Linking a still-dirty child into a parent must clear it first, because
+    // hardware may walk the child as soon as the parent entry is installed.
+    var child2_buf: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0xaa);
+    const child2_mem: svc.cap.MemPrefix = .{ .start = @intCast(@intFromPtr(&child2_buf)), .log_size = Space.PAGE_LOG_BYTES };
+    const child2_info = try k.ptnodeCreate(ctx(), child2_mem, 1, 0);
+    const child2: svc.cap.PttNode = .{ .base = @intCast(child2_info.base), .count = 1, .level = 0 };
+    try k.ptnodePutIndex(ctx(), parent, 0, 0, child2, 0);
+    for (std.mem.bytesAsSlice(u64, &child2_buf)) |entry| try testing.expectEqual(@as(u64, 0), entry);
+
+    try k.ptnodeDelete(ctx(), parent, 0, 0);
+    _ = try k.ptnodeDestroy(ctx(), child2);
+    _ = try k.ptnodeDestroy(ctx(), child);
+    _ = try k.ptnodeDestroy(ctx(), parent);
+}
+
 test "ptnode index links a child and refuses a non-empty destroy" {
     var k = try testKernel(testing.allocator);
     defer k.deinit();
@@ -1015,4 +1048,119 @@ test "await rejects a watch set larger than the fixed watcher array" {
     try testing.expectEqual(@as(u64, faayn.await_too_many), state.ret());
     try testing.expectEqual(@as(u64, 0x1000 + Thread.ecall_len), state.getPC());
     try testing.expect(!k.isWaiting(id));
+}
+
+const FakeLines = struct {
+    notified: u32 = 0,
+    last_line: u32 = 0,
+    polls: u32 = 0,
+    pending: [4]bool = .{ false, false, false, false },
+
+    fn notify(line_ctx: ?*anyopaque, line: u32) void {
+        const self: *FakeLines = @ptrCast(@alignCast(line_ctx.?));
+        self.notified += 1;
+        self.last_line = line;
+    }
+
+    fn poll(line_ctx: ?*anyopaque, line: u32) bool {
+        const self: *FakeLines = @ptrCast(@alignCast(line_ctx.?));
+        self.polls += 1;
+        if (line >= self.pending.len or !self.pending[line]) return false;
+        self.pending[line] = false;
+        return true;
+    }
+};
+
+fn testKernelWithDeviceRegions(a: std.mem.Allocator, regions: []const kernel.DeviceRegion, lines: *FakeLines) !Kernel {
+    resetBlocks();
+    return Kernel.init(.{
+        .random = testRandom,
+        .allocator = a,
+        .sleep = testSleep,
+        .idle = &testIdle,
+        .wake_core = &testWakeCore,
+        .runner = testEcallRunner,
+        .mount = &testMount,
+        .unmount = &testUnmount,
+        .resolve = &testResolve,
+        .device_regions = regions,
+        .line_ops = .{ .ctx = lines, .notify = FakeLines.notify, .poll = FakeLines.poll },
+    }, 1, .{
+        .round_cycles = 100_000,
+        .slot_min_cycles = 1000,
+    });
+}
+
+test "device regions route notify and incoming line epochs" {
+    const alloc = testing.allocator;
+    var page: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    var outside: [Space.PAGE_BYTES]u8 align(Space.PAGE_BYTES) = @splat(0);
+    const hw = @intFromPtr(&page);
+    var regions = [_]kernel.DeviceRegion{.{
+        .start = hw,
+        .len = Space.PAGE_BYTES,
+        .to_device = 1,
+        .from_device = 2,
+    }};
+    var lines: FakeLines = .{};
+    var k = try testKernelWithDeviceRegions(alloc, &regions, &lines);
+    defer k.deinit();
+
+    const id = try testCreate(&k, ctx(), null);
+    const base: u64 = 0x1_0000_0000;
+    try k.mount(id, base, hw, Space.PAGE_BYTES);
+    try k.mount(id, base + 0x1000, @intFromPtr(&outside), Space.PAGE_BYTES);
+
+    // A notify on a page in the region signals the outgoing line.
+    _ = @atomicRmw(u32, @as(*u32, @ptrCast(&page)), .Add, 1, .release);
+    k.notify(id, base, 1);
+    try testing.expectEqual(@as(u32, 1), lines.notified);
+    try testing.expectEqual(@as(u32, 1), lines.last_line);
+
+    // A notify outside every region is local only.
+    _ = @atomicRmw(u32, @as(*u32, @ptrCast(&outside)), .Add, 1, .release);
+    k.notify(id, base + 0x1000, 1);
+    try testing.expectEqual(@as(u32, 1), lines.notified);
+
+    // An incoming line advances the device epoch so a changed watch wakes,
+    // while a spurious line with an unchanged word leaves it parked.
+    const park = struct {
+        fn at(kk: *Kernel, env_id: kernel.ID, addr: u64, p: *[Space.PAGE_BYTES]u8) !void {
+            @memset(p, 0);
+            const watch = faayn.Watch32.init(@ptrFromInt(addr), 0).any();
+            @memcpy(p[16..32], std.mem.asBytes(&watch));
+            kk.await(env_id, 1, addr + 16);
+            try testing.expect(kk.isWaiting(env_id));
+        }
+    }.at;
+    try park(&k, id, base, &page);
+    lines.pending[2] = true;
+    try testing.expect(k.pollDeviceLines());
+    try serviceOnce(&k, id);
+    try testing.expect(k.isWaiting(id)); // spurious: word did not change
+
+    page[0] = 1;
+    lines.pending[2] = true;
+    try testing.expect(k.pollDeviceLines());
+    try serviceOnce(&k, id);
+    try testing.expect(!k.isWaiting(id));
+
+    // A changed word alone (local notify) still works with regions present.
+    try park(&k, id, base, &page);
+    page[0] = 2;
+    k.notify(id, base, 1);
+    try serviceOnce(&k, id);
+    try testing.expect(!k.isWaiting(id));
+}
+
+test "device regions reject overlap and empty ranges" {
+    const alloc = testing.allocator;
+    var lines: FakeLines = .{};
+    var regions = [_]kernel.DeviceRegion{
+        .{ .start = 0x1000, .len = 0x2000, .to_device = 0, .from_device = 1 },
+        .{ .start = 0x2000, .len = 0x1000, .to_device = 2, .from_device = 3 },
+    };
+    try testing.expectError(error.InvalidDeviceRegion, testKernelWithDeviceRegions(alloc, &regions, &lines));
+    var empty = [_]kernel.DeviceRegion{.{ .start = 0x1000, .len = 0, .to_device = 0, .from_device = 1 }};
+    try testing.expectError(error.InvalidDeviceRegion, testKernelWithDeviceRegions(alloc, &empty, &lines));
 }

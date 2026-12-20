@@ -141,7 +141,7 @@ fn main(init: user.Init) !void {
         compute_tokens = launch.runTokens(compute_region);
     }
     const mem_tokens = launch.runTokens(mem_region);
-    const scratch_len = user.mountMemory(caps, init.io, me.cap, mem_tokens, launch.runTokens(ptt_region), mem_va) catch user.exit(0xa1);
+    const scratch_len = user.mountMemory(caps, init.io, me.cap, mem_tokens, launch.runTokens(ptt_region), boot_cfg.ptt_pages, mem_va) catch user.exit(0xa1);
     // The boot mints an optional high-memory token first (a whole 1 or 2 GiB
     // prefix above the amd64 PCI hole). Its guest mapping starts at mem_va;
     // the low arena's tokens follow it. Split allocators at that boundary so

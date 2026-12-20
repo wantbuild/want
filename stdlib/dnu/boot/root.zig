@@ -21,6 +21,24 @@ const launch = @import("dnu/launch");
 const Mount = launch.Mount;
 const Image = launch.Image;
 
+/// PIO ports the guest kernel uses to reach the host for external device
+/// lines. They must match src/3p/kvm/boot.zig.
+pub const line_notify_port: u16 = 0x510;
+pub const line_wait_port: u16 = 0x511;
+
+/// max_device_regions bounds the trusted external-device regions a boot can
+/// hand the kernel via BootConfig.
+pub const max_device_regions = 16;
+
+/// DeviceRegion is one external-device shared-memory range and its two line
+/// ids. The start and length are guest-physical bytes.
+pub const DeviceRegion = struct {
+    start: u64,
+    len: u64,
+    to_device: u32 = 0,
+    from_device: u32 = 0,
+};
+
 /// BootConfig is the boot-only configuration carried in the launch.Image
 /// value as a tagged mount record. The launch.Image wire format stays
 /// unchanged: the boot strips this record before launching the environment.
@@ -33,14 +51,46 @@ pub const BootConfig = struct {
     /// entropy seeds the board's random source so each boot's getrandom
     /// stream differs, even when the boot image is identical.
     entropy: u64 = 0,
+    /// cores is the machine's vCPU count when the host knows it; zero leaves
+    /// the boot to discover cores itself. One lets the boot skip AP bring-up.
+    cores: u32 = 0,
+    /// result_phys is a guest physical page the boot writes the final thread
+    /// frame into instead of the serial sink. Zero keeps serial framing.
+    result_phys: u64 = 0,
+    /// line_phys is a guest physical page holding line counters for external
+    /// device regions; line_slots is how many u64 counter slots it has.
+    line_phys: u64 = 0,
+    line_slots: u32 = 0,
+    /// device_region_count is how many entries of device_regions are live.
+    device_region_count: u8 = 0,
+    device_regions: [max_device_regions]DeviceRegion = @splat(.{ .start = 0, .len = 0 }),
+
+    pub fn addDeviceRegion(self: *BootConfig, region: DeviceRegion) !void {
+        if (region.len == 0) return error.InvalidDeviceRegion;
+        if (self.device_region_count >= max_device_regions) return error.TooManyDeviceRegions;
+        self.device_regions[self.device_region_count] = region;
+        self.device_region_count += 1;
+    }
 };
 
 /// TAG_BOOT_CONFIG marks the control mount that carries a BootConfig.
 pub const TAG_BOOT_CONFIG = "dnu/boot/config";
 /// TAG_BOOT_ENTROPY marks the control mount that carries host entropy.
 pub const TAG_BOOT_ENTROPY = "dnu/boot/entropy";
+/// TAG_BOOT_CORES marks the control mount that carries the expected core count.
+pub const TAG_BOOT_CORES = "dnu/boot/cores";
+/// TAG_BOOT_RESULT marks the control mount naming a physical result page.
+pub const TAG_BOOT_RESULT = "dnu/boot/result";
+/// TAG_BOOT_LINES marks the control mount naming the shared line page.
+pub const TAG_BOOT_LINES = "dnu/boot/lines";
+/// TAG_BOOT_DEVICE marks one control mount describing a DeviceRegion.
+pub const TAG_BOOT_DEVICE = "dnu/boot/device";
 const boot_config_tags = [_][]const u8{TAG_BOOT_CONFIG};
 const boot_entropy_tags = [_][]const u8{TAG_BOOT_ENTROPY};
+const boot_cores_tags = [_][]const u8{TAG_BOOT_CORES};
+const boot_result_tags = [_][]const u8{TAG_BOOT_RESULT};
+const boot_lines_tags = [_][]const u8{TAG_BOOT_LINES};
+const boot_device_tags = [_][]const u8{TAG_BOOT_DEVICE};
 
 /// withBootConfig returns an Image value with `config` attached as a tagged
 /// control mount. The wire format is unchanged; the boot reads and removes the
@@ -48,8 +98,12 @@ const boot_entropy_tags = [_][]const u8{TAG_BOOT_ENTROPY};
 pub fn withBootConfig(a: std.mem.Allocator, image: Image, config: BootConfig) !Image {
     const has_space = config.scratch_bytes != 0 or config.high_scratch_bytes != 0;
     const has_entropy = config.entropy != 0;
-    if (!has_space and !has_entropy) return image;
-    const extra: usize = @as(usize, @intFromBool(has_space)) + @as(usize, @intFromBool(has_entropy));
+    const has_cores = config.cores != 0;
+    const has_result = config.result_phys != 0;
+    const has_lines = config.line_phys != 0 and config.line_slots != 0;
+    const region_n: usize = config.device_region_count;
+    if (!has_space and !has_entropy and !has_cores and !has_result and !has_lines and region_n == 0) return image;
+    const extra: usize = @as(usize, @intFromBool(has_space)) + @as(usize, @intFromBool(has_entropy)) + @as(usize, @intFromBool(has_cores)) + @as(usize, @intFromBool(has_result)) + @as(usize, @intFromBool(has_lines)) + region_n;
     const mounts = try a.alloc(Mount, image.mounts.len + extra);
     @memcpy(mounts[0..image.mounts.len], image.mounts);
     var at = image.mounts.len;
@@ -69,6 +123,43 @@ pub fn withBootConfig(a: std.mem.Allocator, image: Image, config: BootConfig) !I
             .src = .{ .mem = .{ .phys = 0 } },
             .tags = &boot_entropy_tags,
         };
+        at += 1;
+    }
+    if (has_cores) {
+        mounts[at] = .{
+            .dst = config.cores,
+            .len = 0,
+            .src = .{ .mem = .{ .phys = 0 } },
+            .tags = &boot_cores_tags,
+        };
+        at += 1;
+    }
+    if (has_result) {
+        mounts[at] = .{
+            .dst = config.result_phys,
+            .len = 0,
+            .src = .{ .mem = .{ .phys = 0 } },
+            .tags = &boot_result_tags,
+        };
+        at += 1;
+    }
+    if (has_lines) {
+        mounts[at] = .{
+            .dst = config.line_phys,
+            .len = config.line_slots,
+            .src = .{ .mem = .{ .phys = 0 } },
+            .tags = &boot_lines_tags,
+        };
+        at += 1;
+    }
+    for (config.device_regions[0..region_n]) |region| {
+        mounts[at] = .{
+            .dst = region.start,
+            .len = @intCast(region.len / page_bytes),
+            .src = .{ .mem = .{ .phys = (@as(u64, region.from_device) << 32) | region.to_device } },
+            .tags = &boot_device_tags,
+        };
+        at += 1;
     }
     return .{ .thread = image.thread, .mounts = mounts };
 }
@@ -81,7 +172,7 @@ fn hasTag(m: Mount, tag: []const u8) bool {
 }
 
 fn isBootConfigMount(m: Mount) bool {
-    return hasTag(m, TAG_BOOT_CONFIG) or hasTag(m, TAG_BOOT_ENTROPY);
+    return hasTag(m, TAG_BOOT_CONFIG) or hasTag(m, TAG_BOOT_ENTROPY) or hasTag(m, TAG_BOOT_CORES) or hasTag(m, TAG_BOOT_RESULT) or hasTag(m, TAG_BOOT_LINES) or hasTag(m, TAG_BOOT_DEVICE);
 }
 
 fn mergeConfigMount(config: *BootConfig, m: Mount) void {
@@ -95,6 +186,26 @@ fn mergeConfigMount(config: *BootConfig, m: Mount) void {
         }
     } else if (hasTag(m, TAG_BOOT_ENTROPY)) {
         config.entropy = m.dst;
+    } else if (hasTag(m, TAG_BOOT_CORES)) {
+        config.cores = @intCast(m.dst);
+    } else if (hasTag(m, TAG_BOOT_RESULT)) {
+        config.result_phys = m.dst;
+    } else if (hasTag(m, TAG_BOOT_LINES)) {
+        config.line_phys = m.dst;
+        config.line_slots = m.len;
+    } else if (hasTag(m, TAG_BOOT_DEVICE)) {
+        if (config.device_region_count >= max_device_regions) return;
+        const lines_packed = switch (m.src) {
+            .mem => |mem| mem.phys,
+            else => 0,
+        };
+        config.device_regions[config.device_region_count] = .{
+            .start = m.dst,
+            .len = @as(u64, m.len) * page_bytes,
+            .to_device = @truncate(lines_packed),
+            .from_device = @truncate(lines_packed >> 32),
+        };
+        config.device_region_count += 1;
     }
 }
 

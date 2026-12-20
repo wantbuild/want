@@ -24,6 +24,25 @@ pub const ID = cap.Identity;
 /// HWAddr is a physical device address.
 pub const HWAddr = u64;
 
+/// DeviceRegion is a hardware memory range backed by an external device.
+/// `to_device` is asserted when a guest notify resolves inside the range;
+/// `from_device` advances the region's wake epoch when the host asserts it.
+pub const DeviceRegion = struct {
+    start: HWAddr,
+    len: u64,
+    to_device: u32 = 0,
+    from_device: u32 = 0,
+};
+
+/// LineOps are the machine hooks behind DeviceRegion lines.
+pub const LineOps = struct {
+    ctx: ?*anyopaque = null,
+    /// notify asserts an outgoing guest -> device line.
+    notify: *const fn (ctx: ?*anyopaque, line: u32) void,
+    /// poll consumes/reports a pending incoming device -> guest line event.
+    poll: *const fn (ctx: ?*anyopaque, line: u32) bool,
+};
+
 /// Route is one bound device interrupt: the physical futex word an interrupt on
 /// the line wakes, and the environment that bound it.
 const Route = struct {
@@ -92,6 +111,11 @@ pub const Env = struct {
     mount: Mount,
     unmount: Unmount,
     resolve: Resolve,
+    /// device_regions are the trusted external-device memory ranges. The boot
+    /// supplies them out of band; userspace never names or edits this list.
+    device_regions: []const DeviceRegion = &.{},
+    /// line_ops drive DeviceRegion to_device/from_device lines when present.
+    line_ops: ?LineOps = null,
 };
 
 /// Ctx is the context a kernel entry runs in. It is only built where every
@@ -144,6 +168,10 @@ pub const Kernel = struct {
     /// driver parks on. An interrupt on a routed line wakes that word; the
     /// driver never handles the interrupt itself.
     irq_routes: IrqRoutes,
+    /// device_epoch advances whenever any incoming device line is polled.
+    /// Awaiters snapshot it at registration and recheck their words whenever
+    /// it changes; unchanged words stay parked.
+    device_epoch: u64 = 0,
     /// refcounts counts the live mounts of each hardware page. Every `mount`
     /// takes a page reference and every `unmount` drops one, so `unmapAll` and
     /// `destroy` release exactly what an environment held. The kernel needs the
@@ -196,6 +224,13 @@ pub const Kernel = struct {
     /// init makes a kernel with `num_cores` schedulers. `random` fills the cap
     /// secret, so the caller decides where randomness comes from.
     pub fn init(env: Env, num_cores: u32, config: Config) !Kernel {
+        for (env.device_regions, 0..) |r, i| {
+            if (r.len == 0 or r.start > std.math.maxInt(u64) - r.len) return error.InvalidDeviceRegion;
+            for (env.device_regions[0..i]) |prev| {
+                if (r.start < prev.start + prev.len and prev.start < r.start + r.len)
+                    return error.InvalidDeviceRegion;
+            }
+        }
         mach.setTlbServiceHook(&tlbServiceHook);
         const a = env.allocator;
         const secret = try a.create([32]u8);
@@ -321,6 +356,7 @@ pub const Kernel = struct {
             // The kernel runs with interrupts disabled, so a device line is
             // serviced by polling the controller on every pass. This is what
             // wakes a driver parked on a bound futex.
+            _ = self.pollDeviceLines();
             _ = self.pollInterrupts(core_id);
             const slots = core.slotCount();
             if (slots == 0) {
@@ -420,6 +456,7 @@ pub const Kernel = struct {
             // allocate a table for this environment. The root must be a live
             // page-table node run at the top radix level.
             if (r.level != ROOT_LEVEL or r.count == 0) return error.NotMapped;
+            self.ensureNodeZeroed(r.base, @intCast(r.level)) catch return error.NotMapped;
             self.refcounts.refKernel(r.base) catch return error.NotMapped;
             errdefer self.refcounts.unrefKernel(r.base);
             const root_kva = self.env.mount(null, r.base, Space.PAGE_BYTES) catch return error.NotMapped;
@@ -787,6 +824,7 @@ pub const Kernel = struct {
         env.lock();
         defer env.unlock();
         if (env.isRunningLocked()) return error.NotMapped;
+        self.ensureNodeZeroed(root.base, @intCast(root.level)) catch return error.NotMapped;
         self.refcounts.refKernel(root.base) catch return error.NotMapped;
         errdefer self.refcounts.unrefKernel(root.base);
         const root_kva = self.env.mount(null, root.base, Space.PAGE_BYTES) catch return error.NotMapped;
@@ -814,13 +852,9 @@ pub const Kernel = struct {
                 return error.NotEmpty;
             };
         }
-        errdefer self.releaseClaimedNodes(hw, count);
-        i = 0;
-        while (i < count) : (i += 1) {
-            const kva = self.env.mount(null, hw + i * page_bytes, page_bytes) catch return error.NotMapped;
-            const t: [*]Space.Entry = @ptrFromInt(kva);
-            @memset(t[0..512], 0);
-        }
+        // Node pages are zeroed lazily, before the page can be read, written,
+        // installed as a root, or linked into a parent. That keeps the kernel
+        // sanitization mandatory while not faulting unused pool pages.
         return .{ .base = hw, .count = count, .level = level };
     }
 
@@ -845,13 +879,28 @@ pub const Kernel = struct {
         return .{ .start = @intCast(hw), .log_size = @intCast(std.math.log2_int(u64, @as(u64, node.count) * page_bytes)) };
     }
 
+    /// ensureNodeZeroed validates a node page and clears it once before any
+    /// page-table entry can observe it. The refcount lock is held across the
+    /// clear so two cores cannot expose a half-zeroed node.
+    fn ensureNodeZeroed(self: *Kernel, page_hw: u64, level: u4) cap.Error!void {
+        self.refcounts.mu.lock();
+        defer self.refcounts.mu.unlock();
+        const kp = self.refcounts.kernel.getPtr(page_hw) orelse return error.NotMapped;
+        if ((kp.owner != .node and kp.owner != .space_node) or kp.level != level) return error.NotMapped;
+        if (kp.zeroed) return;
+        const kva = self.env.mount(null, page_hw, Space.PAGE_BYTES) catch return error.NotMapped;
+        const t: [*]Space.Entry = @ptrFromInt(kva);
+        @memset(t[0..512], 0);
+        kp.zeroed = true;
+    }
+
     /// nodePage validates that `node`'s `index`-th page is still a live node
-    /// page at `node.level`, then returns a pointer to its table entries.
+    /// page at `node.level`, zeroes it on first use, and returns its entries.
     fn nodePage(self: *Kernel, node: cap.PttNode, index: u16) cap.Error![*]Space.Entry {
         if (index >= node.count) return error.BadIndex;
         const page_bytes: u64 = Space.PAGE_BYTES;
         const page_hw = @as(u64, node.base) + @as(u64, index) * page_bytes;
-        self.refcounts.checkNode(page_hw, node.level) catch return error.NotMapped;
+        try self.ensureNodeZeroed(page_hw, node.level);
         const kva = self.env.mount(null, page_hw, page_bytes) catch return error.NotMapped;
         return @ptrFromInt(kva);
     }
@@ -952,7 +1001,7 @@ pub const Kernel = struct {
         const page_bytes: u64 = Space.PAGE_BYTES;
         const child_page = @as(u64, child.base) + @as(u64, child_index) * page_bytes;
         const t = try self.nodePage(node, index);
-        self.refcounts.checkNode(child_page, child.level) catch return error.NotMapped;
+        try self.ensureNodeZeroed(child_page, child.level);
         self.refcounts.refKernel(child_page) catch return error.NotMapped;
         const old = t[slot];
         t[slot] = Space.encodeIndex(child_page);
@@ -1069,6 +1118,8 @@ pub const Kernel = struct {
         env.wait_mask = wait_mask;
         env.wait_cause = 0;
         env.watch_len = 0;
+        env.has_device_watch = false;
+        env.watch_device_epoch = self.device_epoch;
         env.status = .{ .waiting = .{ .ptr = ptr, .len = @intCast(n) } };
 
         // 1. Copy and resolve each watch into the fixed slots.
@@ -1083,6 +1134,7 @@ pub const Kernel = struct {
                 return;
             };
             env.watchers[i].addr = phys;
+            if (self.findDeviceRegion(phys) != null) env.has_device_watch = true;
             const src = self.wake_pubsub.lastSource(phys);
             if (src != 0) env.wait_cause = src;
             self.unmaskRouted(phys);
@@ -1125,6 +1177,7 @@ pub const Kernel = struct {
         }
         env.watch_len = 0;
         env.wait_cause = 0;
+        env.has_device_watch = false;
     }
 
     /// clearEcallWaitLocked removes the handler dependency subscription. The
@@ -1180,6 +1233,13 @@ pub const Kernel = struct {
         }
     }
 
+    fn findDeviceRegion(self: *const Kernel, phys: u64) ?usize {
+        for (self.env.device_regions, 0..) |r, i| {
+            if (phys >= r.start and phys - r.start < r.len) return i;
+        }
+        return null;
+    }
+
     /// notify publishes a hardware-address event for at most `num_waiter`
     /// wakeups. Publishing does not schedule or context switch the caller.
     pub fn notify(self: *Kernel, caller: ID, addr: u64, num_waiter: u32) void {
@@ -1192,6 +1252,11 @@ pub const Kernel = struct {
             self.wakeAll();
             return;
         };
+        if (self.findDeviceRegion(phys)) |ri| {
+            if (self.env.line_ops) |ops| {
+                ops.notify(ops.ctx, self.env.device_regions[ri].to_device);
+            }
+        }
         self.publishWake(self.wake_pubsub, phys, num_waiter, caller);
     }
 
@@ -1577,6 +1642,34 @@ pub const Kernel = struct {
         return env.watch_len != 0;
     }
 
+    /// hasDeviceRegions reports whether the boot configured external-device
+    /// shared-memory regions with line hooks.
+    pub fn hasDeviceRegions(self: *const Kernel) bool {
+        return self.env.device_regions.len != 0;
+    }
+
+    /// pollDeviceLines checks each configured incoming line once and advances
+    /// the epochs of every region controlled by a line that changed. It never
+    /// sleeps; callers run it from the scheduler and idle loops.
+    pub fn pollDeviceLines(self: *Kernel) bool {
+        const ops = self.env.line_ops orelse return false;
+        var any = false;
+        for (self.env.device_regions, 0..) |r, i| {
+            var seen = false;
+            for (self.env.device_regions[0..i]) |prev| {
+                if (prev.from_device == r.from_device) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            if (!ops.poll(ops.ctx, r.from_device)) continue;
+            any = true;
+        }
+        if (any) self.device_epoch +%= 1;
+        return any;
+    }
+
     /// pollInterrupts services every pending device interrupt on `core`: claim
     /// it, wake the futex word it routes to, mask it so a level-triggered line
     /// cannot storm before the driver acknowledges, and complete it. The trap
@@ -1669,22 +1762,29 @@ pub const Kernel = struct {
         };
         if (waiting and env.watch_len != 0) {
             var overflow = false;
+            var device_recheck = false;
+            if (env.has_device_watch and env.watch_device_epoch != self.device_epoch) {
+                env.watch_device_epoch = self.device_epoch;
+                device_recheck = true;
+            }
             var i: usize = 0;
             while (i < env.watch_len) : (i += 1) {
                 var source: u32 = 0;
+                var recheck = device_recheck;
                 switch (self.wake_pubsub.claimNode(&env.watchers[i], &env.watch_seq[i], &source)) {
                     .none => {},
                     .hit => {
                         if (source != 0) env.wait_cause = source;
-                        if (self.watchChangedLocked(env, i, wait_ptr)) {
-                            wake_index = i;
-                            break;
-                        }
+                        recheck = true;
                     },
                     .overflow => {
                         overflow = true;
                         break;
                     },
+                }
+                if (recheck and self.watchChangedLocked(env, i, wait_ptr)) {
+                    wake_index = i;
+                    break;
                 }
             }
             if (overflow) {
@@ -1969,6 +2069,10 @@ const VMEnv = struct {
     /// is re-read from the wait array when a claimed event is resolved.
     watchers: [max_watchers]PubSub.Waiter = @splat(.{}),
     watch_seq: [max_watchers]u64 = @splat(0),
+    /// has_device_watch names whether any watch resolved into a DeviceRegion;
+    /// watch_device_epoch is the device epoch snapshot for this wait.
+    has_device_watch: bool = false,
+    watch_device_epoch: u64 = 0,
 
     /// ECallState is the kernel's client side of one environment's forwarded
     /// ecalls: `handler` is the parent that serves the queue, `base`/`lanes`
@@ -2395,10 +2499,11 @@ const Refcounts = struct {
     /// users maps each referenced block run (and sparse high page) to its
     /// positive mount count.
     users: UserTree,
-    /// pages is a dense per-page userspace refcount table for hardware pages
-    /// below max_flat_phys, so mapping a multi-gigabyte guest does not need one
-    /// tree node per page.
-    pages: []i32 = &.{},
+    alloc: std.mem.Allocator,
+    /// pages is a chunked per-page userspace refcount table for hardware
+    /// pages below max_flat_phys. Chunks are allocated and zeroed on first
+    /// touch, so a tiny guest does not fault in a dense table for all 6 GiB.
+    chunks: []?[*]i32 = &.{},
     /// kernel maps each kernel-owned page to its owner role and reference
     /// count (always <= -1: -1 for the owner's reference, one more per index
     /// entry pointing at it).
@@ -2408,10 +2513,27 @@ const Refcounts = struct {
     const KernelTree = Map(HWAddr, KernelPage, addrLess);
     const max_flat_phys: u64 = 6 << 30;
     const max_flat_pages: usize = @intCast(max_flat_phys / Space.PAGE_BYTES);
+    const chunk_shift = 10; // 1024 i32 entries = one 4 KiB page
+    const chunk_pages: usize = 1 << chunk_shift;
+    const max_chunks: usize = max_flat_pages >> chunk_shift;
 
     fn flatIndex(hw: HWAddr) ?usize {
         if (hw >= max_flat_phys or hw & (Space.PAGE_BYTES - 1) != 0) return null;
         return @intCast(hw >> Space.PAGE_LOG_BYTES);
+    }
+
+    fn chunkGetLocked(self: *Refcounts, idx: usize) ?*i32 {
+        const chunk = self.chunks[idx >> chunk_shift] orelse return null;
+        return &chunk[idx & (chunk_pages - 1)];
+    }
+
+    fn chunkEnsureLocked(self: *Refcounts, idx: usize) !*i32 {
+        const ci = idx >> chunk_shift;
+        if (self.chunks[ci]) |chunk| return &chunk[idx & (chunk_pages - 1)];
+        const mem = try self.alloc.alloc(i32, chunk_pages);
+        @memset(mem, 0);
+        self.chunks[ci] = mem.ptr;
+        return &mem[idx & (chunk_pages - 1)];
     }
 
     const Owner = enum(u8) { reserved, control, node, space_node };
@@ -2420,15 +2542,19 @@ const Refcounts = struct {
         refs: i64 = -1,
         owner: Owner,
         level: u4 = 0,
+        /// zeroed is false for a freshly claimed node page until the kernel
+        /// clears it before first use.
+        zeroed: bool = true,
     };
 
     /// init returns an empty count table backed by `a`.
     pub fn init(a: std.mem.Allocator) !Refcounts {
-        const pages = try a.alloc(i32, max_flat_pages);
-        @memset(pages, 0);
+        const chunks = try a.alloc(?[*]i32, max_chunks);
+        for (chunks) |*chunk| chunk.* = null;
         return .{
             .users = UserTree.init(a),
-            .pages = pages,
+            .alloc = a,
+            .chunks = chunks,
             .kernel = KernelTree.init(a),
         };
     }
@@ -2459,7 +2585,9 @@ const Refcounts = struct {
     fn coveringUsersLocked(self: *Refcounts, hw: HWAddr) i64 {
         var total: i64 = 0;
         const page = std.mem.alignBackward(u64, hw, Space.PAGE_BYTES);
-        if (flatIndex(page)) |idx| total += self.pages[idx];
+        if (flatIndex(page)) |idx| {
+            if (self.chunkGetLocked(idx)) |count| total += count.*;
+        }
         var level: u4 = 0;
         while (level <= Space.max_block_level) : (level += 1) {
             const key = runPrefix(std.mem.alignBackward(u64, hw, blockBytes(level)), level);
@@ -2528,7 +2656,8 @@ const Refcounts = struct {
         defer self.mu.unlock();
         if (self.kernel.contains(hw)) return error.NotMapped;
         if (flatIndex(hw)) |idx| {
-            self.pages[idx] += 1;
+            const count = try self.chunkEnsureLocked(idx);
+            count.* += 1;
             return;
         }
         const key = pagePrefix(hw);
@@ -2545,7 +2674,9 @@ const Refcounts = struct {
         self.mu.lock();
         defer self.mu.unlock();
         if (flatIndex(hw)) |idx| {
-            if (self.pages[idx] > 0) self.pages[idx] -= 1;
+            if (self.chunkGetLocked(idx)) |count| {
+                if (count.* > 0) count.* -= 1;
+            }
             return;
         }
         const key = pagePrefix(hw);
@@ -2593,7 +2724,7 @@ const Refcounts = struct {
         defer self.mu.unlock();
         if (self.kernel.contains(hw)) return error.NotEmpty;
         if (self.coveringUsersLocked(hw) != 0) return error.NotEmpty;
-        try self.kernel.put(hw, .{ .owner = .node, .level = level });
+        try self.kernel.put(hw, .{ .owner = .node, .level = level, .zeroed = false });
     }
 
     /// takeKernel claims a free page for the kernel. Kept as the strict
@@ -2716,9 +2847,12 @@ const Refcounts = struct {
     }
 
     pub fn deinit(self: *Refcounts) void {
-        if (self.pages.len != 0) {
-            self.users.allocator.free(self.pages);
-            self.pages = &.{};
+        for (self.chunks) |chunk| {
+            if (chunk) |p| self.alloc.free(p[0..chunk_pages]);
+        }
+        if (self.chunks.len != 0) {
+            self.alloc.free(self.chunks);
+            self.chunks = &.{};
         }
         self.users.deinit();
         self.kernel.deinit();

@@ -84,6 +84,70 @@ extern var ap_trampoline_end: u8;
 /// kernel is the one kernel this boot runs.
 var kernel: kernel_mod.Kernel = undefined;
 
+/// result_phys, when nonzero, is the guest physical page the boot writes the
+/// final thread frame to instead of the serial sink.
+var result_phys: u64 = 0;
+
+/// line_phys and line_slots name the shared line counter page the boot exposes
+/// to the kernel for external device regions. line_last tracks the last value
+/// polled on each incoming line slot.
+const max_device_lines: u32 = 64;
+var line_phys: u64 = 0;
+var line_slots: u32 = 0;
+var line_last: [max_device_lines]u64 = @splat(0);
+
+fn lineWord(line: u32) ?*u64 {
+    if (line_phys == 0 or line >= line_slots or line >= max_device_lines) return null;
+    const va = mach.amd64.kernelPtrFromPhys(line_phys + @as(u64, line) * @sizeOf(u64));
+    return @ptrFromInt(va);
+}
+
+fn lineNotify(ctx: ?*anyopaque, line: u32) void {
+    _ = ctx;
+    if (lineWord(line)) |p| _ = @atomicRmw(u64, p, .Add, 1, .release);
+    // Trap to the host KVM run loop with the outgoing line id. The host turns
+    // this into an eventfd/pipe wake for the device server.
+    asm volatile ("outl %[v], %[p]"
+        :
+        : [v] "{eax}" (line),
+          [p] "{dx}" (boot_mod.line_notify_port),
+        : .{ .memory = true });
+}
+
+fn lineWait() void {
+    // Block in the host KVM run loop until the host asserts an incoming line.
+    // The kernel polls the shared line page when this returns.
+    asm volatile ("outl %[v], %[p]"
+        :
+        : [v] "{eax}" (@as(u32, 0)),
+          [p] "{dx}" (boot_mod.line_wait_port),
+        : .{ .memory = true });
+}
+
+fn linePoll(ctx: ?*anyopaque, line: u32) bool {
+    _ = ctx;
+    const p = lineWord(line) orelse return false;
+    const cur = @atomicLoad(u64, p, .acquire);
+    if (cur == line_last[line]) return false;
+    line_last[line] = cur;
+    return true;
+}
+
+var device_regions: [boot_mod.max_device_regions]kernel_mod.DeviceRegion = undefined;
+
+/// resultSink copies the final thread frame into the shared result page. It
+/// runs after mach install, so the physical page is reachable through the
+/// kernel's direct map.
+fn resultSink(bytes: []const u8) void {
+    if (result_phys == 0) {
+        serialWrite(bytes);
+        return;
+    }
+    const va = mach.amd64.kernelPtrFromPhys(result_phys);
+    const dst: [*]u8 = @ptrFromInt(va);
+    @memcpy(dst[0..bytes.len], bytes);
+}
+
 fn outb(port: u16, value: u8) void {
     asm volatile ("outb %[v], %[p]"
         :
@@ -97,7 +161,26 @@ fn serialPutc(c: u8) void {
 }
 
 fn serialWrite(bytes: []const u8) void {
-    for (bytes) |b| serialPutc(b);
+    // Send in chunks with one string I/O exit per chunk instead of one exit per
+    // byte. KVM's exit I/O data area is one page, so 256-byte chunks stay well
+    // inside it and still cut the result frame from hundreds of exits to two.
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const chunk = bytes[off..];
+        const n: u32 = @intCast(@min(chunk.len, 256));
+        asm volatile (
+            \\ cld
+            \\ movq %[src], %%rsi
+            \\ movl %[count], %%ecx
+            \\ movw %[port], %%dx
+            \\ rep outsb
+            :
+            : [src] "r" (chunk.ptr),
+              [count] "r" (n),
+              [port] "r" (com1),
+            : .{ .rsi = true, .rcx = true, .rdx = true, .memory = true });
+        off += n;
+    }
 }
 
 /// randomFill fills `buf` with a deterministic pattern. It is the kernel's
@@ -144,6 +227,15 @@ fn sleep(cycles: u64) void {
 /// idle parks a core with nothing to do until another core wakes it. MONITOR/
 /// MWAIT sleeps on the core's wake flag until another core writes it.
 fn idle(core_id: u32) void {
+    // When external device regions exist, poll their incoming lines instead of
+    // sleeping on MWAIT: a host write to shared memory cannot wake MWAIT yet.
+    if (kernel.hasDeviceRegions()) {
+        while (true) {
+            if (core_wake[core_id].swap(false, .acquire)) return;
+            if (kernel.pollDeviceLines()) return;
+            lineWait();
+        }
+    }
     while (!core_wake[core_id].swap(false, .acquire)) {
         const addr: u64 = @intFromPtr(&core_wake[core_id]);
         asm volatile ("monitor"
@@ -282,13 +374,6 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
     }
     const plan_slice: []const u8 = plan[0..@intCast(launch_mod.headerLen(plan))];
 
-    // Start every AP QEMU made and count the ones that check in, so the
-    // kernel is sized to the machine rather than to anything in the image.
-    copyTrampoline();
-    startAps();
-    var settle: usize = 0;
-    while (settle < settle_cycles) : (settle += 1) asm volatile ("pause");
-    const ncores: u32 = 1 + ap_count.load(.acquire);
     const default_arena = @as([*]align(4096) u8, @ptrFromInt(arena_start))[0..arena_bytes];
 
     // Decode the image against the default arena; the launcher carves its
@@ -300,7 +385,41 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
     var image = launch_mod.decode(dalloc, plan_slice, mounts) catch |err| launchFail(err);
     const taken = boot_mod.takeBootConfig(mounts);
     entropy_seed = taken.config.entropy;
+    result_phys = taken.config.result_phys;
+    line_phys = taken.config.line_phys;
+    line_slots = taken.config.line_slots;
+    @memset(&line_last, 0);
+    const region_n: usize = @min(taken.config.device_region_count, boot_mod.max_device_regions);
+    for (0..region_n) |i| {
+        const r = taken.config.device_regions[i];
+        device_regions[i] = .{
+            .start = r.start,
+            .len = r.len,
+            .to_device = r.to_device,
+            .from_device = r.from_device,
+        };
+    }
     image.mounts = mounts[0..taken.mounts_len];
+
+    // Start every AP QEMU made and count the ones that check in, so the kernel
+    // is sized to the machine rather than to anything in the image. When the
+    // image declares it wants a single core, skip the INIT-SIPI settle delays
+    // entirely.
+    const expected_cores = taken.config.cores;
+    if (expected_cores != 1) {
+        copyTrampoline();
+        startAps();
+        if (expected_cores > 1) {
+            var settle: usize = 0;
+            while (1 + ap_count.load(.acquire) < expected_cores and settle < settle_cycles) : (settle += 1) {
+                asm volatile ("pause");
+            }
+        } else {
+            var settle: usize = 0;
+            while (settle < settle_cycles) : (settle += 1) asm volatile ("pause");
+        }
+    }
+    const ncores: u32 = if (expected_cores == 1) 1 else 1 + ap_count.load(.acquire);
     const arena_used = std.mem.alignForward(usize, decode_fba.end_index, 4096);
     const scratch_bytes: u64 = if (taken.config.scratch_bytes != 0) blk: {
         if (taken.config.scratch_bytes < arena_used) {
@@ -317,6 +436,7 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
     };
     const config = Config{
         .arena = @alignCast(arena[arena_used..]),
+        .arena_zeroed = true,
         .high_base = if (taken.config.high_scratch_bytes != 0) 4 << 30 else 0,
         .high_len = taken.config.high_scratch_bytes,
         .page_bytes = mach.Space.PAGE_BYTES,
@@ -325,7 +445,7 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
         .round_cycles = 100_000,
         .slot_min_cycles = 1000,
         .cores = ncores,
-        .shutdown_sink = serialWrite,
+        .shutdown_sink = if (result_phys != 0) resultSink else serialWrite,
     };
 
     fba_state = std.heap.FixedBufferAllocator.init(&pool);
@@ -341,6 +461,12 @@ export fn bootMain(magic: u32, info: u32) callconv(.c) noreturn {
         .mount = &mount,
         .unmount = &unmount,
         .resolve = &resolve,
+        .device_regions = device_regions[0..region_n],
+        .line_ops = if (line_phys != 0) .{
+            .ctx = null,
+            .notify = &lineNotify,
+            .poll = &linePoll,
+        } else null,
     }, ncores, .{
         .round_cycles = config.round_cycles,
         .slot_min_cycles = config.slot_min_cycles,

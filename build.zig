@@ -364,6 +364,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "oci", .module = oci_mod },
             .{ .name = "usnet", .module = usnet_mod },
             .{ .name = "dnu/svc", .module = b.dependency("dnu", .{}).module("dnu/svc") },
+            .{ .name = "dnu/dev", .module = b.dependency("dnu", .{}).module("dnu/dev") },
             .{ .name = "dnu/boot", .module = b.dependency("dnu", .{}).module("dnu/boot") },
             .{ .name = "dnu/launch", .module = b.dependency("dnu", .{}).module("dnu/launch") },
             .{ .name = "dnu/mach", .module = b.dependency("dnu", .{}).module("dnu/mach") },
@@ -434,6 +435,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
     exec_mod.addImport("qemu", qemu_mod);
+
+    // `kvm` is the direct Linux KVM wrapper: the /dev/kvm ioctl/register ABI
+    // and the x86-64 guest boot helper. The usermode VM executor uses it for
+    // native amd64 guests instead of spawning QEMU; machine-mode guests stay on
+    // QEMU and non-native usermode guests still use QEMU/TCG.
+    const kvm_mod = b.addModule("kvm", .{
+        .root_source_file = b.path("src/3p/kvm/kvm.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "elf", .module = elf_mod },
+        },
+    });
+    exec_mod.addImport("kvm", kvm_mod);
 
     // `tui` is the CLI's terminal job-tree renderer. It depends on `sys`,
     // `want` (for the build metadata the renderer displays), and `exec` (for
@@ -630,6 +644,11 @@ pub fn build(b: *std.Build) void {
     const usnet_tests = b.addTest(.{
         .root_module = usnet_mod,
     });
+    // `kvm` tests cover the direct KVM wrapper's x86-64 ABI layout and open
+    // check; they skip on hosts without /dev/kvm.
+    const kvm_tests = b.addTest(.{
+        .root_module = kvm_mod,
+    });
     // `zio` tests exercise the async runtime dependency itself (task
     // scheduling, the blocking path for plain threads, child processes, and
     // loopback HTTP). The artifact is self-contained: it imports only zio, so
@@ -698,6 +717,7 @@ pub fn build(b: *std.Build) void {
         .{ .step = "exec-spore", .desc = "Build and test the spore executor", .filters = &.{"spore."} },
         .{ .step = "exec-want", .desc = "Build and test the want executor", .filters = &.{"want."} },
         .{ .step = "exec-vm", .desc = "Build and test the vm executor", .filters = &.{ "vm.root_test.", "vm.vhost_fs.", "vm.fs.", "vm.http." } },
+        .{ .step = "exec-vm-native", .desc = "Build and test direct-KVM vm host<->userspace communication (no QEMU)", .filters = &.{"vm.native_test."} },
         .{ .step = "exec-cache", .desc = "Build and test the task cache and single-flight", .filters = &.{ "cache.", "cache_dir.", "singleflight." } },
     };
     execTestFilterGuard(b, &exec_test_groups);
@@ -838,6 +858,9 @@ pub fn build(b: *std.Build) void {
     const usnet_step = b.step("usnet", "Build and test the userspace networking module");
     usnet_step.dependOn(&b.addRunArtifact(usnet_tests).step);
 
+    const kvm_step = b.step("kvm", "Build and test the direct KVM library");
+    kvm_step.dependOn(&b.addRunArtifact(kvm_tests).step);
+
     // `exec` is the aggregate step. Each executor subsystem also gets its own
     // `exec-<name>` step (see exec_test_groups above), so e.g.
     // `zig build exec-mvm` rebuilds and runs only the mvm executor's tests.
@@ -878,6 +901,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(mach_step);
     test_step.dependOn(nnc_step);
     test_step.dependOn(usnet_step);
+    test_step.dependOn(kvm_step);
     test_step.dependOn(exec_step);
     test_step.dependOn(want_step);
     test_step.dependOn(zio_step);
@@ -910,6 +934,7 @@ pub fn build(b: *std.Build) void {
     test_fast_step.dependOn(mach_step);
     test_fast_step.dependOn(oci_step);
     test_fast_step.dependOn(zio_step);
+    test_fast_step.dependOn(kvm_step);
 
     // `check` is the step ZLS's build-on-save runs (`zig build check`). It
     // compiles every first-party module, test, and executable but never
@@ -925,7 +950,7 @@ pub fn build(b: *std.Build) void {
     // they embed, the boot path, the benches, and the tests. stdlib/dnu/build.zig
     // owns them and hangs the dnu tests off the aggregate and check steps, so
     // nothing needs to be handed back.
-    const dnu_payloads = dnu_build.add(b, target, zio_module, exec_mod, elf_mod, test_step, test_fast_step, check_step);
+    const dnu_payloads = dnu_build.add(b, target, zio_module, exec_mod, elf_mod, kvm_mod, test_step, test_fast_step, check_step);
 
     // The vm-executor tests boot the payloads installed under zig-out/bin/, so
     // they must depend on the install steps; otherwise changing linuxemu leaves
@@ -946,11 +971,12 @@ pub fn build(b: *std.Build) void {
         dnu_payloads.httpguest_riscv64,
         dnu_payloads.github_guest_amd64,
         dnu_payloads.cloudflare_guest_amd64,
+        dnu_payloads.pipeguest_amd64,
     };
     for (dnu_payload_steps) |payload_step| {
         exec_all_run.step.dependOn(payload_step);
         for (exec_test_runs, exec_test_groups) |run, group| {
-            if (std.mem.eql(u8, group.step, "exec-vm"))
+            if (std.mem.eql(u8, group.step, "exec-vm") or std.mem.eql(u8, group.step, "exec-vm-native"))
                 run.step.dependOn(payload_step);
         }
     }
