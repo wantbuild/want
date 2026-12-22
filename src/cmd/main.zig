@@ -20,6 +20,7 @@ const logs_cmd = @import("logs.zig");
 const loop_cmd = @import("loop.zig");
 const purge_cmd = @import("purge.zig");
 const prune_cmd = @import("prune.zig");
+const version_cmd = @import("version.zig");
 
 /// interrupted tracks whether the user has signalled the process while a
 /// command was running (the watcher cancelled its root jobs; the command
@@ -382,6 +383,13 @@ const Cmds = [_]Cmd{
         .run = cmdBuildGit,
     },
     .{
+        .name = "version",
+        .usage = "version",
+        .help = "Print the Zig compiler version and the Git revision metadata embedded in this binary",
+        .run = cmdVersion,
+        .needs_system = false,
+    },
+    .{
         .name = "loop",
         .usage = "loop",
         .help = "Watch the current workspace and print filesystem change events",
@@ -515,6 +523,10 @@ fn cmdBuild(ctx: *const CmdContext) !void {
 
 fn cmdBuildGit(ctx: *const CmdContext) !void {
     try build_cmd.buildGit(ctx.io, ctx.dir.?, ctx.system.?, ctx.alloc, ctx.args, ctx.init.environ_map, ctx.program_name, ctx.config_path);
+}
+
+fn cmdVersion(ctx: *const CmdContext) !void {
+    try version_cmd.run(ctx.io);
 }
 
 fn cmdGenerate(ctx: *const CmdContext) !void {

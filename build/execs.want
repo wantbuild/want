@@ -3,6 +3,72 @@
 build = (#import "want:build")
 paths = (#import "want:build/paths")
 zig   = (#import "want:lang/zig")
+ns    = (#import "core:ns")
+str   = (#import "core:strings")
+
+// hexDigit returns the lowercase hex character for a nibble value 0..15.
+hexDigit = \(n: B32) String {
+	d = (#match n {
+		0 => (Byte 48), 1 => (Byte 49), 2 => (Byte 50), 3 => (Byte 51),
+		4 => (Byte 52), 5 => (Byte 53), 6 => (Byte 54), 7 => (Byte 55),
+		8 => (Byte 56), 9 => (Byte 57), 10 => (Byte 97), 11 => (Byte 98),
+		12 => (Byte 99), 13 => (Byte 100), 14 => (Byte 101), 15 => (Byte 102),
+		_ => (Byte 63),
+	})
+
+	(str.appendByte "" d)
+}
+
+// nibble reads bits pos..pos+3 from a B256 as a 4-bit number.
+nibble = \(bits: B256, pos: B32) B32 {
+	b0 = (#match (bits pos) { 0 => (B32 0), _ => (B32 1) })
+	b1 = (#match (bits (#add pos (B32 1))) { 0 => (B32 0), _ => (B32 2) })
+	b2 = (#match (bits (#add pos (B32 2))) { 0 => (B32 0), _ => (B32 4) })
+	b3 = (#match (bits (#add pos (B32 3))) { 0 => (B32 0), _ => (B32 8) })
+
+	(#add (#add b0 b1) (#add b2 b3))
+}
+
+// commitHexFrom renders the 64 nibbles of `bits` as lowercase hex. Nibbles are
+// visited from the least-significant end and prepended so the result is the
+// usual most-significant-first hash rendering.
+commitHexFrom = \(bits: B256, i: B32, pos: B32, acc: String) String {
+	(#match i {
+		64 => acc,
+		_ => {
+			next = (#concat (hexDigit (nibble bits pos)) acc)
+			(#apply self ((#Product B256 B32 B32 String) {bits, (#add i (B32 1)), (#add pos (B32 4)), next}))
+		},
+	})
+}
+
+// commitHex renders a commit_id (u256 on the wire) as a 64-digit hex string.
+// GitInfo stores a SHA-1 ID in the low 160 bits (the top 12 bytes zero),
+// matching the wire convention; src/cmd/version.zig trims that zero padding
+// back to the usual 40-digit SHA-1 rendering.
+commitHex = \(bits: B256) String {
+	(commitHexFrom bits 0 0 "")
+}
+
+// metadataText serializes the build's GitInfo as lines consumed by
+// src/cmd/version.zig via its embedded build_metadata.txt. Only tags are
+// included as refs; git.tags already holds the names with the leading
+// "refs/tags/" stripped.
+metadataText = \(git: build.GitInfo) String {
+	commit = (#flatten (#list ["commit " (commitHex git.commit_id) "\n"]))
+	refs   = (#flatten (#map git.tags \(r: String) String {(#flatten (#list ["ref " r "\n"]))}))
+
+	(#flatten (#list [commit refs]))
+}
+
+// gitMetadataText returns the serialized GitInfo from the build context, or an
+// empty file for a workspace build with no metadata.
+gitMetadataText = \(ctx: build.Ctx) String {
+	(#match (ns.get ctx.metadata "git") {
+		{.just = 'av} => (metadataText (#unwrap build.GitInfo av)),
+		{.nothing = _} => "",
+	})
+}
 
 /// Target is one release platform. `triple` is the Zig target the CLI is
 /// cross-compiled for; `os` and `arch` name the published binary
@@ -31,6 +97,15 @@ Target = (#Struct {
 	// input is the filtered view of the filesystem based on needs, defined above
 	input = ctx.input
 	jc    = ctx.jobs
+	// Bake the build's Git metadata (when building with `want build-git`) into
+	// the CLI's embedded metadata file. A workspace build overlays an empty
+	// file, so the build still succeeds and `want version` reports only what is
+	// available.
+	meta    = (gitMetadataText ctx)
+	overlay = (build.fsAssemble jc [
+		(build.ent "src/cmd/build_metadata.txt" (build.file jc meta 0o100644)),
+	])
+	input   = (build.merge jc [input overlay])
 	// The Zig dependencies come from build/zig-pkg (fetched once, audited
 	// against its pinned checksum); the same package directory is mounted at
 	// /src/zig-pkg (ZIG_LOCAL_PKG_DIR) for every target's build.

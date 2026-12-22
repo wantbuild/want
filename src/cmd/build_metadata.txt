@@ -1,0 +1,6 @@
+# Build metadata embedded into the want binary.
+#
+# `build/execs.want` overlays this file with the revision metadata supplied by
+# `want build-git`: lines of the form `commit <hex>` and `ref <tag>`. Workspace
+# builds leave this placeholder in place, so `want version` reports only the
+# Zig compiler version.
