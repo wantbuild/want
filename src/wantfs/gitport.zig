@@ -16,9 +16,8 @@ else
 const Extent = wantfs.Extent;
 
 /// max_in_flight bounds how many blobs are fetched and posted concurrently.
-/// Packed-object fetches are `git cat-file` subprocesses, so a small window
-/// overlaps spawn latency without thrashing; measured faster than larger
-/// windows (16, 32, 64, 128) on a packed repository.
+/// The window overlaps `git cat-file` fetches, hashing, and store posts without
+/// letting a large tree keep too many blob buffers live at once.
 const max_in_flight = 8;
 
 /// Importer imports Git objects into a wantfs store.
@@ -517,7 +516,16 @@ pub const Importer = struct {
             }
         }
 
-        const commit = try self.getCommit(io, a, commit_id);
+        // One persistent `git cat-file --batch` process serves every object
+        // lookup. Its lock serializes requests for the concurrent workers; in
+        // local benchmarks one process per core only sped up raw object
+        // fetches, while whole imports were as fast with a single instance
+        // because hashing and posting already overlap the fetch, and one
+        // process avoids the extra startup and memory.
+        var cat = try git.CatFile.init(io, a, self.repo.dir);
+        defer cat.deinit(io);
+
+        const commit = try self.getCommit(io, a, &cat, commit_id);
 
         var w = wantfs.UnorderedWriter.init(a, self.dst);
         defer w.deinit();
@@ -540,7 +548,7 @@ pub const Importer = struct {
             .key = .{ .path = "", .end_at = 0 },
             .value = .{ .info = .{ .mode = 0o040755 } },
         });
-        try self.importTree(io, a, paths.allocator(), &w, &window, "", commit.tree);
+        try self.importTree(io, a, paths.allocator(), &w, &window, &cat, "", commit.tree);
         try window.drainAll();
 
         // UnorderedWriter.flush already returns a Segment whose paths are
@@ -560,8 +568,8 @@ pub const Importer = struct {
     /// at the root). Directory entries are pushed directly; files are submitted
     /// to `window`. Paths are allocated from `paths` and must outlive `w`'s
     /// flush, because the writer borrows them.
-    fn importTree(self: Importer, io: std.Io, a: std.mem.Allocator, paths: std.mem.Allocator, w: *wantfs.UnorderedWriter, window: *Window, prefix: []const u8, tree_id: git.ID) !void {
-        const tree = try self.getTree(io, a, tree_id);
+    fn importTree(self: Importer, io: std.Io, a: std.mem.Allocator, paths: std.mem.Allocator, w: *wantfs.UnorderedWriter, window: *Window, cat: *git.CatFile, prefix: []const u8, tree_id: git.ID) !void {
+        const tree = try self.getTree(io, a, cat, tree_id);
         defer tree.deinit(a);
 
         for (tree.entries) |entry| {
@@ -579,10 +587,10 @@ pub const Importer = struct {
                         .key = .{ .path = try std.fmt.allocPrint(paths, "{s}/", .{path}), .end_at = 0 },
                         .value = .{ .info = .{ .mode = 0o040755 } },
                     });
-                    try self.importTree(io, a, paths, w, window, path, entry.value);
+                    try self.importTree(io, a, paths, w, window, cat, path, entry.value);
                 },
                 0o100000, 0o120000 => try window.submit(.{
-                    .repo = self.repo,
+                    .cat = cat,
                     .io = io,
                     .alloc = a,
                     .cache = self.cache,
@@ -603,8 +611,9 @@ pub const Importer = struct {
     }
 
     /// getCommit fetches and parses the commit object `id`.
-    fn getCommit(self: Importer, io: std.Io, a: std.mem.Allocator, id: git.ID) !git.Commit {
-        const obj = try self.repo.getObject(io, a, id);
+    fn getCommit(self: Importer, io: std.Io, a: std.mem.Allocator, cat: *git.CatFile, id: git.ID) !git.Commit {
+        _ = self;
+        const obj = try cat.getObject(io, a, id);
         return switch (obj) {
             .commit => |commit| commit,
             else => error.ExpectedCommit,
@@ -613,11 +622,11 @@ pub const Importer = struct {
 
     /// getTree fetches and parses the tree object `id`. The caller owns the
     /// returned entries and frees them with `git.Tree.deinit`.
-    fn getTree(self: Importer, io: std.Io, a: std.mem.Allocator, id: git.ID) !git.Tree {
+    fn getTree(self: Importer, io: std.Io, a: std.mem.Allocator, cat: *git.CatFile, id: git.ID) !git.Tree {
         if (self.cache) |cache| {
             if (try cache.lookupTree(a, io, id)) |tree| return tree;
         }
-        const obj = try self.repo.getObject(io, a, id);
+        const obj = try cat.getObject(io, a, id);
         const tree = switch (obj) {
             .tree => |tree| tree,
             else => return error.ExpectedTree,
@@ -630,7 +639,7 @@ pub const Importer = struct {
 /// BlobCtx is one file's import work for a window task. `path` is borrowed from
 /// the caller's path arena and outlives the task.
 const BlobCtx = struct {
-    repo: git.Repo,
+    cat: *git.CatFile,
     io: std.Io,
     alloc: std.mem.Allocator,
     /// cache is the persistent blob cache, or null for a one-shot import.
@@ -656,7 +665,7 @@ fn importBlob(ctx: BlobCtx) anyerror!void {
     }
 
     const a = ctx.alloc;
-    const obj = try ctx.repo.getObject(ctx.io, a, ctx.id);
+    const obj = try ctx.cat.getObject(ctx.io, a, ctx.id);
     const data = switch (obj) {
         .blob => |data| data,
         else => return error.ExpectedBlob,
@@ -778,6 +787,40 @@ const Window = struct {
 fn joinPath(a: std.mem.Allocator, prefix: []const u8, name: []const u8) ![]u8 {
     if (prefix.len == 0) return a.dupe(u8, name);
     return std.fs.path.join(a, &.{ prefix, name });
+}
+
+test "Importer imports a packed commit through cat-file" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try git.runCmd(io, alloc, tmp.dir, &.{ "git", "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "hello from packed\n" });
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/nested.txt", .data = "nested packed\n" });
+    try git.runCmd(io, alloc, tmp.dir, &.{ "git", "add", "." });
+    try git.runCmd(io, alloc, tmp.dir, &.{
+        "git", "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "init",
+    });
+    try git.runCmd(io, alloc, tmp.dir, &.{ "git", "gc", "--quiet" });
+
+    const repo = try git.Repo.open(alloc, tmp.dir, io);
+    const head = try repo.resolve(io, alloc, "HEAD");
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+    const imp = Importer.init(repo, null, mem.wo(), null);
+    const seg = try imp.importCommit(io, alloc, head);
+    defer seg.deinit(alloc);
+
+    const hello = try wantfs.readFileAlloc(io, alloc, mem.ro(), seg, "hello.txt");
+    defer alloc.free(hello);
+    try std.testing.expectEqualStrings("hello from packed\n", hello);
+    const nested = try wantfs.readFileAlloc(io, alloc, mem.ro(), seg, "sub/nested.txt");
+    defer alloc.free(nested);
+    try std.testing.expectEqualStrings("nested packed\n", nested);
 }
 
 test "Cache.purge empties the blob and root tables" {

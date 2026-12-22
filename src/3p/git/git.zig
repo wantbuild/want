@@ -189,9 +189,11 @@ fn parseHex(comptime T: type, hex: []const u8) !T {
 
 pub const Repo = @import("repo.zig");
 pub const WorkTree = @import("worktree.zig");
+pub const CatFile = @import("catfile.zig");
 
 test {
     _ = @import("repo.zig");
+    _ = @import("catfile.zig");
 }
 
 /// runCmd runs `args` with `dir` as the working directory and fails the test
