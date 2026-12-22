@@ -944,10 +944,11 @@ test "secrets.parseSpec splits name and path at the first colon" {
     try std.testing.expect(spec.map);
     try std.testing.expect(!spec.config);
 
-    // A leading '@' makes the path a config secret, not a host path.
-    const at = try secrets_cmd.parseSpec("cloudflare:@map.sp", true);
+    // A leading '@' makes the path a config secret, not a host path. The
+    // loader appends `.sp`; it is not part of the `@` name here.
+    const at = try secrets_cmd.parseSpec("cloudflare:@map", true);
     try std.testing.expectEqualStrings("cloudflare", at.name);
-    try std.testing.expectEqualStrings("map.sp", at.path);
+    try std.testing.expectEqualStrings("map", at.path);
     try std.testing.expect(at.config);
     const raw = try secrets_cmd.parseSpec("TOKEN:@token", false);
     try std.testing.expect(raw.config);
@@ -1016,7 +1017,7 @@ test "secrets.load resolves @ paths in the config secret directory" {
     var cfg = std.testing.tmpDir(.{ .iterate = true });
     defer cfg.cleanup();
     try cfg.dir.createDirPath(io, "secret");
-    try cfg.dir.writeFile(io, .{ .sub_path = "secret/token", .data = "hunter2" });
+    try cfg.dir.writeFile(io, .{ .sub_path = "secret/token.sp", .data = "hunter2" });
     try cfg.dir.writeFile(io, .{ .sub_path = "secret/map.sp", .data =
         \\.CLOUDFLARE_API_TOKEN = "token-value"
         \\
@@ -1032,7 +1033,7 @@ test "secrets.load resolves @ paths in the config secret directory" {
     const raw_spec = secrets_cmd.Spec{ .name = "TOKEN", .path = "token", .map = false, .config = true };
     const raw_port = try secrets_cmd.load(&system, alloc, raw_spec, config_path);
     defer system.drop_port(raw_port);
-    const map_spec = secrets_cmd.Spec{ .name = "cloudflare", .path = "map.sp", .map = true, .config = true };
+    const map_spec = secrets_cmd.Spec{ .name = "cloudflare", .path = "map", .map = true, .config = true };
     const map_port = try secrets_cmd.load(&system, alloc, map_spec, config_path);
     defer system.drop_port(map_port);
 

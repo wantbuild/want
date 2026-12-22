@@ -224,11 +224,12 @@ pub const Config = struct {
         std.sort.block([]const u8, out.items[init_len..final_len], {}, lessThanName);
     }
 
-    /// getSecret allocates and returns the secret at name if it exists
+    /// getSecret allocates and returns the secret at name if it exists. The
+    /// file is `name.sp` in the secret directory (see readConfigFile).
     pub fn getSecret(self: Config, io: std.Io, a: std.mem.Allocator, name: []const u8) ![]const u8 {
         const sdir = try self.secretsDir(io);
         defer sdir.close(io);
-        return sdir.readFileAlloc(io, name, a, .unlimited);
+        return readConfigFile(sdir, io, a, name);
     }
 
     pub fn httpDir(self: Config, io: std.Io) !std.Io.Dir {
@@ -238,8 +239,8 @@ pub const Config = struct {
 
     /// listHttpSessions appends the names of each HTTP session spec to out;
     /// every name is allocated with `a`. A config with no http directory has
-    /// no sessions. Like listSecrets, a `.sp` suffix is stripped, so a spec
-    /// may be kept as either `name` or `name.sp`.
+    /// no sessions. Like listSecrets, a `.sp` suffix is stripped: the reported
+    /// name is what `@name` looks up as `http/name.sp`.
     pub fn listHttpSessions(self: Config, io: std.Io, a: std.mem.Allocator, out: *std.ArrayList([]const u8)) !void {
         const dir = self.httpDir(io) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -263,25 +264,24 @@ pub const Config = struct {
     /// getHttpSession reads the HTTP session spec source at `name` in the
     /// config's http directory. The spec is a spore script ending in a
     /// `want:net/http.ClientSpec` value; the http loader compiles and evaluates
-    /// it (see cmd/http.zig).
+    /// it (see cmd/http.zig). The file is `name.sp` (see readConfigFile).
     pub fn getHttpSession(self: Config, io: std.Io, a: std.mem.Allocator, name: []const u8) ![]const u8 {
         const hdir = try self.httpDir(io);
         defer hdir.close(io);
-        return hdir.readFileAlloc(io, name, a, .unlimited);
+        return readConfigFile(hdir, io, a, name);
     }
 
-    /// getSecrets compiles the file at `name` in the secret directory as a
+    /// getSecrets compiles the file at `name.sp` in the secret directory as a
     /// spore package and returns its exported named values as a namespace. The
-    /// name is looked up as written, so the file does not have to end in `.sp`
-    /// (getSecret reads raw secret files the same way). The compiled namespace
-    /// lives in `store`, which must outlive it; callers keeping secret values
-    /// out of the content store should pass a scratch store. A file that fails
-    /// to compile is reported to the log and fails with the compiler's error.
+    /// compiled namespace lives in `store`, which must outlive it; callers
+    /// keeping secret values out of the content store should pass a scratch
+    /// store. A file that fails to compile is reported to the log and fails
+    /// with the compiler's error.
     pub fn getSecrets(self: Config, io: std.Io, a: std.mem.Allocator, name: []const u8, store: stores.RW) !myccanon.NS {
         const sdir = try self.secretsDir(io);
         defer sdir.close(io);
 
-        const src = try sdir.readFileAlloc(io, name, a, .unlimited);
+        const src = try readConfigFile(sdir, io, a, name);
         defer a.free(src);
 
         // No sources: a secret map is self-contained (its values are
@@ -303,6 +303,16 @@ pub const Config = struct {
         return pkg.ns;
     }
 };
+
+/// readConfigFile reads `name.sp` from a config subdirectory (secret/ or
+/// http/). The `@` form supplies a bare name; the `.sp` suffix is always added
+/// here rather than accepted from the command line. This mirrors the names
+/// `listSecrets`/`listHttpSessions` report, which strip the suffix.
+fn readConfigFile(dir: std.Io.Dir, io: std.Io, a: std.mem.Allocator, name: []const u8) ![]u8 {
+    const file_name = try std.fmt.allocPrint(a, "{s}.sp", .{name});
+    defer a.free(file_name);
+    return dir.readFileAlloc(io, file_name, a, .unlimited);
+}
 
 /// lessThanName orders secret names lexicographically.
 fn lessThanName(_: void, a: []const u8, b: []const u8) bool {
@@ -421,12 +431,13 @@ test "getSecret returns the named file's bytes" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "secret");
-    try tmp.dir.writeFile(io, .{ .sub_path = "secret/cloudflare", .data = "token\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret/cloudflare.sp", .data = "token\n" });
 
     const config = Config.init(tmp.dir);
     const bytes = try config.getSecret(io, alloc, "cloudflare");
     defer alloc.free(bytes);
     try std.testing.expectEqualStrings("token\n", bytes);
+    try std.testing.expectError(error.FileNotFound, config.getSecret(io, alloc, "cloudflare.sp"));
 }
 
 test "getSecrets compiles a secret file into its exported map" {
@@ -441,9 +452,7 @@ test "getSecrets compiles a secret file into its exported map" {
         \\.CLOUDFLARE_ACCOUNT_ID = "acct"
         \\
     });
-    // A secret map is compiled whatever its name is: the `.sp` suffix is
-    // optional.
-    try tmp.dir.writeFile(io, .{ .sub_path = "secret/github", .data =
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret/github.sp", .data =
         \\.GITHUB_TOKEN = "gh"
         \\
     });
@@ -452,7 +461,7 @@ test "getSecrets compiles a secret file into its exported map" {
     defer mem.deinit();
 
     const config = Config.init(tmp.dir);
-    const ns = try config.getSecrets(io, alloc, "cloudflare.sp", mem.rw());
+    const ns = try config.getSecrets(io, alloc, "cloudflare", mem.rw());
     const token = (try myccanon.nsGet(io, alloc, mem.ro(), ns, "CLOUDFLARE_API_TOKEN")) orelse return error.MissingExport;
     const token_text = try zigcelium.unwrapAnyValue([]u8, io, alloc, mem.ro(), token);
     defer alloc.free(token_text);
@@ -467,6 +476,9 @@ test "getSecrets compiles a secret file into its exported map" {
     const gh_text = try zigcelium.unwrapAnyValue([]u8, io, alloc, mem.ro(), gh);
     defer alloc.free(gh_text);
     try std.testing.expectEqualStrings("gh", gh_text);
+
+    // The lookup name is bare; the `.sp` is appended by the config loader.
+    try std.testing.expectError(error.FileNotFound, config.getSecrets(io, alloc, "cloudflare.sp", mem.rw()));
 }
 
 test "listHttpSessions lists the names in the http directory" {
@@ -476,7 +488,7 @@ test "listHttpSessions lists the names in the http directory" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "http");
-    try tmp.dir.writeFile(io, .{ .sub_path = "http/github", .data = "https://api.github.com\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "http/github.sp", .data = "https://api.github.com\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "http/cloudflare.sp", .data = "https://api.cloudflare.com\n" });
 
     const config = Config.init(tmp.dir);
@@ -514,12 +526,15 @@ test "getHttpSession returns the named spec's bytes" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "http");
-    try tmp.dir.writeFile(io, .{ .sub_path = "http/github", .data = "https://api.github.com\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "http/github.sp", .data = "https://api.github.com\n" });
 
     const config = Config.init(tmp.dir);
     const bytes = try config.getHttpSession(io, alloc, "github");
     defer alloc.free(bytes);
     try std.testing.expectEqualStrings("https://api.github.com\n", bytes);
+
+    // The `@` lookup name is bare: the loader appends `.sp` itself.
+    try std.testing.expectError(error.FileNotFound, config.getHttpSession(io, alloc, "github.sp"));
 }
 
 test "loadPackage ignores the secret and http directories" {

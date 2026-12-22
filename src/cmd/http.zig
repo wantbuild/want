@@ -12,10 +12,11 @@
 //!       .headers = [{.key = "Accept" .value = "application/json"} {.key = "authorization" .value = "Bearer <token>"}]
 //!   })
 //!
-//! A PATH starting with `@` is not a host path: the rest is looked up in the
-//! config's http directory (see Config.getHttpSession), so
-//! `--http github:@github` compiles the spec kept at $WANT_CONFIG_DIR/http/github.
-//! This mirrors the secret loader's `@` form (see cmd/secrets.zig).
+//! A PATH starting with `@` is not a host path: `.sp` is appended to the rest
+//! and the result is looked up in the config's http directory (see
+//! Config.getHttpSession), so `--http github:@github` compiles the spec kept at
+//! $WANT_CONFIG_DIR/http/github.sp. This mirrors the secret loader's `@` form
+//! (see cmd/secrets.zig).
 //!
 //! Only the spec's prefixes and headers travel through build tasks; they are
 //! plain strings, so they are copied into the (never cached) publish build's
@@ -34,7 +35,7 @@ const config = @import("config.zig");
 const max_http_spec = 64 << 10;
 
 /// Spec is one parsed `--http` value: the name a WANT grant refers to and the
-/// path to the client spec. A path prefixed with `@` names a file in the
+/// path to the client spec. A path prefixed with `@` names a `.sp` file in the
 /// config's http directory (see load) rather than a host path.
 pub const Spec = struct {
     name: []const u8,
@@ -46,7 +47,7 @@ pub const Spec = struct {
 /// parseSpec parses one `NAME:PATH` flag value. Name and path must both be
 /// non-empty; the name is everything before the first ':' (so paths may
 /// contain one). A path starting with `@` is a lookup in the config's http
-/// directory: the `@` is stripped and the rest is the file to look up.
+/// directory: the `@` is stripped and `.sp` is appended to form the file name.
 pub fn parseSpec(value: []const u8) !Spec {
     const colon = std.mem.indexOfScalar(u8, value, ':') orelse return error.HttpSpecMissingColon;
     const name = value[0..colon];
@@ -193,6 +194,37 @@ test "parseSpec reads NAME:PATH with an optional @ config prefix" {
     try std.testing.expectError(error.HttpNameEmpty, parseSpec(":github"));
     try std.testing.expectError(error.HttpPathEmpty, parseSpec("github:"));
     try std.testing.expectError(error.HttpPathEmpty, parseSpec("github:@"));
+}
+
+test "load appends .sp to @ config spec names" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var cfg = std.testing.tmpDir(.{ .iterate = true });
+    defer cfg.cleanup();
+    try cfg.dir.createDirPath(io, "http");
+    try cfg.dir.writeFile(io, .{ .sub_path = "http/api.sp", .data =
+        \\http = (#import "want:net/http")
+        \\(http.ClientSpec {
+        \\  .allowed_prefixes = ["https://api.github.com/"]
+        \\  .headers = []
+        \\  .parameters = []
+        \\})
+        \\
+    });
+    var config_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = config_buf[0..try std.Io.Dir.realPath(cfg.dir, io, &config_buf)];
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var system = try sys.System.initTestWith(alloc, tmp.dir, try exec.Executor.create(sys.testIo(), alloc), .{ .budget = try sys.hostCost() });
+    defer system.deinit();
+
+    const spec = Spec{ .name = "api", .path = "api", .config = true };
+    const loaded = try load(&system, alloc, spec, config_path);
+    defer unload(alloc, loaded);
+    try std.testing.expectEqual(@as(usize, 1), loaded.allowed_prefixes.len);
+    try std.testing.expectEqualStrings("https://api.github.com/", loaded.allowed_prefixes[0]);
 }
 
 test "compileSpec compiles a want:net/http ClientSpec script" {

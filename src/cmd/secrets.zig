@@ -4,10 +4,11 @@
 //! the file's bytes are the secret. `--secrets NAME:PATH` compiles a spore
 //! module whose top-level exports are string map entries and interns it as a
 //! `.secrets` capability, so several values (an API token, an account id, ...)
-//! travel under one name. A PATH starting with `@` is not a host path: the
-//! rest of the path is looked up in the config's secret directory (see
-//! Config.getSecret/getSecrets), so `--secrets cloudflare:@map.sp` loads the
-//! map kept at $WANT_CONFIG_DIR/secret/map.sp. Both forms are matched against
+//! travel under one name. A PATH starting with `@` is not a host path: `.sp`
+//! is appended to the rest and the result is looked up in the config's secret
+//! directory (see Config.getSecret/getSecrets), so
+//! `--secrets cloudflare:@map` loads the map kept at
+//! $WANT_CONFIG_DIR/secret/map.sp. Both forms are matched against
 //! the names a WANT's `.allow` grants declare; the build attaches the
 //! resulting ports to the build and sink contexts of the matching planning
 //! files.
@@ -31,8 +32,9 @@ const max_secret_file = 4 << 20;
 /// Spec is one parsed `--secret`/`--secrets` value: the name a WANT grant
 /// refers to, the path to read, and whether the path is a spore map module
 /// (`--secrets`) rather than raw bytes (`--secret`). A path may be prefixed
-/// with `@`, which makes it a config secret: the rest is the name of a file in
-/// the config's secret directory (see load) rather than a host path.
+/// with `@`, which makes it a config secret: `.sp` is appended to the rest and
+/// looked up in the config's secret directory (see load) rather than read as a
+/// host path.
 pub const Spec = struct {
     name: []const u8,
     path: []const u8,
@@ -44,7 +46,7 @@ pub const Spec = struct {
 /// parseSpec parses one `NAME:PATH` flag value. Name and path must both be
 /// non-empty; the name is everything before the first ':' (so paths may
 /// contain one). A path starting with `@` is a lookup in the config's secret
-/// directory: the `@` is stripped and the rest is the file to look up.
+/// directory: the `@` is stripped and `.sp` is appended to form the file name.
 pub fn parseSpec(value: []const u8, map: bool) !Spec {
     const colon = std.mem.indexOfScalar(u8, value, ':') orelse return error.SecretSpecMissingColon;
     const name = value[0..colon];

@@ -26,6 +26,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "dnu/dev", .module = dev },
             .{ .name = "dnu/mach", .module = mach },
+            .{ .name = "faayn", .module = faayn },
         },
     });
     const launch = b.createModule(.{

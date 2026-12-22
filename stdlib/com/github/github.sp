@@ -35,7 +35,7 @@ spore = (#import "core:spore")
 /// tokenKey is the conventional name for the GitHub token the `--http` client
 /// spec carries in its authorization header. The guest never reads it.
 ///
-///   // ~/.config/want/http/github
+///   // ~/.config/want/http/github.sp
 ///   (http.ClientSpec {
 ///       ...
 ///       .headers = [{.key = "authorization" .value = "Bearer <token>"}]

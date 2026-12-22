@@ -88,8 +88,8 @@ names must be supplied on the command line:
   .CLOUDFLARE_API_TOKEN = "..."
   ```
 
-- `--http NAME:PATH` — an HTTP client spec (`PATH` starting with `@` names a
-  spec in the config's http directory).
+- `--http NAME:PATH` — an HTTP client spec (`PATH` starting with `@NAME`
+  reads `http/NAME.sp` from the config's http directory).
 
 `--http cloudflare:~/.config/want/cloudflare.sp` supplies the HTTP client under
 the name `cloudflare`, matching the grant above.  A name supplied twice is an

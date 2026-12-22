@@ -946,6 +946,16 @@ pub fn build(b: *std.Build) void {
     // the real artifacts use, so coverage cannot drift.
     const check_step = b.step("check", "Check that the project compiles");
 
+    // The com packages ship their own Zig build files, which assemble the dnu
+    // sources directly instead of using the dnu package dependency. Compile
+    // those build files as part of the test/check steps so a change to the dnu
+    // module graph cannot silently break them.
+    const com_guests_step = b.step("com-guests", "Build the com packages' standalone guest build files");
+    addComGuestBuilds(b, com_guests_step);
+    test_step.dependOn(com_guests_step);
+    test_fast_step.dependOn(com_guests_step);
+    check_step.dependOn(com_guests_step);
+
     // The dnu build targets: the guest-side modules, the bare-metal guests
     // they embed, the boot path, the benches, and the tests. stdlib/os/dnu/build.zig
     // owns them and hangs the dnu tests off the aggregate and check steps, so
@@ -1214,6 +1224,28 @@ const FileEntry = struct {
 
 fn ltFileEntry(_: void, a: FileEntry, b: FileEntry) bool {
     return std.mem.order(u8, a.path, b.path) == .lt;
+}
+
+/// addComGuestBuilds compiles each `stdlib/com/<name>/build.zig` guest through
+/// its own standalone build file and hangs the build on the given steps. The
+/// guest build files wire the dnu sources by relative path, so compiling them
+/// here catches module-graph drift that the root dnu package build would miss.
+fn addComGuestBuilds(b: *std.Build, step: *std.Build.Step) void {
+    const packages = [_][]const u8{ "github", "cloudflare" };
+    for (packages) |name| {
+        const cache_dir = b.fmt(".zig-cache/com-{s}-guest", .{name});
+        const run = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
+        run.setName(b.fmt("build com/{s} guest", .{name}));
+        run.addArg("--build-file");
+        run.addFileArg(b.path(b.fmt("stdlib/com/{s}/build.zig", .{name})));
+        run.addArgs(&.{
+            "--prefix",    b.pathJoin(&.{ cache_dir, "out" }),
+            "--cache-dir", b.pathJoin(&.{ cache_dir, "cache" }),
+        });
+        run.setCwd(b.path("."));
+        run.stdio = .inherit;
+        step.dependOn(&run.step);
+    }
 }
 
 /// buildWasmShim builds the dnu/usermode wasm shim from its own Zig package
