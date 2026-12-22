@@ -283,6 +283,7 @@ const generate_flags = [_]Flag{
 
 const export_flags = [_]Flag{
     .{ .name = "-f", .help = "Overwrite an existing destination (alias: --force)" },
+    .{ .name = "--git", .value = "REF", .help = "Build this Git revision with Git metadata instead of the workspace" },
     .{ .name = "--json", .help = "Write JSON Lines job events on stdout instead of the live job tree (mutually exclusive with --no-tty)" },
     .{ .name = "--no-tty", .help = "Print one changed job id per line instead of the live job tree (mutually exclusive with --json)" },
     .{ .name = "--sqlite", .value = "DSN", .help = "Open and initialize a SQLite database for the build's job events" },
@@ -324,20 +325,26 @@ const Cmds = [_]Cmd{
     },
     .{
         .name = "ls",
-        .usage = "ls [path]",
+        .usage = "ls [--git REF] [path]",
+        .flags = &.{
+            .{ .name = "--git", .value = "REF", .help = "Build this Git revision with Git metadata instead of the workspace" },
+        },
         .help = "Build, then list the output filesystem",
         .run = cmdLs,
     },
     .{
         .name = "cat",
-        .usage = "cat <path>",
+        .usage = "cat [--git REF] <path>",
+        .flags = &.{
+            .{ .name = "--git", .value = "REF", .help = "Build this Git revision with Git metadata instead of the workspace" },
+        },
         .help = "Build, then write an output file to stdout",
         .run = cmdCat,
     },
     .{
         .name = "export",
-        .usage = "export [-f] <dest>:<path>...",
-        .examples = &.{"export /usr/local/bin/want:build/exec/want-amd64-linux"},
+        .usage = "export [--git REF] [-f] <dest>:<path>...",
+        .examples = &.{"export --git HEAD /usr/local/bin/want:build/exec/want-amd64-linux"},
         .flags = &export_flags,
         .help = "Build, then copy the requested output files or directories to local paths (refuses to overwrite unless -f)",
         .run = cmdExport,

@@ -93,17 +93,7 @@ pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     const env = loadEnv(system, aalloc, bargs.publish, bargs.env_specs, config_path) catch std.process.exit(1);
     defer unloadEnv(system, aalloc, env);
 
-    const git_src = gitSource(io, aalloc, dir, system, ref) catch |err| switch (err) {
-        error.NotAGitRepository => {
-            std.log.err("build-git: current directory is not a git repository", .{});
-            std.process.exit(1);
-        },
-        error.UnknownRevision => {
-            std.log.err("build-git: unknown revision '{s}'", .{ref});
-            std.process.exit(1);
-        },
-        else => return err,
-    };
+    const git_src = try gitSourceOrExit(io, aalloc, dir, system, ref, "build-git");
     // The revision's GitInfo is the build's metadata: a target's do proc
     // reads it from ctx.metadata under the key "git".
     const rw = system.store.rw();
@@ -121,9 +111,10 @@ pub fn ls(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Alloc
     const aalloc = arena.allocator();
 
     const output = outputOptions(io, environ_map, args);
-    const path = std.mem.trim(u8, commandArg(args) orelse "", "/");
+    const iargs = inspectArgsOrExit(args, "ls");
+    const path = std.mem.trim(u8, iargs.path orelse "", "/");
     const query = try listQuery(aalloc, path);
-    const out = try buildForQuery(io, dir, aalloc, system, output, query, null);
+    const out = try buildForQuery(io, dir, aalloc, system, output, query, iargs.git_ref, null);
     try want.listOutput(system, out, path);
 }
 
@@ -135,12 +126,62 @@ pub fn cat(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allo
     const aalloc = arena.allocator();
 
     const output = outputOptions(io, environ_map, args);
-    const path = commandArg(args) orelse return error.MissingArgument;
+    const iargs = inspectArgsOrExit(args, "cat");
+    const path = iargs.path orelse return error.MissingArgument;
     const query = try fileQuery(aalloc, path);
-    const out = try buildForQuery(io, dir, aalloc, system, output, query, null);
+    const out = try buildForQuery(io, dir, aalloc, system, output, query, iargs.git_ref, null);
     want.catOutput(system, out, path) catch |err| {
         std.log.err("cat: no output file '{s}' ({s})", .{ path, @errorName(err) });
         std.process.exit(1);
+    };
+}
+
+/// InspectArgs is parseInspectArgs's result for the read-only inspect commands:
+/// the Git revision to build instead of the workspace (null for a workspace
+/// build), and the command's optional positional path.
+const InspectArgs = struct {
+    git_ref: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+};
+
+/// parseInspectArgs parses `ls`/`cat`'s arguments: `--git REF` (or
+/// `--git=REF`), `--no-tty`, and the first remaining argument as the path. The
+/// returned slices borrow the argument slice.
+fn parseInspectArgs(args: []const [:0]const u8) !InspectArgs {
+    var out = InspectArgs{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--git")) {
+            if (out.git_ref != null) return error.DuplicateGitRef;
+            i += 1;
+            if (i >= args.len or args[i].len == 0) return error.MissingGitRef;
+            out.git_ref = args[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--git=")) {
+            if (out.git_ref != null) return error.DuplicateGitRef;
+            const ref = arg["--git=".len..];
+            if (ref.len == 0) return error.MissingGitRef;
+            out.git_ref = ref;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--no-tty")) continue;
+        if (out.path == null) out.path = arg;
+    }
+    return out;
+}
+
+/// inspectArgsOrExit reports an ls/cat argument error and exits with usage
+/// status 2.
+fn inspectArgsOrExit(args: []const [:0]const u8, command: []const u8) InspectArgs {
+    return parseInspectArgs(args) catch |err| {
+        const reason = switch (err) {
+            error.MissingGitRef => "--git needs a Git revision: REF",
+            error.DuplicateGitRef => "--git may only be supplied once",
+        };
+        std.log.err("{s}: {s}", .{ command, reason });
+        std.process.exit(2);
     };
 }
 
@@ -393,15 +434,16 @@ const PathPair = struct {
 /// slices borrow the arguments.
 const ExportArgs = struct {
     force: bool = false,
+    git_ref: ?[]const u8 = null,
     json: bool = false,
     no_tty: bool = false,
     sqlite_dsn: ?[]const u8 = null,
     pairs: []const PathPair = &.{},
 };
 
-/// parseExportArgs parses `export`'s arguments: `-f`/`--force`, the output
-/// flags `build` accepts (`--json`, `--no-tty`, `--sqlite DSN`), and one or
-/// more `DEST:SRC` path pairs. A pair splits at its first colon, so a local
+/// parseExportArgs parses `export`'s arguments: `-f`/`--force`, `--git REF`,
+/// the output flags `build` accepts (`--json`, `--no-tty`, `--sqlite DSN`),
+/// and one or more `DEST:SRC` path pairs. A pair splits at its first colon, so a local
 /// destination may not contain one; the source is trimmed of leading and
 /// trailing slashes. `--publish` and the secret flags are rejected: export
 /// never publishes.
@@ -423,6 +465,20 @@ fn parseExportArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !Export
         }
         if (std.mem.eql(u8, arg, "--no-tty")) {
             out.no_tty = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--git")) {
+            if (out.git_ref != null) return error.DuplicateGitRef;
+            i += 1;
+            if (i >= args.len or args[i].len == 0) return error.MissingGitRef;
+            out.git_ref = args[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--git=")) {
+            if (out.git_ref != null) return error.DuplicateGitRef;
+            const ref = arg["--git=".len..];
+            if (ref.len == 0) return error.MissingGitRef;
+            out.git_ref = ref;
             continue;
         }
         if (std.mem.eql(u8, arg, "--publish")) return error.PublishNotAllowed;
@@ -466,7 +522,9 @@ fn printExportUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
         error.MissingSqliteDsn => "--sqlite needs a DSN: a database path, file: URI, or :memory:",
         error.EmptySqliteDsn => "--sqlite DSN must not be empty",
         error.DuplicateSqliteDsn => "--sqlite may only be supplied once",
-        error.UnknownFlag => "unknown flag; export accepts -f, --json, --no-tty, and --sqlite DSN",
+        error.MissingGitRef => "--git needs a Git revision: REF",
+        error.DuplicateGitRef => "--git may only be supplied once",
+        error.UnknownFlag => "unknown flag; export accepts -f, --git REF, --json, --no-tty, and --sqlite DSN",
         error.PathPairMissingColon => "each export argument must be DEST:SRC: a local destination and a module-relative source",
         error.EmptyDestPath => "the destination before ':' must not be empty",
         error.EmptySourcePath => "the source after ':' must not be empty",
@@ -474,7 +532,7 @@ fn printExportUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
         else => "invalid arguments",
     };
     try w.print("error: {s}\n\n", .{reason});
-    try w.print("usage: {s} export [-f] <dest>:<path>... [--json|--no-tty] [--sqlite DSN]\n", .{program_name});
+    try w.print("usage: {s} export [-f] [--git REF] <dest>:<path>... [--json|--no-tty] [--sqlite DSN]\n", .{program_name});
     try w.print("example: {s} export /usr/local/bin/want:build/exec/want-amd64-linux\n", .{program_name});
     try fw.interface.flush();
 }
@@ -519,7 +577,7 @@ pub fn exportFiles(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.
     }
 
     const query = try exportQuery(aalloc, eargs.pairs);
-    const out = try buildForQuery(io, dir, aalloc, system, output, query, sqlite_out);
+    const out = try buildForQuery(io, dir, aalloc, system, output, query, eargs.git_ref, sqlite_out);
 
     // Build every destination tree and validate every destination first:
     // nothing is written until all sources exist and all destinations are
@@ -726,7 +784,7 @@ pub fn serveHttp(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.me
     };
 
     const all_query = [_]want.PathSet{.all};
-    const out = try buildForQuery(io, dir, aalloc, system, output, &all_query, null);
+    const out = try buildForQuery(io, dir, aalloc, system, output, &all_query, null, null);
     // Serving allocations use the system allocator (and are freed per
     // request), not the build arena, which only grows.
     return serve_http_cmd.serve(io, system.alloc, address, out, system.store.rw().ro());
@@ -1150,13 +1208,23 @@ fn deinitReporter(rep: ?*tui.Reporter) void {
     if (rep) |r| r.deinit();
 }
 
-/// buildForQuery runs the workspace build over `query` and returns its output
-/// tree, for the read-only `ls`/`cat`/`export` commands. Build failures exit
-/// non-zero, matching `want build`. A tty build renders the live job tree on
-/// stdout and erases it before the caller writes the query's output. The
+/// buildForQuery runs the workspace (or, when `git_ref` is set, the Git tree of
+/// that revision with its GitInfo metadata) build over `query` and returns its
+/// output tree, for the read-only `ls`/`cat`/`export` commands. Build failures
+/// exit non-zero, matching `want build`. A tty build renders the live job tree
+/// on stdout and erases it before the caller writes the query's output. The
 /// read-only commands never publish, so sinks do not run. When `sqlite` is
 /// set, job transitions are also recorded in its database.
-fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sys.System, output: OutputOpts, query: []const want.PathSet, sqlite: ?*sqliteout.Exporter) !want.wantfs.Segment {
+fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sys.System, output: OutputOpts, query: []const want.PathSet, git_ref: ?[]const u8, sqlite: ?*sqliteout.Exporter) !want.wantfs.Segment {
+    const rw = bys.store.rw();
+    if (git_ref) |ref| {
+        const git_src = try gitSourceOrExit(io, alloc, dir, bys, ref, "--git");
+        const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
+        var out = try runBuild(bys, alloc, git_src.source, query, false, &.{}, output, metadata, sqlite);
+        defer out.modcfg.deinit(alloc);
+        return want.wantfs.merge(io, alloc, rw, &.{ out.srcfs, out.outfs });
+    }
+
     var ws = try openWorkspace(io, dir, bys);
     defer ws.deinit(io, bys.alloc);
 
@@ -1164,7 +1232,7 @@ fn buildForQuery(io: std.Io, dir: std.Io.Dir, alloc: std.mem.Allocator, bys: *sy
     defer out.modcfg.deinit(alloc);
     // A query sees the whole built module: the original files overlaid with
     // the files the build produced (the two are disjoint).
-    return want.wantfs.merge(io, alloc, bys.store.rw(), &.{ out.srcfs, out.outfs });
+    return want.wantfs.merge(io, alloc, rw, &.{ out.srcfs, out.outfs });
 }
 
 /// fileQuery returns the build query that produces the file at `path`: a unit
@@ -1406,6 +1474,22 @@ const GitSource = struct {
 /// root is exposed as a segment over the system store.
 /// `error.NotAGitRepository` and `error.UnknownRevision` are returned to the
 /// caller, which reports them.
+/// gitSourceOrExit wraps gitSource for the CLI commands: repository/revision
+/// errors are reported with the command name and exit non-zero.
+fn gitSourceOrExit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8, label: []const u8) !GitSource {
+    return gitSource(io, alloc, dir, system, ref) catch |err| switch (err) {
+        error.NotAGitRepository => {
+            std.log.err("{s}: current directory is not a git repository", .{label});
+            std.process.exit(1);
+        },
+        error.UnknownRevision => {
+            std.log.err("{s}: unknown revision '{s}'", .{ label, ref });
+            std.process.exit(1);
+        },
+        else => return err,
+    };
+}
+
 fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8) !GitSource {
     const gitimp = try system.gitImporter(dir, worktree.gitFilter());
     const commit_id = try gitimp.repo.resolve(io, alloc, ref);
@@ -1560,6 +1644,26 @@ test "parseQuery parses positional patterns and defaults to all" {
     try std.testing.expectEqualStrings("build/", query[1].prefix);
     try std.testing.expectEqual(Tag.suffix, std.meta.activeTag(query[2]));
     try std.testing.expectEqualStrings(".pb.go", query[2].suffix);
+}
+
+test "parseInspectArgs parses --git REF and keeps the positional path" {
+    try std.testing.expectEqualStrings("dist", (try parseInspectArgs(&[_][:0]const u8{"dist"})).path.?);
+
+    const git_path = try parseInspectArgs(&[_][:0]const u8{ "--git", "HEAD", "dist" });
+    try std.testing.expectEqualStrings("HEAD", git_path.git_ref.?);
+    try std.testing.expectEqualStrings("dist", git_path.path.?);
+
+    const joined = try parseInspectArgs(&[_][:0]const u8{ "dist", "--git=release/v1", "--no-tty" });
+    try std.testing.expectEqualStrings("release/v1", joined.git_ref.?);
+    try std.testing.expectEqualStrings("dist", joined.path.?);
+
+    const no_path = try parseInspectArgs(&[_][:0]const u8{ "--git", "HEAD" });
+    try std.testing.expectEqualStrings("HEAD", no_path.git_ref.?);
+    try std.testing.expect(no_path.path == null);
+
+    try std.testing.expectError(error.MissingGitRef, parseInspectArgs(&[_][:0]const u8{"--git"}));
+    try std.testing.expectError(error.MissingGitRef, parseInspectArgs(&[_][:0]const u8{"--git="}));
+    try std.testing.expectError(error.DuplicateGitRef, parseInspectArgs(&[_][:0]const u8{ "--git", "HEAD", "--git", "main" }));
 }
 
 test "fileQuery and listQuery scope the read-only builds to the path" {
@@ -1809,8 +1913,8 @@ test "parseBuildArgs rejects a secret and http name collision" {
 test "parseBuildArgs keeps secrets and http in one ordered env" {
     const alloc = std.testing.allocator;
     const args = [_][:0]const u8{
-        "--secret", "TOKEN:/a",
-        "--http", "api:/http.sp",
+        "--secret",              "TOKEN:/a",
+        "--http",                "api:/http.sp",
         "--secrets=map:/map.sp",
     };
     const parsed = try parseBuildArgs(alloc, &args);
@@ -2063,7 +2167,7 @@ test "ls builds only the queried path and lists a .wants target's output" {
 
     const path = "dist";
     const query = try listQuery(alloc, path);
-    const out = try buildForQuery(sio, module_tmp.dir, alloc, &system, .{ .enabled = false, .color = false }, query, null);
+    const out = try buildForQuery(sio, module_tmp.dir, alloc, &system, .{ .enabled = false, .color = false }, query, null, null);
     const ro = system.store.rw().ro();
 
     // The build ran for the path's subtree and produced both declared files.
@@ -2095,10 +2199,11 @@ test "ls builds only the queried path and lists a .wants target's output" {
 test "parseExportArgs parses pairs, flags, and splits at the first colon" {
     const alloc = std.testing.allocator;
 
-    const args = [_][:0]const u8{ "-f", "/tmp/out.txt:build/out.txt", "rel:d/", "--no-tty" };
+    const args = [_][:0]const u8{ "-f", "--git", "HEAD", "/tmp/out.txt:build/out.txt", "rel:d/", "--no-tty" };
     const parsed = try parseExportArgs(alloc, &args);
     defer alloc.free(parsed.pairs);
     try std.testing.expect(parsed.force);
+    try std.testing.expectEqualStrings("HEAD", parsed.git_ref.?);
     try std.testing.expect(parsed.no_tty);
     try std.testing.expectEqual(@as(usize, 2), parsed.pairs.len);
     try std.testing.expectEqualStrings("/tmp/out.txt", parsed.pairs[0].dest);
@@ -2120,6 +2225,11 @@ test "parseExportArgs parses pairs, flags, and splits at the first colon" {
     try std.testing.expectError(error.PathPairMissingColon, parseExportArgs(alloc, &[_][:0]const u8{"nocolon"}));
     try std.testing.expectError(error.EmptySourcePath, parseExportArgs(alloc, &[_][:0]const u8{"a:"}));
     try std.testing.expectError(error.ConflictingOutputFlags, parseExportArgs(alloc, &[_][:0]const u8{ "--json", "--no-tty", "a:b" }));
+    try std.testing.expectError(error.MissingGitRef, parseExportArgs(alloc, &[_][:0]const u8{"--git"}));
+    try std.testing.expectError(error.MissingGitRef, parseExportArgs(alloc, &[_][:0]const u8{ "--git=", "a:b" }));
+    const joined = try parseExportArgs(alloc, &[_][:0]const u8{ "--git=HEAD", "a:b" });
+    defer alloc.free(joined.pairs);
+    try std.testing.expectEqualStrings("HEAD", joined.git_ref.?);
 }
 
 test "exportTree selects a subtree and rewrites its root" {
