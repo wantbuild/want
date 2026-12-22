@@ -325,9 +325,10 @@ fn reportDiags(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, diags: *co
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = std.Io.Dir.realPath(dir, io, &path_buf) catch null;
     const path: []const u8 = if (path_len) |n| path_buf[0..n] else "config";
-    const rendered = diags.render(alloc) catch return;
-    defer alloc.free(rendered);
-    std.log.err("config: {s}: module failed to compile:\n{s}", .{ path, rendered });
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    diags.renderTo(&buf.writer, .{ .fallback_file = path }) catch return;
+    std.log.err("config: {s}: module failed to compile:\n{s}", .{ path, buf.written() });
 }
 
 /// reportSecretDiags logs a failed secret compile's diagnostics, prefixed with
@@ -337,9 +338,10 @@ fn reportSecretDiags(io: std.Io, alloc: std.mem.Allocator, sdir: std.Io.Dir, nam
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = std.Io.Dir.realPath(sdir, io, &path_buf) catch null;
     const dir_path: []const u8 = if (path_len) |n| path_buf[0..n] else "config/secret";
-    const rendered = diags.render(alloc) catch return;
-    defer alloc.free(rendered);
-    std.log.err("config: {s}/{s}: secret failed to compile:\n{s}", .{ dir_path, name, rendered });
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    diags.renderTo(&buf.writer, .{ .include_source = false, .fallback_file = name }) catch return;
+    std.log.err("config: {s}/{s}: secret failed to compile:\n{s}", .{ dir_path, name, buf.written() });
 }
 
 test "loadPackage compiles the whole config directory as one spore package" {

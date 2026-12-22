@@ -5,9 +5,16 @@ pub const ParseError = @import("parser.zig").ParseError;
 pub const printAST = @import("print.zig").printAST;
 pub const format = @import("format.zig");
 
+const diag = @import("diag.zig");
 const compiler = @import("compiler/compiler.zig");
 pub const Diagnostic = compiler.Diagnostic;
 pub const Diagnostics = compiler.Diagnostics;
+pub const Position = diag.Position;
+pub const WireDiagnostic = diag.WireDiagnostic;
+pub const CompileFailure = diag.CompileFailure;
+pub const RenderOptions = diag.RenderOptions;
+pub const renderTaskFailure = diag.renderTaskFailure;
+pub const renderParseDiagnostics = diag.renderParseDiagnostics;
 pub const File = compiler.File;
 pub const FileSlice = compiler.FileSlice;
 /// Binding is one compile-time name a compile is seeded with.

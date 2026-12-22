@@ -293,10 +293,14 @@ fn buildImpl(jc: *sys.Ctx, alloc: std.mem.Allocator, srcs_input: []const Source,
         .compilation = jobc.compilation(),
     });
     defer session.deinit();
-    return if (include_tests)
+    const pkg = if (include_tests)
         try session.build_test(io, path, diags)
     else
         try session.build(io, path, diags);
+    // The Package is borrowed from the Session, which is torn down on return;
+    // clone its owned file metadata into the caller's allocator so the result
+    // outlives this function.
+    return try pkg.clone(alloc);
 }
 
 // Failure is the marshalled application error carried in sys.Result.err. It
@@ -317,22 +321,30 @@ const PlainFailure = struct {
     trace: []const u8,
 };
 
-// appFailure marshals a compile failure into a Failure AnyValue whose message
-// carries the rendered diagnostics.
-fn appFailure(jc: *sys.Ctx, err: anyerror, diags: *spore.Diagnostics) !myc.AnyValue {
+// compileFailure marshals compile diagnostics into the structured
+// CompileFailure task result: each referenced source file travels once and
+// diagnostics index into the file table.
+fn compileFailure(jc: *sys.Ctx, err: anyerror, diags: *spore.Diagnostics) !myc.AnyValue {
     const io = jc.io;
     const wo = jc.store.wo();
-    const message = if (diags.count() > 0)
-        try diags.render(jc.allocator)
-    else
-        try jc.allocator.dupe(u8, "");
-    defer jc.allocator.free(message);
-    const f = Failure{
-        .code = try zigcelium.marshal([]const u8, io, wo, @errorName(err)),
-        .message = try zigcelium.marshal([]const u8, io, wo, message),
-        .trace = try zigcelium.marshal([]const u8, io, wo, ""),
+    const items = try jc.allocator.alloc(spore.WireDiagnostic, diags.items.items.len);
+    defer jc.allocator.free(items);
+    for (diags.items.items, 0..) |d, i| {
+        items[i] = .{
+            .msg = d.msg,
+            .file = d.file,
+            .line_beg = d.line_beg,
+            .col_beg = d.col_beg,
+            .line_end = d.line_end,
+            .col_end = d.col_end,
+        };
+    }
+    const cf = spore.CompileFailure{
+        .code = @errorName(err),
+        .files = diags.files.items,
+        .diagnostics = items,
     };
-    return try exec_root.task_marshaller.makeAnyValue(Failure, io, wo, f);
+    return try exec_root.task_marshaller.makeAnyValue(spore.CompileFailure, io, wo, cf);
 }
 
 // notAProcFailure marshals a Failure for a run entrypoint that is not a Proc: a
@@ -373,7 +385,7 @@ fn buildOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: BuildTask) !sys.Result {
     const pkg = build(jc, alloc, t.srcs, t.path, &diags) catch |err| {
         // Surface compilation diagnostics in the failure value so the caller
         // sees more than just the error code.
-        if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
+        if (diags.count() > 0) return .{ .err = try compileFailure(jc, err, &diags) };
         return err;
     };
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Package, io, wo, pkg) } };
@@ -389,7 +401,7 @@ fn buildTestOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: BuildTestTask) !sys.Re
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
     const pkg = buildTest(jc, alloc, t.srcs, t.path, &diags) catch |err| {
-        if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
+        if (diags.count() > 0) return .{ .err = try compileFailure(jc, err, &diags) };
         return err;
     };
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Package, io, wo, pkg) } };
@@ -422,10 +434,10 @@ fn compileOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: CompileTask) !sys.Result
     var lc = spore.LocalCompilation.init(alloc, remote.mvm());
     const c = lc.compilation();
     const pkg = c.compile(io, alloc, jc.store.ro(), wo, files, .{ .entries = entries }, .{ .entries = embed_entries }, .{ .entries = expected }, bindings, &diags) catch |err| {
-        if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
+        if (diags.count() > 0) return .{ .err = try compileFailure(jc, err, &diags) };
         return err;
     };
-    if (diags.count() > 0) return .{ .err = try appFailure(jc, error.CompileFailed, &diags) };
+    if (diags.count() > 0) return .{ .err = try compileFailure(jc, error.CompileFailed, &diags) };
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Package, io, wo, pkg) } };
 }
 
@@ -1066,14 +1078,53 @@ test "spore.build surfaces diagnostics in the failure value" {
         .ok => return error.Unexpected,
         .err => |v| v,
     };
-    const fail = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, std.testing.io, std.testing.allocator, rw.ro(), err_val);
-    defer {
-        std.testing.allocator.free(fail.code);
-        std.testing.allocator.free(fail.message);
-        std.testing.allocator.free(fail.trace);
-    }
-    try std.testing.expectEqualStrings("CompileFailed", fail.code);
-    try std.testing.expect(std.mem.indexOf(u8, fail.message, "undefined symbol") != null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cf = try exec_root.task_marshaller.unwrapAnyValue(spore.CompileFailure, std.testing.io, arena.allocator(), rw.ro(), err_val);
+    try std.testing.expectEqualStrings("CompileFailed", cf.code);
+    try std.testing.expectEqual(@as(usize, 1), cf.files.len);
+    try std.testing.expectEqualStrings("mod/app.sp", cf.files[0].name);
+    try std.testing.expect(std.mem.indexOf(u8, cf.files[0].contents, ".bad =") != null);
+    try std.testing.expectEqual(@as(usize, 1), cf.files[0].newlines.len);
+    try std.testing.expectEqual(@as(u32, 23), cf.files[0].newlines[0]);
+    try std.testing.expectEqual(@as(usize, 1), cf.diagnostics.len);
+    try std.testing.expectEqual(@as(u32, 1), cf.diagnostics[0].line_beg);
+    try std.testing.expect(std.mem.indexOf(u8, cf.diagnostics[0].msg, "undefined symbol") != null);
+
+    var rendered: std.Io.Writer.Allocating = .init(arena.allocator());
+    try std.testing.expect(try spore.renderTaskFailure(std.testing.io, arena.allocator(), rw.ro(), err_val, &rendered.writer, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, rendered.written(), "mod/app.sp:1:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.written(), "undefined symbol") != null);
+}
+
+test "spore.build qualifies diagnostics from an imported package" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const rw = system.store.rw();
+    var w = try wantfs.Writer.init(std.testing.allocator, rw.wo());
+    defer w.deinit();
+    try w.putFile(io, "app/app.sp", 0o100644, "d = (#import \"dep\")\n.use = d.x\n");
+    try w.putFile(io, "dep/dep.sp", 0o100644, ".real = missing\n");
+    const root = try w.flush(io);
+
+    const task = BuildTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app" };
+    const spawned = try spawnBuild(io, &system, rw.ro(), rw.wo(), task);
+    const res = try spawned[1].await();
+    const err_val = switch (res) {
+        .ok => return error.Unexpected,
+        .err => |v| v,
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rendered: std.Io.Writer.Allocating = .init(arena.allocator());
+    try std.testing.expect(try spore.renderTaskFailure(io, arena.allocator(), rw.ro(), err_val, &rendered.writer, .{}));
+    try std.testing.expect(std.mem.indexOf(u8, rendered.written(), "dep/dep.sp:1:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered.written(), ".real = missing") != null);
 }
 
 test "spore.run spawns a compile child and an mvm.apply child" {
@@ -1135,6 +1186,7 @@ test "spore.build returns a marshalled Package" {
     };
 
     const pkg = try exec_root.task_marshaller.unwrapAnyValue(spore.Package, std.testing.io, std.testing.allocator, rw.ro(), got);
+    defer pkg.deinit(std.testing.allocator);
     _ = try pkg.main(std.testing.io, std.testing.allocator, rw.ro());
 }
 
@@ -1167,6 +1219,7 @@ test "spore.build compiles a package through a cached spore.compile job" {
     var lc = spore.LocalCompilation.init(alloc, le.mvm());
     const sentinel_files = [_]spore.File{.{ .name = "dep.sp", .contents = ".sentinel = 1\n" }};
     const sentinel_mod = try lc.compilation().compile(io, alloc, rw.ro(), rw.wo(), sentinel_files[0..], .{ .entries = &.{} }, .{}, .{}, &.{}, &diags);
+    defer sentinel_mod.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
     const dep_files = [_]CompileFile{.{ .name = "dep.sp", .contents = ".real = 1\n" }};
@@ -1185,6 +1238,7 @@ test "spore.build compiles a package through a cached spore.compile job" {
         .err => return error.Unexpected,
     };
     const pkg = try exec_root.task_marshaller.unwrapAnyValue(spore.Package, io, alloc, rw.ro(), got);
+    defer pkg.deinit(alloc);
     // app compiled against the cached sentinel, so `.use` resolved and app
     // carries its single export.
     try std.testing.expectEqual(@as(usize, 1), pkg.ns.len);

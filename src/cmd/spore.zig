@@ -156,8 +156,10 @@ fn testCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
             false => try printTestResults(w, io, bsys, store, ok.value),
         },
         .err => |value| {
-            try w.writeAll("error: ");
-            try myc.print.AnyValue(w, io, bsys.alloc, store, value);
+            if (!try spore.renderTaskFailure(io, bsys.alloc, store, value, w, .{})) {
+                try w.writeAll("error: ");
+                try myc.print.AnyValue(w, io, bsys.alloc, store, value);
+            }
         },
     }
     try w.writeAll("\n");
@@ -181,10 +183,13 @@ fn printTestResults(w: *std.Io.Writer, io: std.Io, bsys: *sys.System, ro: stores
             try w.print("{s}: ok\n", .{name});
         } else {
             failed += 1;
-            // The failure payload: a #check names its source location, a
-            // #panic carries its value.
+            // The failure payload: a spore compile error renders as a
+            // diagnostic; a #check names its source location, a #panic its
+            // value.
             try w.print("{s}: FAILED: ", .{name});
-            try myc.print.AnyValue(w, io, alloc, ro, entry.outcome.field(1));
+            if (!try spore.renderTaskFailure(io, alloc, ro, entry.outcome.field(1), w, .{})) {
+                try myc.print.AnyValue(w, io, alloc, ro, entry.outcome.field(1));
+            }
             try w.writeAll("\n");
         }
     }
@@ -216,7 +221,9 @@ fn printTestAll(w: *std.Io.Writer, io: std.Io, bsys: *sys.System, ro: stores.RO,
             } else {
                 total_failed += 1;
                 try w.print("    {s}: FAILED: ", .{name});
-                try myc.print.AnyValue(w, io, alloc, ro, entry.outcome.field(1));
+                if (!try spore.renderTaskFailure(io, alloc, ro, entry.outcome.field(1), w, .{})) {
+                    try myc.print.AnyValue(w, io, alloc, ro, entry.outcome.field(1));
+                }
                 try w.writeAll("\n");
             }
         }
@@ -250,8 +257,10 @@ fn run(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     switch (result) {
         .ok => |ok| try myc.print.AnyValue(w, io, bsys.alloc, store, ok.value),
         .err => |value| {
-            try w.writeAll("error: ");
-            try myc.print.AnyValue(w, io, bsys.alloc, store, value);
+            if (!try spore.renderTaskFailure(io, bsys.alloc, store, value, w, .{})) {
+                try w.writeAll("error: ");
+                try myc.print.AnyValue(w, io, bsys.alloc, store, value);
+            }
         },
     }
     try w.writeAll("\n");

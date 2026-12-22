@@ -89,9 +89,8 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, args: []const [:0]const u8, sco
         const canonical = spore.format.formatSource(alloc, source, &diags) catch |err| switch (err) {
             error.ParseFailed => {
                 outcome.parse_errors = true;
-                for (diags.items) |d| {
-                    try ew.print("{s}: [{d}..{d}] {s}\n", .{ path, d.beg, d.end, d.msg });
-                }
+                try spore.renderParseDiagnostics(ew, path, source, diags.items, .{});
+                try ew.writeByte('\n');
                 continue;
             },
             else => return err,

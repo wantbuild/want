@@ -1,6 +1,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
-const Diagnostic = @import("diag.zig").Diagnostic;
+const diag = @import("diag.zig");
+const Diagnostic = diag.Diagnostic;
 
 /// ParseError is the error set returned by the parser. It is also extended
 /// with the allocator's error so OOM can propagate out of any parse function.
@@ -883,10 +884,16 @@ fn record(c: *Ctx, err: anyerror, beg: usize, end: usize) ParseError!void {
         error.AssignmentNotInBody => "assignments belong in a body: use newline-separated statements",
         else => "parse error",
     };
+    const beg_pos = diag.lineColAt(c.buf, beg);
+    const end_pos = diag.lineColAt(c.buf, end);
     try c.diags.append(c.gpa, .{
         .msg = msg,
         .beg = @intCast(beg),
         .end = @intCast(end),
+        .line_beg = beg_pos.line,
+        .col_beg = beg_pos.col,
+        .line_end = end_pos.line,
+        .col_end = end_pos.col,
     });
 }
 

@@ -267,18 +267,28 @@ const PlainFailure = struct {
     trace: []const u8,
 };
 
-// decodeFailure reads the executor's Failure from `err` and appends its
-// rendered message to `diags` as a single detail-less diagnostic (the wire
-// form carries no source offsets).
+// decodeFailure reads the executor's err payload into `diags`. Spore compile
+// failures carry a structured CompileFailure (source files once + positioned
+// diagnostics); older or non-compile failures fall back to the plain Failure
+// message.
 fn decodeFailure(jc: *sys.Ctx, io: std.Io, alloc: std.mem.Allocator, err: myc.AnyValue, diags: *spore.Diagnostics) !void {
-    // The unmarshalled strings are owned by the arena, not the caller.
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const fail = exec_root.task_marshaller.unwrapAnyValue(PlainFailure, io, arena.allocator(), jc.store.ro(), err) catch {
+    const a = arena.allocator();
+    if (exec_root.task_marshaller.unwrapAnyValue(spore.CompileFailure, io, a, jc.store.ro(), err)) |cf| {
+        const map = try a.alloc(u32, cf.files.len);
+        for (cf.files, 0..) |f, i| map[i] = try diags.addFile(f.name, f.contents);
+        for (cf.diagnostics) |d| {
+            const file: ?u32 = if (d.file) |fi| (if (fi < map.len) map[fi] else null) else null;
+            try diags.appendLocated(d.msg, file, d.line_beg, d.col_beg, d.line_end, d.col_end);
+        }
+        return;
+    } else |_| {}
+    const fail = exec_root.task_marshaller.unwrapAnyValue(PlainFailure, io, a, jc.store.ro(), err) catch {
         return;
     };
     const msg = if (fail.message.len > 0) fail.message else fail.code;
-    try diags.append(msg, 0, 0);
+    try diags.appendUnlocated(msg);
 }
 
 test "JobCompilation compiles a package and a script through jobs" {

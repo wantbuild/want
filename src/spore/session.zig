@@ -61,7 +61,7 @@ fn MLPresentFieldType(comptime T: type, comptime i: usize) type {
 fn evalMain(comptime T: type, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, diags: *Diagnostics, pkg: Package) !T {
     const av = pkg.main(io, scratch, ro) catch |e| switch (e) {
         error.NoMain => {
-            try diags.append("script must end with an expression", 0, 0);
+            try diags.appendUnlocated("script must end with an expression");
             return error.CompileFailed;
         },
         else => return e,
@@ -107,7 +107,7 @@ pub fn packageAsStruct(comptime T: type, out: ?*Diagnostics, io: std.Io, scratch
     if (comptime isConfigType(T)) {
         return packageAsStructFields(T, diags, io, scratch, result_alloc, s, pkg);
     }
-    try diags.append("script must end with an expression", 0, 0);
+    try diags.appendUnlocated("script must end with an expression");
     return error.CompileFailed;
 }
 
@@ -130,7 +130,7 @@ fn packageAsStructFields(comptime T: type, diags: *Diagnostics, io: std.Io, scra
             const present = av orelse {
                 const msg = try std.fmt.allocPrint(scratch, "missing package export '{s}'", .{name});
                 defer scratch.free(msg);
-                try diags.append(msg, 0, 0);
+                try diags.appendUnlocated(msg);
                 return error.CompileFailed;
             };
             const FW = MLFieldType(T, i);
@@ -368,6 +368,10 @@ pub const Session = struct {
     /// sources) keyed by package path, kept separate so the two build modes
     /// never return each other's (differently filtered) packages.
     test_packages: std.StringHashMap(Package),
+    /// owned_packages tracks compiled packages' owned file metadata so
+    /// Session.deinit releases it. Packages returned to callers are borrowed
+    /// for the Session's lifetime; call Package.clone to outlive it.
+    owned_packages: std.ArrayList(Package) = .empty,
     /// lock guards packages/test_packages and every per-build context's
     /// in-flight set, condition, and diagnostics merge. It is shared across a
     /// build's concurrent tasks; the persistent caches it also protects live
@@ -436,6 +440,8 @@ pub const Session = struct {
         if (self.local_eval) |le| self.allocator.destroy(le);
         self.sources.deinit();
 
+        for (self.owned_packages.items) |pkg| pkg.deinit(self.allocator);
+        self.owned_packages.deinit(self.allocator);
         freePackageMap(self.allocator, &self.packages);
         freePackageMap(self.allocator, &self.test_packages);
     }
@@ -580,7 +586,14 @@ pub const Session = struct {
         n += extra.len;
 
         const pkg = try self.compilation.compile(io, ctx.galloc, store_ro, store_wo, files[0..], .{ .entries = table }, embed_table, .{ .entries = entries[0..n] }, self.prelude, diags);
-        if (diags.count() > 0) return error.CompileFailed;
+        if (diags.count() > 0) {
+            pkg.deinit(ctx.galloc);
+            return error.CompileFailed;
+        }
+        self.trackPackage(io, pkg) catch |err| {
+            pkg.deinit(ctx.galloc);
+            return err;
+        };
         return pkg;
     }
 
@@ -777,13 +790,18 @@ pub const Session = struct {
         var local = Diagnostics.init(std.heap.ArenaAllocator.init(ctx.galloc));
         defer local.deinit();
         const pkg = self.compilation.compile(ctx.io, ctx.galloc, ctx.ro, ctx.wo, files, .{ .entries = table }, embed_table, .{}, &.{}, &local) catch |err| {
-            self.mergeDiags(ctx, &local);
+            self.mergeDiags(ctx, &local, path);
             return err;
         };
         if (local.count() > 0) {
-            self.mergeDiags(ctx, &local);
+            self.mergeDiags(ctx, &local, path);
+            pkg.deinit(ctx.galloc);
             return error.CompileFailed;
         }
+        self.trackPackage(ctx.io, pkg) catch |err| {
+            pkg.deinit(ctx.galloc);
+            return err;
+        };
         return pkg;
     }
 
@@ -894,16 +912,42 @@ pub const Session = struct {
         return table;
     }
 
-    // mergeDiags copies `src`'s diagnostics into the build's shared
-    // diagnostics under the Session lock (each concurrent compile has its own
-    // Diagnostics, so merging serializes the shared arena).
-    fn mergeDiags(self: *Self, ctx: *BuildCtx, src: *const Diagnostics) void {
+    // mergeDiags copies `src`'s diagnostics and their referenced source files
+    // into the build's shared diagnostics under the Session lock. File names
+    // are qualified with the package path (or the single-file path) and
+    // duplicate sources are shared through the diagnostics file table, so each
+    // source travels once and diagnostics are remapped to its index.
+    fn mergeDiags(self: *Self, ctx: *BuildCtx, src: *const Diagnostics, package_path: []const u8) void {
         if (src.count() == 0) return;
         self.lock.lockUncancelable(ctx.io);
         defer self.lock.unlock(ctx.io);
-        for (src.items.items) |d| {
-            ctx.diags.append(d.msg, d.beg, d.end) catch {};
+        const map = ctx.alloc.alloc(u32, src.files.items.len) catch return;
+        for (src.files.items, 0..) |f, i| {
+            const qualified = qualifyDiagFileName(ctx.alloc, package_path, f.name) catch f.name;
+            map[i] = ctx.diags.addFile(qualified, f.contents) catch return;
         }
+        for (src.items.items) |d| {
+            const mapped: ?u32 = if (d.file) |fi| (if (fi < map.len) map[fi] else null) else null;
+            ctx.diags.appendLocated(d.msg, mapped, d.line_beg, d.col_beg, d.line_end, d.col_end) catch return;
+        }
+    }
+
+    /// trackPackage records a freshly compiled Package's file metadata so the
+    /// Session frees it on deinit.
+    fn trackPackage(self: *Self, io: std.Io, pkg: Package) !void {
+        try self.lock.lock(io);
+        defer self.lock.unlock(io);
+        try self.owned_packages.append(self.allocator, pkg);
+    }
+
+    /// qualifyDiagFileName turns a compile-local file name (a package member
+    /// basename, or empty for a script) into the canonical display path.
+    fn qualifyDiagFileName(alloc: std.mem.Allocator, package_path: []const u8, file_name: []const u8) ![]const u8 {
+        if (file_name.len == 0) return alloc.dupe(u8, package_path);
+        if (file_name[0] == '<') return alloc.dupe(u8, file_name);
+        if (std.mem.endsWith(u8, package_path, ".sp")) return alloc.dupe(u8, package_path);
+        if (package_path.len == 0) return alloc.dupe(u8, file_name);
+        return std.fmt.allocPrint(alloc, "{s}/{s}", .{ package_path, file_name });
     }
 };
 

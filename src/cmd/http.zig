@@ -160,12 +160,13 @@ fn deinitSpec(alloc: std.mem.Allocator, spec: sys.http.ClientSpec) void {
     alloc.free(spec.parameters);
 }
 
-/// reportDiags renders a failed spec compile's diagnostics as
-/// `path:line:col: message` lines.
+/// reportDiags renders a failed spec compile's diagnostics through the spore
+/// renderer without emitting source text (a spec may contain credentials).
 fn reportDiags(alloc: std.mem.Allocator, path: []const u8, diags: *const spore.Diagnostics) void {
-    const rendered = diags.render(alloc) catch return;
-    defer alloc.free(rendered);
-    std.log.err("http: {s}: client spec failed to compile:\n{s}", .{ path, rendered });
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    diags.renderTo(&buf.writer, .{ .include_source = false, .fallback_file = path }) catch return;
+    std.log.err("http: {s}: client spec failed to compile:\n{s}", .{ path, buf.written() });
 }
 
 /// isHttpScheme reports whether scheme is http or https.

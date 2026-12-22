@@ -209,7 +209,8 @@ pub const LocalCompilation = struct {
         defer comp.deinit();
         comp.bindings = bindings;
         comp.embeds = embeds;
-        return comp.compile(io, wo, ro, files, expected, diags);
+        const pkg = try comp.compile(io, wo, ro, files, expected, diags);
+        return try pkg.clone(alloc);
     }
 };
 

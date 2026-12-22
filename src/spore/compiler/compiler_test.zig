@@ -31,7 +31,7 @@ fn testMvm() compiler_mod.MVM {
 fn emptyPackage(io: std.Io, wo: stores.WO) !spore.Package {
     return .{
         .ns = try zmyc.marshal([]myccanon.NSEntry, io, wo, &.{}),
-        .files = try zmyc.marshal([]spore.Package.SourceFile, io, wo, &.{}),
+        .files = &.{},
     };
 }
 
@@ -286,6 +286,55 @@ test "an inline main body referencing an undefined symbol records a diag" {
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("undefined symbol 'missing'", d.diags.items.items[0].msg);
     _ = output;
+}
+
+test "diagnostics resolve to file-line-column spans and render source excerpts" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = ".x = 1\n" },
+        .{ .name = "b.sp", .contents = ".y = missing\n" },
+    };
+    _ = try compileFiles(&d.store, &d.diags, files[0..]);
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    const dg = d.diags.items.items[0];
+    try std.testing.expectEqualStrings("undefined symbol 'missing'", dg.msg);
+    try std.testing.expect(dg.file != null);
+    const src = d.diags.files.items[dg.file.?];
+    try std.testing.expectEqualStrings("b.sp", src.name);
+    try std.testing.expectEqualStrings(".y = missing\n", src.contents);
+    try std.testing.expectEqual(@as(u32, 1), dg.line_beg);
+    try std.testing.expectEqual(@as(u32, 1), dg.col_beg);
+    try std.testing.expectEqual(@as(u32, 1), dg.line_end);
+    try std.testing.expectEqual(@as(u32, 13), dg.col_end);
+
+    var out: std.Io.Writer.Allocating = .init(d.allocator);
+    defer out.deinit();
+    try d.diags.renderTo(&out.writer, .{});
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "b.sp:1:1-1:13: undefined symbol 'missing'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, ".y = missing") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "^^^^^^^^^^^^") != null);
+}
+
+test "diagnostic files stay sorted and existing file indices are remapped" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const ib = try d.diags.addFile("b.sp", "b\n");
+    try d.diags.appendLocated("error in b", ib, 1, 1, 1, 2);
+    const ia = try d.diags.addFile("a.sp", "a\n");
+    try d.diags.appendLocated("error in a", ia, 1, 1, 1, 2);
+
+    try std.testing.expectEqual(@as(usize, 2), d.diags.files.items.len);
+    try std.testing.expectEqualStrings("a.sp", d.diags.files.items[0].name);
+    try std.testing.expectEqualStrings("b.sp", d.diags.files.items[1].name);
+    // The b diagnostic was added when b was index 0; inserting a before it
+    // remaps b's index to 1.
+    try std.testing.expectEqual(@as(?u32, 1), d.diags.items.items[0].file);
+    try std.testing.expectEqual(@as(?u32, 0), d.diags.items.items[1].file);
 }
 
 test "the #main directive was removed" {

@@ -265,11 +265,11 @@ test "testdata scripts compile and run their lazy main" {
             defer diags.deinit();
             const src = job.corpus.get(job.name).?.string;
             const pkg = session.build(job_io, job.name, &diags) catch |e| {
-                reportDiags(job.name, src, &diags);
+                reportDiags(alloc, job.name, src, &diags);
                 return e;
             };
             if (diags.count() != 0) {
-                reportDiags(job.name, src, &diags);
+                reportDiags(alloc, job.name, src, &diags);
                 return error.CompileFailed;
             }
 
@@ -345,20 +345,12 @@ fn lessThanName(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// reportDiags prints each diagnostic with the source line its span points
-/// at, so a failing testdata file's location is visible in the test log.
-/// Spans may be zero when the error was recorded without a node.
-fn reportDiags(name: []const u8, src: []const u8, diags: *const spore.Diagnostics) void {
-    for (diags.items.items) |d| {
-        std.debug.print("testdata/{s}: {s} at `{s}`\n", .{ name, d.msg, sourceLine(src, d.beg) });
-    }
-}
-
-/// sourceLine returns the text of the line containing byte offset `at`,
-/// trimmed of surrounding horizontal whitespace.
-fn sourceLine(src: []const u8, at: usize) []const u8 {
-    const i = @min(at, src.len);
-    const beg = if (std.mem.lastIndexOfScalar(u8, src[0..i], '\n')) |j| j + 1 else 0;
-    const end = std.mem.indexOfScalarPos(u8, src, i, '\n') orelse src.len;
-    return std.mem.trim(u8, src[beg..end], " \t\r");
+/// reportDiags prints each diagnostic through the spore renderer so a
+/// failing testdata file's location is visible in the test log.
+fn reportDiags(alloc: std.mem.Allocator, name: []const u8, src: []const u8, diags: *const spore.Diagnostics) void {
+    _ = src;
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    diags.renderTo(&buf.writer, .{ .fallback_file = name }) catch return;
+    std.debug.print("{s}\n", .{buf.written()});
 }

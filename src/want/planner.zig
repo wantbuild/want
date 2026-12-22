@@ -371,7 +371,7 @@ fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc:
         allow = M.unwrapAnyValue([]const models.Allow, io, result_alloc, ro, av) catch |err| {
             const msg = try std.fmt.allocPrint(scratch, "invalid .allow: {s}", .{@errorName(err)});
             defer scratch.free(msg);
-            try diags.append(msg, 0, 0);
+            try diags.appendUnlocated(msg);
             return error.CompileFailed;
         };
     }
@@ -380,7 +380,7 @@ fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc:
         budget = M.unwrapAnyValue(sys.Cost, io, result_alloc, ro, av) catch |err| {
             const msg = try std.fmt.allocPrint(scratch, "invalid .budget: {s}", .{@errorName(err)});
             defer scratch.free(msg);
-            try diags.append(msg, 0, 0);
+            try diags.appendUnlocated(msg);
             return error.CompileFailed;
         };
     }
@@ -439,36 +439,16 @@ fn parseFile(self: *Self, path: []const u8) anyerror!Parsed {
     return .{ .unit = file };
 }
 
-/// renderDiags renders a planning file's compile diagnostics: one line per
-/// diagnostic, prefixed with the file's path. The result is owned by `alloc`.
+/// renderDiags renders a planning file's compile diagnostics through the
+/// spore renderer, using `path` when a diagnostic belongs to the unnamed
+/// script file. The result is owned by `alloc`.
 fn renderDiags(alloc: std.mem.Allocator, path: []const u8, src: []const u8, diags: *const spore.Diagnostics) ![]u8 {
+    _ = src;
     var buf: std.Io.Writer.Allocating = .init(alloc);
     defer buf.deinit();
-    var wrote = false;
-    for (diags.items.items) |d| {
-        if (wrote) try buf.writer.writeByte('\n');
-        wrote = true;
-        const pos = lineCol(src, d.beg);
-        try buf.writer.print("{s}:{d}:{d}: {s}", .{ path, pos.line, pos.col, d.msg });
-    }
-    if (!wrote) try buf.writer.print("{s}: {s}", .{ path, @errorName(error.CompileFailed) });
+    try diags.renderTo(&buf.writer, .{ .fallback_file = path });
+    if (diags.count() == 0) try buf.writer.print("{s}: {s}", .{ path, @errorName(error.CompileFailed) });
     return buf.toOwnedSlice();
-}
-
-/// lineCol converts a byte offset into a 1-based line/column pair.
-fn lineCol(src: []const u8, offset: u32) struct { line: usize, col: usize } {
-    var line: usize = 1;
-    var col: usize = 1;
-    for (src, 0..) |c, i| {
-        if (i >= offset) break;
-        if (c == '\n') {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    return .{ .line = line, .col = col };
 }
 
 /// run derives the build Plan from the module's planning tree. The root WANT

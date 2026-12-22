@@ -36,7 +36,6 @@ const anyTypeFor = codegen.anyTypeFor;
 
 const spore = @import("../root.zig");
 const Package = spore.Package;
-const SourceFile = spore.Package.SourceFile;
 const NS = myccanon.NS;
 pub const NSEntry = myccanon.NSEntry;
 
@@ -260,6 +259,8 @@ pub const Compiler = struct {
     pub fn compile(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, files: FileSlice, expected: Expected, diags: *Diagnostics) !Package {
         self.ro = ro;
         self.expected = expected;
+        const diag_start = diags.count();
+        defer self.resolveDiags(diags, diag_start) catch {};
         // The preamble has no imports, but a macro defined there may expand
         // to an `#embedFile`, so it carries the package's embed table too.
         self.preamble_scope.embeds = self.embeds;
@@ -393,23 +394,55 @@ pub const Compiler = struct {
         // it).
         const main_av = try self.resolveMain(&zctx, io, wo, diags, &values_index, &builtins, &macro_index, ctx._asts.items[1..], file_scopes.items, &ast_index);
 
-        // files records the compiled package's source files in the package,
-        // marshalled into the store so the Package stays non-owning. The
-        // names are only borrowed for the duration of the marshal.
-        var src_files: std.ArrayList(SourceFile) = .empty;
-        defer src_files.deinit(self.allocator);
-        for (files) |file| {
-            try src_files.append(self.allocator, .{ .name = file.name });
+        // files records the compiled package's source files and their newline
+        // offsets. The metadata is allocated in the compiler's arena; callers
+        // that outlive the Compiler (the Compilation service) clone it.
+        const package_arena = self.arena.allocator();
+        const src_files = try package_arena.alloc(Package.File, files.len);
+        for (files, 0..) |file, i| {
+            var count: usize = 0;
+            for (file.contents) |ch| {
+                if (ch == '\n') count += 1;
+            }
+            const newlines = try package_arena.alloc(u32, count);
+            var n: usize = 0;
+            for (file.contents, 0..) |ch, off| {
+                if (ch == '\n') {
+                    newlines[n] = @intCast(off);
+                    n += 1;
+                }
+            }
+            src_files[i] = .{
+                .name = try package_arena.dupe(u8, file.name),
+                .newlines = newlines,
+                .contents = try package_arena.dupe(u8, file.contents),
+            };
         }
 
         const pkg = Package{
             .ns = try buildNS(io, wo, self.allocator, &values_index, main_av, &exported),
-            .files = try zmyc.marshal([]SourceFile, io, wo, src_files.items),
+            .files = src_files,
         };
         // The test names are owned by test_names (values_index borrows them as
         // keys, but frees only the key array, not the strings).
         for (test_names.items) |name| self.allocator.free(name);
         return pkg;
+    }
+
+    /// resolveDiags turns the raw unified-buffer offsets of diagnostics added
+    /// during this compile into source-table indices and line/column ranges.
+    fn resolveDiags(self: *Self, diags: *Diagnostics, start: usize) !void {
+        var i = start;
+        while (i < diags.items.items.len) : (i += 1) {
+            const d = &diags.items.items[i];
+            const loc = self.builder.locate(d.beg, d.end);
+            const file_idx = try diags.addFile(loc.name, loc.contents);
+            d.file = file_idx;
+            d.line_beg = loc.line_beg;
+            d.col_beg = loc.col_beg;
+            d.line_end = loc.line_end;
+            d.col_end = loc.col_end;
+        }
     }
 
     /// applyPass runs the collect or compile half over one file's top-level

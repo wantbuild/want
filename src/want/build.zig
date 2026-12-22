@@ -30,36 +30,15 @@ const Target = models.Target;
 const Plan = models.Plan;
 const Sink = models.Sink;
 
-/// renderDiags renders compile diagnostics against the config source they
-/// refer to, as `WANT:<line>:<col>: <msg>` lines. The result is owned by
-/// `alloc`; an empty diagnostics set renders to an empty slice.
+/// renderDiags renders WANT compile diagnostics through the spore renderer.
+/// The result is owned by `alloc`; an empty diagnostics set renders to an
+/// empty slice.
 pub fn renderDiags(alloc: std.mem.Allocator, src: []const u8, diags: *const spore.Diagnostics) ![]u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(alloc);
-    for (diags.items.items) |d| {
-        if (buf.items.len > 0) try buf.append(alloc, '\n');
-        const pos = lineCol(src, d.beg);
-        const text = try std.fmt.allocPrint(alloc, "WANT:{d}:{d}: {s}", .{ pos.line, pos.col, d.msg });
-        defer alloc.free(text);
-        try buf.appendSlice(alloc, text);
-    }
-    return buf.toOwnedSlice(alloc);
-}
-
-/// lineCol converts a byte offset into a 1-based line/column pair.
-fn lineCol(src: []const u8, offset: u32) struct { line: usize, col: usize } {
-    var line: usize = 1;
-    var col: usize = 1;
-    for (src, 0..) |c, i| {
-        if (i >= offset) break;
-        if (c == '\n') {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    return .{ .line = line, .col = col };
+    _ = src;
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    try diags.renderTo(&buf.writer, .{ .fallback_file = "WANT" });
+    return buf.toOwnedSlice();
 }
 
 /// validatePlan checks the planned targets against each other and the

@@ -312,8 +312,13 @@ test "parser records a diagnostic for an unterminated string" {
 
     try std.testing.expectEqual(@as(usize, 1), parsed.diags.items.len);
     try std.testing.expectEqualStrings("unterminated string", parsed.diags.items[0].msg);
-    // The diagnostic's range covers the offending string.
+    // The diagnostic's range covers the offending string, with resolved
+    // source positions.
     try std.testing.expect(parsed.diags.items[0].beg < parsed.diags.items[0].end);
+    try std.testing.expectEqual(@as(u32, 1), parsed.diags.items[0].line_beg);
+    try std.testing.expectEqual(@as(u32, 1), parsed.diags.items[0].col_beg);
+    try std.testing.expectEqual(@as(u32, 1), parsed.diags.items[0].line_end);
+    try std.testing.expectEqual(@as(u32, 6), parsed.diags.items[0].col_end);
 }
 
 test "parser keeps comments in nested bodies and pairs" {

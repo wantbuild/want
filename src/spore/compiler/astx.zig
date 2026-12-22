@@ -10,7 +10,8 @@
 const std = @import("std");
 const ast = @import("../ast.zig");
 const parser = @import("../parser.zig");
-const Diagnostic = @import("../diag.zig").Diagnostic;
+const diag = @import("../diag.zig");
+const Diagnostic = diag.Diagnostic;
 
 pub const symbol_name_buf_len = 1024;
 
@@ -579,6 +580,49 @@ pub const Builder = struct {
         try self.sources.append(self.gpa, .{ .base = base, .name = name });
         try self.buf.appendSlice(self.gpa, bytes);
         return base;
+    }
+
+    /// Located is a resolved source span in one of the Builder's sources.
+    pub const Located = struct {
+        name: []const u8,
+        contents: []const u8,
+        line_beg: u32,
+        col_beg: u32,
+        line_end: u32,
+        col_end: u32,
+    };
+
+    /// locate resolves a unified-buffer byte range to the source file it
+    /// belongs to and 1-based start/end positions within that file.
+    pub fn locate(self: *const Builder, beg: u32, end: u32) Located {
+        if (self.sources.items.len == 0) {
+            return .{ .name = "", .contents = "", .line_beg = 1, .col_beg = 1, .line_end = 1, .col_end = 1 };
+        }
+        var idx: usize = 0;
+        for (self.sources.items, 0..) |s, i| {
+            if (s.base > beg) break;
+            idx = i;
+        }
+        const s = self.sources.items[idx];
+        const source_end = if (idx + 1 < self.sources.items.len)
+            @as(usize, self.sources.items[idx + 1].base)
+        else
+            self.buf.items.len;
+        const contents = self.buf.items[s.base..source_end];
+        const beg_off = @min(@as(usize, beg), @as(usize, s.base) + contents.len);
+        const beg_rel = beg_off - s.base;
+        const end_off = @min(@max(@as(usize, end), beg_off), @as(usize, s.base) + contents.len);
+        const end_rel = end_off - s.base;
+        const bp = diag.lineColAt(contents, beg_rel);
+        const ep = diag.lineColAt(contents, end_rel);
+        return .{
+            .name = s.name,
+            .contents = contents,
+            .line_beg = bp.line,
+            .col_beg = bp.col,
+            .line_end = ep.line,
+            .col_end = ep.col,
+        };
     }
 
     /// location formats the source location of the byte `offset` in the

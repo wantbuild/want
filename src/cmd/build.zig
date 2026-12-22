@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("sys");
 const exec = @import("exec");
+const spore = @import("spore");
 const git = @import("git");
 const want = @import("want");
 const stores = @import("stores");
@@ -1377,8 +1378,15 @@ fn deinitSqliteReporter(rep: ?*sqliteout.Reporter) void {
 /// logJobFailure logs a failed build's err payload: its marshalled Failure
 /// (a plain struct of three strings) when it unwraps.
 fn logJobFailure(system: *sys.System, val: myc.AnyValue) void {
+    const ro = system.store.rw().ro();
+    var out: std.Io.Writer.Allocating = .init(system.alloc);
+    defer out.deinit();
+    if (spore.renderTaskFailure(system.io, system.alloc, ro, val, &out.writer, .{}) catch false) {
+        std.log.err("build failed:\n{s}", .{out.written()});
+        return;
+    }
     const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
-    if (exec.task_marshaller.unwrapAnyValue(PlainFailure, system.io, system.alloc, system.store.rw().ro(), val)) |fail| {
+    if (exec.task_marshaller.unwrapAnyValue(PlainFailure, system.io, system.alloc, ro, val)) |fail| {
         defer system.alloc.free(fail.code);
         defer system.alloc.free(fail.message);
         defer system.alloc.free(fail.trace);

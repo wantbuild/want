@@ -62,6 +62,20 @@ test "session builds a simple multi-file package" {
     const package = try buildExpectClean(&session, "");
 
     try std.testing.expectEqual(2, package.files.len);
+    try std.testing.expectEqualStrings("a.sp", package.files[0].name);
+    // "`.Symbol1 = \"hello from a.sp\"\n" has one newline at its last byte.
+    try std.testing.expectEqual(@as(usize, 1), package.files[0].newlines.len);
+    try std.testing.expectEqual(@as(u32, 28), package.files[0].newlines[0]);
+    try std.testing.expectEqualStrings("b.sp", package.files[1].name);
+    try std.testing.expectEqual(@as(u32, 28), package.files[1].newlines[0]);
+
+    // The Package round-trips through the marshaller with its file metadata.
+    const av = try zmyc.makeAnyValue(spore.Package, io, store.wo(), package);
+    const got = try zmyc.unwrapAnyValue(spore.Package, io, allocator, store.ro(), av);
+    try std.testing.expectEqual(@as(usize, 2), got.files.len);
+    try std.testing.expectEqualStrings("a.sp", got.files[0].name);
+    try std.testing.expectEqual(@as(u32, 28), got.files[0].newlines[0]);
+    try std.testing.expectEqualStrings(".Symbol1 = \"hello from a.sp\"\n", got.files[0].contents);
 
     // Each file defined one symbol.
     try std.testing.expectEqual(@as(usize, 2), package.ns.len);

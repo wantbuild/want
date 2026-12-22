@@ -130,9 +130,10 @@ fn loadMap(system: *sys.System, alloc: std.mem.Allocator, spec: Spec, config_dir
         defer diags.deinit();
         const mod = session.buildScript(void, &diags, io, alloc, src) catch |err| switch (err) {
             error.CompileFailed => {
-                const rendered = try renderDiags(alloc, spec.path, src, diags.items.items);
-                defer alloc.free(rendered);
-                std.log.err("secrets: {s}:\n{s}", .{ spec.path, rendered });
+                var buf: std.Io.Writer.Allocating = .init(alloc);
+                defer buf.deinit();
+                try diags.renderTo(&buf.writer, .{ .include_source = false, .fallback_file = spec.path });
+                std.log.err("secrets: {s}:\n{s}", .{ spec.path, buf.written() });
                 return error.SecretsFileInvalid;
             },
             else => return err,
@@ -175,34 +176,3 @@ fn loadMap(system: *sys.System, alloc: std.mem.Allocator, spec: Spec, config_dir
     return system.add_port(.{ .secrets = map });
 }
 
-// renderDiags renders compile diagnostics against the secret source they refer
-// to, as `path:line:col: message` lines. The result is owned by alloc.
-fn renderDiags(alloc: std.mem.Allocator, path: []const u8, src: []const u8, diags: []const spore.Diagnostic) ![]u8 {
-    var buf: std.Io.Writer.Allocating = .init(alloc);
-    defer buf.deinit();
-    var wrote = false;
-    for (diags) |d| {
-        if (wrote) try buf.writer.writeByte('\n');
-        wrote = true;
-        const pos = lineCol(src, d.beg);
-        try buf.writer.print("{s}:{d}:{d}: {s}", .{ path, pos.line, pos.col, d.msg });
-    }
-    if (!wrote) try buf.writer.print("{s}: {s}", .{ path, @errorName(error.CompileFailed) });
-    return buf.toOwnedSlice();
-}
-
-/// lineCol converts a byte offset into a 1-based line/column pair.
-fn lineCol(src: []const u8, offset: u32) struct { line: usize, col: usize } {
-    var line: usize = 1;
-    var col: usize = 1;
-    for (src, 0..) |c, i| {
-        if (i >= offset) break;
-        if (c == '\n') {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    return .{ .line = line, .col = col };
-}
