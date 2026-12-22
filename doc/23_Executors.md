@@ -57,7 +57,7 @@ field wires the guest process's standard streams: an output can go to the job
 log (`log`, the guest writes to a virtio-serial port named `stdout`/`stderr`),
 to nowhere, or to a host capability port. The executor forwards a port over an
 inherited socket pair that QEMU attaches as the named port, and the guest init
-wires those ports to fd 0/1/2. `stdlib/linux` uses named character devices to carry container process streams.
+wires those ports to fd 0/1/2. `stdlib/os/linux` uses named character devices to carry container process streams.
 
 The QEMU binary is the architecture's `qemu-system-*` resolved under the
 `WANT_QEMU` directory, then on PATH. A guest matching the host runs under KVM;
@@ -74,12 +74,12 @@ architectures always use QEMU.
 
 ## Linux Executor
 The Linux executor is removed; Linux workloads run on the VM executor.
-`stdlib/linux` builds a `MachineTask` with a single filesystem device and
+`stdlib/os/linux` builds a `MachineTask` with a single filesystem device and
 boots it, so `linux.amd64` is a facade over `vm.amd64`. Each VM task device can also be a generic character device (`chardev`) backed by a job log, a discarded port, or a host byte-stream capability; the VM layer attaches it as a virtio-serial port and assigns no process meaning to the name.
 
 ## Wasm
 There is no host WebAssembly executor. WebAssembly runs inside a dnu
-usermode guest through the `vm.amd64_u` executor: `stdlib/vm/wasm` is a
+usermode guest through the `vm.amd64_u` executor: `stdlib/lang/wasm` is a
 Zig package carrying the vendored `zwasm` dependency and a minimal
 `dnu/user` shim ELF, and `wasm.sp` exposes `wasm.WASI`, `wasm.Output`, and
 `wasm.run` to build and boot that guest.

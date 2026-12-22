@@ -20,7 +20,7 @@ const kernel_vma: u64 = 0xffffffff80000000;
 
 /// line_notify_port and line_wait_port are the PIO ports the dnu amd64 guest
 /// uses to reach the host for external device lines. They must match
-/// stdlib/dnu/boot/root.zig and boot/amd64.zig.
+/// stdlib/os/dnu/boot/root.zig and boot/amd64.zig.
 pub const line_notify_port: u16 = 0x510;
 pub const line_wait_port: u16 = 0x511;
 

@@ -1,0 +1,83 @@
+// Exercises stdlib/os/linux/dist/appimage in a real build: appimage.make assembles the
+// conventional AppDir and packages it, then the built AppImage is run in a
+// second container through the type 2 runtime's extract-and-run path (no
+// FUSE). The unit output is the AppImage itself, so
+// `want cat stdlib/os/linux/dist/appimage/smoke > smoke.AppImage` materializes a runnable
+// artifact.
+build    = (#import "want:build")
+linux    = (#import "want:os/linux")
+debian   = (#import "want:os/linux/dist/debian")
+appimage = (#import "want:os/linux/dist/appimage")
+
+// apprunScript is the AppRun the smoke AppDir carries: a shell script, so the
+// target needs no compiler or toolchain, only the pinned Debian rootfs. The
+// backtick string is raw, so the newlines are literal.
+apprunScript = (String `#!/bin/sh
+echo appimage-smoke-ok
+`)
+
+// runScript runs the built AppImage and asserts AppRun's marker. The runtime
+// extracts into $TMPDIR and execs AppRun from there, so /tmp must be writable.
+runScript = (String `set -e
+/tools/smoke.AppImage --appimage-extract-and-run > /tmp/report.txt
+grep -qx appimage-smoke-ok /tmp/report.txt
+`)
+
+// smokeBudget is this smoke's container ceiling: one core and enough memory
+// for the fixture. The wantfile's VM session runs under the build's full
+// budget; only the containers it spawns get less.
+smokeBudget = (build.Cost {
+	.memory  = 2147483648
+	.cpu     = 1000000
+	.timeout = 0
+})
+
+.input = []
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc    = ctx.jobs
+	img   = (appimage.makeWith jc smokeBudget {
+		.file   = "smoke.AppImage"
+		.arch   = appimage.x86_64
+		.appdir = {
+			.binary   = (build.file jc apprunScript 0o100755)
+			.name     = "smoke"
+			.desktop  = (appimage.desktopEntry {
+				.name       = "Smoke"
+				.exec       = "smoke"
+				.icon       = "smoke"
+				.categories = "Utility;"
+				.comment    = "smoke test"
+			})
+			.icon     = (build.file jc (String "not-a-real-png") 0o100644)
+			.iconName = "smoke.png"
+		}
+	})
+	deb   = (debian.rootfsWith jc smokeBudget)
+	tools = (build.fsAssemble jc ((#List build.AssembleEnt) [(build.ent "smoke.AppImage" img)]))
+	res   = (linux.amd64 jc smokeBudget {
+		.init = (linux.initPath "/bin/sh")
+		.args = ["/bin/sh", "-c", runScript]
+		.env  = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]
+		.wd   = "/"
+		// The Debian rootfs is mounted read-only, so an overlay with a tmpfs
+		// upper carries the /tools mount point (which the image does not
+		// have); writable scratch goes to the /tmp drive. appimage.make's
+		// extraction container composes the same root.
+		.mounts  = [
+			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
+			(linux.mount "/tools" (linux.snapshot tools)),
+			(linux.mount "/tmp" (linux.drive 268435456)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.emptyDir)),
+			(linux.mount "/dev/null" (linux.devNull)),
+		]
+		.network = []
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
+	_ = (appimage.checkExit (res 0))
+
+	img
+}

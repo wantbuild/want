@@ -1,6 +1,6 @@
 b      = (#import "build")
-linux  = (#import "linux")
-alpine = (#import "linux/dist/alpine")
+linux  = (#import "os/linux")
+alpine = (#import "os/linux/dist/alpine")
 
 /// LATEST is the latest version of rust
 .LATEST = v1_99_1

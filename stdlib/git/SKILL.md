@@ -49,7 +49,7 @@ Planning files can then import its packages as `vendor:package/path`.
 
 ## Put Git in a command environment
 
-Inside `.do`, using the [Linux helpers](./../linux/SKILL.md):
+Inside `.do`, using the [Linux helpers](./../os/linux/SKILL.md):
 
 ```spore
 tool = (git.tool ctx.jobs)

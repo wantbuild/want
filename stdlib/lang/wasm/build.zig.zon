@@ -1,0 +1,11 @@
+.{
+    .name = .wasm_shim,
+    .fingerprint = 0x551cc5e73238e6a,
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig", "vendor" },
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .zwasm = .{ .path = "vendor/zwasm" },
+        .dnu = .{ .path = "../../os/dnu" },
+    },
+}

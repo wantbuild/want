@@ -53,17 +53,17 @@ embedEnts = \(jc: b.JobCtx, files: spore.Files, prefix: String) (#List b.Assembl
 	})
 }
 
-/// guestTree assembles the package plus the dnu/mach/faayn sources from the
-/// embedded stdlib into one tree. The guest's build.zig sits at
-/// com/github/build.zig, so its `../../dnu` paths resolve inside this tree.
+/// guestTree assembles the package plus the os/dnu, mach, and os/faayn sources
+/// from the embedded stdlib into one tree. The guest's build.zig sits at
+/// com/github/build.zig, so its `../../os/dnu` paths resolve inside this tree.
 guestTree = \(jc: b.JobCtx) b.FS {
 	ents = (#concat
 		(embedEnts jc (#embedFiles "want:com/github") "com/github/")
 		(#concat
-			(embedEnts jc (#embedFiles "want:dnu") "dnu/")
+			(embedEnts jc (#embedFiles "want:os/dnu") "os/dnu/")
 			(#concat
 				(embedEnts jc (#embedFiles "want:mach") "mach/")
-				(embedEnts jc (#embedFiles "want:faayn") "faayn/"))))
+				(embedEnts jc (#embedFiles "want:os/faayn") "os/faayn/"))))
 
 	(b.fsAssemble jc ents)
 }

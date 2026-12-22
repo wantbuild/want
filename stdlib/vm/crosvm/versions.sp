@@ -29,7 +29,7 @@ minijail_url = "https://chromium.googlesource.com/chromiumos/platform/minijail"
 
 /// alpine_branch is the Alpine release branch the pinned .apk files were
 /// published in: their download URLs are built from it (see devenv.sp). It
-/// tracks the minirootfs release pinned in stdlib/linux/dist/alpine (v3.23);
+/// tracks the minirootfs release pinned in stdlib/os/linux/dist/alpine (v3.23);
 /// move them together.
 .alpine_branch = "v3.23"
 

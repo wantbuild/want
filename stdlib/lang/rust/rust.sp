@@ -1,8 +1,8 @@
 b      = (#import "build")
 git    = (#import "git")
-linux  = (#import "linux")
-alpine = (#import "linux/dist/alpine")
-debian = (#import "linux/dist/debian")
+linux  = (#import "os/linux")
+alpine = (#import "os/linux/dist/alpine")
+debian = (#import "os/linux/dist/debian")
 
 /// downloadBudget is the ceiling a fetch or an unpack runs under: it is
 /// I/O-bound, so one core and 2 GiB are enough, including the VM's host

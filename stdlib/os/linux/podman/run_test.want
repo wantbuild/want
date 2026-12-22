@@ -1,0 +1,49 @@
+// Exercises stdlib/os/linux/podman.run end to end in the Alpine VM: pull a Debian
+// image, run a container that reads a read-only input mount, uses an
+// environment variable and working directory, and writes to the output mount.
+// The unit output is the captured output tree, so `want cat
+// stdlib/os/linux/podman/run_test/result.txt` prints the marker and
+// `want cat stdlib/os/linux/podman/run_test/env.txt` prints the env and cwd.
+build  = (#import "want:build")
+podman = (#import "want:os/linux/podman")
+docker = (#import "want:com/docker")
+
+debianDigest = \() B256 {@5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2b867}
+
+vmBudget = (build.Cost {
+	.memory  = 2147483648
+	.cpu     = 1000000
+	.timeout = 1200
+})
+
+finish = \(res: podman.RunResult) build.FS {
+	(#match res.exit_code {
+		0 => res.output,
+		_ => (#apply podman.failFs (#anyValue res.exit_code)),
+	})
+}
+
+.input = []
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc  = ctx.jobs
+	img = (docker.pull jc {
+		.url  = "https://ghcr.io/v2/"
+		.repo = "rblaine95/debian"
+		.algo = "sha256"
+		.hash = (debianDigest)
+	})
+	input = (build.fsAssemble jc [
+		(build.ent "hello.txt" (build.file jc "hello from mount\n" 0o100644))
+	])
+	(finish (podman.runWith jc vmBudget {
+		.image  = img
+		.args   = ["/bin/sh", "-c", "cat /in/hello.txt > /out/result.txt && printf '%s:%s\\n' \"$WANT_TEST\" \"$(pwd)\" > /out/env.txt"]
+		.env    = ["WANT_TEST=podman-env"]
+		.wd     = "/tmp"
+		.mounts = [
+			{.src = input .dst = "/in"}
+		]
+		.output = "/out"
+	}))
+}

@@ -36,7 +36,7 @@ test "want stdlib is embedded and every .sp package parses" {
     // The expected package set for bash.sp/execs.want + the build system.
     try std.testing.expect(obj.contains("build/build.sp"));
     try std.testing.expect(obj.contains("build/fs.sp"));
-    try std.testing.expect(obj.contains("linux/linux.sp"));
+    try std.testing.expect(obj.contains("os/linux/linux.sp"));
     try std.testing.expect(obj.contains("com/docker/docker.sp"));
     try std.testing.expect(obj.contains("lang/zig/zig.sp"));
 
@@ -84,36 +84,58 @@ test "want stdlib is importable from the want module via the spore Source" {
 }
 
 test "want stdlib packages compile cleanly" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
+    const alloc = std.testing.allocator;
 
-    var store = stores.Mem.init(alloc);
-    defer store.deinit();
+    // Discover every package root from the embedded .sp files, so new packages
+    // are automatically compiled without maintaining a package list here.
+    var packages: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (packages.items) |pkg| alloc.free(pkg);
+        packages.deinit(alloc);
+    }
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, want_stdlib.json, .{});
+        defer parsed.deinit();
+        const obj = switch (parsed.value) {
+            .object => |o| o,
+            else => return error.ExpectedStdLibObject,
+        };
+        var package_set = std.StringHashMap(void).init(alloc);
+        defer package_set.deinit();
+        var obj_it = obj.iterator();
+        while (obj_it.next()) |kv| {
+            const path = kv.key_ptr.*;
+            if (!std.mem.endsWith(u8, path, ".sp")) continue;
+            const dir = std.fs.path.dirname(path) orelse continue;
+            try package_set.put(dir, {});
+        }
+        var package_it = package_set.keyIterator();
+        while (package_it.next()) |pkg| try packages.append(alloc, try alloc.dupe(u8, pkg.*));
+    }
+    std.mem.sort([]const u8, packages.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
 
     // The want stdlib is the external source; the Session appends the spore
-    // stdlib (ns, bits, strings) automatically.
+    // stdlib (ns, bits, strings) automatically. Each package gets its own
+    // arena/store so compiling one package's graph is released before the next
+    // and the full-suite test does not hold every package in memory at once.
     const want_src = want.STDLIB_SOURCE();
-    var session = try spore.Session.init(alloc, &.{want_src}, .{ .store = store.rw() });
-    defer session.deinit();
+    for (packages.items) |pkg_path| {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const pkg_alloc = arena.allocator();
+        const pkg = try std.fmt.allocPrint(pkg_alloc, "want:{s}", .{pkg_path});
 
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
-    defer diags.deinit();
+        var store = stores.Mem.init(pkg_alloc);
+        defer store.deinit();
+        var session = try spore.Session.init(pkg_alloc, &.{want_src}, .{ .store = store.rw() });
+        defer session.deinit();
+        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(pkg_alloc));
+        defer diags.deinit();
 
-    // docker, linux, zig, go, protobuf, and python import build; a clean
-    // compile proves the FS type, Task, spawn, pick, and the CSpec container
-    // shape all type-check. protobuf/go also exercises the go library's Ctx
-    // from another package; python exercises two pinned toolchain
-    // distributions (uv and CPython) from one Ctx; git exercises the
-    // download.git_commit_tree wrapper next to the pinned git tool. The
-    // cloudflare package merges two files (cloudflare.sp and pages.sp) into
-    // one namespace, so pages.sp reads `Ctx` without an import; likewise
-    // linux/dist/arch merges arch.sp and package.sp, so package.sp reads
-    // `rootfs` without an import. github merges github.sp and release.sp the
-    // same way, exercising the release upload wrapper. The list covers every
-    // package the build's planning files reach, so a package that only a
-    // planning file imports cannot rot unseen.
-    for ([_][]const u8{ "want:build", "want:net/http", "want:build/paths", "want:host", "want:com/docker", "want:linux", "want:dnu", "want:dnu/linuxemu", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:linux/dist/appimage", "want:doc/mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian", "want:vm/crosvm", "want:vm/qemu", "want:vm", "want:vm/wasm" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
@@ -169,7 +191,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     // The CSpec/CSpawnResult shapes remain mirrored against the host types
     // used by the legacy linux executor code.
-    const cspec_at = try resolveStdlibType(io, alloc, &session, "want:linux", "CSpec");
+    const cspec_at = try resolveStdlibType(io, alloc, &session, "want:os/linux", "CSpec");
     const host_cspec = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(exec.linux.CSpawnTask),
         io,
@@ -177,7 +199,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(cspec_at, host_cspec);
 
-    const csresult_at = try resolveStdlibType(io, alloc, &session, "want:linux", "CSpawnResult");
+    const csresult_at = try resolveStdlibType(io, alloc, &session, "want:os/linux", "CSpawnResult");
     const host_csresult = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(exec.linux.CSpawnResult),
         io,

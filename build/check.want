@@ -39,7 +39,7 @@ go    = (#import "want:lang/go")
 	pkgfs  = (build.pickRoot jc input "build/zig-pkg")
 	zigctx = (zig.withPkgfs zigctx pkgfs)
 	// `zig build check` builds the guest executables too (including `prog15`,
-	// which embeds the Go guest), and `stdlib/dnu/build.zig` shells out to `go`
+	// which embeds the Go guest), and `stdlib/os/dnu/build.zig` shells out to `go`
 	// for it. The hermetic Zig container has no Go toolchain, so fetch the
 	// pinned distribution, put it in the source tree at /src/go, and put its
 	// bin first on PATH. A release `go` hardcodes GOROOT=/usr/local/go, so name

@@ -8,7 +8,7 @@
 // "build", so the result lands at example/docker-run/build).
 build  = (#import "want:build")
 docker = (#import "want:com/docker")
-linux  = (#import "want:linux")
+linux  = (#import "want:os/linux")
 
 // scriptBudget bounds the cat container: it only reads a version file, so two
 // cores and 2 GiB are plenty, and the target's timeout still bounds it.

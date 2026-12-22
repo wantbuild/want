@@ -1,7 +1,7 @@
 b      = (#import "build")
 go     = (#import "lang/go")
-linux  = (#import "linux")
-debian = (#import "linux/dist/debian")
+linux  = (#import "os/linux")
+debian = (#import "os/linux/dist/debian")
 
 /// go.sp adds Go code generation to the protobuf package. GoCtx pairs a
 /// protobuf.Ctx (the pinned protoc) with a go.Ctx: the pinned Go toolchain

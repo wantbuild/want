@@ -1,5 +1,5 @@
 b   = (#import "build")
-dnu = (#import "dnu")
+dnu = (#import "os/dnu")
 vm  = (#import "vm")
 str = (#import "core:strings")
 

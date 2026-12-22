@@ -1,11 +1,11 @@
 //! build.zig builds the GitHub release-upload guest for x86_64-freestanding.
-//! The spore `github.sp` assembles this directory together with `dnu/`,
-//! `mach/`, and `faayn/` from the embedded stdlib and runs
-//! `zig build --build-file com/github/build.zig`, so the `../../dnu` paths
+//! The spore `github.sp` assembles this directory together with `os/dnu/`,
+//! `mach/`, and `os/faayn/` from the embedded stdlib and runs
+//! `zig build --build-file com/github/build.zig`, so the `../../os/dnu` paths
 //! below resolve inside that one tree.
 //!
 //! The dnu modules are wired directly rather than through `b.dependency("dnu")`:
-//! `dnu/build.zig` also creates `dnu/kernel`, which pulls the external
+//! `os/dnu/build.zig` also creates `dnu/kernel`, which pulls the external
 //! `ordered` package. `dnu/user` only needs dev/svc/boot/plan/mach/faayn, so
 //! wiring them by path keeps the build hermetic with no package directory.
 
@@ -19,17 +19,17 @@ pub fn build(b: *std.Build) void {
     });
 
     const mach = b.createModule(.{ .root_source_file = b.path("../../mach/mach.zig") });
-    const faayn = b.createModule(.{ .root_source_file = b.path("../../faayn/faayn.zig") });
-    const dev = b.createModule(.{ .root_source_file = b.path("../../dnu/dev/root.zig") });
+    const faayn = b.createModule(.{ .root_source_file = b.path("../../os/faayn/faayn.zig") });
+    const dev = b.createModule(.{ .root_source_file = b.path("../../os/dnu/dev/root.zig") });
     const svc = b.createModule(.{
-        .root_source_file = b.path("../../dnu/svc/root.zig"),
+        .root_source_file = b.path("../../os/dnu/svc/root.zig"),
         .imports = &.{
             .{ .name = "dnu/dev", .module = dev },
             .{ .name = "dnu/mach", .module = mach },
         },
     });
     const launch = b.createModule(.{
-        .root_source_file = b.path("../../dnu/launch/launch.zig"),
+        .root_source_file = b.path("../../os/dnu/launch/launch.zig"),
         .imports = &.{
             .{ .name = "dnu/mach", .module = mach },
             .{ .name = "dnu/dev", .module = dev },
@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const boot = b.createModule(.{
-        .root_source_file = b.path("../../dnu/boot/root.zig"),
+        .root_source_file = b.path("../../os/dnu/boot/root.zig"),
         .imports = &.{
             .{ .name = "dnu/svc", .module = svc },
             .{ .name = "dnu/mach", .module = mach },
@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const user = b.createModule(.{
-        .root_source_file = b.path("../../dnu/user/root.zig"),
+        .root_source_file = b.path("../../os/dnu/user/root.zig"),
         .imports = &.{
             .{ .name = "dnu/mach", .module = mach },
             .{ .name = "dnu/dev", .module = dev },

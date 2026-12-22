@@ -5,7 +5,7 @@
 build = (#import "want:build")
 paths = (#import "want:build/paths")
 zig   = (#import "want:lang/zig")
-linux = (#import "want:linux")
+linux = (#import "want:os/linux")
 qemu  = (#import "want:vm/qemu")
 
 // qemuHash pins the Alpine QEMU snapshot's checksum, so a moved release or a

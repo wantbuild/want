@@ -1,5 +1,5 @@
 build = (#import "build")
-linux = (#import "linux")
+linux = (#import "os/linux")
 
 /// unpackBudget is the ceiling rootfs unpacking runs under: it is I/O-bound,
 /// so one core and 2 GiB are enough, including the VM's host overhead. The

@@ -46,7 +46,7 @@ pub fn add(
     const scenario_mod = dep.module("dnu/scenario");
 
     // The bare-metal riscv64 guest programs the user-space tests embed. Each
-    // `stdlib/dnu/testdata/prog*.zig` becomes an executable and an entry in
+    // `stdlib/os/dnu/testdata/prog*.zig` becomes an executable and an entry in
     // the generated `user_guest` module, so adding a program is just adding
     // a file.
     const faayn_user_target = b.resolveTargetQuery(.{
@@ -78,7 +78,7 @@ pub fn add(
     const linux_guest_exe = b.addExecutable(.{
         .name = "linux-guest",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/linuxemu/testdata/guest.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/linuxemu/testdata/guest.zig"),
             .target = linux_guest_target,
             .optimize = .ReleaseSmall,
         }),
@@ -93,11 +93,11 @@ pub fn add(
     // `linux` is the Linux/RISC-V ABI: the syscall table, the constants an
     // ecall carries, and the host `Service` interface the emulator implements.
     const linux_abi = b.addModule("linux", .{
-        .root_source_file = b.path("stdlib/linux/linux.zig"),
+        .root_source_file = b.path("stdlib/os/linux/linux.zig"),
     });
     // `linuxemu` is the emulator itself, as a module a guest can import.
     const linuxemu = b.addModule("linuxemu", .{
-        .root_source_file = b.path("stdlib/dnu/linuxemu/linuxemu.zig"),
+        .root_source_file = b.path("stdlib/os/dnu/linuxemu/linuxemu.zig"),
         .target = faayn_user_target,
         .imports = &.{
             .{ .name = "dnu/user", .module = user },
@@ -106,7 +106,7 @@ pub fn add(
             .{ .name = "linux", .module = linux_abi },
         },
     });
-    const guest_dir = "stdlib/dnu/testdata";
+    const guest_dir = "stdlib/os/dnu/testdata";
     b.dependOnDirectoryContents(b.path(guest_dir));
     const guest_io = b.graph.io;
     const guest_handle = b.root.openDir(guest_io, guest_dir, .{ .iterate = true }) catch |err|
@@ -170,7 +170,7 @@ pub fn add(
     const linuxemu_exe = b.addExecutable(.{
         .name = "faayn-riscv-linuxemu",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/linuxemu/main.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/linuxemu/main.zig"),
             .target = faayn_user_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
@@ -193,7 +193,7 @@ pub fn add(
     const testinit_exe = b.addExecutable(.{
         .name = "faayn-riscv-test-init",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/testdata/testinit.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/testdata/testinit.zig"),
             .target = faayn_user_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
@@ -217,7 +217,7 @@ pub fn add(
     const boot_exe = b.addExecutable(.{
         .name = "dnu-boot",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/boot/riscv64.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/boot/riscv64.zig"),
             .target = faayn_user_target,
             .optimize = .ReleaseSmall,
             .code_model = .medany,
@@ -232,7 +232,7 @@ pub fn add(
             },
         }),
     });
-    boot_exe.linker_script = b.path("stdlib/dnu/boot/riscv64.ld");
+    boot_exe.linker_script = b.path("stdlib/os/dnu/boot/riscv64.ld");
     const boot_wf = b.addWriteFiles();
     _ = boot_wf.addCopyFile(boot_exe.getEmittedBin(), "boot.elf");
     const boot_image = b.addModule("boot_image", .{
@@ -250,7 +250,7 @@ pub fn add(
     const boot_amd64_exe = b.addExecutable(.{
         .name = "dnu-boot-amd64",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/boot/amd64.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/boot/amd64.zig"),
             .target = amd64_user_target,
             .optimize = .ReleaseSmall,
             .code_model = .kernel,
@@ -265,8 +265,8 @@ pub fn add(
             },
         }),
     });
-    boot_amd64_exe.root_module.addAssemblyFile(b.path("stdlib/dnu/boot/amd64_entry.S"));
-    boot_amd64_exe.linker_script = b.path("stdlib/dnu/boot/amd64.ld");
+    boot_amd64_exe.root_module.addAssemblyFile(b.path("stdlib/os/dnu/boot/amd64_entry.S"));
+    boot_amd64_exe.linker_script = b.path("stdlib/os/dnu/boot/amd64.ld");
     const boot_amd64_wf = b.addWriteFiles();
     _ = boot_amd64_wf.addCopyFile(boot_amd64_exe.getEmittedBin(), "boot-amd64.elf");
     const boot_image_amd64 = b.addModule("boot_image_amd64", .{
@@ -285,7 +285,7 @@ pub fn add(
     const boot_arm64_exe = b.addExecutable(.{
         .name = "dnu-boot-arm64",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/boot/arm64.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/boot/arm64.zig"),
             .target = arm64_user_target,
             // ReleaseSmall miscompiles the arm64 boot (the guest hangs before
             // its first ecall); ReleaseSafe is correct, so keep checks on.
@@ -301,8 +301,8 @@ pub fn add(
             },
         }),
     });
-    boot_arm64_exe.root_module.addAssemblyFile(b.path("stdlib/dnu/boot/arm64_entry.S"));
-    boot_arm64_exe.linker_script = b.path("stdlib/dnu/boot/arm64.ld");
+    boot_arm64_exe.root_module.addAssemblyFile(b.path("stdlib/os/dnu/boot/arm64_entry.S"));
+    boot_arm64_exe.linker_script = b.path("stdlib/os/dnu/boot/arm64.ld");
     const boot_arm64_wf = b.addWriteFiles();
     _ = boot_arm64_wf.addCopyFile(boot_arm64_exe.getEmittedBin(), "boot-arm64.elf");
     const boot_image_arm64 = b.addModule("boot_image_arm64", .{
@@ -322,7 +322,7 @@ pub fn add(
     const linux_guest_exe_amd64 = b.addExecutable(.{
         .name = "linux-guest-amd64",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/linuxemu/testdata/guest.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/linuxemu/testdata/guest.zig"),
             .target = linux_guest_target_amd64,
             .optimize = .ReleaseSmall,
         }),
@@ -335,7 +335,7 @@ pub fn add(
     });
 
     const linuxemu_amd64 = b.addModule("linuxemu_amd64", .{
-        .root_source_file = b.path("stdlib/dnu/linuxemu/linuxemu.zig"),
+        .root_source_file = b.path("stdlib/os/dnu/linuxemu/linuxemu.zig"),
         .target = amd64_user_target,
         .imports = &.{
             .{ .name = "dnu/user", .module = user },
@@ -349,7 +349,7 @@ pub fn add(
     const linuxemu_amd64_exe = b.addExecutable(.{
         .name = "faayn-amd64-linuxemu",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/linuxemu/main.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/linuxemu/main.zig"),
             .target = amd64_user_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
@@ -376,7 +376,7 @@ pub fn add(
     // becomes an x86_64-linux-musl executable embedded with the linuxemu
     // payload and boot kernel for the dnu linuxemu corpus tests, so the tests
     // need no host install directory or executor plumbing.
-    const corpus_dir = "stdlib/dnu/linuxemu/testdata";
+    const corpus_dir = "stdlib/os/dnu/linuxemu/testdata";
     b.dependOnDirectoryContents(b.path(corpus_dir));
     const corpus_io = b.graph.io;
     const corpus_handle = b.root.openDir(corpus_io, corpus_dir, .{ .iterate = true }) catch |err|
@@ -433,7 +433,7 @@ pub fn add(
     const httpguest_amd64_exe = b.addExecutable(.{
         .name = "faayn-amd64-httpguest",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/testdata/httpguest.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/testdata/httpguest.zig"),
             .target = amd64_user_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
@@ -446,7 +446,7 @@ pub fn add(
     const httpguest_riscv64_exe = b.addExecutable(.{
         .name = "faayn-riscv-httpguest",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/testdata/httpguest.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/testdata/httpguest.zig"),
             .target = faayn_user_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
@@ -464,7 +464,7 @@ pub fn add(
     const pipeguest_amd64_exe = b.addExecutable(.{
         .name = "faayn-amd64-pipeguest",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/testdata/pipeguest.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/testdata/pipeguest.zig"),
             .target = amd64_user_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
@@ -482,7 +482,7 @@ pub fn add(
     const bootguest_amd64_exe = b.addExecutable(.{
         .name = "faayn-amd64-bootguest",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/testdata/bootguest.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/testdata/bootguest.zig"),
             .target = amd64_user_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
@@ -497,7 +497,7 @@ pub fn add(
     const linuxboot_amd64_exe = b.addExecutable(.{
         .name = "linuxboot-amd64",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/testdata/linuxboot.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/testdata/linuxboot.zig"),
             .target = linux_guest_target_amd64,
             .optimize = .ReleaseSmall,
         }),
@@ -581,7 +581,7 @@ pub fn add(
     const testinit_exe_amd64 = b.addExecutable(.{
         .name = "faayn-amd64-test-init",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/testdata/testinit.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/testdata/testinit.zig"),
             .target = amd64_user_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
@@ -637,7 +637,7 @@ pub fn add(
     const testinit_exe_arm64 = b.addExecutable(.{
         .name = "faayn-arm64-test-init",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/testdata/testinit.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/testdata/testinit.zig"),
             .target = arm64_user_target,
             .optimize = .ReleaseSmall,
             .imports = &.{
@@ -657,13 +657,13 @@ pub fn add(
         .target = arm64_user_target,
     });
 
-    // The dnu benchmarks: each `stdlib/dnu/bench/*.zig` becomes an executable
+    // The dnu benchmarks: each `stdlib/os/dnu/bench/*.zig` becomes an executable
     // and one run under `dnu-bench`, so adding a benchmark is just adding a
     // file. A benchmark imports the service and device layers directly. Each
     // also keeps its own `<stem>-bench` step for running it alone. Benchmarks
     // always build ReleaseFast: a Debug build measures safety checks and
     // unoptimized copies, not the code under test.
-    const bench_dir = "stdlib/dnu/bench";
+    const bench_dir = "stdlib/os/dnu/bench";
     b.dependOnDirectoryContents(b.path(bench_dir));
     const bench_io = b.graph.io;
     const bench_handle = b.root.openDir(bench_io, bench_dir, .{ .iterate = true }) catch |err|
@@ -740,7 +740,7 @@ pub fn add(
     // its own.
     const linux_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/linux/linux.zig"),
+            .root_source_file = b.path("stdlib/os/linux/linux.zig"),
             .target = target,
         }),
     });
@@ -749,7 +749,7 @@ pub fn add(
     // emulator as well as the device view.
     const svc_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/svc/test.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/svc/test.zig"),
             .target = target,
             .imports = &.{
                 .{ .name = "dnu/dev", .module = dev },
@@ -762,7 +762,7 @@ pub fn add(
     // `kernel` compiles, so its tests get a root of their own.
     const sched_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/kernel/sched.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/kernel/sched.zig"),
             .target = target,
             .imports = &.{
                 .{ .name = "dnu/svc", .module = svc },
@@ -774,7 +774,7 @@ pub fn add(
     // the futex park/wake path, all with a fake runner and no QEMU.
     const kernel_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/kernel/test.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/kernel/test.zig"),
             .target = target,
             .imports = &.{
                 .{ .name = "dnu/kernel", .module = kernel },
@@ -790,7 +790,7 @@ pub fn add(
     // though nothing else in the tree calls it yet.
     const user_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/user/root.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/user/root.zig"),
             .target = target,
             .imports = &.{
                 .{ .name = "dnu/mach", .module = mach },
@@ -805,7 +805,7 @@ pub fn add(
     // userspace payload. It embeds both, so it imports both generated modules.
     const test_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/test.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/test.zig"),
             .target = target,
             .link_libc = true,
             .imports = &.{
@@ -834,7 +834,7 @@ pub fn add(
     // testdata module, with no executor-host dependencies.
     const linuxemu_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/linuxemu/test.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/linuxemu/test.zig"),
             .target = target,
             .link_libc = true,
             .imports = &.{

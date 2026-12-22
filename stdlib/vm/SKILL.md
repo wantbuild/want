@@ -5,7 +5,7 @@ description: Boot a guest with explicit devices and capture its filesystem or di
 
 # Boot a guest and capture outputs
 
-[Want CLI](./../../SKILL.md) · [Linux command wrapper](./../linux/SKILL.md) · [WASI](./wasm/SKILL.md)
+[Want CLI](./../../SKILL.md) · [Linux command wrapper](./../os/linux/SKILL.md) · [WASI](./../lang/wasm/SKILL.md)
 
 ## Check host requirements
 
@@ -65,5 +65,5 @@ its captured result is a flat disk image rather than `outputTree`.
 
 `vm.arm64` and `vm.riscv64` accept the same task shape with matching guest
 kernels. `netDevice` attaches a network backend; internet access requires an
-explicit capability. Prefer the [Linux](./../linux/SKILL.md) or
-[Podman](./../podman/SKILL.md) wrappers for ordinary commands and services.
+explicit capability. Prefer the [Linux](./../os/linux/SKILL.md) or
+[Podman](./../os/linux/podman/SKILL.md) wrappers for ordinary commands and services.

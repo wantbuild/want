@@ -8,7 +8,7 @@
 // `want cat stdlib/vm/net_smoke/result.txt` prints the marker ("ok"). It needs
 // KVM, QEMU, and the pinned Alpine netboot download the first time.
 build = (#import "want:build")
-linux = (#import "want:linux")
+linux = (#import "want:os/linux")
 vm    = (#import "want:vm")
 
 // downloadBudget bounds the checked smoke run: the fetch is I/O-bound, so one

@@ -1,6 +1,6 @@
 b      = (#import "build")
-linux  = (#import "linux")
-debian = (#import "linux/dist/debian")
+linux  = (#import "os/linux")
+debian = (#import "os/linux/dist/debian")
 
 /// downloadBudget is the ceiling a fetch or a rootfs unpack runs under: it is
 /// I/O-bound, so one core and 2 GiB are enough, including the VM's host

@@ -10,9 +10,9 @@
 //
 // Linux DAX is not exercised: mainline QEMU cannot advertise the virtio-fs
 // cache window, so DAX needs a patched QEMU (a later project). See
-// stdlib/dnu/svc/VIRTIOFS_PERF.md.
+// stdlib/os/dnu/svc/VIRTIOFS_PERF.md.
 build = (#import "want:build")
-linux = (#import "want:linux")
+linux = (#import "want:os/linux")
 vm    = (#import "want:vm")
 
 // vmBudget gives the guest enough RAM for a 64 MiB file plus page cache.

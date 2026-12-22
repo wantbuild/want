@@ -1,7 +1,7 @@
 //! stdlib_source is the embedded want standard library as a Spore Source. It
 //! serves the JSON-packed `.sp`/Zig/linker sources plus the prebuilt linuxemu
-//! ELF at `dnu/linuxemu/linuxemu-amd64`, which is exposed only to `#embedFile`
-//! (not to directory listings, so `#embedFiles "want:dnu"` stays source-only).
+//! ELF at `os/dnu/linuxemu/linuxemu-amd64`, which is exposed only to `#embedFile`
+//! (not to directory listings, so `#embedFiles "want:os/dnu"` stays source-only).
 
 const std = @import("std");
 const spore = @import("spore");
@@ -14,7 +14,7 @@ var marker: u8 = 0;
 /// data is the embedded stdlib JSON map.
 pub const data = embedded.json;
 /// extra_path is the guest-runner ELF's path inside the embedded tree.
-pub const extra_path = "dnu/linuxemu/linuxemu-amd64";
+pub const extra_path = "os/dnu/linuxemu/linuxemu-amd64";
 /// extra_data is the prebuilt amd64 linuxemu ELF.
 pub const extra_data = embedded.linuxemu_amd64;
 

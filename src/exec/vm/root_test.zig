@@ -1515,7 +1515,7 @@ test "vm.amd64_u runs a Go guest and captures its output" {
 
 /// sandboxConfig builds the `dnu/user/sandbox` scenario blob: the magic and
 /// version, then the fs and http region offsets and lengths, all little-endian.
-/// It mirrors `stdlib/dnu/user/sandbox.zig`'s `Config`.
+/// It mirrors `stdlib/os/dnu/user/sandbox.zig`'s `Config`.
 fn dnuSandboxConfig(alloc: std.mem.Allocator, fs_off: u32, fs_len: u32, http_off: u32, http_len: u32) ![]u8 {
     const Config = extern struct {
         magic: u32,

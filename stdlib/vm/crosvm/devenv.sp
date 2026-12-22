@@ -1,6 +1,6 @@
 b      = (#import "build")
-linux  = (#import "linux")
-alpine = (#import "linux/dist/alpine")
+linux  = (#import "os/linux")
+alpine = (#import "os/linux/dist/alpine")
 
 /// installBudget bounds the offline package install: it is I/O-bound, so one
 /// core and 2 GiB are enough, including the VM's host overhead. The enclosing

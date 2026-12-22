@@ -7,7 +7,7 @@
     // `.paths` and use the removed `.ReleaseFast` enum literal), and its LMDB
     // 1.0.1 C sources are vendored under `vendor/lmdb/c` rather than fetched
     // from GitHub's mutable tag archive. WebAssembly is no longer a main
-    // package dependency: `stdlib/vm/wasm` is its own Zig package carrying the
+    // package dependency: `stdlib/lang/wasm` is its own Zig package carrying the
     // vendored zwasm dependency and the dnu usermode shim built from it.
     // `sqlite` is vendored zig-sqlite with a wholesale-rewritten
     // build.zig for the 0.17 Build API and translate-c; it fetches the SQLite
@@ -29,7 +29,7 @@
             .hash = "zio-0.19.0-xHbVVGyfLADixywCvig4DnuueTSGVzZMUbeI5DMdNvhw",
         },
         .dnu = .{
-            .path = "stdlib/dnu",
+            .path = "stdlib/os/dnu",
         },
     },
     .paths = .{

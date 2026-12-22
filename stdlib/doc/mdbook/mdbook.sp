@@ -1,6 +1,6 @@
 b      = (#import "build")
-linux  = (#import "linux")
-alpine = (#import "linux/dist/alpine")
+linux  = (#import "os/linux")
+alpine = (#import "os/linux/dist/alpine")
 
 /// mdbook.sp pins the mdbook release used to render books and encapsulates
 /// running it inside a container, so callers only supply the book source and

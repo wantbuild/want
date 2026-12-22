@@ -9,7 +9,7 @@ docker = (#import "com/docker")
 /// `postgres` user (uid/gid 999) with gosu, and it declares
 /// VOLUME /var/lib/postgresql/data, so podman chowns the volume to that uid.
 /// Running it needs the executor's subordinate-id mapping (or a root caller):
-/// see stdlib/podman.
+/// see stdlib/os/linux/podman.
 ///
 /// Moving the pin is an edit to this file: update `digest` together with the
 /// registry/repo below.

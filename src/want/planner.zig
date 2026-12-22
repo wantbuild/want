@@ -1454,7 +1454,7 @@ pub const StdLib = @import("stdlib_source.zig");
 
 /// stdLibSource returns the embedded want standard library as a spore Source
 /// namespaced under "want:", so callers import its packages as "want:build",
-/// "want:linux", and so on.
+/// "want:os/linux", and so on.
 pub fn stdLibSource() spore.Source {
     var s = StdLib.source();
     s.prefix = "want:";

@@ -5,7 +5,7 @@ description: Run Spore tools with Want's host context, terminal I/O, working-dir
 
 # Run a host tool
 
-[Want CLI](./../../SKILL.md) · [Linux command recipes](./../linux/SKILL.md)
+[Want CLI](./../../SKILL.md) · [Linux command recipes](./../os/linux/SKILL.md)
 
 ## Invoke a pinned tool with terminal I/O
 
@@ -55,7 +55,7 @@ In that program's command specification, retrieve the granted backend:
 .network = [(linux.net "eth0" (host.net ctx "net/eth0"))]
 ```
 
-Import `want:linux` and `want:host`. Backends are `internet`, `private`,
+Import `want:os/linux` and `want:host`. Backends are `internet`, `private`,
 `stdout` (packet summaries, no forwarding), and `loopback` (the name may be
 omitted). Grant only what the tool needs. A grant is not automatically attached
 to a command: the program must pass it to its network configuration.

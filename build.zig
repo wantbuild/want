@@ -170,7 +170,7 @@ pub fn build(b: *std.Build) void {
         std.process.exit(1);
     };
     const want_stdlib_json = embedDirJSONExtra(b, "stdlib", .{
-        .path = "vm/wasm/shim",
+        .path = "lang/wasm/shim",
         .data = wasm_shim_bin,
     }) catch |err| {
         std.debug.print("failed to generate the want standard library: {s}\n", .{@errorName(err)});
@@ -179,13 +179,13 @@ pub fn build(b: *std.Build) void {
     const want_stdlib_wf = b.addWriteFiles();
     // Build linuxemu for amd64 freestanding and embed it in the stdlib module,
     // so the Spore `dnu` binding can run Linux guests under vm.amd64_u from
-    // `#embedFile "want:dnu/linuxemu/linuxemu-amd64"` without building the
+    // `#embedFile "want:os/dnu/linuxemu/linuxemu-amd64"` without building the
     // emulator from inside every target.
     const dnu_embed_dep = b.dependency("dnu", .{});
     const linuxemu_embed_exe = b.addExecutable(.{
         .name = "want-linuxemu-amd64",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("stdlib/dnu/linuxemu/main.zig"),
+            .root_source_file = b.path("stdlib/os/dnu/linuxemu/main.zig"),
             .target = b.resolveTargetQuery(.{
                 .cpu_arch = .x86_64,
                 .os_tag = .freestanding,
@@ -947,7 +947,7 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Check that the project compiles");
 
     // The dnu build targets: the guest-side modules, the bare-metal guests
-    // they embed, the boot path, the benches, and the tests. stdlib/dnu/build.zig
+    // they embed, the boot path, the benches, and the tests. stdlib/os/dnu/build.zig
     // owns them and hangs the dnu tests off the aggregate and check steps, so
     // nothing needs to be handed back.
     const dnu_payloads = dnu_build.add(b, target, zio_module, exec_mod, elf_mod, kvm_mod, test_step, test_fast_step, check_step);
@@ -1217,23 +1217,23 @@ fn ltFileEntry(_: void, a: FileEntry, b: FileEntry) bool {
 }
 
 /// buildWasmShim builds the dnu/usermode wasm shim from its own Zig package
-/// (stdlib/vm/wasm, which carries the zwasm dependency) and returns the ELF
+/// (stdlib/lang/wasm, which carries the zwasm dependency) and returns the ELF
 /// bytes. Running the package build here keeps the root package free of a
 /// wasm dependency while still shipping the shim inside the want stdlib.
 fn buildWasmShim(b: *std.Build) ![]u8 {
     // Register every shim input so the configure phase reruns when the Zig
     // package or its vendored zwasm changes.
     {
-        const dir = try b.root.openDir(b.graph.io, "stdlib/vm/wasm", .{ .iterate = true });
+        const dir = try b.root.openDir(b.graph.io, "stdlib/lang/wasm", .{ .iterate = true });
         defer dir.close(b.graph.io);
         var walker = try dir.walk(b.allocator);
         defer walker.deinit();
         while (try walker.next(b.graph.io)) |entry| {
             if (entry.kind != .file) continue;
-            b.dependOnFileContents(b.path(b.pathJoin(&.{ "stdlib/vm/wasm", entry.path })));
+            b.dependOnFileContents(b.path(b.pathJoin(&.{ "stdlib/lang/wasm", entry.path })));
         }
     }
-    const build_file = try b.root.joinString(b.allocator, "stdlib/vm/wasm/build.zig");
+    const build_file = try b.root.joinString(b.allocator, "stdlib/lang/wasm/build.zig");
     const cache = try b.root.joinString(b.allocator, ".zig-cache/wasm-shim");
     const prefix = b.pathJoin(&.{ cache, "out" });
     try std.Io.Dir.cwd().createDirPath(b.graph.io, prefix);
@@ -1314,17 +1314,23 @@ fn embedDirJSON(b: *std.Build, dirpath: []const u8) ![]const u8 {
     return out.toOwnedSlice();
 }
 
+/// selfContainedZigPackages are stdlib packages with their own build.zig and
+/// dependencies. Only their Spore files belong in the embedded want stdlib;
+/// their Zig sources and vendored trees are compiled by their own build, and
+/// any payload they produce is injected as a separate embedded entry.
+const selfContainedZigPackages = [_][]const u8{
+    "lang/wasm/",
+};
+
 /// isEmbeddedFile selects what the embedded stdlib carries: spore packages,
 /// plus the Zig and linker sources a stdlib package builds its guest programs
 /// from. The extra files are invisible to spore imports (which read `.sp`
 /// only); `#embedFile` and the rendered `LATEST` filesystem are how a package
 /// reaches them.
 fn isEmbeddedFile(path: []const u8) bool {
-    // stdlib/vm/wasm is a self-contained Zig package: only its Spore files
-    // belong in the embedded want stdlib. Its Zig sources and vendored zwasm
-    // are compiled by its own build.zig (the shim ELF is injected as the
-    // binary vm/wasm/shim entry below, addressed by wasm.sp via #embedFile).
-    if (std.mem.startsWith(u8, path, "vm/wasm/") and !std.mem.endsWith(u8, path, ".sp")) return false;
+    for (selfContainedZigPackages) |prefix| {
+        if (std.mem.startsWith(u8, path, prefix) and !std.mem.endsWith(u8, path, ".sp")) return false;
+    }
     const exts = [_][]const u8{ ".sp", ".zig", ".ld", ".S", ".zon" };
     for (exts) |ext| {
         if (std.mem.endsWith(u8, path, ext)) return true;

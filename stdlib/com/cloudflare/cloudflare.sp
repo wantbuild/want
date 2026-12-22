@@ -47,16 +47,16 @@ embedEnts = \(jc: b.JobCtx, files: spore.Files, prefix: String) (#List b.Assembl
 	})
 }
 
-/// guestTree assembles this package plus dnu/mach/faayn into one tree, so the
-/// guest build file's `../../dnu` paths resolve.
+/// guestTree assembles this package plus os/dnu, mach, and os/faayn into one tree,
+/// so the guest build file's `../../os/dnu` paths resolve.
 guestTree = \(jc: b.JobCtx) b.FS {
 	ents = (#concat
 		(embedEnts jc (#embedFiles "want:com/cloudflare") "com/cloudflare/")
 		(#concat
-			(embedEnts jc (#embedFiles "want:dnu") "dnu/")
+			(embedEnts jc (#embedFiles "want:os/dnu") "os/dnu/")
 			(#concat
 				(embedEnts jc (#embedFiles "want:mach") "mach/")
-				(embedEnts jc (#embedFiles "want:faayn") "faayn/"))))
+				(embedEnts jc (#embedFiles "want:os/faayn") "os/faayn/"))))
 
 	(b.fsAssemble jc ents)
 }

@@ -2,7 +2,7 @@
 //! `http.Server` over a region of shared guest RAM, backed by the
 //! `sys.http.HTTPClient` capability the mount's port resolves to.
 //!
-//! The device protocol lives in `stdlib/dnu/svc/http.zig`, which both the host
+//! The device protocol lives in `stdlib/os/dnu/svc/http.zig`, which both the host
 //! and the guest compile: the host owns the `Server` end and the guest owns the
 //! `Client` end. This file is only the adapter that turns a decoded request into
 //! a `sys.http` call and keeps the response alive long enough for the server to

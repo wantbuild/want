@@ -5,7 +5,7 @@ description: Pull pinned OCI images, unpack root filesystems, and publish image 
 
 # Work with OCI images
 
-[Want CLI](./../../../SKILL.md) · [Linux commands](./../../linux/SKILL.md) · [Podman](./../../podman/SKILL.md)
+[Want CLI](./../../../SKILL.md) · [Linux commands](./../../os/linux/SKILL.md) · [Podman](./../../os/linux/podman/SKILL.md)
 
 ## Pull a pinned image and extract a file
 

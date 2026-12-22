@@ -8,7 +8,7 @@
 //
 // `want cat stdlib/vm/virtiofs_smoke/result.txt` prints "virtiofs works".
 build = (#import "want:build")
-linux = (#import "want:linux")
+linux = (#import "want:os/linux")
 vm    = (#import "want:vm")
 
 // vmBudget is the ceiling the smoke's VM runs under: the guest just mounts and

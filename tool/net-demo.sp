@@ -1,6 +1,6 @@
 build  = (#import "want:build")
-linux  = (#import "want:linux")
-debian = (#import "want:linux/dist/debian")
+linux  = (#import "want:os/linux")
+debian = (#import "want:os/linux/dist/debian")
 host   = (#import "want:host")
 
 /// main is the network demo: like bash.sp it pulls the pinned Debian

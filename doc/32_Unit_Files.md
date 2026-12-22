@@ -50,7 +50,7 @@ Inputs implicitly exclude the target's own output path.
 
 ```spore
 build   = (#import "want:build")
-alpine  = (#import "want:linux/dist/alpine")
+alpine  = (#import "want:os/linux/dist/alpine")
 
 .input = []
 .do = \(ctx: build.Ctx) build.FS {

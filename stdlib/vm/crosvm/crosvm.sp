@@ -1,8 +1,8 @@
 b      = (#import "build")
 git    = (#import "git")
-linux  = (#import "linux")
+linux  = (#import "os/linux")
 rust   = (#import "lang/rust")
-debian = (#import "linux/dist/debian")
+debian = (#import "os/linux/dist/debian")
 
 /// downloadBudget bounds the toolchain-distribution fetches: they are
 /// I/O-bound, so one core and 2 GiB are enough, including the VM's host

@@ -1,7 +1,7 @@
 b      = (#import "build")
-linux  = (#import "linux")
-alpine = (#import "linux/dist/alpine")
-debian = (#import "linux/dist/debian")
+linux  = (#import "os/linux")
+alpine = (#import "os/linux/dist/alpine")
+debian = (#import "os/linux/dist/debian")
 
 /// qemu.sp gives the QEMU VMM a pinned distribution, mirroring lang/zig and
 /// lang/go: a Ctx names the platform and version, and dist fetches and

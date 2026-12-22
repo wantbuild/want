@@ -56,7 +56,7 @@ const request_queue: usize = 1;
 /// and mainline QEMU's vhost-user-fs device cannot: it has no cache/DAX
 /// property and never carried the window. A backend cannot create it. Linux
 /// DAX therefore needs a QEMU patched to expose the window (a later project;
-/// see stdlib/dnu/svc/VIRTIOFS_PERF.md). The page cache and writeback cache
+/// see stdlib/os/dnu/svc/VIRTIOFS_PERF.md). The page cache and writeback cache
 /// below are what make builds fast in the meantime.
 /// FsConfig is `struct virtio_fs_config`.
 const FsConfig = extern struct {

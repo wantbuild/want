@@ -5,7 +5,7 @@ description: Use pinned PostgreSQL and Redis images in Want builds and integrati
 
 # Use database images
 
-[Want CLI](./../../SKILL.md) · [Service-stack recipes](./../podman/SKILL.md)
+[Want CLI](./../../SKILL.md) · [Service-stack recipes](./../os/linux/podman/SKILL.md)
 
 ## Fetch a pinned server image
 
@@ -30,8 +30,8 @@ does not start a database.
 
 For PostgreSQL, set an isolated test password in the service's `.env` and use
 `pg_isready` as its health check. For Redis, use `redis-cli ping`. See the
-[complete stack](./../podman/compose_test.want) and
-[Podman service recipe](./../podman/SKILL.md#wait-for-a-service-to-become-healthy).
+[complete stack](./../os/linux/podman/compose_test.want) and
+[Podman service recipe](./../os/linux/podman/SKILL.md#wait-for-a-service-to-become-healthy).
 Do not put production credentials in build inputs.
 
 ## Extract a program or inspect the filesystem
