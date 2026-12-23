@@ -277,7 +277,7 @@ spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CS
 			(linux.mount "/out" (linux.output)),
 			// The uv cache is a named cache volume shared across runs. It is
 			// content-addressed, so reuse only skips work.
-			(linux.mount "/cache/uv" (linux.cache "python-uv")),
+			(linux.mount "/cache/uv" (linux.cache (b.cache ctx.jc "python-uv"))),
 			(linux.mount "/tmp" (linux.drive 8589934592)),
 			(linux.mount "/proc" (linux.procfs)),
 			(linux.mount "/sys" (linux.sysfs)),

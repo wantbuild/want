@@ -235,7 +235,7 @@ buildEnv = ((#List String) [
 			// The vendor tree is CARGO_HOME, writable so cargo can write its
 			// package cache; the writes land on a discarded drive.
 			(linux.mount "/vendor" (linux.overlay (linux.snapshot vendor) (linux.drive 1073741824))),
-			(linux.mount "/target" (linux.cache "crosvm-target")),
+			(linux.mount "/target" (linux.cache (b.cache jc "crosvm-target"))),
 			(linux.mount "/out" (linux.output)),
 			(linux.mount "/tmp" (linux.drive 8589934592)),
 			(linux.mount "/proc" (linux.procfs)),

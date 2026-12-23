@@ -9,9 +9,10 @@ host  = (#import "host")
 	.read  = build.FS
 })
 
-/// FSCache is a persistent upper under the executor's state dir.
+/// FSCache is a persistent upper under the executor's state dir, named by
+/// the cache capability port obtained from the System port.
 .FSCache = (#Struct {
-	.name     = String
+	.port     = (#Port Unit Unit)
 	.max_size = B64
 })
 
@@ -50,9 +51,9 @@ host  = (#import "host")
 	{.overlay = (FSOverlay {.write = write .read = read})}
 }
 
-/// cacheFS is a persistent upper shared by `name`.
-.cacheFS = \(name: String, max_size: B64) FS {
-	{.cache = (FSCache {.name = name .max_size = max_size})}
+/// cacheFS is a persistent upper backed by the cache capability port `port`.
+.cacheFS = \(port: (#Port Unit Unit), max_size: B64) FS {
+	{.cache = (FSCache {.port = port .max_size = max_size})}
 }
 
 /// portFS serves the host directory behind `p`.
@@ -97,10 +98,11 @@ host  = (#import "host")
 	})
 }
 
-/// cache is a persistent upper under the executor's state dir, shared by name.
-.cache = \(lower: (#Sum Unit build.FS), name: String) FS {
+/// cache is a persistent upper under the executor's state dir, shared by the
+/// cache capability port.
+.cache = \(lower: (#Sum Unit build.FS), port: (#Port Unit Unit)) FS {
 	_ = lower
-	(cacheFS name (B64 0))
+	(cacheFS port (B64 0))
 }
 
 /// port serves the host directory behind `p`.

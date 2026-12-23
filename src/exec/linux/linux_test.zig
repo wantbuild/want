@@ -877,8 +877,10 @@ test "linux.cspawn cache mounts persist in dirty mode and reset in empty mode" {
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
     const root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
 
+    const cache_port = try system.add_port(.{ .cache = "it-cache" });
+    defer system.drop_port(cache_port);
     var mounts = [_]linux.CSpawnTask.Mount{
-        .{ .dst = "/c", .src = .{ .cache = "it-cache" } },
+        .{ .dst = "/c", .src = .{ .cache = cache_port } },
     };
 
     // The first dirty run writes a file under the cache mount.

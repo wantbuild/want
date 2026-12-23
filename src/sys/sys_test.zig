@@ -926,6 +926,35 @@ test "add_port interns a secret capability value" {
     try std.testing.expectEqualStrings("hunter2", secret);
 }
 
+test "cache ports are derived from the cache name" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const zig_token = try system.add_port(.{ .cache = "zig" });
+    const expected = stores.hash(0, "want-cache-zig");
+    try std.testing.expectEqual(expected, zig_token.token);
+
+    // The same cache name always resolves to the same token, without
+    // replacing or duplicating the interned capability.
+    const again = try system.add_port(.{ .cache = "zig" });
+    try std.testing.expectEqual(zig_token.token, again.token);
+    const got = system.get_port(zig_token) orelse return error.UnknownPort;
+    try std.testing.expectEqualStrings("zig", got.cache);
+
+    const go_token = try system.add_port(.{ .cache = "go" });
+    try std.testing.expectEqual(stores.hash(0, "want-cache-go"), go_token.token);
+    try std.testing.expect(go_token.token != zig_token.token);
+
+    // Dropping and reopening re-derives the same token.
+    system.drop_port(zig_token);
+    try std.testing.expect(system.get_port(zig_token) == null);
+    const reopened = try system.add_port(.{ .cache = "zig" });
+    try std.testing.expectEqual(zig_token.token, reopened.token);
+}
+
 test "drop_port releases the resources the port owns" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

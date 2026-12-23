@@ -55,15 +55,23 @@ ns = (#import "core:ns")
 	.name = SmallString
 })
 
+/// CacheReq asks the host for a named persistent build cache. The host
+/// returns a capability port. TODO: cache ports are not secured yet; any
+/// proc can open a cache by name.
+.CacheReq = (#Struct {
+	.name = String
+})
+
 /// JobReq is the JobCtx (sys) port motor: spawn a Task, inspect a JobID,
-/// await any of a list of JobIDs, read the current Job's own budget, or read a
-/// child's named log stream.
+/// await any of a list of JobIDs, read the current Job's own budget, read a
+/// child's named log stream, or open a named cache port.
 .JobReq = (#TaggedUnion {
 	.spawn    = SpawnReq
 	.inspect  = JobID
 	.awaitAny = (#List JobID)
 	.budget   = Unit
 	.log      = LogReq
+	.cache    = CacheReq
 })
 
 /// JobResp is the JobCtx (sys) port sensor: the response's active case
@@ -74,6 +82,7 @@ ns = (#import "core:ns")
 	.awaited   = JobID
 	.budget    = Cost
 	.log       = AnyValue
+	.cache     = (#Port Unit Unit)
 })
 
 /// JobCtx is the build's job port: the capability a task needs to spawn child
@@ -165,6 +174,21 @@ jobReqCollectLogs = \(id: JobID, name: SmallString) JobReq {
 	resp = (#interact jc (jobReqCollectLogs id name))
 
 	(#unwrap String (resp 4))
+}
+
+/// jobReqCache builds the cache motor case.
+jobReqCache = \(name: String) JobReq {
+	{.cache = {.name = name}}
+}
+
+/// cache asks the host for the named persistent build cache volume and
+/// returns its capability port. TODO: cache ports are not secured yet; any
+/// proc can open a cache by name. The host answers with the `.cache` case
+/// (resp 5).
+.cache = \(jc: JobCtx, name: String) (#Port Unit Unit) {
+	resp = (#interact jc (jobReqCache name))
+
+	(resp 5)
 }
 
 /// failJob faults the machine with `av`. It is always invoked through an

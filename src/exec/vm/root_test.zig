@@ -939,7 +939,9 @@ test "vm.amd64 cache shares make a task non-hermetic" {
     const da = dev_arena.allocator();
     const plain = machineTask(kernel, null, &.{});
     const with_drive = machineTask(kernel, null, try devices(da, &.{.{ .name = "/scratch", .fs = .{ .scratch = 1 << 20 } }}, &.{}, &.{}));
-    const with_cache = machineTask(kernel, null, try devices(da, &.{.{ .name = "/cache", .fs = .{ .cache = .{ .name = "want-test-cache", .max_size = 1e9 } } }}, &.{}, &.{}));
+    const cache_port = try system.add_port(.{ .cache = "want-test-cache" });
+    defer system.drop_port(cache_port);
+    const with_cache = machineTask(kernel, null, try devices(da, &.{.{ .name = "/cache", .fs = .{ .cache = .{ .port = cache_port, .max_size = 1e9 } } }}, &.{}, &.{}));
 
     try std.testing.expect(!vm.taskUsesCache(io, alloc, rw.ro(), try makeTask(io, wo, plain)));
     try std.testing.expect(!vm.taskUsesCache(io, alloc, rw.ro(), try makeTask(io, wo, with_drive)));
@@ -973,14 +975,16 @@ test "vm.amd64 drive and cache shares are not outputs" {
     defer dev_arena.deinit();
     const da = dev_arena.allocator();
 
+    const cache_port = try system.add_port(.{ .cache = "want-test-cache" });
+    defer system.drop_port(cache_port);
     const with_output = [_]vm.Device.VirtioFS{
         .{ .name = "/scratch", .fs = .{ .scratch = 1 << 20 } },
-        .{ .name = "/cache", .fs = .{ .cache = .{ .name = "want-test-cache", .max_size = 1e9 } } },
+        .{ .name = "/cache", .fs = .{ .cache = .{ .port = cache_port, .max_size = 1e9 } } },
         .{ .name = "/out", .fs = .{ .scratch = (1 << 20) } },
     };
     const no_output = [_]vm.Device.VirtioFS{
         .{ .name = "/scratch", .fs = .{ .scratch = 1 << 20 } },
-        .{ .name = "/cache", .fs = .{ .cache = .{ .name = "want-test-cache", .max_size = 1e9 } } },
+        .{ .name = "/cache", .fs = .{ .cache = .{ .port = cache_port, .max_size = 1e9 } } },
     };
 
     const Case = struct { fs: []const vm.Device.VirtioFS };
@@ -1024,8 +1028,10 @@ test "vm.amd64 shares a persistent cache and removes drive scratch" {
     try tmp.dir.createDirPath(io, cache_rel);
     try tmp.dir.writeFile(io, .{ .sub_path = cache_rel ++ "/stamp", .data = "kept" });
 
+    const cache_port = try system.add_port(.{ .cache = cache_name });
+    defer system.drop_port(cache_port);
     const shares = [_]vm.Device.VirtioFS{
-        .{ .name = "/cache", .fs = .{ .cache = .{ .name = cache_name, .max_size = 1e9 } } },
+        .{ .name = "/cache", .fs = .{ .cache = .{ .port = cache_port, .max_size = 1e9 } } },
         .{ .name = "/scratch", .fs = .{ .scratch = 1 << 20 } },
     };
     const vtask = machineTask(kernel, initrd, try devices(alloc, shares[0..], &.{}, &.{}));

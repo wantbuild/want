@@ -201,20 +201,27 @@ pub const Executor = struct {
                     const abs_path = try realDirPath(io, alloc, dir);
                     break :blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
                 },
-                // A cache is a named shared volume. In empty mode it becomes a
-                // fresh empty directory each run; in dirty mode it is a bind
-                // of a persistent directory named by `name` under the
-                // executor's state dir, shared across runs. As with a drive,
-                // the shim only ever sees the resolved source (empty_dir or
-                // host_rw).
-                .cache => |name| switch (self.cache_mode) {
-                    .empty => .{ .dst = m.dst, .src = .empty_dir },
-                    .dirty => blk: {
-                        const dir = try cache_dir.openCacheDir(io, self.state_dir, name);
-                        defer dir.close(io);
-                        const abs_path = try realDirPath(io, alloc, dir);
-                        break :blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
-                    },
+                // A cache is a shared volume behind a cache port. In empty
+                // mode it becomes a fresh empty directory each run; in dirty
+                // mode it is a bind of a persistent directory named by the
+                // capability under the executor's state dir, shared across
+                // runs. As with a drive, the shim only ever sees the resolved
+                // source (empty_dir or host_rw).
+                .cache => |p| blk: {
+                    const port = jc.lookupPort(p) orelse return error.UnknownPort;
+                    const name = switch (port) {
+                        .cache => |n| n,
+                        else => return error.InvalidCachePort,
+                    };
+                    break :blk switch (self.cache_mode) {
+                        .empty => .{ .dst = m.dst, .src = .empty_dir },
+                        .dirty => dirty_blk: {
+                            const dir = try cache_dir.openCacheDir(io, self.state_dir, name);
+                            defer dir.close(io);
+                            const abs_path = try realDirPath(io, alloc, dir);
+                            break :dirty_blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
+                        },
+                    };
                 },
                 .snapshot => |root| blk: {
                     // A snapshot is read-only: bind its cached materialization
@@ -266,6 +273,7 @@ pub const Executor = struct {
                         .internet => return error.InternetPortNotForMounts,
                         .http_client => return error.HttpPortNotForMounts,
                         .secret => return error.SecretPortNotForMounts,
+                        .cache => return error.CachePortNotForMounts,
                         // A secrets port becomes a directory of files inside
                         // the container: materialize the map into a staging dir
                         // (on a host tmpfs where available, so the bytes stay
@@ -1129,12 +1137,12 @@ pub const CSpawnTask = struct {
             /// contents never occupy RAM, so jobs that need scratch space
             /// should use a drive rather than a large root tmpfs.
             drive: u64,
-            /// cache mounts a named shared volume. The executor's cache_mode
-            /// decides the backing: `.empty` gives a fresh, empty directory
-            /// (hermetic); `.dirty` binds a persistent directory under the
-            /// executor's state dir, shared by name across runs and tasks. See
-            /// DESIGN.md.
-            cache: []const u8,
+            /// cache mounts a shared cache volume behind a cache capability
+            /// port. The executor's cache_mode decides the backing: `.empty`
+            /// gives a fresh, empty directory (hermetic); `.dirty` binds a
+            /// persistent directory under the executor's state dir, shared by
+            /// name across runs and tasks. See DESIGN.md.
+            cache: myc.Port(void, void),
             /// overlay mounts an overlayfs: `rlayer` is the read-only lower
             /// layer and `wlayer` is the writable upper, both themselves mount
             /// sources (e.g. a snapshot lower with a drive upper). The layers

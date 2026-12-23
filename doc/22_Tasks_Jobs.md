@@ -68,6 +68,9 @@ Through the port a computation can:
 - `collectJobLogs jc id name`: read a child's named log stream (`stdout`,
   `stderr`, ...). On a cached task the bytes come from the job that computed
   it, so the log of a cached child is still readable.
+- `cache jc name`: open a named persistent build cache volume and return its
+  capability port. TODO: cache ports are not secured yet; any proc can open a
+  cache by name.
 
 A Job cannot spawn root or sibling Jobs; it can only spawn its immediate children.
 This keeps runaway computations from escaping their parent, and

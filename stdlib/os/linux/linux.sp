@@ -304,7 +304,7 @@ overlayOf = \(jc: build.JobCtx, script: String) build.FS {
 	.devnull   = Unit
 	.devnodes  = Unit
 	.drive     = B64
-	.cache     = String
+	.cache     = (#Port Unit Unit)
 	.overlay   = Overlay
 })
 
@@ -455,13 +455,12 @@ overlayOf = \(jc: build.JobCtx, script: String) build.FS {
 	{.drive = size}
 }
 
-/// cache mounts the named shared cache volume. Whether it is hermetic (a fresh
-/// empty directory each run) or persistent across runs is the host executor's
-/// cache_mode, not the task's choice: name a cache when the program is willing
-/// to reuse state across runs in exchange for speed. The name identifies the
-/// volume and must be a simple name (letters, digits, `_`, `.`, `-`).
-.cache = \(name: String) MountSrc {
-	{.cache = name}
+/// cache mounts the shared cache volume behind a cache capability port (see
+/// build.cache). Whether it is hermetic (a fresh empty directory each run) or
+/// persistent across runs is the host executor's cache_mode, not the task's
+/// choice.
+.cache = \(port: (#Port Unit Unit)) MountSrc {
+	{.cache = port}
 }
 
 /// overlay mounts an overlayfs with `rlayer` as its read-only lower layer and

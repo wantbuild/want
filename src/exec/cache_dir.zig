@@ -1,13 +1,14 @@
 //! cache_dir.zig owns the on-disk layout of the persistent directories behind
-//! `cache` mounts, shared by the linux and vm executors. A cache mount names a
-//! volume; the executor resolves the name to {exec-state}/cache/v1/<name> and
-//! binds or shares that directory for the run. The directory outlives the run
-//! and is reused by every task that names the same cache, which is what makes
+//! `cache` mounts, shared by the linux and vm executors. A cache capability
+//! carries a volume name obtained from the System port's cache method; the
+//! executor resolves the name to {exec-state}/cache/v1/<name> and binds or
+//! shares that directory for the run. The directory outlives the run and is
+//! reused by every task that names the same cache, which is what makes
 //! compiler caches effective across builds.
 //!
-//! The name arrives in an untrusted task spec, so it is validated before any
-//! filesystem operation: without that, `..` or an embedded `/` would let a
-//! spec escape the cache root.
+//! The name still arrives through a task spec (inside a port token), so it is
+//! validated before any filesystem operation: without that, `..` or an
+//! embedded `/` would let a spec escape the cache root.
 const std = @import("std");
 
 /// cache_root is the subdirectory of an executor's state dir holding the v1

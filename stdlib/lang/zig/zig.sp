@@ -275,8 +275,8 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 			// artifacts, and the global cache holds compiler outputs reused
 			// across projects. Persisting them is what makes an incremental
 			// `want build` skip recompilation.
-			(linux.mount "/cache/local" (linux.cache "zig-local")),
-			(linux.mount "/cache/global" (linux.cache "zig-global")),
+			(linux.mount "/cache/local" (linux.cache (b.cache ctx.jc "zig-local"))),
+			(linux.mount "/cache/global" (linux.cache (b.cache ctx.jc "zig-global"))),
 			// /tmp stays scratch (HOME, TMPDIR, git templates), so it is a
 			// drive removed when the task ends rather than a persistent cache.
 			(linux.mount "/tmp" (linux.drive 8589934592)),

@@ -295,7 +295,17 @@ pub const Executor = struct {
                 },
                 .virtiofs => |fs| {
                     const dir = switch (fs) {
-                        .cache => |c| try cache_dir.openCacheDir(io, self.state_dir, c.name),
+                        .cache => |c| blk: {
+                            // TODO: check that the requesting proc is authorized
+                            // to use this cache. Cache tokens are currently
+                            // unauthenticated and any task can mount one.
+                            const port = jc.lookupPort(c.port) orelse return error.UnknownPort;
+                            const name = switch (port) {
+                                .cache => |n| n,
+                                else => return error.InvalidCachePort,
+                            };
+                            break :blk try cache_dir.openCacheDir(io, self.state_dir, name);
+                        },
                         else => blk: {
                             const name = try std.fmt.allocPrint(alloc, "fs-{d}", .{i});
                             break :blk try job_dir.createDirPathOpen(io, name, .{ .open_options = .{ .iterate = true } });
@@ -1230,7 +1240,15 @@ fn appendVirtioFs(
             upper = try stageUpper(io, alloc, job_dir, job_abs, index, staged);
         },
         .cache => |c| {
-            var dir = try cache_dir.openCacheDir(io, self.state_dir, c.name);
+            // TODO: check that the requesting proc is authorized to use this
+            // cache. Cache tokens are currently unauthenticated and any task
+            // can mount one.
+            const port = jc.lookupPort(c.port) orelse return error.UnknownPort;
+            const name = switch (port) {
+                .cache => |n| n,
+                else => return error.InvalidMountPort,
+            };
+            var dir = try cache_dir.openCacheDir(io, self.state_dir, name);
             upper = try realDirPath(io, alloc, dir);
             dir.close(io);
         },

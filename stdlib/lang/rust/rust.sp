@@ -297,7 +297,7 @@ spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CS
 			(linux.mount "/out" (linux.output)),
 			// The target directory persists across runs as a named cache
 			// volume. It is keyed by content, so reuse only skips recompiles.
-			(linux.mount "/target" (linux.cache "rust-target")),
+			(linux.mount "/target" (linux.cache (b.cache ctx.jc "rust-target"))),
 			(linux.mount "/tmp" (linux.drive 8589934592)),
 			(linux.mount "/proc" (linux.procfs)),
 			(linux.mount "/sys" (linux.sysfs)),

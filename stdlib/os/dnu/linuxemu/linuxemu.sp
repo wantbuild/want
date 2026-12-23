@@ -96,7 +96,7 @@ str   = (#import "core:strings")
 .LinuxFS = (#TaggedUnion {
 	.snapshot = build.FS
 	.scratch  = B64
-	.cache    = String
+	.cache    = (#Port Unit Unit)
 })
 
 /// LinuxMount pins a LinuxFS at a guest path.

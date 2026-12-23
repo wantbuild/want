@@ -147,7 +147,9 @@ pub const FS = union(enum) {
     };
 
     pub const Cache = struct {
-        name: []const u8,
+        /// port is a cache capability obtained from the System port's cache
+        /// method; the executor resolves its name under its own state dir.
+        port: sys.System.MycPort,
         max_size: u64,
     };
     const wantfs = @import("wantfs");

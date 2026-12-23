@@ -7,6 +7,7 @@ const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const mvm = @import("mvm");
 const http = @import("http.zig");
+const cache_dir = @import("../cache_dir.zig");
 
 /// HttpPort is the typed mvm HTTP port a VM program holds (see http.zig).
 pub const HttpPort = http.HttpPort;
@@ -81,17 +82,25 @@ pub const LogReq = struct {
     name: myccanon.SmallString,
 };
 
+/// CacheReq is the payload of the cache motor case: the name of a persistent
+/// build cache volume the caller wants a capability port for.
+pub const CacheReq = struct {
+    name: []const u8,
+};
+
 /// JobReq is the job port's motor: what a VM program asks the host to do.
 /// `spawn` carries a SpawnReq; `inspect` and `awaitAny` operate on the 32-bit
 /// child job index (`sys.Ctx.JobHandle`). `budget` takes no payload and asks for the
 /// requesting job's own spawn-time ceiling. `log` reads a child's named log
-/// stream (see LogReq).
+/// stream (see LogReq). `cache` opens a named persistent cache volume as a
+/// port.
 pub const JobReq = union(enum) {
     spawn: SpawnReq,
     inspect: sys.Ctx.JobHandle,
     awaitAny: []const sys.Ctx.JobHandle,
     budget: void,
     log: LogReq,
+    cache: CacheReq,
 };
 
 /// JobResp is the job port's sensor: the host's response. The active case
@@ -102,6 +111,7 @@ pub const JobResp = union(enum) {
     awaited: sys.Ctx.JobHandle,
     budget: sys.Cost,
     log: myc.AnyValue,
+    cache: sys.System.MycPort,
 };
 
 /// EvalTask is the input to the mvm.eval op: a type-erased Lazy to evaluate.
@@ -646,6 +656,15 @@ fn askSys(ctx: *anyopaque, motor: MarshaledJobReq) anyerror!MarshaledJobResp {
             // a pool representation. The spore API unwraps it back to String.
             break :blk .{ .log = try jc.system().makeAnyValue(myc.String, io, bytes) };
         },
+        .cache => |c| blk: {
+            const name = c.name;
+            try cache_dir.validateCacheName(name);
+            // TODO: cache ports are not secured yet. Any proc can request a
+            // cache by name, and the deterministic token is forgeable; add
+            // access control before exposing shared caches to untrusted code.
+            const port = try jc.system().add_port(.{ .cache = name });
+            break :blk .{ .cache = port };
+        },
     };
     return try exec_root.task_marshaller.marshal(JobResp, io, jc.store.wo(), resp);
 }
@@ -754,6 +773,36 @@ test "mvm.eval runs a type-erased lazy and boxes the result" {
     };
     const value = try zigcelium.unwrapAnyValue(u8, io, alloc, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 0x2A), value);
+}
+
+test "System port: cache opens a named port" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const parent = try testParent(&system);
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
+    var jc = parent.ctx();
+    var do_not_cache = false;
+    var sys_ctx = SysIOCtx{ .jc = &jc, .do_not_cache = &do_not_cache };
+
+    const req = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .cache = .{ .name = "test-cache" } });
+    const resp = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req));
+    const port = switch (resp) {
+        .cache => |p| p,
+        else => return error.Unexpected,
+    };
+    const cap = system.get_port(port) orelse return error.UnknownPort;
+    try std.testing.expect(std.mem.eql(u8, cap.cache, "test-cache"));
 }
 
 /// testParent builds an unstarted parent Job. System.spawn starts root jobs

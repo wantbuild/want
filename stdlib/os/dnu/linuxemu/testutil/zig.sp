@@ -100,7 +100,7 @@ checkedOutput = \(r: vm.AMD64UResult) build.FS {
 			}),
 			(linuxemu.LinuxMount {
 				.path = "/cache"
-				.src  = (linuxemu.LinuxFS {.cache = "zig"})
+				.src  = (linuxemu.LinuxFS {.cache = (build.cache jc "zig")})
 			}),
 		]
 		.collect = ["/out"]

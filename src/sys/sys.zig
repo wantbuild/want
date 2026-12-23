@@ -349,6 +349,7 @@ pub const System = struct {
                 .fs => |f| self.closeFs(f),
                 .secret => |bytes| self.alloc.free(bytes),
                 .secrets => |m| self.deinitSecrets(m),
+                .cache => |name| self.alloc.free(name),
                 else => {},
             }
         }
@@ -659,6 +660,9 @@ pub const System = struct {
         if (port == .sys) {
             return .{ .token = 0 };
         }
+        if (port == .cache) {
+            return self.addCachePort(port.cache);
+        }
         // Copy the owned payloads before taking a token, so a random or map
         // failure releases exactly what has been acquired. The fs variant dups
         // the caller's handle so the caller keeps ownership of its own.
@@ -666,6 +670,7 @@ pub const System = struct {
             .fs => |f| .{ .fs = .{ .handle = try dupHandle(f.handle), .flags = f.flags } },
             .secret => |s| .{ .secret = try self.alloc.dupe(u8, s) },
             .secrets => |m| .{ .secrets = try self.internSecrets(m) },
+            .cache => |name| .{ .cache = try self.alloc.dupe(u8, name) },
             else => port,
         };
         // The token and map put are the remaining failure points: release the
@@ -674,11 +679,30 @@ pub const System = struct {
             .fs => |f| self.closeFs(f),
             .secret => |bytes| self.alloc.free(bytes),
             .secrets => |m| self.deinitSecrets(m),
+            .cache => |name| self.alloc.free(name),
             else => {},
         };
         var ret: MycPort = .{ .token = 0 };
         try self.io.randomSecure(std.mem.asBytes(&ret));
         try self.ports.put(ret, port2);
+        return ret;
+    }
+
+    /// addCachePort interns a cache capability under a token derived from its
+    /// name, so the same cache always has the same port token across calls
+    /// and sessions. The token is the content hash of "want-cache-" + name.
+    fn addCachePort(self: *System, name: []const u8) !MycPort {
+        const ret: MycPort = .{ .token = stores.hashv(0, &.{ "want-cache-", name }) };
+        if (self.ports.get(ret)) |existing| {
+            switch (existing) {
+                .cache => |existing_name| if (std.mem.eql(u8, existing_name, name)) return ret,
+                else => {},
+            }
+            return error.PortTokenCollision;
+        }
+        const owned = try self.alloc.dupe(u8, name);
+        errdefer self.alloc.free(owned);
+        try self.ports.put(ret, .{ .cache = owned });
         return ret;
     }
 
@@ -754,6 +778,7 @@ pub const System = struct {
                 .fs => |f| self.closeFs(f),
                 .secret => |bytes| self.alloc.free(bytes),
                 .secrets => |m| self.deinitSecrets(m),
+                .cache => |name| self.alloc.free(name),
                 else => {},
             }
             _ = self.ports.remove(x);
@@ -813,6 +838,14 @@ pub const Capability = union(enum) {
     /// (the map plus every key and value, never the content store) and
     /// get_port resolves the token back to it. The port is inert.
     secrets: std.StringHashMap([]const u8),
+    /// cache is the name of a persistent build cache volume. add_port keeps a
+    /// system-owned copy of the name; the vm executor resolves it under its
+    /// state dir when a task mounts the capability.
+    ///
+    /// TODO: cache ports are not secured yet. The token is deterministic
+    /// (derived from the name), so any proc can forge it, and the System port
+    /// lets any proc open a named cache. Add access control later.
+    cache: []const u8,
     /// http_client is a capability to speak HTTP to a set of allowed URL
     /// prefixes. The client (and the std.http.Client and prefix/header lists
     /// it borrows) is caller-owned: the caller keeps it alive for as long as
