@@ -533,7 +533,8 @@ test "http device round-trips a request and response" {
     defer a.free(region);
     @memset(region, 0);
 
-    var server = try http.Server.initInRam(http.Service.init(null, &Echo.vtable), region);
+    var server = try http.Server.initInRam(a, http.Service.init(null, &Echo.vtable), region);
+    defer server.deinit();
     var future = io.async(http.Server.serve, .{ &server, io });
     defer future.cancel(io) catch {};
 
@@ -557,17 +558,54 @@ test "http device round-trips a request and response" {
     try testing.expectEqualStrings("X-Test", resp.headers[1].key);
 }
 
-test "http device rejects a request larger than its buffer" {
+/// Capture is the test HTTP service for streamed requests: it records the
+/// received body's length and endpoints and returns a small fixed response.
+const Capture = struct {
+    len: usize = 0,
+    first: u8 = 0,
+    last: u8 = 0,
+
+    const vtable = http.Service.VTable{ .do = doFn };
+    fn doFn(ctx: ?*anyopaque, io: std.Io, req: http.HostRequest, resp: *http.HostResponse) http.WireError {
+        _ = io;
+        const self: *Capture = @ptrCast(@alignCast(ctx.?));
+        self.len = req.body.len;
+        if (req.body.len > 0) {
+            self.first = req.body[0];
+            self.last = req.body[req.body.len - 1];
+        }
+        resp.* = .{ .status = 200, .body = "ok" };
+        return .OK;
+    }
+};
+
+test "http device streams a request larger than its buffer" {
     const a = testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .async_limit = .unlimited });
+    defer threaded.deinit();
+    const io = threaded.io();
+
     const region = try a.alignedAlloc(u8, .fromByteUnits(4096), http.Layout.total);
     defer a.free(region);
     @memset(region, 0);
+
+    var capture = Capture{};
+    var server = try http.Server.initInRam(a, http.Service.init(&capture, &Capture.vtable), region);
+    defer server.deinit();
+    var future = io.async(http.Server.serve, .{ &server, io });
+    defer future.cancel(io) catch {};
+
     var client = try http.Client.init(region);
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const big = try a.alloc(u8, http.Layout.req_len + 1);
+    const body_len = http.Layout.req_len + 12345;
+    const big = try a.alloc(u8, body_len);
     defer a.free(big);
-    @memset(big, 'x');
-    try testing.expectError(error.TooLarge, client.do(io, .{ .url = "https://x/", .body = big }));
+    for (big, 0..) |*b, i| b.* = @truncate(i % 251);
+    const resp = try client.do(io, .{ .method = .POST, .url = "https://x/", .body = big });
+    try testing.expectEqual(@as(u16, 200), resp.status);
+    try testing.expectEqualStrings("ok", resp.body);
+    try testing.expectEqual(body_len, capture.len);
+    try testing.expectEqual(big[0], capture.first);
+    try testing.expectEqual(big[body_len - 1], capture.last);
 }
 
 test "Client and Server expose the pipe config" {

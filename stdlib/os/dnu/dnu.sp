@@ -113,28 +113,47 @@ taskParts = \(jc: build.JobCtx, budget: build.Cost, img: Image) (#Product B64 (#
 	{((#base loaded) 0), (#concat loaded_mounts (#concat [stack_mount] img.mounts)), fs_index}
 }
 
-/// amd64 runs `sb` as the dnu root process on amd64 under QEMU.
-.amd64 = \(jc: build.JobCtx, budget: build.Cost, img: Image) vm.AMD64UResult {
+amd64Task = \(jc: build.JobCtx, budget: build.Cost, img: Image, check: vm.Check) vm.AMD64UResult {
 	parts = (taskParts jc budget img)
 	task = (vm.AMD64UTask {
 		.thread     = (vm.amd64Thread (parts 0) vm.stackTop)
 		.mounts     = (parts 1)
-		.check      = {.none = {}}
+		.check      = check
 		.collect_fs = [(parts 2)]
 	})
 	(vm.amd64_u jc budget task)
 }
 
-/// riscv64 is the riscv64 twin of amd64.
-.riscv64 = \(jc: build.JobCtx, budget: build.Cost, img: Image) vm.RISCV64UResult {
+/// amd64 runs `sb` as the dnu root process on amd64 under QEMU.
+.amd64 = \(jc: build.JobCtx, budget: build.Cost, img: Image) vm.AMD64UResult {
+	(amd64Task jc budget img {.none = {}})
+}
+
+/// amd64Checked runs `sb` like amd64, but fails the VM job unless the guest
+/// exits with status 0.
+.amd64Checked = \(jc: build.JobCtx, budget: build.Cost, img: Image) vm.AMD64UResult {
+	(amd64Task jc budget img {.exitcode_in = "\0"})
+}
+
+riscv64Task = \(jc: build.JobCtx, budget: build.Cost, img: Image, check: vm.Check) vm.RISCV64UResult {
 	parts = (taskParts jc budget img)
 	task = (vm.RISCV64UTask {
 		.thread     = (vm.riscv64Thread (parts 0) vm.stackTop)
 		.mounts     = (parts 1)
-		.check      = {.none = {}}
+		.check      = check
 		.collect_fs = [(parts 2)]
 	})
 	(vm.riscv64_u jc budget task)
+}
+
+/// riscv64 is the riscv64 twin of amd64.
+.riscv64 = \(jc: build.JobCtx, budget: build.Cost, img: Image) vm.RISCV64UResult {
+	(riscv64Task jc budget img {.none = {}})
+}
+
+/// riscv64Checked is the riscv64 twin of amd64Checked.
+.riscv64Checked = \(jc: build.JobCtx, budget: build.Cost, img: Image) vm.RISCV64UResult {
+	(riscv64Task jc budget img {.exitcode_in = "\0"})
 }
 
 /// runAmd64 runs `sb` as the dnu root process on amd64 and returns its outcome.
@@ -142,9 +161,20 @@ taskParts = \(jc: build.JobCtx, budget: build.Cost, img: Image) (#Product B64 (#
 	(amd64 jc budget (sandboxAmd64 sb))
 }
 
+/// runAmd64Checked runs `sb` like runAmd64, but fails the VM job unless the
+/// guest exits with status 0.
+.runAmd64Checked = \(jc: build.JobCtx, budget: build.Cost, sb: Sandbox) vm.AMD64UResult {
+	(amd64Checked jc budget (sandboxAmd64 sb))
+}
+
 /// runRiscv64 is the riscv64 twin of runAmd64.
 .runRiscv64 = \(jc: build.JobCtx, budget: build.Cost, sb: Sandbox) vm.RISCV64UResult {
 	(riscv64 jc budget (sandboxRiscv64 sb))
+}
+
+/// runRiscv64Checked is the riscv64 twin of runAmd64Checked.
+.runRiscv64Checked = \(jc: build.JobCtx, budget: build.Cost, sb: Sandbox) vm.RISCV64UResult {
+	(riscv64Checked jc budget (sandboxRiscv64 sb))
 }
 
 /// outputTree unwraps a run's captured output tree: the sandbox always

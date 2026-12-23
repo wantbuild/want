@@ -33,6 +33,12 @@ spore = (#import "core:spore")
 /// the URL and allowed prefix write `{CLOUDFLARE_ACCOUNT_ID}`, and the
 /// parameter's name is the bare `CLOUDFLARE_ACCOUNT_ID`. The account id is in
 /// the spec, not in the guest.
+///
+/// The Pages API uses account-scoped URLs for upload-token and deployments
+/// (with the API token header) and accountless `/pages/assets/...` URLs for the
+/// asset calls (with the upload JWT), so a ClientSpec must allow both:
+///   https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/
+///   https://api.cloudflare.com/client/v4/pages/assets/
 .accountKey = "CLOUDFLARE_ACCOUNT_ID"
 
 /// tokenKey is the conventional name for the API token the `--http` client

@@ -40,8 +40,9 @@ pub const Result = union(enum) {
 
     // Ok is a successful Result: the value the op produced, plus where the
     // value came from. computed_by is the FQJobID of the job that computed
-    // `value`, set when the value was retrieved from the task cache; it is null
-    // when this job's op actually produced the value.
+    // `value`, set when the value was retrieved from the task cache or shared
+    // from a single-flight leader; it is null when this job's op actually
+    // produced the value.
     //
     // do_not_cache marks a successful result the executor cache must not
     // store: the op had side effects, so running it again is the point

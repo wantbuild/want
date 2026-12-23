@@ -1665,7 +1665,14 @@ test "vm.amd64_u runs the cloudflare deploy guest over the http device" {
     defer std_http.deinit();
     var api_headers = [_]sys.http.Header{.{ .key = "authorization", .value = "Bearer api-token" }};
     var api_params = [_]sys.http.Parameter{.{ "CLOUDFLARE_ACCOUNT_ID", "acct" }};
-    var client = sys.http.HTTPClient{ .client = &std_http, .prefixes = &.{server.base_host}, .headers = &api_headers, .parameters = &api_params };
+    // Match the real client spec: the account-scoped API and the accountless
+    // asset API are separate allowed prefixes.
+    const account_prefix = try std.fmt.allocPrint(alloc, "{s}/client/v4/accounts/acct/", .{server.base_host});
+    defer alloc.free(account_prefix);
+    const assets_prefix = try std.fmt.allocPrint(alloc, "{s}/client/v4/pages/assets/", .{server.base_host});
+    defer alloc.free(assets_prefix);
+    const prefixes = [_][]const u8{ account_prefix, assets_prefix };
+    var client = sys.http.HTTPClient{ .client = &std_http, .prefixes = &prefixes, .headers = &api_headers, .parameters = &api_params };
     const port = try system.add_port(.{ .http_client = &client });
     defer system.drop_port(port);
 
@@ -1678,6 +1685,16 @@ test "vm.amd64_u runs the cloudflare deploy guest over the http device" {
     try tmp.dir.writeFile(io, .{ .sub_path = "lower/assets/index.html", .data = "<html>hi</html>" });
     try tmp.dir.writeFile(io, .{ .sub_path = "lower/assets/sub/app.js", .data = "console.log(1)" });
     try tmp.dir.writeFile(io, .{ .sub_path = "lower/assets/logo.png", .data = "PNGDATA" });
+    // More than one upload bucket: three 300000-byte files exceed the 512 KiB
+    // bucket limit when combined, so the guest must split the upload.
+    const big = try alloc.alloc(u8, 300_000);
+    defer alloc.free(big);
+    @memset(big, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "lower/assets/big1.bin", .data = big });
+    @memset(big, 'y');
+    try tmp.dir.writeFile(io, .{ .sub_path = "lower/assets/big2.bin", .data = big });
+    @memset(big, 'z');
+    try tmp.dir.writeFile(io, .{ .sub_path = "lower/assets/big3.bin", .data = big });
     const lower = try importTmpFile(io, alloc, rw.wo(), tmp.dir, "lower");
     defer lower.deinit(alloc);
 
@@ -1695,11 +1712,23 @@ test "vm.amd64_u runs the cloudflare deploy guest over the http device" {
 
     const token_req = cf_mock.Request.find(server.requests.items, .GET, "/upload-token") orelse return error.MissingUploadToken;
     try std.testing.expectEqualStrings("Bearer api-token", token_req.authorization);
+    try std.testing.expect(std.mem.indexOf(u8, token_req.target, "/accounts/acct/pages/projects/") != null);
     const check_req = cf_mock.Request.find(server.requests.items, .POST, "/check-missing") orelse return error.MissingCheckMissing;
     try std.testing.expectEqualStrings("Bearer test-upload-jwt", check_req.authorization);
+    try std.testing.expect(std.mem.indexOf(u8, check_req.target, "/client/v4/pages/assets/") != null);
     const upload_req = cf_mock.Request.find(server.requests.items, .POST, "/assets/upload") orelse return error.MissingUpload;
     try std.testing.expectEqualStrings("Bearer test-upload-jwt", upload_req.authorization);
-    try std.testing.expect(cf_mock.Request.find(server.requests.items, .POST, "/upsert-hashes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, upload_req.target, "/client/v4/pages/assets/") != null);
+    var upload_count: usize = 0;
+    for (server.requests.items) |r| {
+        if (r.method == .POST and std.mem.endsWith(u8, r.target, "/assets/upload")) upload_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), upload_count);
+    // The single upload request is larger than the HTTP device's shared
+    // request buffer, so it exercised the streaming path.
+    try std.testing.expect(upload_req.body.len > 1 << 20);
+    const upsert_req = cf_mock.Request.find(server.requests.items, .POST, "/upsert-hashes") orelse return error.MissingUpsert;
+    try std.testing.expect(std.mem.indexOf(u8, upsert_req.target, "/client/v4/pages/assets/") != null);
     const dep_req = cf_mock.Request.find(server.requests.items, .POST, "/deployments") orelse return error.MissingDeployment;
     try std.testing.expectEqualStrings("Bearer api-token", dep_req.authorization);
     try std.testing.expect(std.mem.indexOf(u8, dep_req.body, "\"manifest\"") != null);

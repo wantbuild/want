@@ -641,8 +641,9 @@ fn askSys(ctx: *anyopaque, motor: MarshaledJobReq) anyerror!MarshaledJobResp {
             const name = l.name;
             // A job served from the task cache (or deduplicated by
             // single-flight) never ran, so its own log is empty; read the
-            // producer the cache recorded instead. computed_by is the fast
-            // path; producerFor covers a single-flight follower that has none.
+            // producer recorded on its result instead. computed_by covers both
+            // cache hits and single-flight followers; producerFor is a
+            // fallback for a cached job whose record lacks it.
             const producer = computedBy(child) orelse
                 jc.system().producerFor(alloc, io, child.task);
             const bytes = if (producer) |p|

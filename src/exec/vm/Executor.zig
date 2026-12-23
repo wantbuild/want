@@ -430,10 +430,13 @@ pub const Executor = struct {
         }
         for (http_mounts.items) |hm| try http_services.append(alloc, http_dev.HttpService.init(jc, hm.client));
         var http_servers: std.ArrayListUnmanaged(http.Server) = .empty;
-        defer http_servers.deinit(alloc);
+        defer {
+            for (http_servers.items) |*srv| srv.deinit();
+            http_servers.deinit(alloc);
+        }
         for (http_services.items, http_phys.items) |*hs, hp| {
             const region = ram[@intCast(hp.phys - ram_base)..][0..http.Layout.total];
-            try http_servers.append(alloc, try http.Server.initInRam(hs.service(), region));
+            try http_servers.append(alloc, try http.Server.initInRam(alloc, hs.service(), region));
         }
 
         var group: std.Io.Group = .init;

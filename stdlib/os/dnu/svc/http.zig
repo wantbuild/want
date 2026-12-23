@@ -6,8 +6,10 @@
 //! and a request and a response buffer. Both ends map the same physical pages,
 //! so neither needs capabilities or addresses: the guest writes into its view
 //! of the buffers, the host reads its own view of the same bytes. A single
-//! control word carries the handshake (idle -> request -> response -> idle),
-//! which is why one device serves one request at a time.
+//! control word carries the handshake, which is why one device serves one
+//! request at a time. A request that fits the shared request buffer is sent in
+//! one shot; a larger body is streamed as a header followed by body chunks,
+//! which the host accumulates before performing the HTTP request.
 //!
 //! This is the usermode executor's device shape: the host is an ordinary Linux
 //! process that mmaps the guest's RAM and serves service queues directly (see
@@ -111,8 +113,18 @@ pub const Error = error{
 /// State is the handshake word the two ends trade through the control block.
 pub const State = enum(u32) {
     idle = 0,
+    /// A complete request is in the request buffer (fits without streaming).
     request = 1,
+    /// The host has written the response (or a WireError) into the buffers.
     response = 2,
+    /// A header-only request is in the request buffer; its body is streamed.
+    request_head = 3,
+    /// The host accepted request_head and is ready for body chunks.
+    ack_head = 4,
+    /// One raw body chunk is in the request buffer.
+    request_body = 5,
+    /// The host accepted a non-final body chunk and wants the next one.
+    ack_body = 6,
     _,
 };
 
@@ -254,24 +266,61 @@ pub const Service = struct {
     }
 };
 
+/// Pending is a streamed request whose header has arrived and whose body is
+/// being accumulated across chunks. The URL, path, and headers are copied out
+/// of the shared request buffer because the guest reuses it for each chunk.
+const Pending = struct {
+    method: Method,
+    url: []u8,
+    path: []u8,
+    headers_buf: []u8,
+    headers: [max_headers]Header = undefined,
+    headers_len: usize = 0,
+    body_len: usize,
+    body: std.array_list.Managed(u8),
+
+    fn deinit(self: *Pending, alloc: std.mem.Allocator) void {
+        alloc.free(self.url);
+        alloc.free(self.path);
+        alloc.free(self.headers_buf);
+        self.body.deinit();
+    }
+};
+
 /// Server is the host end: it polls the shared region, serves each published
-/// request through a `Service`, and writes the reply back.
+/// request through a `Service`, and writes the reply back. Requests larger
+/// than the shared request buffer are streamed: the guest publishes a header
+/// with the total body length, then sends raw body chunks, which the server
+/// accumulates before invoking the service.
 pub const Server = struct {
+    alloc: std.mem.Allocator,
     service: Service,
     ctrl: *Control,
     req: []u8,
     resp: []u8,
+    pending: ?Pending = null,
 
     /// initInRam builds the server over its view of the shared region. The
     /// caller keeps the region (and the bytes behind it) alive.
-    pub fn initInRam(service: Service, region: []u8) !Server {
+    pub fn initInRam(alloc: std.mem.Allocator, service: Service, region: []u8) !Server {
         if (region.len < Layout.total) return error.RegionTooSmall;
         return .{
+            .alloc = alloc,
             .service = service,
             .ctrl = Layout.ctrl(region),
             .req = Layout.req(region),
             .resp = Layout.resp(region),
         };
+    }
+
+    /// deinit releases any partially-streamed request still buffered.
+    pub fn deinit(self: *Server) void {
+        self.clearPending();
+    }
+
+    fn clearPending(self: *Server) void {
+        if (self.pending) |*p| p.deinit(self.alloc);
+        self.pending = null;
     }
 
     /// serve drains requests until the io is cancelled. The guest cannot wake
@@ -287,19 +336,51 @@ pub const Server = struct {
         }
     }
 
-    /// tryServeOne serves at most one published request and reports whether it
-    /// did.
+    /// tryServeOne serves at most one published state transition and reports
+    /// whether it did.
     pub fn tryServeOne(self: *Server, io: std.Io) bool {
-        if (@atomicLoad(u32, &self.ctrl.state, .acquire) != @backingInt(State.request)) return false;
-        var resp = HostResponse{};
-        const err = self.handle(io, &resp);
-        const out = switch (err) {
+        const state: State = @fromBackingInt(@intCast(@atomicLoad(u32, &self.ctrl.state, .acquire)));
+        switch (state) {
+            .request => {
+                var resp = HostResponse{};
+                const err = self.handle(io, &resp);
+                self.finishResponse(err, resp, false);
+                return true;
+            },
+            .request_head => {
+                const err = self.handleHead();
+                if (err == .OK) {
+                    self.ctrl.err = @backingInt(WireError.OK);
+                    @atomicStore(u32, &self.ctrl.state, @backingInt(State.ack_head), .release);
+                } else {
+                    self.finishResponse(err, .{}, true);
+                }
+                return true;
+            },
+            .request_body => {
+                var resp = HostResponse{};
+                switch (self.handleBody(io, &resp)) {
+                    .ack => {
+                        self.ctrl.err = @backingInt(WireError.OK);
+                        @atomicStore(u32, &self.ctrl.state, @backingInt(State.ack_body), .release);
+                    },
+                    .respond => |err| self.finishResponse(err, resp, true),
+                }
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn finishResponse(self: *Server, err: WireError, resp: HostResponse, clear_pending: bool) void {
+        const out: WireError = switch (err) {
             .OK => self.writeResponse(resp),
             else => err,
         };
+        if (out != .OK) self.ctrl.resp_len = 0;
         self.ctrl.err = @backingInt(out);
+        if (clear_pending) self.clearPending();
         @atomicStore(u32, &self.ctrl.state, @backingInt(State.response), .release);
-        return true;
     }
 
     /// handle decodes the published request and runs it through the service.
@@ -329,6 +410,78 @@ pub const Server = struct {
             .headers = headers[0..n],
             .body = body,
         }, resp);
+    }
+
+    /// handleHead parses a streamed request's header and stages copies of its
+    /// metadata for the body chunks that follow.
+    fn handleHead(self: *Server) WireError {
+        if (self.pending != null) return .BadRequest;
+        const req_len: usize = @intCast(self.ctrl.req_len);
+        if (req_len < @sizeOf(ReqHeader) or req_len > self.req.len) return .BadRequest;
+        const bytes = self.req[0..req_len];
+        const h = std.mem.bytesToValue(ReqHeader, bytes[0..@sizeOf(ReqHeader)]);
+        if (h.method > @backingInt(Method.HEAD)) return .BadRequest;
+        const method: Method = @fromBackingInt(@intCast(h.method));
+        var off: usize = @sizeOf(ReqHeader);
+        if (off + h.url_len + h.path_len + h.headers_len > bytes.len) return .BadRequest;
+        const url = bytes[off..][0..h.url_len];
+        off += h.url_len;
+        const path = bytes[off..][0..h.path_len];
+        off += h.path_len;
+        const headers_bytes = bytes[off..][0..h.headers_len];
+        if (h.body_len == 0) return .BadRequest;
+
+        const url_copy = self.alloc.dupe(u8, url) catch return .Failed;
+        const path_copy = self.alloc.dupe(u8, path) catch {
+            self.alloc.free(url_copy);
+            return .Failed;
+        };
+        const headers_copy = self.alloc.dupe(u8, headers_bytes) catch {
+            self.alloc.free(path_copy);
+            self.alloc.free(url_copy);
+            return .Failed;
+        };
+
+        var pending = Pending{
+            .method = method,
+            .url = url_copy,
+            .path = path_copy,
+            .headers_buf = headers_copy,
+            .body_len = h.body_len,
+            .body = std.array_list.Managed(u8).init(self.alloc),
+        };
+        pending.headers_len = decodeHeaders(pending.headers_buf, &pending.headers) catch {
+            self.alloc.free(headers_copy);
+            self.alloc.free(path_copy);
+            self.alloc.free(url_copy);
+            return .BadRequest;
+        };
+        self.pending = pending;
+        return .OK;
+    }
+
+    const BodyOutcome = union(enum) {
+        ack: void,
+        respond: WireError,
+    };
+
+    /// handleBody appends one body chunk. On the final chunk it invokes the
+    /// service with the complete request.
+    fn handleBody(self: *Server, io: std.Io, resp: *HostResponse) BodyOutcome {
+        const pending = if (self.pending) |*p| p else return .{ .respond = .BadRequest };
+        const chunk_len: usize = @intCast(self.ctrl.req_len);
+        if (chunk_len > self.req.len) return .{ .respond = .BadRequest };
+        if (pending.body.items.len + chunk_len > pending.body_len) return .{ .respond = .BadRequest };
+        pending.body.appendSlice(self.req[0..chunk_len]) catch return .{ .respond = .Failed };
+        if (pending.body.items.len < pending.body_len) return .{ .ack = {} };
+        const err = self.service.do(io, .{
+            .method = pending.method,
+            .url = pending.url,
+            .path = pending.path,
+            .headers = pending.headers[0..pending.headers_len],
+            .body = pending.body.items,
+        }, resp);
+        return .{ .respond = err };
     }
 
     /// writeResponse serializes `resp` into the response buffer, or reports
@@ -375,20 +528,24 @@ pub const Client = struct {
 
     /// do sends `req` and returns the reply, with header and body slices
     /// pointing into `resp`. The response is valid until the next `do`.
+    /// Requests larger than the shared request buffer are streamed as a header
+    /// followed by raw body chunks.
     pub fn do(self: *Client, io: std.Io, req: Request) !Response {
-        const need = @sizeOf(ReqHeader) + req.url.len + req.path.len +
-            serializedHeadersLen(req.headers) + req.body.len;
-        if (need > self.req.len) return error.TooLarge;
+        const headers_len = serializedHeadersLen(req.headers);
+        const header_len = @sizeOf(ReqHeader) + req.url.len + req.path.len + headers_len;
+        if (header_len > self.req.len) return error.TooLarge;
+        if (req.body.len > std.math.maxInt(u32)) return error.TooLarge;
         // The device is one request deep: a second request must wait for the
         // first reply, which `do` already did before returning.
         if (@atomicLoad(u32, &self.ctrl.state, .acquire) != @backingInt(State.idle)) return error.Failed;
 
+        const streaming = header_len + req.body.len > self.req.len;
         var off: usize = 0;
         const h = ReqHeader{
             .method = @backingInt(req.method),
             .url_len = @intCast(req.url.len),
             .path_len = @intCast(req.path.len),
-            .headers_len = @intCast(serializedHeadersLen(req.headers)),
+            .headers_len = @intCast(headers_len),
             .body_len = @intCast(req.body.len),
         };
         @memcpy(self.req[off..][0..@sizeOf(ReqHeader)], std.mem.asBytes(&h));
@@ -398,24 +555,60 @@ pub const Client = struct {
         @memcpy(self.req[off..][0..req.path.len], req.path);
         off += req.path.len;
         off += encodeHeaders(self.req[off..], req.headers);
-        @memcpy(self.req[off..][0..req.body.len], req.body);
-        off += req.body.len;
 
-        self.ctrl.req_len = @intCast(off);
-        self.ctrl.err = @backingInt(WireError.OK);
-        @atomicStore(u32, &self.ctrl.state, @backingInt(State.request), .release);
+        if (!streaming) {
+            @memcpy(self.req[off..][0..req.body.len], req.body);
+            off += req.body.len;
+            self.ctrl.req_len = @intCast(off);
+            self.ctrl.err = @backingInt(WireError.OK);
+            @atomicStore(u32, &self.ctrl.state, @backingInt(State.request), .release);
+        } else {
+            self.ctrl.req_len = @intCast(off);
+            self.ctrl.err = @backingInt(WireError.OK);
+            @atomicStore(u32, &self.ctrl.state, @backingInt(State.request_head), .release);
+        }
+        // The request is published: every exit path releases the device once
+        // the response has been decoded (or an error abandons it).
+        defer @atomicStore(u32, &self.ctrl.state, @backingInt(State.idle), .release);
 
-        // Poll for the reply: the host is another process, so it cannot wake
-        // this one. The host serves within a few milliseconds.
+        if (streaming) {
+            try self.waitFor(io, State.ack_head);
+            if (self.currentState() != .response) {
+                var body_off: usize = 0;
+                while (body_off < req.body.len) {
+                    const chunk_len = @min(req.body.len - body_off, self.req.len);
+                    @memcpy(self.req[0..chunk_len], req.body[body_off..][0..chunk_len]);
+                    body_off += chunk_len;
+                    self.ctrl.req_len = @intCast(chunk_len);
+                    self.ctrl.err = @backingInt(WireError.OK);
+                    @atomicStore(u32, &self.ctrl.state, @backingInt(State.request_body), .release);
+                    try self.waitFor(io, State.ack_body);
+                    if (self.currentState() == .response) break;
+                }
+            }
+        } else {
+            try self.waitFor(io, State.response);
+        }
+        return try self.readResponse();
+    }
+
+    fn currentState(self: *const Client) State {
+        return @fromBackingInt(@intCast(@atomicLoad(u32, &self.ctrl.state, .acquire)));
+    }
+
+    /// waitFor polls until the host publishes `wanted` or a final response
+    /// (which can arrive instead on an error or the final streamed chunk).
+    fn waitFor(self: *Client, io: std.Io, wanted: State) !void {
         while (true) {
-            if (@atomicLoad(u32, &self.ctrl.state, .acquire) == @backingInt(State.response)) break;
+            const state = self.currentState();
+            if (state == wanted or state == .response) return;
             std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch return error.NoResponse;
         }
+    }
+
+    fn readResponse(self: *Client) !Response {
         const wire: WireError = @fromBackingInt(@intCast(self.ctrl.err));
         const resp_len: usize = @intCast(self.ctrl.resp_len);
-        // The reply is complete and the host will not touch the buffer again
-        // until this is idle, so decode before releasing.
-        defer @atomicStore(u32, &self.ctrl.state, @backingInt(State.idle), .release);
         try wire.asError();
         if (resp_len < @sizeOf(RespHeader) or resp_len > self.resp.len) return error.Failed;
         const bytes = self.resp[0..resp_len];
@@ -430,4 +623,5 @@ pub const Client = struct {
             .body = bytes[roff..][0..rh.body_len],
         };
     }
+
 };

@@ -143,7 +143,8 @@ test "the http device serves a request through a sys.http client" {
     defer alloc.free(region);
     @memset(region, 0);
 
-    var dev_server = try http.Server.initInRam(service.service(), region);
+    var dev_server = try http.Server.initInRam(alloc, service.service(), region);
+    defer dev_server.deinit();
 
     // Zig defaults async_limit to cpu_count - 1, which is zero on a
     // single-CPU host: io.async would never run and the test would deadlock.

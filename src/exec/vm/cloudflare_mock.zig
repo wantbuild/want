@@ -156,15 +156,18 @@ pub const MockServer = struct {
         errdefer if (authorization.len > 0) self.allocator.free(authorization);
 
         var body: []const u8 = "";
-        var body_buf: [64 * 1024]u8 = undefined;
         if (method.requestHasBody()) {
             const len = request.head.content_length orelse 0;
-            if (len > body_buf.len) return error.RequestTooLarge;
-            // The reader's transfer buffer must not alias the destination.
-            var transfer_buf: [4 * 1024]u8 = undefined;
-            const reader = request.readerExpectNone(&transfer_buf);
-            try reader.readSliceAll(body_buf[0..len]);
-            body = try self.allocator.dupe(u8, body_buf[0..len]);
+            if (len > 2 * 1024 * 1024) return error.RequestTooLarge;
+            if (len > 0) {
+                const buf = try self.allocator.alloc(u8, len);
+                errdefer self.allocator.free(buf);
+                // The reader's transfer buffer must not alias the destination.
+                var transfer_buf: [4 * 1024]u8 = undefined;
+                const reader = request.readerExpectNone(&transfer_buf);
+                try reader.readSliceAll(buf);
+                body = buf;
+            }
         }
         errdefer if (body.len > 0) self.allocator.free(body);
 

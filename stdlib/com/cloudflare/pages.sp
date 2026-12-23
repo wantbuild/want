@@ -58,5 +58,5 @@ someHttp = \(p: (#Port Unit Unit)) (#Sum Unit (#Port Unit Unit)) {
 		.http    = (someHttp ctx.http)
 	})
 
-	(dnu.runAmd64 jc (b.budget jc) sb)
+	(dnu.runAmd64Checked jc (b.budget jc) sb)
 }

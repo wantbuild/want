@@ -139,7 +139,19 @@ pub const Executor = struct {
                     logCacheError("put", err);
                 };
             }
-            entry.publish(jc.io, .{ .result = res });
+            // Followers did not run the task, so their own job has no logs
+            // (and a do_not_cache result never reaches the persistent cache,
+            // where producerFor could find the leader). The published copy
+            // names this job as the result's producer, which is also how a
+            // follower's log read finds the leader's job directory. The leader
+            // keeps computed_by = null: it produced the value itself.
+            if (res == .ok) {
+                var shared = res;
+                shared.ok.computed_by = jc.fqid();
+                entry.publish(jc.io, .{ .result = shared });
+            } else {
+                entry.publish(jc.io, .{ .result = res });
+            }
             return res;
         } else |err| {
             entry.publish(jc.io, .{ .failure = err });
@@ -148,8 +160,8 @@ pub const Executor = struct {
     }
 
     /// producerFor returns the FQJobID the cache recorded for `task`, or null.
-    /// This is the task -> JobID lookup that lets a cached or single-flight
-    /// follower job find the logs of the job that actually computed it.
+    /// This is the task -> JobID lookup that lets a cached job find the logs of
+    /// the job that actually computed it.
     pub fn producerFor(self: *Executor, alloc: std.mem.Allocator, io: std.Io, task: Task) ?FQJobID {
         const hit = self.cache.get(alloc, io, task) catch return null;
         if (hit) |e| return e.fqid;

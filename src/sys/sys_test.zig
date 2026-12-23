@@ -98,6 +98,17 @@ fn testExec(userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerr
         lw.file_writer.flush() catch {};
         return .{ .ok = .{ .value = task.input } };
     }
+    if (std.mem.eql(u8, op, "test.shared")) {
+        // Write a log and hold the flight open briefly so a second identical
+        // job joins as a single-flight follower. do_not_cache keeps the result
+        // out of the persistent cache, so the follower's producer can only
+        // come from the shared result itself.
+        const lw = ctx.openLog(job_mod.logName("stdout"));
+        lw.file_writer.interface.writeAll("shared log\n") catch {};
+        lw.file_writer.flush() catch {};
+        std.Io.sleep(ctx.io, std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+        return .{ .ok = .{ .value = task.input, .do_not_cache = true } };
+    }
     return error.UnknownOp;
 }
 
@@ -427,6 +438,46 @@ test "a finished job persists its done record for replay" {
         },
         .err, .sys_error => return error.Unexpected,
     }
+}
+
+test "a single-flight follower records the leader as its producer" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const io = system.io;
+    const rw = system.store.rw();
+    const op_name = try myccanon.SmallString.init("test.shared");
+    const input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "shared-value"));
+    const task = Task{ .op_name = op_name, .input = input };
+
+    // Spawn both before awaiting either, so the second joins the first's
+    // single-flight computation while test.shared is sleeping.
+    const first = try system.spawn(rw.ro(), task);
+    const second = try system.spawn(rw.ro(), task);
+    const res1 = try first[1].await();
+    const res2 = try second[1].await();
+
+    const ok1 = switch (res1) {
+        .ok => |ok| ok,
+        .err => return error.Unexpected,
+    };
+    const ok2 = switch (res2) {
+        .ok => |ok| ok,
+        .err => return error.Unexpected,
+    };
+    // Exactly one job computed the task; the other followed it and names the
+    // leader as the producer so its log reads can find the leader's job dir.
+    const leader = if (ok1.computed_by == null) first[1] else second[1];
+    const follower_ok = if (ok1.computed_by == null) ok2 else ok1;
+    try std.testing.expectEqual(leader.fqid, follower_ok.computed_by.?);
+
+    const bytes = try system.collectJobLogs(system.alloc, io, follower_ok.computed_by.?, job_mod.logName("stdout"));
+    var buf: [64]u8 = undefined;
+    const n = try myc.readString(io, rw.ro(), bytes, &buf);
+    try std.testing.expectEqualStrings("shared log\n", buf[0..n]);
 }
 
 test "a cancelled running job persists a sys_error record" {

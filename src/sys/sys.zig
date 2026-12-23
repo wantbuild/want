@@ -562,8 +562,8 @@ pub const System = struct {
     }
 
     /// producerFor returns the FQJobID the task cache recorded for `task`, or
-    /// null. It is the task -> JobID lookup the job-log reader uses to find a
-    /// cached or single-flight-deduplicated task's producer.
+    /// null. It is the task -> JobID lookup the job-log reader falls back to
+    /// when a cached result's computed_by is absent.
     pub fn producerFor(self: *System, alloc: std.mem.Allocator, io: std.Io, task: Task) ?FQJobID {
         return self.execs.producerFor(alloc, io, task);
     }
