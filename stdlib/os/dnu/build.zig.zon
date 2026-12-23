@@ -24,7 +24,7 @@
         .faayn = .{ .path = "../faayn" },
         .linux = .{ .path = "../linux" },
         .ordered = .{
-            .url = "git+https://github.com/CogitatorTech/ordered#v0.3.1",
+            .url = "git+https://github.com/CogitatorTech/ordered#b7fbf8eeef9248ec29f85cbf8dcd4b917cdc3d9e",
             .hash = "ordered-0.3.1-Gy41sLuaAgAXViYYrL307WTMx5Jg3iukiVAOlQvATkZe",
         },
     },

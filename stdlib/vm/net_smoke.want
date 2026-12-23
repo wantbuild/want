@@ -27,7 +27,9 @@ kernelHash = (B256 @ce9459a6b89faa1030ddd7e364c9d4d4a8cbe3a113e832538defad9bcf82
 
 // netSmokeURL is what the guest fetches. HTTP (not HTTPS) keeps it to busybox
 // wget with no trust store; the content is irrelevant, only that it succeeds.
-netSmokeURL = "http://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/latest-releases.yaml"
+// It names a versioned release sidecar rather than latest-releases.yaml so the
+// smoke does not depend on a moving path.
+netSmokeURL = "http://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-minirootfs-3.23.4-x86_64.tar.gz.sha256"
 
 // guestInit replaces the netboot initramfs's /init. fuse and virtio-fs are
 // modules in the Alpine kernel, so the guest loads them and virtio-net itself,

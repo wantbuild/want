@@ -10,8 +10,10 @@ build = (#import "want:build")
 // The pinned artifact: zlib's 1.3.1 source archive, and the sha256 the
 // download is audited against. Moving the pin is an edit to this file:
 // update `url` and `hash` together.
-url  = "https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz"
-hash = (B256 @17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c)
+// Use the uploaded release asset, not GitHub's generated tag archive: GitHub
+// regenerates the latter, so its bytes (and pinned hash) can change.
+url  = "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"
+hash = (B256 @9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23)
 
 .input = []
 
@@ -24,8 +26,8 @@ hash = (B256 @17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c)
 		.format      = build.ArchiveFormat.TAR
 		.compression = build.CompressionFormat.GZIP
 	})
-	// A GitHub source archive has one top-level directory; pick the README
-	// out of it as the target's output.
+	// The release tarball has one top-level directory; pick the README out of
+	// it as the target's output.
 
 	(build.fileAt jc tree "zlib-1.3.1/README")
 }

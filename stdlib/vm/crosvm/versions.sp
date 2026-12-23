@@ -38,7 +38,7 @@ minijail_url = "https://chromium.googlesource.com/chromiumos/platform/minijail"
 /// audited. The tree is a function of the minirootfs and the pinned .apk
 /// files alone, so unlike an index-driven `apk add` it does not move when
 /// Alpine publishes a package update.
-.devenvHash = (B256 @e15833e027a1e3d1e151a9727d667b7850be22f02ddca22d494b944fac97da26)
+.devenvHash = (B256 @3fc3d95698cd5382db8160c0715c27ef4c09905d3c2cc45b5dd9260064ce5e27)
 
 /// vendorHash pins the vendored crate tree `cargo vendor` produces for the
 /// pinned crosvm revision and toolchain.
@@ -172,18 +172,18 @@ minijail_url = "https://chromium.googlesource.com/chromiumos/platform/minijail"
 	}),
 	(ApkPin {
 		.name    = "libcrypto3"
-		.version = "3.5.9-r0"
-		.hash    = (B256 @9c82c86f051f3372445ecdbae5068ccc39dbc423ba8f779eaa84549fef1cfc77)
+		.version = "3.5.10-r0"
+		.hash    = (B256 @e36330f81a5177dcb9d77d14ea8a19563269a45d5bf7e8f8b6f4d54d4a51f86f)
 	}),
 	(ApkPin {
 		.name    = "libexpat"
-		.version = "2.10.0-r0"
-		.hash    = (B256 @3a9ab8d1b66d1b76c6b41d24501ab61057efa3993f7b85cf3ff043b749e06e6e)
+		.version = "2.11.0-r0"
+		.hash    = (B256 @53dd39ba2dff70c2252ea81ee727289341ea28735e8e2d4f3664f9e5e5c21763)
 	}),
 	(ApkPin {
 		.name    = "libffi"
-		.version = "3.5.2-r0"
-		.hash    = (B256 @0b3473a1468bed5fbb913a1ffa121e253080b21b013fe47e0300bd7e85224e76)
+		.version = "3.8.3-r0"
+		.hash    = (B256 @c988223d8d3c998f9e2e802f589dc4ee88f1f3288c4681780bfd4ae9175fe1c1)
 	}),
 	(ApkPin {
 		.name    = "libgcc"
@@ -214,8 +214,8 @@ minijail_url = "https://chromium.googlesource.com/chromiumos/platform/minijail"
 	}),
 	(ApkPin {
 		.name    = "libssl3"
-		.version = "3.5.9-r0"
-		.hash    = (B256 @b5ad11f5955b3b7ddfd8c32e8c1fdd79878d208bb4dfa9bbd8f35ddc59187242)
+		.version = "3.5.10-r0"
+		.hash    = (B256 @789b9a61675f4c0318818a892b3d5764837d3e9d72683cd86b92d392385c4fa3)
 	}),
 	(ApkPin {
 		.name    = "libstdc++"
@@ -229,8 +229,8 @@ minijail_url = "https://chromium.googlesource.com/chromiumos/platform/minijail"
 	}),
 	(ApkPin {
 		.name    = "libxml2"
-		.version = "2.13.9-r1"
-		.hash    = (B256 @1af363248efb54914993bbd516c89878c2b5b0c53be0c78bb43d5a3e9a8ceda6)
+		.version = "2.13.9-r2"
+		.hash    = (B256 @53cd72242e178e4887431abaf6c04f21307f406d578781f290f691569e8c7f0a)
 	}),
 	(ApkPin {
 		.name    = "linux-headers"
@@ -304,22 +304,22 @@ minijail_url = "https://chromium.googlesource.com/chromiumos/platform/minijail"
 	}),
 	(ApkPin {
 		.name    = "sqlite-libs"
-		.version = "3.53.4-r0"
-		.hash    = (B256 @414be12c879052f4614a42a10fc12af67a88ba49e8e1e33f78cd9ddbbdb13fee)
+		.version = "3.54.1-r1"
+		.hash    = (B256 @803006cf2eb4bd494858afa517a04aeffa5a15073b77dfae4d7880a27350ecc9)
 	}),
 	(ApkPin {
 		.name    = "xz-libs"
-		.version = "5.8.4-r0"
-		.hash    = (B256 @3c8cc415e88c2a097543d9ee828081ec1905e7d0f57a319c8896269b0e00a672)
+		.version = "5.8.5-r0"
+		.hash    = (B256 @c3787b5f5704a95f5915731013eaf295683b3d0673d15e6252f6c1470d17431a)
 	}),
 	(ApkPin {
 		.name    = "zlib"
-		.version = "1.3.2-r1"
-		.hash    = (B256 @ee62e1864c235901e2aa4d1868c7ae8f7cc5d0740a98c48a2525332eb4bfda73)
+		.version = "1.4-r0"
+		.hash    = (B256 @22ff5ae6b704ac1786d6565dcb3f5dde489e44a5038297a565382b76f656ee08)
 	}),
 	(ApkPin {
 		.name    = "zstd-libs"
-		.version = "1.5.7-r2"
-		.hash    = (B256 @d5fcc58f7f071a5658d97b09838668e4443203217631992915b8e60656904104)
+		.version = "1.6.0-r1"
+		.hash    = (B256 @6b4ba996d4d41a361bd7d1fd2cd0fedd2436d3cec5fc944d7b489ad7f5621960)
 	}),
 ]))

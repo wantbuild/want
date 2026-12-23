@@ -76,7 +76,7 @@ packages = (#concat
 	(Package {.name = "shadow-libs" .url = "https://dl-cdn.alpinelinux.org/alpine/v3.23/community/x86_64/shadow-libs-4.18.0-r0.apk" .hash = (B256 @9b68e4614017cfb78c50bcf841fc663486dac875516fea0a72afeb29d87d851f)}),
 	(Package {.name = "shadow-subids" .url = "https://dl-cdn.alpinelinux.org/alpine/v3.23/community/x86_64/shadow-subids-4.18.0-r0.apk" .hash = (B256 @dba2556ce07825e4da14383e40968f4569b89b69c558f2589e005761a46d121e)}),
 	(Package {.name = "skalibs-libs" .url = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/skalibs-libs-2.14.4.0-r0.apk" .hash = (B256 @1f502dd6a2a69609fbecde4bbf1684cfc8aac0130275a9746fcd907f209ec4d7)}),
-	(Package {.name = "sqlite-libs" .url = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/sqlite-libs-3.53.4-r0.apk" .hash = (B256 @414be12c879052f4614a42a10fc12af67a88ba49e8e1e33f78cd9ddbbdb13fee)}),
+	(Package {.name = "sqlite-libs" .url = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/sqlite-libs-3.54.1-r1.apk" .hash = (B256 @803006cf2eb4bd494858afa517a04aeffa5a15073b77dfae4d7880a27350ecc9)}),
 	(Package {.name = "utmps-libs" .url = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/utmps-libs-0.1.3.1-r0.apk" .hash = (B256 @8fd3aaf2c4cafd744c844eeabaea52d6dbd2b801d568eaadf4392611f48aa65e)}),
 	(Package {.name = "zstd-libs" .url = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/zstd-libs-1.6.0-r1.apk" .hash = (B256 @6b4ba996d4d41a361bd7d1fd2cd0fedd2436d3cec5fc944d7b489ad7f5621960)}),
 ])))

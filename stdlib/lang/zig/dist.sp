@@ -34,39 +34,15 @@ topDir = \(platform: Platform, ver: Version) String {
 	(#flatten (#list ["zig-", platform.arch, "-", platform.os, "-", ver.tag]))
 }
 
-/// mirrors are the community mirror base URLs, in the order the download tries
-/// them. These are the mirrors listed at
-/// https://ziglang.org/download/community-mirrors.txt with the tarball's file
-/// name removed, so the URL for a mirror is {mirror}/{tarballName}.
-mirrors = ((#List String) [
-	"https://pkg.hexops.org/zig",
-	"https://zigmirror.hryx.net/zig",
-	"https://zig.linus.dev/zig",
-	"https://zig.squirl.dev/zig",
-	"https://zig.mirror.mschae23.de/zig",
-	"https://ziglang.freetls.fastly.net",
-	"https://zig.tilok.dev",
-	"https://zig-mirror.tsimnet.eu/zig",
-	"https://zig.karearl.com/zig",
-	"https://pkg.earth/zig",
-	"https://fs.liujiacai.net/zigbuilds",
-	"https://zigmirror.com",
-	"https://zig.chainsafe.dev",
-	"https://zig.savalione.com",
-	"https://zig.bcr.ist/zig",
-	"https://zig.vortan.dev/zig",
-])
+/// downloadBase is Zig's official release download root. Released tarballs
+/// live at {downloadBase}/{tag}/{tarballName}. Unlike the community mirror
+/// list, which churns as volunteer mirrors appear and disappear, the official
+/// versioned release path is stable, so it is the only source pinned here.
+downloadBase = (String "https://ziglang.org/download")
 
-mkurl = \(mirror: String, file: String) String {
-	(#concat (#concat mirror "/") file)
-}
-
-/// mkurls builds the per-mirror tarball URLs by mapping "/" ++ filename over
-/// each mirror base.
-mkurls = \(filename: String) (#List String) {
-	(#map mirrors \(mirror: String) String {
-		(mkurl mirror filename)
-	})
+/// downloadUrl is the official release tarball URL for `platform` and `ver`.
+downloadUrl = \(platform: Platform, ver: Version) String {
+	(#flatten (#list [downloadBase, "/", ver.tag, "/", (tarballName platform ver)]))
 }
 
 /// dist downloads the Zig distribution pinned by `ctx` (ctx.platform and
@@ -74,13 +50,13 @@ mkurls = \(filename: String) (#List String) {
 /// then re-roots it so its top-level directory (e.g.
 /// "zig-x86_64-linux-0.17.0") becomes the container root.
 /// The archive is xz-compressed, so `download.tree` is told to decompress it
-/// before unpacking the tar. Each mirror is tried in order until the
-/// tarball's sha256 matches the pinned hash. The zig toolchain is fully
+/// before unpacking the tar. The tarball's sha256 is verified against the
+/// pinned hash. The zig toolchain is fully
 /// self-contained (a statically-linked `zig` binary plus its bundled lib/), so
 /// this re-rooted tree is all a container needs to run zig.
 .dist = \(ctx: Ctx) b.FS {
 	archive = (b.downloadTree ctx.jc {
-		.urls        = (mkurls (tarballName ctx.platform ctx.version))
+		.urls        = [(downloadUrl ctx.platform ctx.version)]
 		.hash        = ctx.version.hash
 		.algo        = b.HashAlgo.SHA256
 		.format      = b.ArchiveFormat.TAR

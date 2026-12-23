@@ -40,8 +40,8 @@ kernelHash = (B256 @d85f99f955785774eb3630523011ea625e12f07f90bffa0cdbf2fe14f3bb
 /// busybox package used for both the guest initramfs and the minimal guest
 /// root. busybox supplies sh and the utilities an init script needs without a
 /// libc or the rest of a distribution rootfs.
-busyboxStaticURL  = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/busybox-static-1.37.0-r33.apk"
-busyboxStaticHash = (B256 @f853c33a50f117a2f60ea40eb5cb3c9b55b2e85e2cb415202deeec953bd26be2)
+busyboxStaticURL  = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/busybox-static-1.37.0-r34.apk"
+busyboxStaticHash = (B256 @60c7d4e8d9e4db18d4cc19c9765452c940697a39a75d1d540ce36688b24347dc)
 
 /// busybox returns the static busybox executable as a flat single-file FS.
 .busybox = \(jc: build.JobCtx) build.FS {

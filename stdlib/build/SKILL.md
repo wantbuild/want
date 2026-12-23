@@ -98,8 +98,8 @@ Inside `.do`, with `ctx: build.Ctx` and the `build` import:
 
 ```spore
 tree = (build.downloadTree ctx.jobs {
-	.urls = ["https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz"]
-	.hash = @17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c
+	.urls = ["https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz"]
+	.hash = @9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
 	.algo = build.HashAlgo.SHA256
 	.format = build.ArchiveFormat.TAR
 	.compression = build.CompressionFormat.GZIP
