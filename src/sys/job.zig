@@ -13,6 +13,7 @@ const Ctx = @import("ctx.zig");
 const myc = @import("mycelium");
 const myccanon = @import("myccanon");
 const stores = @import("stores");
+const zigcelium = @import("zigcelium");
 
 /// ClaimError is what acquiring a resource claim can fail with: cancellation
 /// while blocked, a request larger than the job's budget, or a request an
@@ -668,15 +669,31 @@ pub const Job = struct {
         const w = &aw.writer;
         w.print("job done: created_at={d} err: ", .{created_at}) catch return;
 
-        // The err is a Failure (product of code/message/trace strings), so it
-        // must be resolved against the live system store. Best-effort: if the
-        // pretty print fails, fall back to the compact reference form.
+        // Render only the recognized human-readable failure shapes (the plain
+        // Failure product and string payloads). Never pretty-print an arbitrary
+        // AnyValue here: structured payloads belong in the job record, not in
+        // the log.
+        const io = self.system.io;
         const ro = self.system.store.rw().ro();
         var arena = std.heap.ArenaAllocator.init(self.system.alloc);
         defer arena.deinit();
-        myc.print.AnyValue(w, self.system.io, arena.allocator(), ro, err_val) catch {
-            myc.print.AnyValueLog(w, err_val) catch return;
-        };
+        const a = arena.allocator();
+        const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+        if (zigcelium.unwrapAnyValue(PlainFailure, io, a, ro, err_val)) |f| {
+            if (f.code.len > 0 and f.message.len > 0) {
+                w.print("{s}: {s}", .{ f.code, f.message }) catch return;
+            } else if (f.message.len > 0) {
+                w.writeAll(f.message) catch return;
+            } else if (f.code.len > 0) {
+                w.writeAll(f.code) catch return;
+            } else {
+                w.writeAll("error") catch return;
+            }
+        } else |_| if (zigcelium.unwrapAnyValue([]const u8, io, a, ro, err_val)) |msg| {
+            w.writeAll(msg) catch return;
+        } else |_| {
+            w.writeAll("job failed") catch return;
+        }
 
         const msg = aw.toOwnedSlice() catch return;
         defer self.system.alloc.free(msg);

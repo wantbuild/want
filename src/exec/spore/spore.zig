@@ -1127,6 +1127,36 @@ test "spore.build qualifies diagnostics from an imported package" {
     try std.testing.expect(std.mem.indexOf(u8, rendered.written(), ".real = missing") != null);
 }
 
+test "spore.renderTaskFailure renders plain failures and strings, not arbitrary values" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+    const ro = store.ro();
+
+    const Plain = struct { code: []const u8, message: []const u8, trace: []const u8 };
+    const failure = try exec_root.task_marshaller.makeAnyValue(Plain, io, store.wo(), .{
+        .code = "PlanFailed",
+        .message = "WANT:1:1-1:2: undefined symbol 'x'",
+        .trace = "",
+    });
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try std.testing.expect(try spore.renderTaskFailure(io, alloc, ro, failure, &out.writer, .{}));
+    try std.testing.expectEqualStrings("PlanFailed: WANT:1:1-1:2: undefined symbol 'x'", out.written());
+
+    out.clearRetainingCapacity();
+    const text = try zigcelium.makeAnyValue([]const u8, io, store.wo(), @as([]const u8, "boom-message"));
+    try std.testing.expect(try spore.renderTaskFailure(io, alloc, ro, text, &out.writer, .{}));
+    try std.testing.expectEqualStrings("boom-message", out.written());
+
+    out.clearRetainingCapacity();
+    const StructValue = struct { a: u32, b: []const u8 };
+    const opaque_value = try exec_root.task_marshaller.makeAnyValue(StructValue, io, store.wo(), .{ .a = 7, .b = "x" });
+    try std.testing.expect(!try spore.renderTaskFailure(io, alloc, ro, opaque_value, &out.writer, .{}));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
 test "spore.run spawns a compile child and an mvm.apply child" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

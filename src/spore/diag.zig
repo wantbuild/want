@@ -255,9 +255,20 @@ pub fn renderParseDiagnostics(
     }
 }
 
-/// renderTaskFailure checks whether `value` is a spore CompileFailure task
-/// result. If it is, renders it to `w` and returns true; otherwise returns
-/// false so the caller can fall back to its generic error printer.
+/// Failure is the plain application-error shape carried by many task results:
+/// a product of three strings.
+const PlainFailure = struct {
+    code: []const u8,
+    message: []const u8,
+    trace: []const u8,
+};
+
+/// renderTaskFailure renders a task's error payload in a human-readable form
+/// and returns true when it recognizes the payload: a spore CompileFailure
+/// (rendered as source diagnostics), a plain Failure (code and message), or a
+/// string payload (such as a panic message). It never pretty-prints arbitrary
+/// values; unrecognized payloads return false so the caller can report a
+/// generic error.
 pub fn renderTaskFailure(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -269,16 +280,34 @@ pub fn renderTaskFailure(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const cf = zigcelium.unwrapAnyValue(CompileFailure, io, a, ro, value) catch return false;
-    if (cf.diagnostics.len == 0) {
-        if (cf.code.len > 0) try w.writeAll(cf.code);
+    if (zigcelium.unwrapAnyValue(CompileFailure, io, a, ro, value)) |cf| {
+        if (cf.diagnostics.len == 0) {
+            if (cf.code.len > 0) try w.writeAll(cf.code);
+            return true;
+        }
+        for (cf.diagnostics, 0..) |d, i| {
+            if (i > 0) try w.writeByte('\n');
+            try renderOne(w, cf.files, d.msg, d.file, d.line_beg, d.col_beg, d.line_end, d.col_end, opts);
+        }
         return true;
-    }
-    for (cf.diagnostics, 0..) |d, i| {
-        if (i > 0) try w.writeByte('\n');
-        try renderOne(w, cf.files, d.msg, d.file, d.line_beg, d.col_beg, d.line_end, d.col_end, opts);
-    }
-    return true;
+    } else |_| {}
+    if (zigcelium.unwrapAnyValue(PlainFailure, io, a, ro, value)) |f| {
+        if (f.code.len > 0 and f.message.len > 0) {
+            try w.print("{s}: {s}", .{ f.code, f.message });
+        } else if (f.message.len > 0) {
+            try w.writeAll(f.message);
+        } else if (f.code.len > 0) {
+            try w.writeAll(f.code);
+        } else {
+            try w.writeAll("error");
+        }
+        return true;
+    } else |_| {}
+    if (zigcelium.unwrapAnyValue([]const u8, io, a, ro, value)) |msg| {
+        try w.writeAll(msg);
+        return true;
+    } else |_| {}
+    return false;
 }
 
 fn renderOne(

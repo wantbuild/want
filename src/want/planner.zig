@@ -771,16 +771,24 @@ fn awaitDep(self: *Self, dep: models.Dep, id: sys.Ctx.JobHandle) !wantfs.Segment
 }
 
 /// reportDepFailure logs one failed dep job's Failure value into the pass's
-/// diagnostics: its code and message when the payload unwraps, else just the
-/// dep's name.
+/// diagnostics in human-readable form: spore compile failures render as source
+/// diagnostics, plain Failures and string payloads as their message. Unknown
+/// structured payloads are not pretty-printed.
 fn reportDepFailure(self: *Self, dep: models.Dep, val: myc.AnyValue) !void {
     const io = self.jc.io;
     var arena = std.heap.ArenaAllocator.init(self.jc.allocator);
     defer arena.deinit();
-    const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
-    if (exec.task_marshaller.unwrapAnyValue(PlainFailure, io, arena.allocator(), self.jc.store.ro(), val)) |f| {
-        try self.report("plan: dep \"{s}\" failed: {s}: {s}", .{ dep.name, f.code, f.message });
-    } else |_| {
+    const a = arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    if (spore.renderTaskFailure(io, self.jc.allocator, self.jc.store.ro(), val, &out.writer, .{}) catch false) {
+        const text = std.mem.trim(u8, out.written(), " \t\r\n");
+        if (text.len == 0) {
+            try self.report("plan: dep \"{s}\" failed", .{dep.name});
+        } else {
+            try self.report("plan: dep \"{s}\" failed: {s}", .{ dep.name, text });
+        }
+    } else {
         try self.report("plan: dep \"{s}\" failed", .{dep.name});
     }
 }

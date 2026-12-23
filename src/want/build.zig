@@ -1637,18 +1637,23 @@ pub const Build = struct {
         self.target_cond.broadcast(io);
     }
 
-    /// logFailure logs a failed job's err payload: its marshalled Failure (a
-    /// plain struct of three strings) when it unwraps.
+    /// logFailure logs a failed job's err payload in human-readable form:
+    /// spore compile failures render as diagnostics, plain Failures and string
+    /// payloads as their message. Unrecognized structured payloads are reported
+    /// generically, never pretty-printed.
     fn logFailure(self: *Build, comptime what: []const u8, id: sys.Ctx.JobHandle, val: myc.AnyValue) void {
+        if (comptime builtin.is_test) return;
         const io = self.jc.io;
-        const alloc = self.jc.allocator;
-        const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
-        if (exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, self.jc.store.ro(), val)) |fail| {
-            defer alloc.free(fail.code);
-            defer alloc.free(fail.message);
-            defer alloc.free(fail.trace);
-            logErr(what ++ " job {d} failed: {s}: {s}", .{ id, fail.code, fail.message });
-        } else |_| {
+        var out: std.Io.Writer.Allocating = .init(self.jc.allocator);
+        defer out.deinit();
+        if (spore.renderTaskFailure(io, self.jc.allocator, self.jc.store.ro(), val, &out.writer, .{}) catch false) {
+            const text = std.mem.trim(u8, out.written(), " \t\r\n");
+            if (text.len == 0) {
+                logErr(what ++ " job {d} failed", .{id});
+            } else {
+                logErr(what ++ " job {d} failed: {s}", .{ id, text });
+            }
+        } else {
             logErr(what ++ " job {d} failed", .{id});
         }
     }

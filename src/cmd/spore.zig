@@ -96,7 +96,19 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     defer session.deinit();
     var build_diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer build_diags.deinit();
-    _ = try session.build(io, v.target, &build_diags);
+    _ = session.build(io, v.target, &build_diags) catch |err| switch (err) {
+        error.CompileFailed => {
+            var buf: std.Io.Writer.Allocating = .init(allocator);
+            defer buf.deinit();
+            build_diags.renderTo(&buf.writer, .{ .fallback_file = v.target }) catch {
+                std.log.err("{s}: failed to compile", .{v.target});
+                std.process.exit(1);
+            };
+            std.log.err("{s}: failed to compile:\n{s}", .{ v.target, buf.written() });
+            std.process.exit(1);
+        },
+        else => return err,
+    };
 
     const files = try srcs[0].import(io, allocator, v.target);
     defer {
@@ -156,9 +168,9 @@ fn testCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
             false => try printTestResults(w, io, bsys, store, ok.value),
         },
         .err => |value| {
+            try w.writeAll("error: ");
             if (!try spore.renderTaskFailure(io, bsys.alloc, store, value, w, .{})) {
-                try w.writeAll("error: ");
-                try myc.print.AnyValue(w, io, bsys.alloc, store, value);
+                try w.writeAll("job failed");
             }
         },
     }
@@ -257,9 +269,9 @@ fn run(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     switch (result) {
         .ok => |ok| try myc.print.AnyValue(w, io, bsys.alloc, store, ok.value),
         .err => |value| {
+            try w.writeAll("error: ");
             if (!try spore.renderTaskFailure(io, bsys.alloc, store, value, w, .{})) {
-                try w.writeAll("error: ");
-                try myc.print.AnyValue(w, io, bsys.alloc, store, value);
+                try w.writeAll("job failed");
             }
         },
     }

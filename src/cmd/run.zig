@@ -167,9 +167,9 @@ pub fn run(io: std.Io, bsys: *sys.System, source: Source, path: []const u8, net:
     switch (result) {
         .ok => |ok| try myc.print.AnyValue(w, io, allocator, store, ok.value),
         .err => |value| {
+            try w.writeAll("error: ");
             if (!try spore.renderTaskFailure(io, allocator, store, value, w, .{})) {
-                try w.writeAll("error: ");
-                try myc.print.AnyValue(w, io, allocator, store, value);
+                try w.writeAll("job failed");
             }
         },
     }

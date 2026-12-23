@@ -1375,25 +1375,23 @@ fn deinitSqliteReporter(rep: ?*sqliteout.Reporter) void {
     if (rep) |r| r.deinit();
 }
 
-/// logJobFailure logs a failed build's err payload: its marshalled Failure
-/// (a plain struct of three strings) when it unwraps.
+/// logJobFailure logs a failed build's err payload in human-readable form.
+/// Known payloads (spore compile diagnostics, plain Failure, string) are
+/// rendered; anything else is reported generically rather than dumped.
 fn logJobFailure(system: *sys.System, val: myc.AnyValue) void {
     const ro = system.store.rw().ro();
     var out: std.Io.Writer.Allocating = .init(system.alloc);
     defer out.deinit();
     if (spore.renderTaskFailure(system.io, system.alloc, ro, val, &out.writer, .{}) catch false) {
-        std.log.err("build failed:\n{s}", .{out.written()});
+        const text = std.mem.trim(u8, out.written(), " \t\r\n");
+        if (text.len == 0) {
+            std.log.err("build failed", .{});
+        } else {
+            std.log.err("build failed:\n{s}", .{text});
+        }
         return;
     }
-    const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
-    if (exec.task_marshaller.unwrapAnyValue(PlainFailure, system.io, system.alloc, ro, val)) |fail| {
-        defer system.alloc.free(fail.code);
-        defer system.alloc.free(fail.message);
-        defer system.alloc.free(fail.trace);
-        std.log.err("build failed: {s}: {s}", .{ fail.code, fail.message });
-    } else |_| {
-        std.log.err("build failed", .{});
-    }
+    std.log.err("build failed", .{});
 }
 
 /// printFailedLogs prints the logs of every failing branch of the build tree
@@ -1422,10 +1420,83 @@ fn dumpFailedLogs(io: std.Io, alloc: std.mem.Allocator, root: *sys.Job, w: *std.
     var origins: std.ArrayListUnmanaged(*sys.Job) = .empty;
     _ = try collectFailureOrigins(io, a, root, &origins);
 
-    for (origins.items) |job| try joblogs.printSubtree(io, a, job, null, w);
+    const ro = root.system.store.rw().ro();
+    for (origins.items) |job| {
+        try joblogs.printSubtree(io, a, job, null, w);
+        try printJobFailure(io, a, ro, job, w);
+    }
     if (origins.items.len > 0) {
         try w.print("--- end of failure logs ({d} job(s)) ---\n", .{origins.items.len});
     }
+}
+
+/// printJobFailure writes a failed job's error payload in human-readable form
+/// when it has one, so a failure carried in the result (not a log stream) is
+/// still visible. A spore CompileFailure renders as source diagnostics; other
+/// known Failure/string payloads render as their message. Unrecognized
+/// structured values are not pretty-printed.
+///
+/// A compile child job can carry an unqualified file name (an anonymous
+/// script, or a package member without its package prefix). Walk up the failed
+/// chain to prefer an ancestor's fully qualified failure when there is one.
+fn printJobFailure(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, job: *sys.Job, w: *std.Io.Writer) !void {
+    var cur: ?*sys.Job = job;
+    var best_compile: ?myc.AnyValue = null;
+    var fallback: ?myc.AnyValue = null;
+    var steps: usize = 0;
+    while (cur) |j| : (cur = j.parent) {
+        if (steps >= 8) break;
+        steps += 1;
+        const info = j.info();
+        const d = switch (info.state) {
+            .done => |d| d,
+            else => break,
+        };
+        const res = d.result catch |err| {
+            try w.print("error: {s}\n", .{@errorName(err)});
+            return;
+        };
+        const val = switch (res) {
+            .ok => break,
+            .err => |v| v,
+        };
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        if (!(try spore.renderTaskFailure(io, alloc, ro, val, &out.writer, .{}))) continue;
+        const text = std.mem.trim(u8, out.written(), " \t\r\n");
+        if (text.len == 0) continue;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const is_compile_failure = if (exec.task_marshaller.unwrapAnyValue(spore.CompileFailure, io, arena.allocator(), ro, val)) |_| true else |_| false;
+        if (is_compile_failure) {
+            // Prefer the outermost compile failure (its session has qualified
+            // the source file names) but keep climbing in case a plan failure
+            // carries the rendered diagnostics.
+            best_compile = val;
+            if (std.mem.indexOf(u8, text, "<spore>:") != null) {
+                if (fallback == null) fallback = val;
+            }
+            continue;
+        }
+        if (std.mem.indexOf(u8, text, "<spore>:") != null) {
+            if (fallback == null) fallback = val;
+            continue;
+        }
+        try w.print("error: {s}\n", .{text});
+        return;
+    }
+    if (best_compile orelse fallback) |val| {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        if (try spore.renderTaskFailure(io, alloc, ro, val, &out.writer, .{})) {
+            const text = std.mem.trim(u8, out.written(), " \t\r\n");
+            if (text.len > 0) {
+                try w.print("error: {s}\n", .{text});
+                return;
+            }
+        }
+    }
+    try w.writeAll("error: job failed\n");
 }
 
 /// collectFailureOrigins appends every failed job with no failed descendant
@@ -1823,6 +1894,41 @@ test "dumpFailedLogs skips successful jobs and empty streams" {
     defer out.deinit();
     try dumpFailedLogs(io, alloc, job, &out.writer);
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+test "dumpFailedLogs renders spore compile diagnostics instead of raw values" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
+    defer system.deinit();
+
+    const rw = system.store.rw();
+    var w = try wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    try w.putFile(io, "mod/app.sp", 0o100644, ".bad = missing\n");
+    const root = try w.flush(io);
+
+    const task = exec.spore.BuildTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod" };
+    const stask = sys.Task{
+        .op_name = try myccanon.SmallString.init(exec.spore.OP_BUILD),
+        .input = try exec.task_marshaller.makeAnyValue(exec.spore.BuildTask, io, rw.wo(), task),
+    };
+    const spawned = try system.spawn(rw.ro(), stask);
+    _ = spawned[1].await() catch {};
+
+    var out = std.Io.Writer.Allocating.init(alloc);
+    defer out.deinit();
+    try dumpFailedLogs(io, alloc, spawned[1], &out.writer);
+
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "mod/app.sp:1:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "undefined symbol") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, ".bad = missing") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "0x") == null);
 }
 
 test "parseBuildArgs parses flags, secrets, and positionals" {
