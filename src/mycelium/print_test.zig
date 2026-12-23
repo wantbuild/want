@@ -84,6 +84,17 @@ test "print: list of integers" {
     try expectPrint(alloc, &store, av, "[1, 2, 3]");
 }
 
+test "print: bit-packed list of narrow elements" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+    const l = try values.List(u3).initPacked(std.testing.io, alloc, store.wo(), &.{ 1, 2, 3, 4, 5 });
+    const av = try values.AnyValue.init(values.List(u3), std.testing.io, store.wo(), l);
+    try expectPrint(alloc, &store, av, "[1, 2, 3, 4, 5]");
+}
+
 fn expectLog(alloc: std.mem.Allocator, av: values.AnyValue, expected: []const u8) !void {
     var sw = std.Io.Writer.Allocating.init(alloc);
     defer sw.deinit();

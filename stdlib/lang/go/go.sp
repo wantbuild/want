@@ -551,8 +551,10 @@ Pin = (#Struct {
 	.disk   = b.FS
 })
 
-/// modFetchScript is the shell command inside the fetch root.
-modFetchScript = (String "exec /usr/local/go/bin/go mod download")
+/// modFetchScript is the shell command inside the fetch root. Transient
+/// network failures (TLS handshake timeouts, resets) are retried; the
+/// captured module cache is still verified against the caller's pinned hash.
+modFetchScript = (String "i=0; while ! /usr/local/go/bin/go mod download; do i=$((i+1)); if [ $i -ge 3 ]; then exit 1; fi; sleep 1; done")
 
 /// fetchScript assembles the fetch VM's /run.sh with the fixed fetch
 /// environment and the caller's environment overrides.

@@ -110,8 +110,9 @@ pkgAt = \(p: GoPlugin) String {
 /// delimited by double quotes).
 installScript = \(p: GoPlugin) String {
 	(#flatten (#list [
-		"echo 'nameserver 1.1.1.1' > /etc/resolv.conf; exec /usr/local/go/bin/go install ",
+		"echo 'nameserver 1.1.1.1' > /etc/resolv.conf; i=0; while ! /usr/local/go/bin/go install ",
 		(pkgAt p),
+		"; do i=$((i+1)); if [ $i -ge 3 ]; then exit 1; fi; sleep 1; done",
 	]))
 }
 
@@ -165,8 +166,11 @@ fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 		.stdout  = (linux.outputLog)
 	})
 	// A failed fetch must fault here, not return a partial tree whose hash
-	// only fails later: the exit code is the fetch's primary result.
-	_ = (checkExit (res 0))
+	// only fails later: the exit code is the fetch's primary result. Use the
+	// Go package's checkExit: the unqualified `checkExit` would resolve to
+	// the sibling protobuf.sp export and misreport a failed plugin install as
+	// a protoc failure.
+	_ = (go.checkExit (res 0))
 
 	((res 1) 1)
 }

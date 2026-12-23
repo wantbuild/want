@@ -113,15 +113,15 @@ pub const Printer = struct {
             return printString(self.w, blob);
         }
 
-        // Elements are packed back-to-back at byte granularity.
+        // Elements are packed bit-tight, so an element may start mid-byte.
         const elem_bits = try self.bitSize(l.elem);
-        const elem_bytes = (elem_bits + 7) / 8;
         const blob = try self.loadBlob(lst.ref.cid);
         defer self.alloc.free(blob);
         try self.w.writeAll("[");
         for (0..lst.len) |i| {
             if (i != 0) try self.w.writeAll(", ");
-            const elem = blob[@as(usize, i) * elem_bytes ..][0..elem_bytes];
+            const elem = try sliceBits(self.alloc, blob, i * elem_bits, elem_bits);
+            defer self.alloc.free(elem);
             try self.printValue(l.elem, elem, depth);
         }
         try self.w.writeAll("]");
@@ -174,7 +174,8 @@ pub const Printer = struct {
 
     fn printAnyValueInner(self: *Printer, data: []const u8, depth: usize) anyerror!void {
         const cid = readCID(data);
-        const at = readAnyType(data[any_value_type_off..]);
+        const type_data = if (data.len > any_value_type_off) data[any_value_type_off..] else &.{};
+        const at = readAnyType(type_data);
         const inner = try self.loadBlob(cid);
         defer self.alloc.free(inner);
         try self.printValue(at, inner, depth);
@@ -188,7 +189,8 @@ pub const Printer = struct {
     fn printType2(self: *Printer, data: []const u8) anyerror!void {
         var t2: types.Type2 = undefined;
         @memset(std.mem.asBytes(&t2), 0);
-        @memcpy(std.mem.asBytes(&t2)[0..4], data[0..4]);
+        const n = @min(4, data.len);
+        @memcpy(std.mem.asBytes(&t2)[0..n], data[0..n]);
         try self.w.print("<type {s}", .{@tagName(t2.code)});
         if (t2.data != 0) try self.w.print(" {d}", .{t2.data});
         try self.w.writeAll(">");
@@ -298,7 +300,8 @@ fn readAnyType(data: []const u8) values.AnyType {
     var at: values.AnyType = undefined;
     @memset(std.mem.asBytes(&at), 0);
     const tight = comptime (@bitSizeOf(values.AnyType) + 7) / 8;
-    @memcpy(std.mem.asBytes(&at)[0..tight], data[0..tight]);
+    const n = @min(tight, data.len);
+    @memcpy(std.mem.asBytes(&at)[0..n], data[0..n]);
     return at;
 }
 
@@ -310,6 +313,7 @@ fn tagBits(n: usize) usize {
 }
 
 fn sliceBits(alloc: std.mem.Allocator, value: []const u8, bit_offset: usize, bit_count: usize) ![]u8 {
+    if (bit_count > 0 and (bit_offset + bit_count - 1) / 8 >= value.len) return error.TruncatedValue;
     const out = try alloc.alloc(u8, (bit_count + 7) / 8);
     @memset(out, 0);
     for (0..bit_count) |i| {
@@ -324,6 +328,7 @@ fn readBits(value: []const u8, bit_offset: usize, bit_count: usize) u256 {
     var out: u256 = 0;
     for (0..bit_count) |i| {
         const si = bit_offset + i;
+        if (si / 8 >= value.len) break;
         const bit: u256 = (value[si / 8] >> @intCast(si % 8)) & 1;
         out |= bit << @intCast(i);
     }

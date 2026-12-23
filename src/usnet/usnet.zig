@@ -691,7 +691,8 @@ const Proxy = struct {
         try epollAdd(self.epfd, fd, linux.EPOLL.IN | linux.EPOLL.OUT | linux.EPOLL.ET);
 
         // Optimistically complete the handshake; host connect finishes async.
-        try self.sendTcpFlags(f, TCP_SYN | TCP_ACK, isn, f.rcv_nxt);
+        // The SYN-ACK is sent by handleTcp's SYN branch so a new connection
+        // does not emit the reply twice.
         return f;
     }
 
