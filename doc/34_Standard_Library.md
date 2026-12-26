@@ -127,12 +127,11 @@ The remaining packages are summarized below. Each package directory has a
 | `os/linux/dist/debian` | Pinned Debian root filesystem and CA roots. |
 | `os/linux/dist/arch` | Pinned Arch root filesystem and pacman package builder. |
 | `os/linux/dist/appimage` | Builds AppImages from an AppDir with a pinned runtime and tools. |
-| `os/linux/podman` | Runs containers and multi-service stacks in an Alpine podman VM. |
+| `os/linux/podman` | Pulls and unpacks OCI images with pinned umoci; runs containers and multi-service stacks in an Alpine podman VM. |
 | `os/dnu` | Spore bindings for dnu guests: sandbox images and usermode VM tasks. |
 | `os/dnu/linuxemu` | Linux guest runner configuration, mounts, and usermode VM task helpers. |
 | `os/dnu/linuxemu/testutil` | Zig-in-linuxemu guest test helper. |
 | `com/cloudflare` | Cloudflare Pages deployment guest and API helpers. |
-| `com/docker` | Pulls, unpacks, and publishes OCI images; pinned umoci. |
 | `com/github` | GitHub release asset upload guest and API helpers. |
 | `db/postgres` | Pinned PostgreSQL server image helpers. |
 | `db/redis` | Pinned Redis server image helpers. |

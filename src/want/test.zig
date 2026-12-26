@@ -37,7 +37,7 @@ test "want stdlib is embedded and every .sp package parses" {
     try std.testing.expect(obj.contains("build/build.sp"));
     try std.testing.expect(obj.contains("build/fs.sp"));
     try std.testing.expect(obj.contains("os/linux/linux.sp"));
-    try std.testing.expect(obj.contains("com/docker/docker.sp"));
+    try std.testing.expect(obj.contains("os/linux/podman/oci.sp"));
     try std.testing.expect(obj.contains("lang/zig/zig.sp"));
 
     // Every embedded .sp package must parse cleanly. Non-.sp files (future
@@ -70,11 +70,18 @@ test "want stdlib is importable from the want module via the spore Source" {
     // The want module exposes the embedding as a spore JSONSource; importing
     // a package through it is exactly the path `run` will use.
     const src = want.STDLIB.source();
-    const fs_files = try src.import(std.testing.io, alloc, "com/docker");
+    const fs_files = try src.import(std.testing.io, alloc, "os/linux/podman");
     // A dir listing can only grow as split files land in a package, so only
-    // check a floor (and that the canonical file is present).
-    try std.testing.expect(fs_files.len >= 1);
-    try std.testing.expectEqualStrings("docker.sp", fs_files[0].name);
+    // check a floor (and that the canonical files are present).
+    try std.testing.expect(fs_files.len >= 4);
+    var saw_podman = false;
+    var saw_oci = false;
+    for (fs_files) |f| {
+        if (std.mem.eql(u8, f.name, "podman.sp")) saw_podman = true;
+        if (std.mem.eql(u8, f.name, "oci.sp")) saw_oci = true;
+    }
+    try std.testing.expect(saw_podman);
+    try std.testing.expect(saw_oci);
 
     const build_files = try src.import(std.testing.io, alloc, "build");
     try std.testing.expect(build_files.len >= 3);

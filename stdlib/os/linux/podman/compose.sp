@@ -10,7 +10,7 @@ modloopHash = (B256 @28c3943aa20e9bb4c6ebafecea620d896faa9e51b4eb65b8513d5f7b848
 
 /// ComposeSpec is a multi-container run inside one Alpine VM guest. Services
 /// share an isolated podman bridge network and resolve each other by service
-/// name. Images are OCI layouts, e.g. from docker.pull or podman.buildImage.
+/// name. Images are OCI layouts, e.g. from podman.pull or podman.buildImage.
 .ComposeSpec = (#Struct {.services = (#List Service)})
 
 /// Service is one container in a compose run.

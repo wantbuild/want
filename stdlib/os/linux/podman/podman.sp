@@ -97,7 +97,7 @@ packageTree = \(jc: build.JobCtx, p: Package) build.FS {
 })
 
 /// RunArgs is a container run. `image` is an OCI image layout directory (as
-/// produced by docker.pull); `args` is the container command line. `env` holds
+/// produced by podman.pull); `args` is the container command line. `env` holds
 /// KEY=VALUE entries, `wd` the container working directory ("" means "/"),
 /// `mounts` read-only input mounts, and `output` a container directory path:
 /// when non-empty, a writable virtiofs share is bind-mounted there and its

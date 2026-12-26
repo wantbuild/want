@@ -42,7 +42,7 @@ lambda
 ==================
 
 \(ctx: build.Ctx) AnyValue {
-  (let image (docker.pull ctx imageURL))
+  (let image (podman.pull ctx imageURL))
 }
 
 ---

@@ -1,5 +1,5 @@
 build  = (#import "build")
-docker = (#import "com/docker")
+podman = (#import "os/linux/podman")
 
 /// debian.sp pins the Debian base image the build containers run on and
 /// encapsulates pulling and unpacking it, so callers never spell out the
@@ -21,7 +21,7 @@ digest = \() B256 {@5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2
 /// image pulls the pinned Debian image through the download executor,
 /// returning it as a read-only OCI layout FS.
 image = \(jc: build.JobCtx) build.FS {
-	(docker.pull jc {
+	(podman.pull jc {
 		.url  = "https://ghcr.io/v2/"
 		.repo = "rblaine95/debian"
 		.algo = "sha256"
@@ -32,13 +32,13 @@ image = \(jc: build.JobCtx) build.FS {
 /// rootfs materializes the image's root filesystem as a wantfs tree by
 /// unpacking the OCI layout inside a throwaway container.
 .rootfs = \(jc: build.JobCtx) build.FS {
-	(docker.rootfs jc (image jc))
+	(podman.rootfs jc (image jc))
 }
 
 /// rootfsWith is rootfs under an explicit ceiling, so a smoke that budget
 /// itself does not hand the rootfs unpack the whole machine.
 .rootfsWith = \(jc: build.JobCtx, budget: build.Cost) build.FS {
-	(docker.rootfsWith jc budget (image jc))
+	(podman.rootfsWith jc budget (image jc))
 }
 
 /// fileAt pulls a single file out of the image's rootfs.

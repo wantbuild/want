@@ -1,5 +1,5 @@
-// Pull a container image and run a command inside it. docker.pull fetches the
-// image by manifest digest through the download executor, docker.rootfs
+// Pull a container image and run a command inside it. podman.pull fetches the
+// image by manifest digest through the download executor, podman.rootfs
 // unpacks it into a root filesystem, and linux.amd64 executes its shell with
 // that rootfs as /. The container has no network; its output is captured back
 // into the build.
@@ -7,7 +7,7 @@
 // The target's output is the captured release file (the derived output name
 // "build", so the result lands at example/docker-run/build).
 build  = (#import "want:build")
-docker = (#import "want:com/docker")
+podman = (#import "want:os/linux/podman")
 linux  = (#import "want:os/linux")
 
 // scriptBudget bounds the cat container: it only reads a version file, so two
@@ -19,7 +19,7 @@ scriptBudget = (build.Cost {
 })
 
 // The pinned image: the amd64 manifest digest of docker.io/library/alpine
-// 3.23. docker.pull does not filter a multi-arch index by architecture, so
+// 3.23. podman.pull does not filter a multi-arch index by architecture, so
 // pin the per-arch manifest digest rather than the tag's index digest. Moving
 // the pin is an edit to this file.
 digest = (B256 @1f3591b8a02ea153f41c5bba878ad477f63ab3d19349762cb77504db02a23e15)
@@ -32,13 +32,13 @@ script = "set -e; cat /etc/alpine-release > /out/release.txt; echo 'hello from a
 
 .do = \(ctx: build.Ctx) build.FS {
 	jc     = ctx.jobs
-	img    = (docker.pull jc {
+	img    = (podman.pull jc {
 		.url  = "https://registry-1.docker.io/v2/"
 		.repo = "library/alpine"
 		.algo = "sha256"
 		.hash = digest
 	})
-	rootfs = (docker.rootfs jc img)
+	rootfs = (podman.rootfs jc img)
 	// The unpacked rootfs is /: a read-only lower layer, with a small tmpfs
 	// taking its writes; /out captures the files the script produces. The
 	// container only cats a version file, so it runs under scriptBudget.

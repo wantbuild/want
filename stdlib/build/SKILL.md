@@ -117,7 +117,7 @@ For dependency managers, prefer their language skill's checked fetch helper.
 `build.downloadChecked` runs a custom fetch with a network capability and
 verifies the returned filesystem's dirhash/BLAKE3 fingerprint. Review changes
 before updating pins; do not blindly accept an unexpected checksum.
-See also [Git](./../git/SKILL.md) and [OCI images](./../com/docker/SKILL.md).
+See also [Git](./../git/SKILL.md) and [OCI images](./../os/linux/podman/SKILL.md).
 
 ## Bound resource use and spawn a child job
 
@@ -165,7 +165,7 @@ paths = (#import "want:build/paths")
 Keep the existing `.deps` export. Parameter names must be unique across secret
 and HTTP-client flags. The sink reads its typed ports from `ctx.env`; missing
 grants fail a publish before targets run. See the complete
-[OCI sink recipe](./../com/docker/SKILL.md#publish-an-oci-image).
+[OCI sink recipe](./../os/linux/podman/SKILL.md#publish-an-oci-image).
 
 ```sh
 want build image --publish --secrets registry:/secure/registry.sp

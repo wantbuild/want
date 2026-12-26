@@ -27,7 +27,7 @@
 /// to push, and the credentials port. `url` is the registry base URL
 /// including its /v2/ API path; `repo` is the repository path; `image` is a
 /// layout (index.json, oci-layout, and blobs/ at its root), the shape
-/// downloadOciImage and docker.pull produce. The field order mirrors the
+/// downloadOciImage and podman.pull produce. The field order mirrors the
 /// host's push_oci_image.PushOCIImageTask, which unwraps it.
 .PushOCIImageTask = (#Struct {
 	.url     = String

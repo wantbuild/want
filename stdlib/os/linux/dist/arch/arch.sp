@@ -1,5 +1,5 @@
 build  = (#import "build")
-docker = (#import "com/docker")
+podman = (#import "os/linux/podman")
 
 /// arch.sp pins the official Arch Linux container image the packaging
 /// containers run on and encapsulates pulling and unpacking it, so callers
@@ -24,7 +24,7 @@ digest = \() B256 {@86092797e32aa19d3f45a831b2873cf557c21c5280e9d197ca7a43c8ea79
 /// image pulls the pinned image through the download executor, returning it
 /// as a read-only OCI layout FS.
 image = \(jc: build.JobCtx) build.FS {
-	(docker.pull jc {
+	(podman.pull jc {
 		.url  = "https://ghcr.io/v2/"
 		.repo = "archlinux/archlinux"
 		.algo = "sha256"
@@ -35,13 +35,13 @@ image = \(jc: build.JobCtx) build.FS {
 /// rootfs materializes the image's root filesystem as a wantfs tree by
 /// unpacking the OCI layout inside a throwaway container.
 .rootfs = \(jc: build.JobCtx) build.FS {
-	(docker.rootfs jc (image jc))
+	(podman.rootfs jc (image jc))
 }
 
 /// rootfsWith is rootfs under an explicit ceiling, so a smoke that budget
 /// itself does not hand the rootfs unpack the whole machine.
 .rootfsWith = \(jc: build.JobCtx, budget: build.Cost) build.FS {
-	(docker.rootfsWith jc budget (image jc))
+	(podman.rootfsWith jc budget (image jc))
 }
 
 /// fileAt pulls a single file out of the image's rootfs.
