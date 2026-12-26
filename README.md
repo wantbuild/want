@@ -28,6 +28,13 @@ Download a binary from the
 [releases page](https://github.com/wantbuild/want/releases/latest) and put it
 on your `PATH`.
 
+Want currently has two dependencies: `qemu` and `git`.
+These executables must be on your PATH.
+QEMU is used for running machine-mode VMs, and all VMs that require emulating another architecture.
+The host system's Git is used for downloads, but not for uploads.
+It is run on the host directly in another process.
+Uploading/pushing dependencies uses a git running inside the build system, with tightly controlled access to credentials.
+
 ### Hello World
 
 Make a directory, initialize a module, and add a target:
