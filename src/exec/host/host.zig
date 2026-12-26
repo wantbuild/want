@@ -49,7 +49,7 @@ pub const Executor = struct {
     /// OP_CSPAWN is the cspawn op name. The admission queue recognizes it to
     /// reserve the job's whole resource ceiling before the job starts (see
     /// Executor.resourcesFor).
-    pub const OP_CSPAWN = "linux.cspawn";
+    pub const OP_CSPAWN = "host.cspawn";
 
     /// ops writes all the supported operations to out
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
@@ -66,7 +66,7 @@ pub const Executor = struct {
         const alloc = arena.allocator();
 
         const taskUnion = try sys.unmarshalTask(
-            .{.{ "cspawn", "linux.cspawn", CSpawnTask }},
+            .{.{ "cspawn", "host.cspawn", CSpawnTask }},
             exec_root.task_marshaller,
             alloc,
             jc.io,
@@ -1111,7 +1111,7 @@ pub const CSpawnResult = struct {
     output: OutputRoot,
 };
 
-// CSpawn is a task for the linux executor
+// CSpawn is a task for the host executor
 // it contains data and resources used to launch an init process in linux.
 pub const CSpawnTask = struct {
     pub const Mount = struct {
@@ -1249,7 +1249,7 @@ fn fsHostPath(io: std.Io, alloc: std.mem.Allocator, f: sys.Capability.FS) ![]con
 pub fn cspawn(io: std.Io, bsys: *sys.System, s: stores.RW, x: CSpawnTask) !struct { sys.FQJobID, *sys.Job } {
     const wo = s.wo();
     const task = sys.Task{
-        .op_name = try myccanon.SmallString.init("linux.cspawn"),
+        .op_name = try myccanon.SmallString.init("host.cspawn"),
         .input = try exec_root.task_marshaller.makeAnyValue(CSpawnTask, io, wo, x),
     };
     return try bsys.spawn(s.ro(), task);
@@ -1270,7 +1270,7 @@ pub fn createHostPathMountSrc(s: *sys.System, p: []const u8, perm: enum { host_r
     return .{ .port = mport };
 }
 
-/// taskUsesCache reports whether a linux.cspawn task declares any `cache`
+/// taskUsesCache reports whether a host.cspawn task declares any `cache`
 /// mount. Such a task is non-hermetic: its result may depend on state that
 /// persists across runs, so it must not be served from (or stored in) the
 /// executor's result cache. The input is decoded into a scratch arena; an
@@ -1280,7 +1280,7 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const t = sys.unmarshalTask(
-        .{.{ "cspawn", "linux.cspawn", CSpawnTask }},
+        .{.{ "cspawn", "host.cspawn", CSpawnTask }},
         exec_root.task_marshaller,
         arena.allocator(),
         io,
@@ -1305,6 +1305,6 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
 
 test {
     std.testing.refAllDecls(@This());
-    _ = @import("linux_test.zig");
+    _ = @import("host_test.zig");
     _ = @import("../cache_dir.zig");
 }

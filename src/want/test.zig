@@ -197,10 +197,10 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     try expectSameAnyType(fs_at, host_fs);
 
     // The CSpec/CSpawnResult shapes remain mirrored against the host types
-    // used by the legacy linux executor code.
+    // used by the legacy host executor code.
     const cspec_at = try resolveStdlibType(io, alloc, &session, "want:os/linux", "CSpec");
     const host_cspec = try zigcelium.deriveAnyType(
-        exec.task_marshaller.typeOfMarshal(exec.linux.CSpawnTask),
+        exec.task_marshaller.typeOfMarshal(exec.host.CSpawnTask),
         io,
         stores.Null.wo(),
     );
@@ -208,7 +208,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     const csresult_at = try resolveStdlibType(io, alloc, &session, "want:os/linux", "CSpawnResult");
     const host_csresult = try zigcelium.deriveAnyType(
-        exec.task_marshaller.typeOfMarshal(exec.linux.CSpawnResult),
+        exec.task_marshaller.typeOfMarshal(exec.host.CSpawnResult),
         io,
         stores.Null.wo(),
     );

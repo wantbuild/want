@@ -328,7 +328,7 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // `usnet` is the userspace IPv4 stack shared by the linux and vm
+    // `usnet` is the userspace IPv4 stack shared by the host and vm
     // executors. It is standalone (std only), so neither executor depends on
     // the other to give a guest networking.
     const usnet_mod = b.addModule("usnet", .{
@@ -337,7 +337,7 @@ pub fn build(b: *std.Build) void {
     });
 
     // `exec` is the executor module (src/exec/root.zig): the job executors
-    // System drives (linux, mvm, io, spore, want) plus the shared task
+    // System drives (host, mvm, io, spore, want) plus the shared task
     // marshaller and single-flight/cache helpers. It imports `sys`
     // for System/Ctx and `want` for the want executor's Build state; `want`
     // imports it back for the task marshaller, so the two modules form a
@@ -689,17 +689,17 @@ pub fn build(b: *std.Build) void {
 
     // `exec` runs the tests declared inside the exec module itself in one
     // artifact (src/exec/root.zig pulls in every executor's test file, e.g.
-    // linux/linux_test.zig and want/want_test.zig). It embeds the
+    // host/host_test.zig and want/want_test.zig). It embeds the
     // shim/payload binaries, so it depends on `embedded_bins` first.
     //
     // Every executor subsystem is also exposed as its own step and filtered
-    // artifact (`zig build exec-linux`, `zig build exec-mvm`, ...), so a
+    // artifact (`zig build exec-host`, `zig build exec-mvm`, ...), so a
     // focused run recompiles and runs only that subsystem's tests. They are
     // deliberately kept out of the aggregate `exec`/`test` steps: a test
     // compile peaks near 500MB RSS, and running all eight plus the other
     // suites' artifacts exhausts an 8GB machine (observed OOM kills of
     // compiles and flaky container-limit tests). On a larger machine
-    // `zig build exec-linux exec-spore ...` runs several at once.
+    // `zig build exec-host exec-spore ...` runs several at once.
     //
     // The per-subsystem artifacts are selected by the tests' file-qualified
     // names: every exec file reaches root.zig (each imports `../root.zig`,
@@ -709,7 +709,7 @@ pub fn build(b: *std.Build) void {
     // than one, so the partition cannot silently drift.
     const exec_test_groups = [_]ExecTestFilters{
         .{ .step = "exec-root", .desc = "Build and test the exec Executor", .filters = &.{"root."} },
-        .{ .step = "exec-linux", .desc = "Build and test the linux executor", .filters = &.{"linux."} },
+        .{ .step = "exec-host", .desc = "Build and test the host executor", .filters = &.{"host."} },
         .{ .step = "exec-io", .desc = "Build and test the io executor", .filters = &.{"io."} },
         // "mvm.mvm." (not "mvm."), so the spore tests that mention mvm.apply
         // do not also match this group.
@@ -1127,7 +1127,7 @@ const ExecTestFilters = struct {
 /// execTestFilterGuard panics at configure time if any named test declared
 /// under src/exec matches none of `groups`, or matches more than one. Exec
 /// test names are qualified with the declaring file's path relative to the
-/// module root ("linux.linux_test.test.<name>"), so the filters can partition
+/// module root ("host.host_test.test.<name>"), so the filters can partition
 /// by executor file even though every file's import graph reaches the whole
 /// module. Bare `test {` blocks are collected into every artifact (the
 /// compiler only filters named tests), so they are not part of the partition.

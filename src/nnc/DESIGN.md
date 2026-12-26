@@ -50,7 +50,7 @@ Consequences of the mapping:
 
 ## Mounts
 
-`Mount.Src` (`linux.zig`) is the wire union; `MountConfig.src` (`config.zig`) is
+`Mount.Src` (`host.zig`) is the wire union; `MountConfig.src` (`config.zig`) is
 the shim's form:
 
 | src | meaning |
@@ -98,7 +98,7 @@ A `cache` mount names a shared volume instead of describing one: `(linux.cache
 - `empty` — a fresh `empty_dir` per mount. The run is hermetic with respect to
   caches: nothing written under the mount survives the container.
 - `dirty` — a persistent directory at
-  `{WANT_STATE_DIR}/exec/linux/cache/v1/<name>`, created on first use and bound
+  `{WANT_STATE_DIR}/exec/host/cache/v1/<name>`, created on first use and bound
   read-write. Every task that names the same cache sees the same directory,
   across runs and concurrently, which is what makes a build cache useful. The
   directory is never removed by the task cleanup (unlike a `drive`).
@@ -112,14 +112,14 @@ path is opened: non-empty, at most 255 bytes, drawn from `[A-Za-z0-9._-]`, and
 never `.` or `..`. This confines every cache to the executor's state dir.
 
 Because a task with a cache mount is non-hermetic, the executor's result cache
-skips `linux.cspawn` tasks that declare one (see `taskUsesCache`): their result
+skips `host.cspawn` tasks that declare one (see `taskUsesCache`): their result
 is neither served from nor stored in the task cache. Concurrency is the caller's
 responsibility — two containers sharing a cache see each other's writes.
 
 ## Scratch cleanup
 
 The executor removes its scratch — `rootfs`, the `sync-out` staging dir, and
-every `drive-<n>` — whenever a `linux.cspawn` task ends, success or failure,
+every `drive-<n>` — whenever a `host.cspawn` task ends, success or failure,
 before the job's result is recorded. A plain recursive delete is tried first,
 which covers everything the caller owns. It fails when the container mapped
 subordinate ids and wrote as a non-root user: those files are owned on the host
@@ -206,7 +206,7 @@ cgroup namespaces. The trust boundary is the host user that runs `want`:
 - Device cgroup delegation or an explicit device allowlist per task.
 - Cgroup delegation so runtimes can enforce resource limits.
 - Cache eviction. Dirty caches grow without bound; listing and pruning them is
-  left to the user for now (`{WANT_STATE_DIR}/exec/linux/cache/v1`).
+  left to the user for now (`{WANT_STATE_DIR}/exec/host/cache/v1`).
 - Enforce the `drive` size. A hard per-mount disk cap needs either a loop-backed
   filesystem image or a FUSE passthrough with a byte quota; neither is available
   to an unprivileged userns today (loop and block mounts require

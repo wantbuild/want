@@ -59,6 +59,12 @@ to nowhere, or to a host capability port. The executor forwards a port over an
 inherited socket pair that QEMU attaches as the named port, and the guest init
 wires those ports to fd 0/1/2. `stdlib/os/linux` uses named character devices to carry container process streams.
 
+`stdlib/os/linux` builds a `MachineTask` with a single filesystem device and
+boots it, so `linux.amd64` is a facade over `vm.amd64`. Each VM task device can
+also be a generic character device (`chardev`) backed by a job log, a discarded
+port, or a host byte-stream capability; the VM layer attaches it as a
+virtio-serial port and assigns no process meaning to the name.
+
 The QEMU binary is the architecture's `qemu-system-*` resolved under the
 `WANT_QEMU` directory, then on PATH. A guest matching the host runs under KVM;
 others run under TCG emulation.
@@ -71,11 +77,6 @@ and runs its vCPU (so the job's process-group cancellation still works), and
 falls back to QEMU when KVM is unavailable, QEMU is forced with `qemu_path`,
 or the task asks for more than one vCPU. Machine-mode ops and non-native
 architectures always use QEMU.
-
-## Linux Executor
-The Linux executor is removed; Linux workloads run on the VM executor.
-`stdlib/os/linux` builds a `MachineTask` with a single filesystem device and
-boots it, so `linux.amd64` is a facade over `vm.amd64`. Each VM task device can also be a generic character device (`chardev`) backed by a job log, a discarded port, or a host byte-stream capability; the VM layer attaches it as a virtio-serial port and assigns no process meaning to the name.
 
 ## Wasm
 There is no host WebAssembly executor. WebAssembly runs inside a dnu

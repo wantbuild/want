@@ -205,7 +205,7 @@ fn jobDirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, fqid: sys.F
 }
 
 /// liveGroupMembers counts the live (non-zombie) processes in process group
-/// `pgid` by scanning /proc, the same check the linux executor's kill test
+/// `pgid` by scanning /proc, the same check the host executor's kill test
 /// uses.
 fn liveGroupMembers(io: std.Io, pgid: i32) !usize {
     var live: usize = 0;

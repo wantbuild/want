@@ -73,9 +73,6 @@ The executors are defined in `src/exec`.
 ### MVM
 Computes the result of Mycelium programs.
 
-### Linux Executor
-Execute Linux ELF binaries in containers
-
 ### WASM Executor
 Compute web assembly programs.
 

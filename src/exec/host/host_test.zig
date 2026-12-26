@@ -8,7 +8,7 @@ const myccanon = @import("myccanon");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 
-const linux = @import("linux.zig");
+const host = @import("host.zig");
 
 const System = sys.System;
 const Task = sys.Task;
@@ -25,8 +25,8 @@ fn importTmpFile(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.I
     return wantfs.importPath(io, alloc, wo, buf[0..n]);
 }
 
-test "linux.cspawn imports payload, executes, and returns exit code" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn imports payload, executes, and returns exit code" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -45,13 +45,13 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
     // Import the payload binary into the store via wantfs.
     const root = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
 
-    var mounts = [_]linux.CSpawnTask.Mount{
+    var mounts = [_]host.CSpawnTask.Mount{
         .{ .dst = "/dev", .src = .empty_dir },
     };
 
     // Build a CSpawnTask with an empty_dir mount at /dev so the payload
     // can write a file there. stdout/stderr go to the job's log directory.
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = root },
         .args = &.{ "payload", "/dev/out.txt" },
         .env = &.{},
@@ -63,8 +63,8 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
     };
 
     // Marshal the task.
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
         .op_name = op_list,
@@ -82,12 +82,12 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
 
     // The result should carry the payload's exit code. With the /dev mount,
     // the payload should succeed (exit 0).
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
 
-test "linux.cspawn enforces the memory budget" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn enforces the memory budget" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     // Enforcement runs through a systemd user scope; without a user bus the
     // spawner downgrades to an uncapped container, so skip rather than assert.
@@ -112,7 +112,7 @@ test "linux.cspawn enforces the memory budget" {
 
     // A 64 MiB job budget, with a payload that faults in 256 MiB: the kernel
     // must OOM-kill it, so the container exits non-zero.
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = root },
         .args = &.{ "payload", "alloc", "256" },
         .env = &.{},
@@ -123,8 +123,8 @@ test "linux.cspawn enforces the memory budget" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, std.testing.io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
     const result = try system.spawnWithBudget(rw.ro(), task, .{ .memory = 64 * 1024 * 1024 });
@@ -133,12 +133,12 @@ test "linux.cspawn enforces the memory budget" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expect(cspawn_result.exit_code != 0);
 }
 
-test "linux.cspawn enforces the cpu budget" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn enforces the cpu budget" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     // Like the memory test, enforcement runs through a systemd user scope;
     // without a user bus the spawner downgrades to an uncapped container, so
@@ -171,13 +171,13 @@ test "linux.cspawn enforces the cpu budget" {
     const host_abs_len = try tmp.dir.realPath(io, &host_abs_buf);
     const host_abs = host_abs_buf[0..host_abs_len];
 
-    var mounts = [_]linux.CSpawnTask.Mount{
-        .{ .dst = "/host", .src = try linux.createHostPathMountSrc(&system, host_abs, .host_rw) },
+    var mounts = [_]host.CSpawnTask.Mount{
+        .{ .dst = "/host", .src = try host.createHostPathMountSrc(&system, host_abs, .host_rw) },
     };
 
     // Spin for 1s of wall time under a quarter-core quota: an unthrottled
     // process would consume ~1000ms of CPU; the capped one near 250ms.
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = root },
         .args = &.{ "payload", "spin", "/host/cpu.txt", "1000" },
         .env = &.{},
@@ -188,8 +188,8 @@ test "linux.cspawn enforces the cpu budget" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
     // A quarter of one core (250_000 microseconds per second), which fits
@@ -200,7 +200,7 @@ test "linux.cspawn enforces the cpu budget" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, io, alloc, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 
     var cpu_buf: [32]u8 = undefined;
@@ -214,8 +214,8 @@ test "linux.cspawn enforces the cpu budget" {
     try std.testing.expect(cpu_ms < 700);
 }
 
-test "linux.cspawn snapshot mount materializes wantfs root into container" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn snapshot mount materializes wantfs root into container" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -239,11 +239,11 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
     try writer.appendData(io, "snapshot-ok\n");
     const snapshot_root = try writer.flush(io);
 
-    var mounts = [_]linux.CSpawnTask.Mount{
+    var mounts = [_]host.CSpawnTask.Mount{
         .{ .dst = "/ci", .src = .{ .snapshot = snapshot_root } },
     };
 
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "check", "/ci/file.txt", "snapshot-ok\n" },
         .env = &.{},
@@ -254,8 +254,8 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
         .op_name = op_list,
@@ -270,13 +270,13 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
         .err => return error.Unexpected,
     };
 
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 
     // The snapshot is materialized once into a content-hash-keyed directory
     // under the executor's state dir, so later cspawns reuse it as an overlay
     // lower layer instead of re-materializing.
-    var cache_dir = try tmp.dir.openDir(io, "exec/linux/snapshot", .{ .iterate = true });
+    var cache_dir = try tmp.dir.openDir(io, "exec/host/snapshot", .{ .iterate = true });
     defer cache_dir.close(io);
     var cache_it = cache_dir.iterate();
     var cache_entries: usize = 0;
@@ -284,8 +284,8 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
     try std.testing.expectEqual(@as(usize, 1), cache_entries);
 }
 
-test "linux.cspawn output mount captures container dir into wantfs root" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn output mount captures container dir into wantfs root" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -301,11 +301,11 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
 
     const init_seg = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
 
-    var mounts = [_]linux.CSpawnTask.Mount{
+    var mounts = [_]host.CSpawnTask.Mount{
         .{ .dst = "/out", .src = .output },
     };
 
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "/out/foo.txt" },
         .env = &.{},
@@ -316,8 +316,8 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
         .op_name = op_list,
@@ -332,7 +332,7 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
         .err => return error.Unexpected,
     };
 
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     defer cspawn_result.output.root.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
     try std.testing.expect(cspawn_result.output == .root);
@@ -347,8 +347,8 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
     try std.testing.expectEqualStrings("spawn-ok\n", written);
 }
 
-test "linux.cspawn maps subordinate ids when the host has them" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn maps subordinate ids when the host has them" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -367,8 +367,8 @@ test "linux.cspawn maps subordinate ids when the host has them" {
     // The payload switches to container id 1/1: mapped only when the executor
     // installed the caller's subordinate-id range. This is the id an image
     // with a non-root USER (e.g. postgres uid 999) needs.
-    var mounts = [_]linux.CSpawnTask.Mount{};
-    const cspawn_task = linux.CSpawnTask{
+    var mounts = [_]host.CSpawnTask.Mount{};
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "become", "1", "1" },
         .env = &.{},
@@ -379,8 +379,8 @@ test "linux.cspawn maps subordinate ids when the host has them" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
         .op_name = op_list,
@@ -395,15 +395,15 @@ test "linux.cspawn maps subordinate ids when the host has them" {
         .err => return error.Unexpected,
     };
 
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     // Exit 2 means id 1 is unmapped: the host has no /etc/subuid range or no
     // newuidmap/newgidmap, so the executor fell back to the single-id mapping.
     if (cspawn_result.exit_code == 2) return error.SkipZigTest;
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
 
-test "linux.cspawn binds port-backed stdin/stdout" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn binds port-backed stdin/stdout" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -434,11 +434,11 @@ test "linux.cspawn binds port-backed stdin/stdout" {
     const stdin_port = try system.add_port(.{ .bytes_in = &stdin_reader.interface });
     const stdout_port = try system.add_port(.{ .bytes_out = &stdout_writer.interface });
 
-    var mounts = [_]linux.CSpawnTask.Mount{
+    var mounts = [_]host.CSpawnTask.Mount{
         .{ .dst = "/dev", .src = .empty_dir },
     };
 
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "/dev/out.txt" },
         .env = &.{},
@@ -449,8 +449,8 @@ test "linux.cspawn binds port-backed stdin/stdout" {
         .stdout = .{ .port = stdout_port },
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
         .op_name = op_list,
@@ -465,12 +465,12 @@ test "linux.cspawn binds port-backed stdin/stdout" {
         .err => return error.Unexpected,
     };
 
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
 
-test "linux.cspawn container is killed when the job is cancelled" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn container is killed when the job is cancelled" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -494,14 +494,14 @@ test "linux.cspawn container is killed when the job is cancelled" {
     const host_abs_len = try tmp.dir.realPath(io, &host_abs_buf);
     const host_abs = host_abs_buf[0..host_abs_len];
 
-    var mounts = [_]linux.CSpawnTask.Mount{
+    var mounts = [_]host.CSpawnTask.Mount{
         .{ .dst = "/dev", .src = .empty_dir },
-        .{ .dst = "/host", .src = try linux.createHostPathMountSrc(&system, host_abs, .host_rw) },
+        .{ .dst = "/host", .src = try host.createHostPathMountSrc(&system, host_abs, .host_rw) },
     };
 
     // The payload touches /host/up.txt (host-visible) and then loops until
     // it is killed, so the test can observe the container running.
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = root },
         .args = &.{ "payload", "sleep", "/host/up.txt", "60" },
         .env = &.{},
@@ -512,8 +512,8 @@ test "linux.cspawn container is killed when the job is cancelled" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
     const result = try system.spawn(rw.ro(), task);
@@ -579,8 +579,8 @@ test "linux.cspawn container is killed when the job is cancelled" {
     try std.testing.expect(gone);
 }
 
-test "linux.cspawn job is cancelled after exceeding timeout" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn job is cancelled after exceeding timeout" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -598,13 +598,13 @@ test "linux.cspawn job is cancelled after exceeding timeout" {
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
     const root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
 
-    var mounts = [_]linux.CSpawnTask.Mount{
+    var mounts = [_]host.CSpawnTask.Mount{
         .{ .dst = "/dev", .src = .empty_dir },
     };
 
     // The payload loops until killed, so only the job's timeout can end
     // it (well before its own 60-second deadline).
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = root },
         .args = &.{ "payload", "sleep", "/dev/up.txt", "60" },
         .env = &.{},
@@ -615,8 +615,8 @@ test "linux.cspawn job is cancelled after exceeding timeout" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
     // A one-second ceiling, far shorter than the payload's 60-second loop.
@@ -649,8 +649,8 @@ fn dirGone(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
     }
 }
 
-test "linux.cspawn drive mounts are host-backed and cleaned up" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn drive mounts are host-backed and cleaned up" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -669,14 +669,14 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
     const root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
 
     // Two drives exercise the numbered scratch naming (drive-0, drive-1).
-    var mounts = [_]linux.CSpawnTask.Mount{
+    var mounts = [_]host.CSpawnTask.Mount{
         .{ .dst = "/d0", .src = .{ .drive = 8 * 1024 * 1024 } },
         .{ .dst = "/d1", .src = .{ .drive = 8 * 1024 * 1024 } },
     };
 
     // The payload marks /d0/up.txt and then loops until killed, so the test can
     // observe the write on the host side and end the job deterministically.
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = root },
         .args = &.{ "payload", "sleep", "/d0/up.txt", "60" },
         .env = &.{},
@@ -687,8 +687,8 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
     const result = try system.spawn(rw.ro(), task);
@@ -761,8 +761,8 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
     try std.testing.expectError(error.FileNotFound, check_dir.openDir(io, "drive-1", .{}));
 }
 
-test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn removes subuid-owned scratch through the cleanup shim" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -780,7 +780,7 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
     const root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
 
-    var mounts = [_]linux.CSpawnTask.Mount{
+    var mounts = [_]host.CSpawnTask.Mount{
         .{ .dst = "/d0", .src = .{ .drive = 8 * 1024 * 1024 } },
     };
 
@@ -789,7 +789,7 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
     // that directory is owned by the subuid and mode 0700, so the caller
     // cannot descend into it; only a process in the container's id mapping
     // can remove it.
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = root },
         .args = &.{ "payload", "subid-scratch", "/d0/scratch" },
         .env = &.{},
@@ -800,8 +800,8 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
     const result = try system.spawn(rw.ro(), task);
@@ -811,7 +811,7 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, io, alloc, rw.ro(), got);
 
     // Exit 2 means id 1 is unmapped: the host has no /etc/subuid range or no
     // newuidmap/newgidmap, so the container cannot create subuid-owned scratch.
@@ -826,12 +826,12 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
     try std.testing.expect(dirGone(io, job_dir, "drive-0"));
 }
 
-/// runPayload spawns the embedded test payload through linux.cspawn with
+/// runPayload spawns the embedded test payload through host.cspawn with
 /// `mounts` and `args`, awaits the container, and returns its exit code.
-fn runPayload(system: *System, root: wantfs.Segment, mounts: []linux.CSpawnTask.Mount, args: []const []const u8) !u8 {
+fn runPayload(system: *System, root: wantfs.Segment, mounts: []host.CSpawnTask.Mount, args: []const []const u8) !u8 {
     const io = std.testing.io;
     const rw = system.store.rw();
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = root },
         .args = args,
         .env = &.{},
@@ -841,8 +841,8 @@ fn runPayload(system: *System, root: wantfs.Segment, mounts: []linux.CSpawnTask.
         .stderr = .log,
         .stdout = .log,
     };
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, rw.wo(), cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, io, rw.wo(), cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
     const result = try system.spawn(rw.ro(), task);
     const res = try result[1].await();
@@ -850,12 +850,12 @@ fn runPayload(system: *System, root: wantfs.Segment, mounts: []linux.CSpawnTask.
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, std.testing.allocator, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, io, std.testing.allocator, rw.ro(), got);
     return cspawn_result.exit_code;
 }
 
-test "linux.cspawn cache mounts persist in dirty mode and reset in empty mode" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn cache mounts persist in dirty mode and reset in empty mode" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -869,7 +869,7 @@ test "linux.cspawn cache mounts persist in dirty mode and reset in empty mode" {
 
     // The executor persists named caches by default, so naming a cache is the
     // task's explicit opt-in to sharing state across runs.
-    try std.testing.expectEqual(linux.CacheMode.dirty, exec_root.Executor.concrete(system.execs).linux.cache_mode);
+    try std.testing.expectEqual(host.CacheMode.dirty, exec_root.Executor.concrete(system.execs).host.cache_mode);
 
     const rw = system.store.rw();
     const wo = rw.wo();
@@ -879,7 +879,7 @@ test "linux.cspawn cache mounts persist in dirty mode and reset in empty mode" {
 
     const cache_port = try system.add_port(.{ .cache = "it-cache" });
     defer system.drop_port(cache_port);
-    var mounts = [_]linux.CSpawnTask.Mount{
+    var mounts = [_]host.CSpawnTask.Mount{
         .{ .dst = "/c", .src = .{ .cache = cache_port } },
     };
 
@@ -887,9 +887,9 @@ test "linux.cspawn cache mounts persist in dirty mode and reset in empty mode" {
     const write_args = [_][]const u8{ "payload", "/c/state.txt" };
     try std.testing.expectEqual(@as(u8, 0), try runPayload(&system, root, &mounts, write_args[0..]));
 
-    // The write landed in the linux executor's state dir, not in the job dir.
+    // The write landed in the host executor's state dir, not in the job dir.
     var host_buf: [16]u8 = undefined;
-    const host_data = try tmp.dir.readFile(io, "exec/linux/cache/v1/it-cache/state.txt", &host_buf);
+    const host_data = try tmp.dir.readFile(io, "exec/host/cache/v1/it-cache/state.txt", &host_buf);
     try std.testing.expectEqualStrings("spawn-ok\n", host_data);
 
     // A second dirty run observes the persisted file.
@@ -899,12 +899,12 @@ test "linux.cspawn cache mounts persist in dirty mode and reset in empty mode" {
     // Empty mode gives a fresh empty directory, so the same check fails. The
     // task is bit-identical to the dirty check above, which also proves the
     // result cache skipped it: a cached hit would have returned 0.
-    exec_root.Executor.concrete(system.execs).linux.cache_mode = .empty;
+    exec_root.Executor.concrete(system.execs).host.cache_mode = .empty;
     try std.testing.expectEqual(@as(u8, 1), try runPayload(&system, root, &mounts, check_args[0..]));
 }
 
-test "linux.cspawn overlay mount round-trips through the marshaller" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn overlay mount round-trips through the marshaller" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
@@ -914,7 +914,7 @@ test "linux.cspawn overlay mount round-trips through the marshaller" {
 
     // The layers are recursive mount sources carried as AnyValues; the round
     // trip proves the descriptor nesting composes and each layer decodes back.
-    const Src = linux.CSpawnTask.Mount.Src;
+    const Src = host.CSpawnTask.Mount.Src;
     const rlayer = try exec_root.task_marshaller.makeAnyValue(Src, io, wo, Src{ .drive = 1 });
     const wlayer = try exec_root.task_marshaller.makeAnyValue(Src, io, wo, Src{ .drive = 2 });
     const src = Src{ .overlay = .{ .rlayer = rlayer, .wlayer = wlayer } };
@@ -928,8 +928,8 @@ test "linux.cspawn overlay mount round-trips through the marshaller" {
     try std.testing.expect(w == .drive and w.drive == 2);
 }
 
-test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn overlay serves a snapshot lower with a tmpfs upper" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -955,13 +955,13 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
     try tmp.dir.writeFile(io, .{ .sub_path = "lower/seed.txt", .data = "seeded\n" });
     const lower = try importTmpFile(io, alloc, wo, tmp.dir, "lower");
     defer lower.deinit(alloc);
-    const rlayer = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask.Mount.Src, io, wo, linux.CSpawnTask.Mount.Src{ .snapshot = lower });
-    const wlayer = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask.Mount.Src, io, wo, linux.CSpawnTask.Mount.Src{ .tmpfs = 64 * 1024 * 1024 });
+    const rlayer = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask.Mount.Src, io, wo, host.CSpawnTask.Mount.Src{ .snapshot = lower });
+    const wlayer = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask.Mount.Src, io, wo, host.CSpawnTask.Mount.Src{ .tmpfs = 64 * 1024 * 1024 });
 
-    var mounts = [_]linux.CSpawnTask.Mount{
+    var mounts = [_]host.CSpawnTask.Mount{
         .{ .dst = "/mnt", .src = .{ .overlay = .{ .rlayer = rlayer, .wlayer = wlayer } } },
     };
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = root },
         .args = &.{ "payload", "cat", "/mnt/seed.txt", "/mnt/out.txt" },
         .env = &.{},
@@ -972,8 +972,8 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
     const result = try system.spawn(rw.ro(), task);
@@ -982,7 +982,7 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, io, alloc, rw.ro(), got);
     if (cspawn_result.exit_code != 0) {
         var log_buf: [2048]u8 = undefined;
         // The job released its own handle when it finished; dir() reopens the
@@ -996,8 +996,8 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
 
-test "linux.cspawn proxies outbound TCP through a tun interface" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn proxies outbound TCP through a tun interface" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     // The test needs the host's TUN device; skip where it is unavailable.
     {
@@ -1046,17 +1046,17 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
     defer _ = fut.cancel(io) catch {};
 
     const cap = try system.add_port(.{ .internet = {} });
-    var networks = [_]linux.CSpawnTask.NetworkConfig{
+    var networks = [_]host.CSpawnTask.NetworkConfig{
         .{ .name = "tun0", .backend = .{ .internet = cap } },
     };
-    var mounts = [_]linux.CSpawnTask.Mount{
+    var mounts = [_]host.CSpawnTask.Mount{
         .{ .dst = "/out", .src = .output },
     };
 
     var port_buf: [8]u8 = undefined;
     const port_str = try std.fmt.bufPrint(&port_buf, "{d}", .{port});
 
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "connect", "10.0.2.2", port_str, "/out/recv.txt" },
         .env = &.{},
@@ -1068,8 +1068,8 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
     const result = try system.spawn(rw.ro(), task);
@@ -1080,7 +1080,7 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, io, alloc, rw.ro(), got);
     defer cspawn_result.output.root.deinit(alloc);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 
@@ -1093,8 +1093,8 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
     try std.testing.expectEqualStrings("hello-net\n", written);
 }
 
-test "linux.cspawn log backend summarizes packets and forwards nothing" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn log backend summarizes packets and forwards nothing" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     {
         var tun = std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/net/tun", .{}) catch return error.SkipZigTest;
@@ -1122,11 +1122,11 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
     var log_writer = std.Io.File.Writer.init(log_file, io, &log_writer_buf);
     const cap = try system.add_port(.{ .bytes_out = &log_writer.interface });
 
-    var networks = [_]linux.CSpawnTask.NetworkConfig{
+    var networks = [_]host.CSpawnTask.NetworkConfig{
         .{ .name = "tun0", .backend = .{ .log = cap } },
     };
 
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "udp", "10.0.2.2", "53" },
         .env = &.{},
@@ -1138,8 +1138,8 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
     const result = try system.spawn(rw.ro(), task);
@@ -1148,7 +1148,7 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, io, alloc, rw.ro(), got);
     try std.testing.expect(cspawn_result.output == .none);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 
@@ -1160,8 +1160,8 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
     try std.testing.expect(std.mem.indexOf(u8, log_data, "-> 10.0.2.15:") == null);
 }
 
-test "linux.cspawn wires no network unless --net is set" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn wires no network unless --net is set" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     {
         var tun = std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/net/tun", .{}) catch return error.SkipZigTest;
@@ -1185,7 +1185,7 @@ test "linux.cspawn wires no network unless --net is set" {
 
     // No net sink and no requested network: the executor must not attach
     // an interface, so tun0 is absent from the container netns.
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "noiface", "tun0" },
         .env = &.{},
@@ -1196,8 +1196,8 @@ test "linux.cspawn wires no network unless --net is set" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
     const result = try system.spawn(rw.ro(), task);
@@ -1206,13 +1206,13 @@ test "linux.cspawn wires no network unless --net is set" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, io, alloc, rw.ro(), got);
     try std.testing.expect(cspawn_result.output == .none);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
 
-test "linux.cspawn names the tun interface from the task" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn names the tun interface from the task" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     {
         var tun = std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/net/tun", .{}) catch return error.SkipZigTest;
@@ -1235,11 +1235,11 @@ test "linux.cspawn names the tun interface from the task" {
     const init_seg = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
 
     const cap = try system.add_port(.{ .internet = {} });
-    var networks = [_]linux.CSpawnTask.NetworkConfig{
+    var networks = [_]host.CSpawnTask.NetworkConfig{
         .{ .name = "net0", .backend = .{ .internet = cap } },
     };
 
-    const cspawn_task = linux.CSpawnTask{
+    const cspawn_task = host.CSpawnTask{
         .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "iface", "net0" },
         .env = &.{},
@@ -1251,8 +1251,8 @@ test "linux.cspawn names the tun interface from the task" {
         .stdout = .log,
     };
 
-    const op_list = try myccanon.SmallString.init("linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const op_list = try myccanon.SmallString.init("host.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
     const result = try system.spawn(rw.ro(), task);
@@ -1261,13 +1261,13 @@ test "linux.cspawn names the tun interface from the task" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, io, alloc, rw.ro(), got);
     try std.testing.expect(cspawn_result.output == .none);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
 
-test "linux.cspawn loopback needs no port but must be named lo" {
-    if (!exec_root.linux_enabled) return error.SkipZigTest;
+test "host.cspawn loopback needs no port but must be named lo" {
+    if (!exec_root.host_enabled) return error.SkipZigTest;
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -1293,10 +1293,10 @@ test "linux.cspawn loopback needs no port but must be named lo" {
             init: wantfs.Segment,
             name: []const u8,
         ) !sys.Result {
-            var networks = [_]linux.CSpawnTask.NetworkConfig{
+            var networks = [_]host.CSpawnTask.NetworkConfig{
                 .{ .name = name, .backend = .loopback },
             };
-            const cspawn_task = linux.CSpawnTask{
+            const cspawn_task = host.CSpawnTask{
                 .init = .{ .memfd = init },
                 .args = &.{ "payload", "iface", "lo" },
                 .env = &.{},
@@ -1307,8 +1307,8 @@ test "linux.cspawn loopback needs no port but must be named lo" {
                 .stderr = .log,
                 .stdout = .log,
             };
-            const op_list = try myccanon.SmallString.init("linux.cspawn");
-            const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo_, cspawn_task);
+            const op_list = try myccanon.SmallString.init("host.cspawn");
+            const input = try exec_root.task_marshaller.makeAnyValue(host.CSpawnTask, std.testing.io, wo_, cspawn_task);
             const task = Task{ .op_name = op_list, .input = input };
             const result = try sys_.spawn(ro, task);
             return try result[1].await();
@@ -1321,7 +1321,7 @@ test "linux.cspawn loopback needs no port but must be named lo" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-    const ok_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), ok_val);
+    const ok_result = try exec_root.task_marshaller.unwrapAnyValue(host.CSpawnResult, io, alloc, rw.ro(), ok_val);
     try std.testing.expect(ok_result.output == .none);
     try std.testing.expectEqual(@as(u8, 0), ok_result.exit_code);
 
