@@ -422,6 +422,30 @@ pub fn execTree(jc: *sys.Ctx, task: TreeTask) !sys.Result {
     return error.NoUrlMatchesHash;
 }
 
+fn isUriUnreserved(c: u8) bool {
+    return switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~' => true,
+        else => false,
+    };
+}
+
+/// encodeRepoPath percent-encodes each OCI repository path segment while
+/// preserving the slash separators. Empty, "." and ".." segments are rejected.
+fn encodeRepoPath(alloc: std.mem.Allocator, repo: []const u8) ![]u8 {
+    if (repo.len == 0) return error.InvalidRepository;
+    var out = std.Io.Writer.Allocating.init(alloc);
+    defer out.deinit();
+    var it = std.mem.splitScalar(u8, repo, '/');
+    var first = true;
+    while (it.next()) |segment| {
+        if (segment.len == 0 or std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return error.InvalidRepository;
+        if (!first) try out.writer.writeByte('/');
+        first = false;
+        try std.Uri.Component.percentEncode(&out.writer, segment, isUriUnreserved);
+    }
+    return out.toOwnedSlice();
+}
+
 /// execOciImage pulls a container image from `task.url` whose manifest hashes
 /// to `task.hash`, and writes the image into a wantfs filesystem as an OCI
 /// image layout (https://github.com/opencontainers/image-spec) that tools
@@ -437,8 +461,12 @@ pub fn execTree(jc: *sys.Ctx, task: TreeTask) !sys.Result {
 /// returned marshalled as an AnyValue.
 pub fn execOciImage(jc: *sys.Ctx, task: OCIImageTask) !sys.Result {
     // The registry repository base URL is the task URL (the registry host
-    // including /v2/) with the repository path resolved into it.
-    const base = try std.fmt.allocPrint(jc.allocator, "{s}{s}", .{ task.url, task.repo });
+    // including /v2/) with the repository path resolved into it. Each path
+    // segment is percent-encoded so a repository name cannot inject URL
+    // separators or query syntax.
+    const encoded_repo = try encodeRepoPath(jc.allocator, task.repo);
+    defer jc.allocator.free(encoded_repo);
+    const base = try std.fmt.allocPrint(jc.allocator, "{s}{s}", .{ task.url, encoded_repo });
     defer jc.allocator.free(base);
     var connect_io = connect_timeout.wrap(jc.io);
     var reg = try oci.Client.init(jc.allocator, connect_io.io(), base, task.algo, null);

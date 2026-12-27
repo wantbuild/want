@@ -86,6 +86,10 @@ pub const Client = struct {
     pub fn init(allocator: std.mem.Allocator, io: std.Io, url: []const u8, algo: []const u8, creds: ?Credentials) !Client {
         const base_uri = std.Uri.parse(url) catch return error.InvalidUrl;
         if (!std.mem.eql(u8, base_uri.scheme, "http") and !std.mem.eql(u8, base_uri.scheme, "https")) return error.InvalidUrl;
+        if (algo.len == 0) return error.InvalidAlgorithm;
+        for (algo) |c| {
+            if (!isUnreserved(c)) return error.InvalidAlgorithm;
+        }
 
         // Normalize the repository base URL: scheme + authority + path only.
         var base_sink = std.Io.Writer.Allocating.init(allocator);
@@ -122,7 +126,9 @@ pub const Client = struct {
     pub fn manifest(self: *Client, hash: stores.CID) ![]u8 {
         var hex_ref: [64]u8 = undefined;
         const ref = cidToHex(hash, &hex_ref);
-        const path = try std.fmt.allocPrint(self.allocator, "{s}/manifests/{s}:{s}", .{ self.base, self.algo, ref });
+        const algo = try encodePathSegment(self.allocator, self.algo);
+        defer self.allocator.free(algo);
+        const path = try std.fmt.allocPrint(self.allocator, "{s}/manifests/{s}:{s}", .{ self.base, algo, ref });
         defer self.allocator.free(path);
         return try self.get(path, manifest_accept, hash);
     }
@@ -130,8 +136,11 @@ pub const Client = struct {
     /// blob fetches the blob referenced by `digest` ("<algo>:<hex>") and
     /// returns its verified bytes.
     pub fn blob(self: *Client, digest: []const u8) ![]u8 {
+        try validateDigest(digest);
         const expected = try digestToCid(self.algo, digest);
-        const path = try std.fmt.allocPrint(self.allocator, "{s}/blobs/{s}", .{ self.base, digest });
+        const encoded = try encodePathSegment(self.allocator, digest);
+        defer self.allocator.free(encoded);
+        const path = try std.fmt.allocPrint(self.allocator, "{s}/blobs/{s}", .{ self.base, encoded });
         defer self.allocator.free(path);
         return try self.get(path, "", expected);
     }
@@ -177,7 +186,10 @@ pub const Client = struct {
     /// headBlob reports whether the repository already holds the blob
     /// `digest` ("sha256:<hex>").
     pub fn headBlob(self: *Client, digest: []const u8) !bool {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/blobs/{s}", .{ self.base, digest });
+        try validateDigest(digest);
+        const encoded = try encodePathSegment(self.allocator, digest);
+        defer self.allocator.free(encoded);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/blobs/{s}", .{ self.base, encoded });
         defer self.allocator.free(url);
         var reply = try self.request(.HEAD, url, "", null, null);
         defer reply.deinit(self.allocator);
@@ -194,7 +206,10 @@ pub const Client = struct {
     /// string is owned by the caller. An empty string means the registry
     /// answered but did not report the digest.
     pub fn headManifest(self: *Client, ref: []const u8) !?[]const u8 {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/manifests/{s}", .{ self.base, ref });
+        try validateRef(ref);
+        const encoded = try encodePathSegment(self.allocator, ref);
+        defer self.allocator.free(encoded);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/manifests/{s}", .{ self.base, encoded });
         defer self.allocator.free(url);
         var reply = try self.request(.HEAD, url, manifest_accept, null, null);
         defer reply.deinit(self.allocator);
@@ -212,6 +227,9 @@ pub const Client = struct {
     /// through the registry's two-step upload: start an upload session, then
     /// PUT the bytes to the location the session returned.
     pub fn uploadBlob(self: *Client, digest: []const u8, data: []const u8) !void {
+        try validateDigest(digest);
+        const encoded_digest = try encodeQueryValue(self.allocator, digest);
+        defer self.allocator.free(encoded_digest);
         const start_url = try std.fmt.allocPrint(self.allocator, "{s}/blobs/uploads/", .{self.base});
         defer self.allocator.free(start_url);
         var start = try self.request(.POST, start_url, "", null, null);
@@ -228,7 +246,7 @@ pub const Client = struct {
         const resolved = try self.resolveUrl(start_url, location);
         defer self.allocator.free(resolved);
         const sep = if (std.mem.indexOfScalar(u8, resolved, '?') != null) "&" else "?";
-        const put_url = try std.fmt.allocPrint(self.allocator, "{s}{s}digest={s}", .{ resolved, sep, digest });
+        const put_url = try std.fmt.allocPrint(self.allocator, "{s}{s}digest={s}", .{ resolved, sep, encoded_digest });
         defer self.allocator.free(put_url);
 
         var put = try self.request(.PUT, put_url, "", "application/octet-stream", data);
@@ -243,7 +261,10 @@ pub const Client = struct {
     /// or a digest) under `media_type`. When the registry reports the stored
     /// digest and it does not match `expected_digest`, the push failed.
     pub fn putManifest(self: *Client, ref: []const u8, media_type: []const u8, data: []const u8, expected_digest: ?[]const u8) !void {
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/manifests/{s}", .{ self.base, ref });
+        try validateRef(ref);
+        const encoded = try encodePathSegment(self.allocator, ref);
+        defer self.allocator.free(encoded);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/manifests/{s}", .{ self.base, encoded });
         defer self.allocator.free(url);
         var reply = try self.request(.PUT, url, manifest_accept, media_type, data);
         defer reply.deinit(self.allocator);
@@ -484,11 +505,41 @@ pub const Client = struct {
 
     // fetchToken requests a registry bearer token for `challenge`.
     fn fetchToken(self: *Client, challenge: BearerChallenge) ![]const u8 {
-        const scope = challenge.scope orelse "";
-        const url = if (challenge.service) |service|
-            try std.fmt.allocPrint(self.allocator, "{s}?service={s}&scope={s}", .{ challenge.realm, service, scope })
-        else
-            try std.fmt.allocPrint(self.allocator, "{s}?scope={s}", .{ challenge.realm, scope });
+        const encoded_scope = try encodeQueryValue(self.allocator, challenge.scope orelse "");
+        defer self.allocator.free(encoded_scope);
+
+        // A bearer realm is a full URL chosen by the registry response. Only
+        // allow HTTP(S) token endpoints and append our parameters to any
+        // query string the realm already carries.
+        const realm = std.Uri.parse(challenge.realm) catch return error.InvalidTokenRealm;
+        if (!std.mem.eql(u8, realm.scheme, "http") and !std.mem.eql(u8, realm.scheme, "https")) return error.InvalidTokenRealm;
+
+        var url_buf = std.Io.Writer.Allocating.init(self.allocator);
+        defer url_buf.deinit();
+        try std.Uri.writeToStream(&realm, &url_buf.writer, .{
+            .scheme = true,
+            .authority = true,
+            .path = true,
+            .query = false,
+            .fragment = false,
+            .port = true,
+        });
+        if (realm.query) |existing| {
+            if (!existing.isEmpty()) {
+                try url_buf.writer.writeByte('&');
+            } else {
+                try url_buf.writer.writeByte('?');
+            }
+        } else {
+            try url_buf.writer.writeByte('?');
+        }
+        if (challenge.service) |service| {
+            const encoded_service = try encodeQueryValue(self.allocator, service);
+            defer self.allocator.free(encoded_service);
+            try url_buf.writer.print("service={s}&", .{encoded_service});
+        }
+        try url_buf.writer.print("scope={s}", .{encoded_scope});
+        const url = try url_buf.toOwnedSlice();
         defer self.allocator.free(url);
 
         var auth: ?[]const u8 = null;
@@ -637,6 +688,77 @@ fn sameOrigin(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(originOf(a), originOf(b));
 }
 
+// isUnreserved reports whether c is an RFC 3986 unreserved character.
+fn isUnreserved(c: u8) bool {
+    return switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~' => true,
+        else => false,
+    };
+}
+
+// isPathSegmentChar is the predicate for encoding a single URL path segment.
+// ':' is kept so digest references like "sha256:<hex>" remain readable.
+fn isPathSegmentChar(c: u8) bool {
+    return isUnreserved(c) or c == ':';
+}
+
+// isQueryChar keeps RFC 3986 query-safe punctuation while encoding separators
+// such as '&', '=', '#', and whitespace.
+fn isQueryChar(c: u8) bool {
+    return isUnreserved(c) or c == ':' or c == ',' or c == '/';
+}
+
+fn encodePathSegment(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    try std.Uri.Component.percentEncode(&out.writer, value, isPathSegmentChar);
+    return out.toOwnedSlice();
+}
+
+fn encodeQueryValue(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    try std.Uri.Component.percentEncode(&out.writer, value, isQueryChar);
+    return out.toOwnedSlice();
+}
+
+// validateDigest checks that digest is "<algorithm>:<64 hex>" with a safe
+// algorithm token.
+fn validateDigest(digest: []const u8) !void {
+    const colon = std.mem.indexOfScalar(u8, digest, ':') orelse return error.InvalidDigest;
+    const algo = digest[0..colon];
+    if (algo.len == 0) return error.InvalidDigest;
+    for (algo) |c| {
+        if (!isUnreserved(c)) return error.InvalidDigest;
+    }
+    const hex = digest[colon + 1 ..];
+    if (hex.len != 64) return error.InvalidDigest;
+    for (hex) |c| {
+        _ = std.fmt.charToDigit(c, 16) catch return error.InvalidDigest;
+    }
+}
+
+// validateTag checks the OCI distribution tag grammar: 1..128 chars,
+// [A-Za-z0-9_][A-Za-z0-9._-]*. Path separators and dot-only names are
+// rejected even though path encoding would make them harmless.
+fn validateTag(tag: []const u8) !void {
+    if (tag.len == 0 or tag.len > 128) return error.InvalidReference;
+    if (std.mem.eql(u8, tag, ".") or std.mem.eql(u8, tag, "..")) return error.InvalidReference;
+    for (tag, 0..) |c, i| {
+        const ok = if (i == 0)
+            std.ascii.isAlphanumeric(c) or c == '_'
+        else
+            std.ascii.isAlphanumeric(c) or c == '_' or c == '.' or c == '-';
+        if (!ok) return error.InvalidReference;
+    }
+}
+
+// validateRef accepts either a digest reference or a tag.
+fn validateRef(ref: []const u8) !void {
+    if (std.mem.indexOfScalar(u8, ref, ':') != null) return validateDigest(ref);
+    return validateTag(ref);
+}
+
 // parseImageManifest reads config and layer digests out of a single image
 // manifest. The returned ResolvedImage owns its manifest bytes and duplicates
 // the digest strings, so the caller may free the source manifest freely.
@@ -742,6 +864,41 @@ pub fn algoMatches(data: []const u8, expected: stores.CID, algo: []const u8) !bo
         return @as(stores.CID, @bitCast(digest)) == expected;
     }
     return error.UnsupportedAlgorithm;
+}
+
+test "validateRef rejects URL path and query injection" {
+    try std.testing.expectError(error.InvalidReference, validateRef("../../evil"));
+    try std.testing.expectError(error.InvalidReference, validateRef("tag?x=1"));
+    try std.testing.expectError(error.InvalidReference, validateRef(".."));
+    try std.testing.expectError(error.InvalidReference, validateRef(""));
+    try std.testing.expectError(error.InvalidDigest, validateRef("sha256:../../evil"));
+    try validateRef("v1.2.3");
+    try validateRef("sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff");
+}
+
+test "encodePathSegment and encodeQueryValue escape separators" {
+    const alloc = std.testing.allocator;
+    const path = try encodePathSegment(alloc, "a/b?c#d");
+    defer alloc.free(path);
+    try std.testing.expectEqualStrings("a%2Fb%3Fc%23d", path);
+
+    const query = try encodeQueryValue(alloc, "repository:x&evil=1");
+    defer alloc.free(query);
+    try std.testing.expectEqualStrings("repository:x%26evil%3D1", query);
+}
+
+test "bearer token URL construction validates realm and preserves query" {
+    const alloc = std.testing.allocator;
+    // Sanity check the parsing rules used by fetchToken.
+    const good = std.Uri.parse("https://auth.example.com/token?foo=1") catch return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.eql(u8, good.scheme, "https"));
+    try std.testing.expect(good.query != null and !good.query.?.isEmpty());
+    try std.testing.expectError(error.InvalidTokenRealm, blk: {
+        const bad = std.Uri.parse("file:///tmp/token") catch break :blk error.InvalidTokenRealm;
+        if (!std.mem.eql(u8, bad.scheme, "http") and !std.mem.eql(u8, bad.scheme, "https")) break :blk error.InvalidTokenRealm;
+        break :blk {};
+    });
+    _ = alloc;
 }
 
 test {

@@ -64,9 +64,11 @@ pub fn spawnChild(
 
     // Marshal everything the child needs before the fork: between fork and
     // exec the child may only run async-signal-safe code, and it must not
-    // allocate (the allocator may be a libc allocator).
+    // allocate (the allocator may be a libc allocator). Reject embedded NULs
+    // before they can silently truncate an argument at execve.
     const argv_z = try alloc.allocSentinel(?[*:0]const u8, argv.len, null);
     for (argv, 0..) |arg, i| {
+        if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidArgument;
         argv_z[i] = (try alloc.dupeSentinel(u8, arg, 0)).ptr;
     }
 

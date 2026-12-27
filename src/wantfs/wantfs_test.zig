@@ -319,3 +319,47 @@ test "File.read spans extents" {
     try std.testing.expectEqual(@as(u64, data.len), off);
     try std.testing.expectEqualSlices(u8, &data, buf[0..data.len]);
 }
+
+test "materialize rejects paths that escape the target directory" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "dest", .default_dir);
+    var dest = try tmp.dir.openDir(io, "dest", .{ .iterate = true });
+    defer dest.close(io);
+
+    const Bad = struct { path: []const u8, mode: u32 };
+    const cases = [_]Bad{
+        .{ .path = "../escape", .mode = 0o100644 },
+        .{ .path = "a/../../escape", .mode = 0o100644 },
+        .{ .path = "/tmp/absolute-escape", .mode = 0o100644 },
+    };
+    for (cases) |case| {
+        var mem = stores.Mem.init(alloc);
+        defer mem.deinit();
+        var w = try wantfs.Writer.init(alloc, mem.wo());
+        defer w.deinit();
+        try w.putFile(io, case.path, case.mode, "escaped");
+        const seg = try (try w.flush(io)).clone(alloc);
+        defer seg.deinit(alloc);
+        try std.testing.expectError(error.InvalidPath, wantfs.materialize(io, alloc, mem.ro(), seg, dest));
+    }
+
+    // A symlink entry cannot be used as a parent directory for a later entry.
+    {
+        var mem = stores.Mem.init(alloc);
+        defer mem.deinit();
+        var w = try wantfs.Writer.init(alloc, mem.wo());
+        defer w.deinit();
+        try w.putFile(io, "link", 0o120777, "/tmp");
+        try w.putFile(io, "link/escape", 0o100644, "escaped");
+        const seg = try (try w.flush(io)).clone(alloc);
+        defer seg.deinit(alloc);
+        try std.testing.expectError(error.MaterializeThroughSymlink, wantfs.materialize(io, alloc, mem.ro(), seg, dest));
+    }
+
+    // Nothing was created in or beside the destination.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "escape", .{}));
+}

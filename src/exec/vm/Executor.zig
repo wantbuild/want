@@ -692,8 +692,8 @@ pub const Executor = struct {
                 switch (cd.backend) {
                     .discard => try chardevs.append(alloc, .{ .dev = .{ .name = name, .backend = .null_device } }),
                     .log => |log_name| {
+                        try validateLogName(log_name);
                         const ln = myccanon.SmallString.init(log_name) catch return error.InvalidLogName;
-                        if (ln.len == 0) return error.InvalidLogName;
                         _ = jc.openLog(ln);
                         const path = try std.fs.path.join(alloc, &.{ job_abs, "log", log_name });
                         try chardevs.append(alloc, .{ .dev = .{ .name = name, .backend = .{ .file = path } } });
@@ -1387,6 +1387,7 @@ fn resolveLogSink(jc: *sys.Ctx, io: std.Io, sink: mtasks.MachineTask.LogSink) !R
             .owned = true,
         },
         .log => |name| {
+            try validateLogName(name);
             const log_name = try myccanon.SmallString.init(name);
             return .{ .file = jc.openLog(log_name).file_writer.file, .owned = false };
         },
@@ -1400,6 +1401,19 @@ fn resolveLogSink(jc: *sys.Ctx, io: std.Io, sink: mtasks.MachineTask.LogSink) !R
             clearCloexec(pair[0]);
             return .{ .file = .{ .handle = pair[0], .flags = .{ .nonblocking = false } }, .owned = true, .pump = .{ .fd = pair[1], .writer = writer } };
         },
+    }
+}
+
+/// validateLogName rejects job-log names that could escape the job's log
+/// directory or exceed the inline LogName limit. Log names are used as path
+/// components in QEMU chardev paths, so path separators and "."/".." are not
+/// allowed.
+fn validateLogName(name: []const u8) !void {
+    if (name.len == 0 or name.len > 31) return error.InvalidLogName;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidLogName;
+    for (name) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.';
+        if (!ok) return error.InvalidLogName;
     }
 }
 
@@ -1593,9 +1607,11 @@ fn stageFile(jc: *sys.Ctx, alloc: std.mem.Allocator, ro: stores.RO, seg: wantfs.
         .info => |info| info,
         else => return error.MissingInfoEntry,
     };
-    // An explicit directory entry means a tree too. Permission-only modes (no
-    // type bits) count as regular files.
-    if (info.mode & 0o170000 == 0o040000) return error.NotAFile;
+    // A flat file is a regular file. Permission-only modes (no type bits)
+    // count as regular files; directories, symlinks, and special nodes are
+    // rejected before anything is staged to the host.
+    const type_bits = info.mode & 0o170000;
+    if (type_bits != 0 and type_bits != 0o100000) return error.NotAFile;
 
     var file = try dir.createFile(io, name, .{});
     var complete = false;

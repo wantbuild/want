@@ -70,11 +70,82 @@ pub fn importStream(alloc: std.mem.Allocator, io: std.Io, dst: stores.WO, reader
     return (try w.flush(io)).clone(alloc);
 }
 
+// validateMaterializePath checks that a stored path is a safe relative path:
+// no leading slash, no NUL, no empty components except a single trailing slash,
+// and no "." or ".." components. Every materialized path is interpreted relative
+// to the caller's directory; it must never be able to address anything else.
+fn validateMaterializePath(path: []const u8) !void {
+    if (path.len == 0) return error.InvalidPath;
+    if (path[0] == '/') return error.InvalidPath;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= path.len) : (i += 1) {
+        const at_end = i == path.len;
+        if (!at_end and path[i] != '/') {
+            if (path[i] == 0) return error.InvalidPath;
+            continue;
+        }
+        const comp = path[start..i];
+        if (comp.len == 0) {
+            // A single trailing slash is allowed for directory entries.
+            if (at_end and i > 0 and path[i - 1] == '/') return;
+            return error.InvalidPath;
+        }
+        if (std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return error.InvalidPath;
+        start = i + 1;
+    }
+}
+
+const MaterializeParent = struct {
+    dir: std.Io.Dir,
+    owned: bool,
+    name: []const u8,
+
+    fn close(self: MaterializeParent, io: std.Io) void {
+        if (self.owned) self.dir.close(io);
+    }
+};
+
+// openMaterializeParent walks the parent components of `path` relative to
+// `root`, creating missing directories and refusing to traverse symlinks. The
+// returned handle is rooted at the parent directory and `name` is the final
+// basename within it.
+fn openMaterializeParent(io: std.Io, root: std.Io.Dir, path: []const u8) !MaterializeParent {
+    const trimmed = if (std.mem.endsWith(u8, path, "/")) path[0 .. path.len - 1] else path;
+    const parent_path = std.fs.path.dirname(trimmed) orelse "";
+    const name = std.fs.path.basename(trimmed);
+    if (name.len == 0) return error.InvalidPath;
+
+    var cur = root;
+    var owned = false;
+    errdefer if (owned) cur.close(io);
+    var it = std.mem.splitScalar(u8, parent_path, '/');
+    while (it.next()) |comp| {
+        if (comp.len == 0) continue;
+        const next = cur.openDir(io, comp, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                cur.createDir(io, comp, .default_dir) catch |cerr| switch (cerr) {
+                    error.PathAlreadyExists => {},
+                    else => return cerr,
+                };
+                break :blk try cur.openDir(io, comp, .{ .follow_symlinks = false });
+            },
+            else => return err,
+        };
+        if (owned) cur.close(io);
+        cur = next;
+        owned = true;
+    }
+    return .{ .dir = cur, .owned = owned, .name = name };
+}
+
 // materialize reconstructs the filesystem tree described by `seg` into the
 // host directory `dir`. Directories, regular files, and symlinks are created
 // with the modes recorded in their Info entries; other special file types are
 // skipped. A symlink is represented as a regular file whose contents are the
 // link-target path and whose mode has the symlink type bits set (0o120000).
+// Every entry path is validated as relative to `dir`; paths that would escape
+// it or traverse through a symlink are rejected.
 pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: Segment, dir: std.Io.Dir) !void {
     var it = try Iter.init(io, alloc, ro, seg, .{});
     defer it.deinit();
@@ -87,6 +158,8 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: Seg
     defer if (cur_link_path) |p| alloc.free(p);
     var cur_link_target: std.ArrayList(u8) = .empty;
     defer cur_link_target.deinit(alloc);
+    var last_symlink_path: ?[]u8 = null;
+    defer if (last_symlink_path) |p| alloc.free(p);
 
     // Directory modes are applied only after the whole tree is written. A
     // directory recorded read-only (e.g. 0555 or 0000, common in distro
@@ -107,24 +180,43 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: Seg
                     cur_file = null;
                 }
                 if (cur_link_path) |p| {
-                    try dir.symLink(io, cur_link_target.items, p, .{});
-                    alloc.free(p);
+                    const parent = try openMaterializeParent(io, dir, p);
+                    defer parent.close(io);
+                    try parent.dir.symLink(io, cur_link_target.items, parent.name, .{});
+                    if (last_symlink_path) |old| alloc.free(old);
+                    last_symlink_path = @constCast(p);
                     cur_link_path = null;
                     cur_link_target.clearRetainingCapacity();
                 }
                 const path = entry.key.path;
                 if (path.len == 0) continue; // the root itself is implicit.
+                try validateMaterializePath(path);
+                if (last_symlink_path) |sym| {
+                    if (std.mem.eql(u8, path, sym) or
+                        (std.mem.startsWith(u8, path, sym) and path.len > sym.len and path[sym.len] == '/'))
+                    {
+                        return error.MaterializeThroughSymlink;
+                    }
+                }
                 // Directories are explicit dir entries (0o040000) or
                 // tar-style entries whose name ends in '/' (an archive may
                 // carry permission-only modes without file-type bits).
                 const type_bits = info.mode & 0o170000;
                 if (type_bits == 0o040000 or (type_bits == 0 and std.mem.endsWith(u8, path, "/"))) {
-                    try dir.createDirPath(io, path);
+                    const parent = try openMaterializeParent(io, dir, path);
+                    defer parent.close(io);
+                    parent.dir.createDir(io, parent.name, .default_dir) catch |err| switch (err) {
+                        error.PathAlreadyExists => {
+                            const st = try parent.dir.statFile(io, parent.name, .{ .follow_symlinks = false });
+                            if (st.kind != .directory) return error.NotDir;
+                        },
+                        else => return err,
+                    };
                     // Keep the directory traversable while its children are
                     // created; the exact recorded mode is applied afterwards.
                     // Setting it now also makes the materialization independent
                     // of the process umask.
-                    try dir.setFilePermissions(io, path, .fromMode(0o755), .{});
+                    try parent.dir.setFilePermissions(io, parent.name, .fromMode(0o755), .{ .follow_symlinks = false });
                     try dir_modes.append(alloc, .{
                         .path = try alloc.dupe(u8, path),
                         .mode = info.mode & 0o7777,
@@ -132,10 +224,6 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: Seg
                     continue;
                 }
                 if (type_bits == 0o120000) {
-                    // An archive (or any writer) may omit directory entries, so
-                    // create the link's parent on demand, as the regular-file
-                    // branch does.
-                    if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
                     cur_link_path = try alloc.dupe(u8, path);
                     cur_end_at = 0;
                     continue;
@@ -143,9 +231,11 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: Seg
                 // Everything else is a regular file. Modes from tar archives
                 // carry only permission bits, and an archive may omit dir
                 // entries entirely, so parents are created on demand.
-                if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
-                cur_file = try dir.createFile(io, path, .{
+                const parent = try openMaterializeParent(io, dir, path);
+                defer parent.close(io);
+                cur_file = try parent.dir.createFile(io, parent.name, .{
                     .permissions = .fromMode(info.mode & 0o7777),
+                    .resolve_beneath = true,
                 });
                 // open(2) masks the creation mode with the process umask; set
                 // the exact recorded mode so a cached materialization is
@@ -170,8 +260,11 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: Seg
         }
     }
     if (cur_link_path) |p| {
-        try dir.symLink(io, cur_link_target.items, p, .{});
-        alloc.free(p);
+        const parent = try openMaterializeParent(io, dir, p);
+        defer parent.close(io);
+        try parent.dir.symLink(io, cur_link_target.items, parent.name, .{});
+        if (last_symlink_path) |old| alloc.free(old);
+        last_symlink_path = @constCast(p);
         cur_link_path = null;
     }
 
@@ -183,7 +276,7 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: Seg
     while (i > 0) {
         i -= 1;
         const dm = dir_modes.items[i];
-        try dir.setFilePermissions(io, dm.path, .fromMode(dm.mode), .{});
+        try dir.setFilePermissions(io, dm.path, .fromMode(dm.mode), .{ .follow_symlinks = false });
     }
 }
 

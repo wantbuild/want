@@ -394,6 +394,11 @@ test "vm.amd64 rejects invalid character devices before booting" {
     const dup_task = machineTask(kernel, null, try devicesWithChars(da, &.{}, &.{}, &.{}, dup[0..]));
     const dup_spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, dup_task), .{});
     try expectFailureCode(io, rw.ro(), dup_spawned[1], "DuplicateCharDeviceName");
+
+    const bad_log = [_]vm.CharDevice{.{ .name = "port", .backend = .{ .log = "../escape" } }};
+    const bad_log_task = machineTask(kernel, null, try devicesWithChars(da, &.{}, &.{}, &.{}, bad_log[0..]));
+    const bad_log_spawned = try system.spawnWithBudget(rw.ro(), try makeTask(io, wo, bad_log_task), .{});
+    try expectFailureCode(io, rw.ro(), bad_log_spawned[1], "InvalidLogName");
 }
 
 test "vm.amd64 reports a missing qemu as an application error" {
@@ -494,6 +499,45 @@ test "qemu.command attaches character devices as named virtio-serial ports" {
     try std.testing.expect(hasArg(cmd.argv, "null,id=ch0"));
     try std.testing.expect(hasArg(cmd.argv, "file,id=ch1,path=/tmp/two.log"));
     try std.testing.expect(hasArg(cmd.argv, "socket,id=ch2,fd=9"));
+}
+
+test "qemu.command escapes commas in QEMU option values" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const chardevs = [_]qemu.CharDevice{
+        .{ .name = "one,two", .backend = .{ .file = "/tmp/a,b.log" } },
+    };
+    const cmd = try qemu.command(alloc, io, .{
+        .explicit_path = "/bin/sh",
+        .job_dir = "/tmp/job,dir",
+        .kernel = "kernel",
+        .chardevs = chardevs[0..],
+    });
+    const hasArg = struct {
+        fn call(argv: []const []const u8, want: []const u8) bool {
+            for (argv) |arg| if (std.mem.eql(u8, arg, want)) return true;
+            return false;
+        }
+    }.call;
+    try std.testing.expect(hasArg(cmd.argv, "file,id=ch0,path=/tmp/a,,b.log"));
+    try std.testing.expect(hasArg(cmd.argv, "virtserialport,chardev=ch0,name=one,,two"));
+    // -kernel takes a plain path, not a comma-separated option value.
+    try std.testing.expect(hasArg(cmd.argv, "/tmp/job,dir/kernel"));
+}
+
+test "qemu.command rejects whitespace inside kernel args" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    try std.testing.expectError(error.InvalidKernelArg, qemu.command(alloc, std.testing.io, .{
+        .explicit_path = "/bin/sh",
+        .job_dir = "/tmp",
+        .kernel = "kernel",
+        .kargs = &.{"quiet init=/bin/sh"},
+    }));
 }
 
 test "vm.arm64 and vm.riscv64 accept the shared task" {

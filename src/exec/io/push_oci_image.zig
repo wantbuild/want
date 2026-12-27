@@ -79,7 +79,8 @@ pub fn execPushOCIImage(jc: *sys.Ctx, task: PushOCIImageTask) !sys.Result {
 
     const creds = try resolveCredentials(jc, task.secrets);
 
-    const base = try std.fmt.allocPrint(alloc, "{s}{s}", .{ task.url, task.repo });
+    const encoded_repo = try encodeRepoPath(alloc, task.repo);
+    const base = try std.fmt.allocPrint(alloc, "{s}{s}", .{ task.url, encoded_repo });
     var client = try oci.Client.init(alloc, jc.io, base, "sha256", .{
         .username = creds.username,
         .password = creds.password,
@@ -95,6 +96,30 @@ pub fn execPushOCIImage(jc: *sys.Ctx, task: PushOCIImageTask) !sys.Result {
         .value = try exec_root.task_marshaller.makeAnyValue(oci.PushedImage, jc.io, jc.store.wo(), pushed),
         .do_not_cache = true,
     } };
+}
+
+fn isUriUnreserved(c: u8) bool {
+    return switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~' => true,
+        else => false,
+    };
+}
+
+/// encodeRepoPath percent-encodes each OCI repository path segment while
+/// preserving the slash separators. Empty, "." and ".." segments are rejected.
+fn encodeRepoPath(alloc: std.mem.Allocator, repo: []const u8) ![]u8 {
+    if (repo.len == 0) return error.InvalidRepository;
+    var out = std.Io.Writer.Allocating.init(alloc);
+    defer out.deinit();
+    var it = std.mem.splitScalar(u8, repo, '/');
+    var first = true;
+    while (it.next()) |segment| {
+        if (segment.len == 0 or std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return error.InvalidRepository;
+        if (!first) try out.writer.writeByte('/');
+        first = false;
+        try std.Uri.Component.percentEncode(&out.writer, segment, isUriUnreserved);
+    }
+    return out.toOwnedSlice();
 }
 
 /// Credentials is the pair of secrets-map values the push op runs with.

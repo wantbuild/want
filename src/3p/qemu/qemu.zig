@@ -247,7 +247,7 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
     // available, and a reset and a clean poweroff both look like status 0.
     if (spec.qmp_socket) |path| {
         try argv.append(alloc, "-qmp");
-        try argv.append(alloc, try std.fmt.allocPrint(alloc, "unix:{s},server=on,wait=off", .{path}));
+        try argv.append(alloc, try std.fmt.allocPrint(alloc, "unix:{s},server=on,wait=off", .{try escapeOpt(alloc, path)}));
         try argv.append(alloc, "-no-shutdown");
     } else {
         try argv.append(alloc, "-no-reboot");
@@ -257,7 +257,7 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
     // writes it straight to the job's console log.
     if (spec.console_path) |path| {
         try argv.append(alloc, "-chardev");
-        try argv.append(alloc, try std.fmt.allocPrint(alloc, "file,id=console,path={s}", .{path}));
+        try argv.append(alloc, try std.fmt.allocPrint(alloc, "file,id=console,path={s}", .{try escapeOpt(alloc, path)}));
         try argv.append(alloc, "-serial");
         try argv.append(alloc, "chardev:console");
     }
@@ -275,7 +275,7 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
                 },
                 .file => |path| {
                     try argv.append(alloc, "-chardev");
-                    try argv.append(alloc, try std.fmt.allocPrint(alloc, "file,id={s},path={s}", .{ id, path }));
+                    try argv.append(alloc, try std.fmt.allocPrint(alloc, "file,id={s},path={s}", .{ id, try escapeOpt(alloc, path) }));
                 },
                 .fd => |fd| {
                     try argv.append(alloc, "-chardev");
@@ -283,7 +283,7 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
                 },
             }
             try argv.append(alloc, "-device");
-            try argv.append(alloc, try std.fmt.allocPrint(alloc, "virtserialport,chardev={s},name={s}", .{ id, dev.name }));
+            try argv.append(alloc, try std.fmt.allocPrint(alloc, "virtserialport,chardev={s},name={s}", .{ id, try escapeOpt(alloc, dev.name) }));
         }
     }
 
@@ -306,6 +306,7 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
         try append.appendSlice(alloc, arch.console());
         try append.appendSlice(alloc, " quiet loglevel=3 panic=1");
         for (spec.kargs) |karg| {
+            try validateKarg(karg);
             try append.append(alloc, ' ');
             try append.appendSlice(alloc, karg);
         }
@@ -319,26 +320,27 @@ pub fn command(alloc: std.mem.Allocator, io: std.Io, spec: RunSpec) !Command {
             .qcow2 => "qcow2",
         };
         try argv.append(alloc, "-drive");
+        const escaped_path = try escapeOpt(alloc, path);
         try argv.append(alloc, if (dev.read_only)
-            try std.fmt.allocPrint(alloc, "file={s},format={s},if=virtio,readonly=on", .{ path, format })
+            try std.fmt.allocPrint(alloc, "file={s},format={s},if=virtio,readonly=on", .{ escaped_path, format })
         else
-            try std.fmt.allocPrint(alloc, "file={s},format={s},if=virtio", .{ path, format }));
+            try std.fmt.allocPrint(alloc, "file={s},format={s},if=virtio", .{ escaped_path, format }));
     }
     // Each share is a vhost-user-fs device whose backend is the executor's
     // in-process server listening on `socket`.
     for (spec.shares, 0..) |share, i| {
         try argv.append(alloc, "-chardev");
-        try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id=fs{d},path={s}", .{ i, share.socket }));
+        try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id=fs{d},path={s}", .{ i, try escapeOpt(alloc, share.socket) }));
         try argv.append(alloc, "-device");
         const dev = if (arch.fsIsMmio()) "vhost-user-fs-device" else "vhost-user-fs-pci";
-        try argv.append(alloc, try std.fmt.allocPrint(alloc, "{s},chardev=fs{d},tag={s},num-request-queues={d}", .{ dev, i, share.tag, share.num_request_queues }));
+        try argv.append(alloc, try std.fmt.allocPrint(alloc, "{s},chardev=fs{d},tag={s},num-request-queues={d}", .{ dev, i, try escapeOpt(alloc, share.tag), share.num_request_queues }));
     }
     // Each network interface is a virtio-net device whose queues QEMU exports
     // to a vhost-user backend over the given socket. No TAP and no host
     // network privileges are involved: the backend moves the frames.
     for (spec.nets, 0..) |sock, i| {
         try argv.append(alloc, "-chardev");
-        try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id=net{d},path={s}", .{ i, sock }));
+        try argv.append(alloc, try std.fmt.allocPrint(alloc, "socket,id=net{d},path={s}", .{ i, try escapeOpt(alloc, sock) }));
         try argv.append(alloc, "-netdev");
         try argv.append(alloc, try std.fmt.allocPrint(alloc, "vhost-user,chardev=net{d},id=net{d}", .{ i, i }));
         try argv.append(alloc, "-device");
@@ -423,6 +425,30 @@ fn resolveQemu(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ![]const 
     }
     if (saw_denied) return error.AccessDenied;
     return error.QemuNotFound;
+}
+
+/// escapeOpt escapes a QEMU option value for the comma-separated QemuOpts
+/// syntax. Values containing a comma must double it (,,) so the comma is not
+/// parsed as an option separator.
+fn escapeOpt(alloc: std.mem.Allocator, value: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, value, ',') == null) return value;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.ensureTotalCapacity(alloc, value.len + std.mem.count(u8, value, ","));
+    for (value) |c| {
+        try out.append(alloc, c);
+        if (c == ',') try out.append(alloc, ',');
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// validateKarg rejects kernel command-line entries that contain whitespace
+/// or control characters. A karg is joined with spaces into QEMU's -append
+/// value, so an embedded separator would split one argument into several.
+fn validateKarg(karg: []const u8) !void {
+    for (karg) |c| {
+        if (c <= ' ' or c == 0x7f) return error.InvalidKernelArg;
+    }
 }
 
 /// jobPath joins an absolute job directory with a staged entry name.
