@@ -263,7 +263,9 @@ fn getObjectFromGit(r: Repo, io: std.Io, a: std.mem.Allocator, id: git.ID) !git.
 }
 
 /// resolve resolves a revision (ref name, abbreviated SHA, etc.) to a full
-/// object ID by asking `git rev-parse`.
+/// commit ID by asking `git rev-parse`. Annotated tags are peeled (through
+/// any chain of tag objects) to the commit they tag, so callers importing a
+/// revision's tree always receive a commit ID rather than a tag object ID.
 ///
 /// `ref` is treated strictly as a revision, never as an option: a leading '-'
 /// (which rev-parse would otherwise parse as a flag) and an embedded NUL are
@@ -273,7 +275,9 @@ pub fn resolve(r: Repo, io: std.Io, a: std.mem.Allocator, ref: []const u8) !git.
     if (ref.len == 0) return error.UnknownRevision;
     if (ref[0] == '-') return error.UnknownRevision;
     if (std.mem.indexOfScalar(u8, ref, 0) != null) return error.UnknownRevision;
-    const argv = &[_][]const u8{ "git", "rev-parse", "--verify", "--end-of-options", ref };
+    const commit_ref = try std.fmt.allocPrint(a, "{s}^{{commit}}", .{ref});
+    defer a.free(commit_ref);
+    const argv = &[_][]const u8{ "git", "rev-parse", "--verify", "--end-of-options", commit_ref };
     const res = try runGit(r, io, a, argv);
     defer {
         a.free(res.stdout);
@@ -480,6 +484,32 @@ test "refsPointingAt and tagsPointingAt report the refs and tags at a commit" {
     try std.testing.expectEqual(@as(usize, 2), tags.len);
     try std.testing.expectEqualStrings("annotated", tags[0]);
     try std.testing.expectEqualStrings("light", tags[1]);
+}
+
+test "resolve peels annotated tags to their commit" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try runGitTest(alloc, io, tmp.dir, &.{ "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
+    try runGitTest(alloc, io, tmp.dir, &.{ "add", "." });
+    try runGitTest(alloc, io, tmp.dir, &.{
+        "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "init",
+    });
+    try runGitTest(alloc, io, tmp.dir, &.{
+        "-c", "user.email=test@example.com", "-c", "user.name=Test", "tag", "-a", "annotated", "-m", "annotated",
+    });
+    try runGitTest(alloc, io, tmp.dir, &.{
+        "-c", "user.email=test@example.com", "-c", "user.name=Test", "tag", "-a", "nested", "-m", "nested", "annotated",
+    });
+
+    const repo = try Repo.open(alloc, tmp.dir, io);
+    const head = try repo.resolve(io, alloc, "HEAD");
+    try std.testing.expectEqual(head, try repo.resolve(io, alloc, "annotated"));
+    try std.testing.expectEqual(head, try repo.resolve(io, alloc, "nested"));
 }
 
 test "resolve rejects option-shaped, empty, and NUL-bearing refs" {

@@ -1636,6 +1636,9 @@ test "build-git imports a revision's tree and builds it" {
     // them.
     try git.runCmd(io, std.testing.allocator, repo_tmp.dir, &.{ "git", "branch", "meta-test" });
     try git.runCmd(io, std.testing.allocator, repo_tmp.dir, &.{ "git", "tag", "meta-v1" });
+    try git.runCmd(io, std.testing.allocator, repo_tmp.dir, &.{
+        "git", "-c", "user.email=test@example.com", "-c", "user.name=Test", "tag", "-a", "meta-annotated", "-m", "annotated",
+    });
 
     // The imported tree, the System, and its jobs live in an arena: the build
     // machinery is still growing its deinit story, so its allocations must not
@@ -1669,6 +1672,13 @@ test "build-git imports a revision's tree and builds it" {
         if (std.mem.eql(u8, name, "meta-v1")) found_tag = true;
     }
     try std.testing.expect(found_tag);
+
+    // An annotated tag resolves to the commit it tags, not the tag object, so
+    // build-git can import the commit's tree.
+    const tagged_src = try gitSource(io, alloc, repo_tmp.dir, &system, "meta-annotated");
+    try std.testing.expectEqual(git_src.info.commit_id, tagged_src.info.commit_id);
+    try std.testing.expectEqualStrings("meta-annotated", tagged_src.info.initial_ref);
+
     const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
     const spawned = try want.launch(&system, git_src.source.segment, &.{}, false, &.{}, metadata);
     const res = try spawned[1].await();
