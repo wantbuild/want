@@ -642,7 +642,7 @@ pub fn execChecked(system: *sys.System, jc: *sys.Ctx, task: CheckedTask) !sys.Re
     defer system.drop_port(internet);
 
     // The context carries the job system and internet, jobs first.
-    const sys_token = try system.add_port(.sys);
+    const sys_token = sys.System.MycPort{ .token = 0 };
     const ctx = DownloadCtx{
         .jobs = .{ .token = sys_token.token },
         .internet = internet,

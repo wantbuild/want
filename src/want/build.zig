@@ -1894,7 +1894,7 @@ pub const Build = struct {
         // the target's own mvm.apply job. Only a directly queried target of a
         // publish build receives secret ports; a target built as a need stays
         // hermetic.
-        const sys_port = try self.system.add_port(.sys);
+        const sys_port = sys.System.MycPort{ .token = 0 };
         const allowed = if (self.publish and self.direct[index])
             try self.allowPorts(alloc, target.defined_at.path)
         else

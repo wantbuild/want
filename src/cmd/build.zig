@@ -27,6 +27,7 @@ const serve_http_cmd = @import("serve_http.zig");
 const jsonout = @import("jsonout.zig");
 const sqliteout = @import("sqliteout.zig");
 const joblogs = @import("joblogs.zig");
+const cache_ports = @import("cache_ports.zig");
 
 /// active_reporter is the live tty job-tree renderer, when one is running. The
 /// logger (main.zig's timedLogFn) and the signal handler consult it; it is
@@ -1299,6 +1300,7 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
     const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
 
     const md = metadata orelse try myccanon.makeNS(io, rw.wo(), &.{});
+    try cache_ports.registerStdlibCachePorts(system);
     const spawned = try want.launch(system, source.segment, query, publish, params, md);
     const job = spawned[1];
 

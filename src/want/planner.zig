@@ -715,7 +715,7 @@ fn checkDepName(self: *Self, name: []const u8, prior: []const models.Dep) !void 
 /// because the plan job caches its result (see exec_root.ALLOW_NON_HERMETIC).
 fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobHandle {
     const io = self.jc.io;
-    const sys_port = try self.system.add_port(.sys);
+    const sys_port = sys.System.MycPort{ .token = 0 };
     const ctx = models.BuildCtx{
         .jobs = .{ .token = sys_port.token },
         .input = self.cfgfs,

@@ -21,6 +21,7 @@ const loop_cmd = @import("loop.zig");
 const purge_cmd = @import("purge.zig");
 const prune_cmd = @import("prune.zig");
 const version_cmd = @import("version.zig");
+const cache_ports = @import("cache_ports.zig");
 
 /// interrupted tracks whether the user has signalled the process while a
 /// command was running (the watcher cancelled its root jobs; the command
@@ -660,6 +661,7 @@ fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator
     };
     var system = try sys.System.init(alloc, io, rt, state_dir, try exec.Executor.create(io, alloc), .{ .budget = budget });
     defer system.deinit();
+    try cache_ports.registerStdlibCachePorts(&system);
     ctx.system = &system;
 
     // Ctrl-C: a zio signal watcher cancels the running build's root jobs, so

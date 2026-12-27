@@ -413,7 +413,7 @@ pub const Executor = struct {
 
         const internet = try system.add_port(.{ .internet = {} });
         defer system.drop_port(internet);
-        const sys_port = try system.add_port(.sys);
+        const sys_port = sys.System.MycPort{ .token = 0 };
 
         // Read the granted parameters. Secret entries are already typed port
         // AnyValues; HTTP entries carry a ClientSpec that becomes a typed

@@ -56,8 +56,9 @@ ns = (#import "core:ns")
 })
 
 /// CacheReq asks the host for a named persistent build cache. The host
-/// returns a capability port. TODO: cache ports are not secured yet; any
-/// proc can open a cache by name.
+/// returns the capability port only if setup pre-registered that cache name;
+/// a job cannot add a new cache capability. TODO: the tokens are still
+/// forgeable, so access control is not complete.
 .CacheReq = (#Struct {
 	.name = String
 })
@@ -182,9 +183,9 @@ jobReqCache = \(name: String) JobReq {
 }
 
 /// cache asks the host for the named persistent build cache volume and
-/// returns its capability port. TODO: cache ports are not secured yet; any
-/// proc can open a cache by name. The host answers with the `.cache` case
-/// (resp 5).
+/// returns its capability port. Only cache volumes pre-registered by the host
+/// can be opened; a job cannot add one. The host answers with the `.cache`
+/// case (resp 5).
 .cache = \(jc: JobCtx, name: String) (#Port Unit Unit) {
 	resp = (#interact jc (jobReqCache name))
 

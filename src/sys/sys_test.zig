@@ -1006,6 +1006,41 @@ test "cache ports are derived from the cache name" {
     try std.testing.expectEqual(zig_token.token, reopened.token);
 }
 
+test "cache ports can be opened and resolved concurrently" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const Stress = struct {
+        fn run(sys: *System, worker: usize) anyerror!void {
+            var name_buf: [32]u8 = undefined;
+            for (0..500) |i| {
+                const name = try std.fmt.bufPrint(&name_buf, "cache-{d}", .{(i + worker) % 8});
+                const token = try sys.add_port(.{ .cache = name });
+                const port = sys.get_port(token) orelse return error.UnknownPort;
+                switch (port) {
+                    .cache => |got| if (!std.mem.eql(u8, got, name)) return error.WrongCache,
+                    else => return error.NotCache,
+                }
+            }
+        }
+    };
+
+    var futures: [8]std.Io.Future(anyerror!void) = undefined;
+    for (&futures, 0..) |*f, i| {
+        f.* = std.Io.async(system.io, Stress.run, .{ &system, i });
+    }
+    var first_err: ?anyerror = null;
+    for (&futures) |*f| {
+        f.await(system.io) catch |err| {
+            if (first_err == null) first_err = err;
+        };
+    }
+    if (first_err) |err| return err;
+}
+
 test "drop_port releases the resources the port owns" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

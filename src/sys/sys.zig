@@ -103,6 +103,12 @@ pub const System = struct {
 
     root_job_cache: RootJobMap,
     ports: PortHM,
+    /// ports_lock guards `ports`. Ports are added and resolved concurrently by
+    /// jobs running on the runtime's tasks (the mvm job port opens cache
+    /// capabilities from inside a running build), so every map access is
+    /// serialized here. Lock ordering: never take `lock` while holding
+    /// `ports_lock`.
+    ports_lock: std.Io.Mutex = .init,
 
     pub const MycPort = myc.Port(void, void);
     const PortHM = std.AutoHashMap(MycPort, Capability);
@@ -339,6 +345,8 @@ pub const System = struct {
         }
         self.root_job_cache.deinit();
 
+        self.ports_lock.lockUncancelable(self.io);
+        defer self.ports_lock.unlock(self.io);
         var pit = self.ports.iterator();
         while (pit.next()) |entry| {
             // fs handles, secrets, and secrets maps carry system-owned
@@ -684,15 +692,40 @@ pub const System = struct {
         };
         var ret: MycPort = .{ .token = 0 };
         try self.io.randomSecure(std.mem.asBytes(&ret));
+        self.ports_lock.lockUncancelable(self.io);
+        defer self.ports_lock.unlock(self.io);
         try self.ports.put(ret, port2);
         return ret;
     }
 
+    /// cachePortToken derives the port token for a named persistent cache.
+    /// Cache ports are installed by host setup (src/cmd), not by running jobs.
+    fn cachePortToken(name: []const u8) MycPort {
+        return .{ .token = stores.hashv(0, &.{ "want-cache-", name }) };
+    }
+
+    /// findCachePort resolves a cache capability that host setup already
+    /// registered under `name`, or null if it was not installed. Running jobs
+    /// use this through the job port; it never adds a new capability.
+    pub fn findCachePort(self: *System, name: []const u8) ?MycPort {
+        const ret = cachePortToken(name);
+        self.ports_lock.lockUncancelable(self.io);
+        defer self.ports_lock.unlock(self.io);
+        const existing = self.ports.get(ret) orelse return null;
+        switch (existing) {
+            .cache => |existing_name| if (std.mem.eql(u8, existing_name, name)) return ret,
+            else => {},
+        }
+        return null;
+    }
+
     /// addCachePort interns a cache capability under a token derived from its
     /// name, so the same cache always has the same port token across calls
-    /// and sessions. The token is the content hash of "want-cache-" + name.
+    /// and sessions. Host setup calls this via add_port before jobs run.
     fn addCachePort(self: *System, name: []const u8) !MycPort {
-        const ret: MycPort = .{ .token = stores.hashv(0, &.{ "want-cache-", name }) };
+        const ret = cachePortToken(name);
+        self.ports_lock.lockUncancelable(self.io);
+        defer self.ports_lock.unlock(self.io);
         if (self.ports.get(ret)) |existing| {
             switch (existing) {
                 .cache => |existing_name| if (std.mem.eql(u8, existing_name, name)) return ret,
@@ -762,10 +795,12 @@ pub const System = struct {
         m.deinit();
     }
 
-    pub fn get_port(self: System, port: MycPort) ?Capability {
+    pub fn get_port(self: *System, port: MycPort) ?Capability {
         if (port.token == 0) {
             return .sys;
         }
+        self.ports_lock.lockUncancelable(self.io);
+        defer self.ports_lock.unlock(self.io);
         return self.ports.get(port);
     }
 
@@ -773,15 +808,18 @@ pub const System = struct {
     /// capability owns (host paths, secrets, and secrets maps are copied by
     /// add_port). Unknown tokens and the canonical sys port are ignored.
     pub fn drop_port(self: *System, x: MycPort) void {
-        if (self.get_port(x)) |port| {
-            switch (port) {
+        self.ports_lock.lockUncancelable(self.io);
+        const port = self.ports.get(x);
+        if (port != null) _ = self.ports.remove(x);
+        self.ports_lock.unlock(self.io);
+        if (port) |p| {
+            switch (p) {
                 .fs => |f| self.closeFs(f),
                 .secret => |bytes| self.alloc.free(bytes),
                 .secrets => |m| self.deinitSecrets(m),
                 .cache => |name| self.alloc.free(name),
                 else => {},
             }
-            _ = self.ports.remove(x);
         }
     }
 };

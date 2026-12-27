@@ -660,10 +660,10 @@ fn askSys(ctx: *anyopaque, motor: MarshaledJobReq) anyerror!MarshaledJobResp {
         .cache => |c| blk: {
             const name = c.name;
             try cache_dir.validateCacheName(name);
-            // TODO: cache ports are not secured yet. Any proc can request a
-            // cache by name, and the deterministic token is forgeable; add
-            // access control before exposing shared caches to untrusted code.
-            const port = try jc.system().add_port(.{ .cache = name });
+            // Cache ports are installed by host setup before any job runs. A
+            // job can only resolve one of those by name; it must never be able
+            // to add a new capability to the System.
+            const port = jc.system().findCachePort(name) orelse return error.UnknownPort;
             break :blk .{ .cache = port };
         },
     };
@@ -776,7 +776,7 @@ test "mvm.eval runs a type-erased lazy and boxes the result" {
     try std.testing.expectEqual(@as(u8, 0x2A), value);
 }
 
-test "System port: cache opens a named port" {
+test "System port: cache resolves only pre-registered ports" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -786,6 +786,8 @@ test "System port: cache opens a named port" {
     const rw = system.store.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
+
+    const installed = try system.add_port(.{ .cache = "test-cache" });
 
     const parent = try testParent(&system);
     defer {
@@ -802,8 +804,14 @@ test "System port: cache opens a named port" {
         .cache => |p| p,
         else => return error.Unexpected,
     };
+    try std.testing.expectEqual(installed.token, port.token);
     const cap = system.get_port(port) orelse return error.UnknownPort;
     try std.testing.expect(std.mem.eql(u8, cap.cache, "test-cache"));
+
+    // A job cannot mint a cache capability that host setup did not install.
+    const missing = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .cache = .{ .name = "not-installed" } });
+    try std.testing.expectError(error.UnknownPort, askSys(@ptrCast(&sys_ctx), missing));
+    try std.testing.expect(system.findCachePort("not-installed") == null);
 }
 
 /// testParent builds an unstarted parent Job. System.spawn starts root jobs
