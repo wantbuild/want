@@ -1,15 +1,16 @@
 //! io is the network-IO executor package: the download.* ops (http fetches,
-//! archive expansion, OCI image pulls, checked callbacks, git commit trees),
-//! the upload.* op (pushing a commit to a remote ref), and the
-//! io.push_oci_image op (pushing an OCI image layout to a registry). The
-//! GitHub and Cloudflare publish clients are no longer host-side: they run as
-//! dnu usermode guests over the HTTP device (stdlib/com/*). The ops used to be
-//! separate executors under src/exec/download and src/exec/upload; they share
-//! one op table, one dispatch point, and one state directory here.
+//! archive expansion, OCI image pulls, checked callbacks, git commit trees)
+//! and the io.push_oci_image op (pushing an OCI image layout to a registry).
+//! The GitHub and Cloudflare publish clients are no longer host-side: they
+//! run as dnu usermode guests over the HTTP device (stdlib/com/*). The ops
+//! used to be separate executors under src/exec/download and src/exec/upload;
+//! they share one op table, one dispatch point, and one state directory here.
 //!
-//! The download/upload op names are unchanged: a spore program still asks for
+//! The download op names are unchanged: a spore program still asks for
 //! download.file, download.tree, download.oci_image, download.checked,
-//! download.git_commit_tree, upload.git_set_ref, and io.push_oci_image.
+//! download.git_commit_tree, and io.push_oci_image. Outgoing git is no longer a
+//! host op (the old upload.git_set_ref, which ran the host git binary with
+//! task-controlled argv); it runs in a VM via stdlib/git instead.
 
 const std = @import("std");
 const sys = @import("sys");
@@ -20,13 +21,12 @@ const wantfs = @import("wantfs");
 const exec_root = @import("../root.zig");
 
 pub const download = @import("download.zig");
-pub const upload = @import("upload.zig");
 pub const push_oci_image = @import("push_oci_image.zig");
 
-/// Executor runs every download.*, upload.*, and io.push_oci_image op.
+/// Executor runs every download.* and io.push_oci_image op.
 pub const Executor = struct {
-    /// state_dir is the executor's persistent scratch. upload ops mount it
-    /// into their container at /state; download ops do not use it directly.
+    /// state_dir is the executor's persistent scratch. The download ops do not
+    /// use it directly; it backs the executor's persistent git object cache.
     state_dir: std.Io.Dir,
     /// git_import_cache is the persistent git object cache (blob extents,
     /// parsed trees, and imported commit roots) shared by every
@@ -47,7 +47,7 @@ pub const Executor = struct {
         self.git_import_cache.deinit();
     }
 
-    pub const op_names = download.op_names ++ upload.op_names ++ push_oci_image.op_names;
+    pub const op_names = download.op_names ++ push_oci_image.op_names;
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
         _ = io;
@@ -69,7 +69,6 @@ pub const Executor = struct {
                 .{ "oci_image", download.OP_OCI_IMAGE, download.OCIImageTask },
                 .{ "checked", download.OP_CHECKED, download.CheckedTask },
                 .{ "git_commit_tree", download.OP_GIT_COMMIT_TREE, download.GitCommitTreeTask },
-                .{ "git_set_ref", upload.OP_GIT_SET_REF, upload.GitSetRefTask },
                 .{ "push_oci_image", push_oci_image.OP_PUSH_OCI_IMAGE, push_oci_image.PushOCIImageTask },
             },
             exec_root.task_marshaller,
@@ -84,7 +83,6 @@ pub const Executor = struct {
             .oci_image => |t| try download.execOciImage(jc, t),
             .checked => |t| try download.execChecked(system, jc, t),
             .git_commit_tree => |t| try download.execGitCommitTree(&self.git_import_cache, jc, t),
-            .git_set_ref => |t| try upload.execGitSetBranch(system, jc, self.state_dir, t),
             .push_oci_image => |t| try push_oci_image.execPushOCIImage(jc, t),
         };
     }
@@ -96,8 +94,7 @@ test "io executor advertises its ops" {
     try std.testing.expectEqualStrings("download.oci_image", Executor.op_names[2]);
     try std.testing.expectEqualStrings("download.checked", Executor.op_names[3]);
     try std.testing.expectEqualStrings("download.git_commit_tree", Executor.op_names[4]);
-    try std.testing.expectEqualStrings("upload.git_set_ref", Executor.op_names[5]);
-    try std.testing.expectEqualStrings("io.push_oci_image", Executor.op_names[6]);
+    try std.testing.expectEqualStrings("io.push_oci_image", Executor.op_names[5]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -107,11 +104,10 @@ test "io executor advertises its ops" {
     var ops = std.array_list.Managed(myccanon.SmallString).init(alloc);
     defer ops.deinit();
     try Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 7), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 6), ops.items.len);
 }
 
 test {
     _ = @import("download_test.zig");
-    _ = @import("upload_test.zig");
     _ = @import("push_oci_image_test.zig");
 }

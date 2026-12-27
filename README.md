@@ -31,9 +31,12 @@ on your `PATH`.
 Want currently has two dependencies: `qemu` and `git`.
 These executables must be on your PATH.
 QEMU is used for running machine-mode VMs, and all VMs that require emulating another architecture.
-The host system's Git is used for downloads, but not for uploads.
-It is run on the host directly in another process.
-Uploading/pushing dependencies uses a git running inside the build system, with tightly controlled access to credentials.
+The host system's Git is used for incoming fetches (`download.git_commit_tree`) and for importing the
+local revision a `build-git` build is sourced from; those commands pass `--` before any argument a task
+could influence.
+Uploading/pushing dependencies never runs Git on the host: `stdlib/git` boots a VM with a pinned static
+Git and runs the push inside it, with the credentials mounted read-only and host-side option injection
+impossible.
 
 ### Hello World
 

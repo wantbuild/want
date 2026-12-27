@@ -770,7 +770,7 @@ pub fn build(b: *std.Build) void {
             "embedded",       "importable",  "packages compile",
             "ctxPort",        "assembleCtx", "plan",
             "module config",  "shapeResult", "PathSet",
-            "publish checks", "launch",
+            "publish checks", "launch",      "pushRef",
         },
         // The Build table: a data table of toy modules run through the build
         // executor. It gets its own artifact because the stdlib/planning tests

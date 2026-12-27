@@ -58,8 +58,8 @@ fn purgeLocalImportCache(io: std.Io, dir: std.Io.Dir) !bool {
 }
 
 /// isIoOp reports whether `op` is handled by the network-IO executor, whose
-/// results are the downloads and uploads a purge must keep. It compares
-/// against the executor's own op table, so the two never drift.
+/// results (downloads and OCI pushes) a purge must keep. It compares against
+/// the executor's own op table, so the two never drift.
 fn isIoOp(op: []const u8) bool {
     for (exec.io_exec.Executor.op_names) |name| {
         if (std.mem.eql(u8, op, name)) return true;
@@ -74,7 +74,8 @@ test {
 test "isIoOp keeps network-IO ops and rejects compute ops" {
     try std.testing.expect(isIoOp("download.file"));
     try std.testing.expect(isIoOp("download.oci_image"));
-    try std.testing.expect(isIoOp("upload.git_set_ref"));
+    // Outgoing git is no longer a host op: it runs in a VM via stdlib/git.
+    try std.testing.expect(!isIoOp("upload.git_set_ref"));
     try std.testing.expect(!isIoOp("mvm.apply"));
     try std.testing.expect(!isIoOp("vm.amd64"));
 }

@@ -54,6 +54,14 @@ pub fn spawnChild(
     stdout: std.Io.File,
     stderr: std.Io.File,
 ) !Proc {
+    // execve's argv is NUL-terminated, so an embedded NUL would silently
+    // truncate an argument (a name, path, or flag). Reject it up front rather
+    // than exec a mangled argv.
+    if (argv.len == 0 or argv[0].len == 0) return error.InvalidArg;
+    for (argv) |arg| {
+        if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidArg;
+    }
+
     // Marshal everything the child needs before the fork: between fork and
     // exec the child may only run async-signal-safe code, and it must not
     // allocate (the allocator may be a libc allocator).

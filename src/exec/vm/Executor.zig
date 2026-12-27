@@ -16,6 +16,7 @@ const wantfs = @import("wantfs");
 const qemu = @import("qemu");
 const kvm = @import("kvm");
 const cache_dir = @import("../cache_dir.zig");
+const secrets_mod = @import("../secrets.zig");
 const vhost_net = @import("vhost_net.zig");
 const vhost_fs = @import("vhost_fs.zig");
 const vhost_user = @import("vhost_user.zig");
@@ -590,6 +591,15 @@ pub const Executor = struct {
         var staged: std.ArrayList(Staged) = .empty;
         defer cleanupStaged(io, alloc, job_dir, staged.items);
 
+        // Secrets mounts are materialized into their own staging dirs (on a
+        // host tmpfs where available), not the job dir; each is removed when
+        // the run ends.
+        var staged_secrets: std.ArrayList(secrets_mod.StagedSecrets) = .empty;
+        defer {
+            for (staged_secrets.items) |s| secrets_mod.cleanup(io, s);
+            staged_secrets.deinit(alloc);
+        }
+
         try stageFile(jc, alloc, ro, task.kernel, job_dir, "kernel");
         try staged.append(alloc, .{ .name = "kernel" });
 
@@ -669,7 +679,7 @@ pub const Executor = struct {
             }
         };
         for (task.devices, 0..) |d, i| switch (d.backend) {
-            .virtiofs => |v| try appendVirtioFs(jc, alloc, io, ro, self, job_dir, job_abs, i, v, &fs_mounts, &staged),
+            .virtiofs => |v| try appendVirtioFs(jc, alloc, io, ro, self, job_dir, job_abs, i, v, &fs_mounts, &staged, &staged_secrets),
             .block => |b| try block_devs.append(alloc, .{ .index = i, .dev = b }),
             .net => |n| try net_devs.append(alloc, n),
             .shm => return error.ShmNotSupported,
@@ -1226,6 +1236,7 @@ fn appendVirtioFs(
     v: Device.VirtioFS,
     out: *std.ArrayList(vhost_fs.Mount),
     staged: *std.ArrayList(Staged),
+    staged_secrets: *std.ArrayList(secrets_mod.StagedSecrets),
 ) !void {
     _ = ro;
     var lower: ?wantfs.Segment = null;
@@ -1257,12 +1268,25 @@ fn appendVirtioFs(
         },
         .port => |token| {
             const port = jc.lookupPort(token) orelse return error.UnknownPort;
-            const f = switch (port) {
-                .fs => |f| f,
+            switch (port) {
+                .fs => |f| {
+                    upper = try fsHostPath(io, alloc, f);
+                    read_only = !f.flags.allow_write;
+                },
+                // A secrets port is materialized as a read-only directory of
+                // files and served as the share. The bytes stay on a host
+                // tmpfs (or the job scratch) and never enter the store; the
+                // guest reads them, but cannot write them back.
+                .secrets => |map| {
+                    const staged_secret = try secrets_mod.createStagingDir(io, alloc, job_dir, @intCast(staged_secrets.items.len));
+                    errdefer secrets_mod.cleanup(io, staged_secret);
+                    try secrets_mod.writeDir(io, staged_secret.dir, map);
+                    try staged_secrets.append(alloc, staged_secret);
+                    upper = try realDirPath(io, alloc, staged_secret.dir);
+                    read_only = true;
+                },
                 else => return error.InvalidMountPort,
-            };
-            upper = try fsHostPath(io, alloc, f);
-            read_only = !f.flags.allow_write;
+            }
         },
     }
     try out.append(alloc, .{ .dst = v.name, .lower = lower, .upper_path = upper, .read_only = read_only });

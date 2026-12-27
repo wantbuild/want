@@ -3274,3 +3274,32 @@ test "a failing sink reports its child's failure, not the panic mechanism" {
     try std.testing.expect(!std.mem.eql(u8, sink_fail.code, "NotImplemented"));
     try std.testing.expectEqualStrings("EmptyDownload", sink_fail.code);
 }
+
+test "git pushRef guest script keeps a malicious url after --" {
+    const alloc = std.testing.allocator;
+
+    // Read the embedded source of the VM git runner, which is exactly what the
+    // builder compiles, and check the option-terminator discipline. No VM is
+    // needed: this is a regression guard for the security property, not an
+    // execution test (the end-to-end push is exercised by the stdlib smokes).
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, want_stdlib.json, .{});
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.ExpectedStdLibObject,
+    };
+    const source = switch (obj.get("git/runner.sp") orelse return error.MissingGitRunnerSource) {
+        .string => |s| s,
+        else => return error.ExpectedGitRunnerSource,
+    };
+
+    // A url such as "--upload-pack=sh -c 'touch /pwned'" used to reach the
+    // host git binary as a positional argument and be parsed as an option,
+    // executing a host command. The guest script must reject an option-shaped
+    // url/ref and put every task-controlled repository argument after `--`.
+    try std.testing.expect(std.mem.indexOf(u8, source, "case \"$url\" in -*)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "case \"$ref\" in -*)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "ls-remote --exit-code -- \"$url\" \"$ref\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "--update-head-ok -- \"$url\" \"$ref:refs/heads/upload\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "push -- \"$url\" \"HEAD:$ref\"") != null);
+}

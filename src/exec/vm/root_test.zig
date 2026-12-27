@@ -1733,3 +1733,16 @@ test "vm.amd64_u runs the cloudflare deploy guest over the http device" {
     try std.testing.expectEqualStrings("Bearer api-token", dep_req.authorization);
     try std.testing.expect(std.mem.indexOf(u8, dep_req.body, "\"manifest\"") != null);
 }
+
+test "proc.spawnChild rejects an empty or NUL-bearing argv before forking" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const proc = @import("proc.zig");
+
+    const devnull = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .read_write });
+    defer devnull.close(io);
+
+    try std.testing.expectError(error.InvalidArg, proc.spawnChild(io, alloc, &.{}, devnull, devnull));
+    try std.testing.expectError(error.InvalidArg, proc.spawnChild(io, alloc, &.{""}, devnull, devnull));
+    try std.testing.expectError(error.InvalidArg, proc.spawnChild(io, alloc, &.{ "sh", "-c", "a\x00b" }, devnull, devnull));
+}

@@ -1329,3 +1329,26 @@ test "host.cspawn loopback needs no port but must be named lo" {
     const bad_res = try runCase.go(&system, rw.ro(), wo, init_seg, "eth0");
     try std.testing.expect(bad_res == .err);
 }
+
+// The secrets writer is shared by the host executor and the vm executor, and
+// is the boundary that keeps a credential key from escaping the staging dir.
+const secrets_mod = @import("../secrets.zig");
+
+test "secrets writer rejects traversal, dot, and NUL names" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const bad = [_][]const u8{ "", ".", "..", "a/b", "../x", "x\x00y", "../../escape" };
+    for (bad) |name| {
+        try std.testing.expectError(error.InvalidSecretName, secrets_mod.writeFile(io, tmp.dir, name, "v"));
+    }
+
+    // A normal key lands as a file with its contents.
+    try secrets_mod.writeFile(io, tmp.dir, "id_ed25519", "key\n");
+    const got = try tmp.dir.readFileAlloc(io, "id_ed25519", alloc, .limited(64));
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings("key\n", got);
+}

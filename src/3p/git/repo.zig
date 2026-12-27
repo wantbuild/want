@@ -63,11 +63,13 @@ fn initGit(alloc: std.mem.Allocator, dir: std.Io.Dir, io: std.Io) !void {
 }
 
 pub fn getFirstRemoteUrl(self: Repo, alloc: std.mem.Allocator, io: std.Io) !?[]const u8 {
-    _ = self;
     const page_alloc = alloc;
 
+    // Run in the repository directory, not the process working directory. The
+    // repo's own remote list is the input; resolving it against an unrelated
+    // cwd can read the wrong repository.
     const argv_remote = &[_][]const u8{ "git", "remote" };
-    const res_remote = std.process.run(page_alloc, io, .{ .argv = argv_remote }) catch {
+    const res_remote = std.process.run(page_alloc, io, .{ .argv = argv_remote, .cwd = .{ .dir = self.dir } }) catch {
         return null;
     };
     defer {
@@ -83,10 +85,13 @@ pub fn getFirstRemoteUrl(self: Repo, alloc: std.mem.Allocator, io: std.Io) !?[]c
     const first_remote = lines.next() orelse return null;
     const remote_name = std.mem.trim(u8, first_remote, " \n\r\t");
 
+    // A remote named "-..." must not be read as an option; `--` terminates
+    // the option list, and the leading-dash check is belt and braces.
     if (remote_name.len == 0) return null;
+    if (remote_name[0] == '-') return null;
 
-    const argv_url = &[_][]const u8{ "git", "remote", "get-url", remote_name };
-    const res_url = std.process.run(page_alloc, io, .{ .argv = argv_url }) catch {
+    const argv_url = &[_][]const u8{ "git", "remote", "get-url", "--", remote_name };
+    const res_url = std.process.run(page_alloc, io, .{ .argv = argv_url, .cwd = .{ .dir = self.dir } }) catch {
         return null;
     };
     defer {
@@ -259,8 +264,16 @@ fn getObjectFromGit(r: Repo, io: std.Io, a: std.mem.Allocator, id: git.ID) !git.
 
 /// resolve resolves a revision (ref name, abbreviated SHA, etc.) to a full
 /// object ID by asking `git rev-parse`.
+///
+/// `ref` is treated strictly as a revision, never as an option: a leading '-'
+/// (which rev-parse would otherwise parse as a flag) and an embedded NUL are
+/// rejected, and `--end-of-options` terminates option parsing. A bare `--` is
+/// ambiguous for rev-parse, so it is not used here.
 pub fn resolve(r: Repo, io: std.Io, a: std.mem.Allocator, ref: []const u8) !git.ID {
-    const argv = &[_][]const u8{ "git", "rev-parse", "--verify", ref };
+    if (ref.len == 0) return error.UnknownRevision;
+    if (ref[0] == '-') return error.UnknownRevision;
+    if (std.mem.indexOfScalar(u8, ref, 0) != null) return error.UnknownRevision;
+    const argv = &[_][]const u8{ "git", "rev-parse", "--verify", "--end-of-options", ref };
     const res = try runGit(r, io, a, argv);
     defer {
         a.free(res.stdout);
@@ -467,4 +480,20 @@ test "refsPointingAt and tagsPointingAt report the refs and tags at a commit" {
     try std.testing.expectEqual(@as(usize, 2), tags.len);
     try std.testing.expectEqualStrings("annotated", tags[0]);
     try std.testing.expectEqualStrings("light", tags[1]);
+}
+
+test "resolve rejects option-shaped, empty, and NUL-bearing refs" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const repo = try Repo.create(alloc, tmp.dir, io);
+
+    // These would otherwise be parsed by rev-parse as options.
+    try std.testing.expectError(error.UnknownRevision, repo.resolve(io, alloc, "--help"));
+    try std.testing.expectError(error.UnknownRevision, repo.resolve(io, alloc, "-c"));
+    try std.testing.expectError(error.UnknownRevision, repo.resolve(io, alloc, ""));
+    try std.testing.expectError(error.UnknownRevision, repo.resolve(io, alloc, "x\x00y"));
 }

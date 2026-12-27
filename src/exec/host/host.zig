@@ -16,6 +16,7 @@ const SpawnConfig = nnc.SpawnConfig;
 
 const net = @import("usnet");
 const cache_dir = @import("../cache_dir.zig");
+const secrets_mod = @import("../secrets.zig");
 
 /// warn prints a best-effort container diagnostic the caller recovers from
 /// (budget not applied, scratch not removed). Suppressed in test builds: the
@@ -172,12 +173,9 @@ pub const Executor = struct {
         // tmpfs where available (/dev/shm) so the bytes stay in memory, and the
         // fds must outlive the spawn (the shim inherits them for the copy-in).
         // Each dir is closed and removed after the run.
-        var secrets_staging: std.ArrayList(StagedSecrets) = .empty;
+        var secrets_staging: std.ArrayList(secrets_mod.StagedSecrets) = .empty;
         defer {
-            for (secrets_staging.items) |s| {
-                s.dir.close(io);
-                if (s.path) |path| std.Io.Dir.cwd().deleteTree(io, path) catch {};
-            }
+            for (secrets_staging.items) |s| secrets_mod.cleanup(io, s);
             secrets_staging.deinit(alloc);
         }
 
@@ -283,13 +281,10 @@ pub const Executor = struct {
                         // mapping and the payload holds no handle to the host
                         // staging dir.
                         .secrets => |map| secrets_blk: {
-                            const staged = try createSecretsStagingDir(io, alloc, job_dir, secrets_count);
+                            const staged = try secrets_mod.createStagingDir(io, alloc, job_dir, secrets_count);
                             secrets_count += 1;
-                            errdefer {
-                                staged.dir.close(io);
-                                if (staged.path) |path| std.Io.Dir.cwd().deleteTree(io, path) catch {};
-                            }
-                            try writeSecretsDir(io, staged.dir, map);
+                            errdefer secrets_mod.cleanup(io, staged);
+                            try secrets_mod.writeDir(io, staged.dir, map);
                             try secrets_staging.append(alloc, staged);
                             break :secrets_blk .{ .dst = m.dst, .src = .{ .seeded = @intCast(staged.dir.handle) } };
                         },
@@ -669,73 +664,6 @@ fn waitForScope(io: std.Io, pid: i32, unit: []const u8) !void {
         std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
     }
     return error.ScopeNotApplied;
-}
-
-/// StagedSecrets is one materialized secrets mount: the open staging dir
-/// (whose fd the shim inherits) and, when staged on a host tmpfs, the absolute
-/// path to remove afterwards. A null path means the dir lives under the job
-/// scratch, which cleanupScratch removes with the rest of the run's scratch.
-const StagedSecrets = struct {
-    dir: std.Io.Dir,
-    path: ?[]const u8,
-};
-
-/// createSecretsStagingDir creates a fresh 0700 directory for one secrets
-/// mount. It prefers /dev/shm so the secret bytes never land on disk-backed
-/// storage, and falls back to the job scratch when no tmpfs is available
-/// there.
-fn createSecretsStagingDir(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, n: u32) !StagedSecrets {
-    // The staging name must not collide with a concurrent job's (the old name
-    // embedded the job id); carry a fresh random nonce instead.
-    var nonce_bytes: [8]u8 = undefined;
-    std.Io.random(io, &nonce_bytes);
-    const nonce = std.mem.readInt(u64, &nonce_bytes, .little);
-    const name = try std.fmt.allocPrint(alloc, "secrets-{x}-{d}", .{ nonce, n });
-    defer alloc.free(name);
-
-    // A stale dir from a crashed run would otherwise be reused; remove it
-    // before recreating.
-    const shm_path = try std.fs.path.join(alloc, &.{ "/dev/shm", name });
-    std.Io.Dir.cwd().deleteTree(io, shm_path) catch {};
-    if (std.Io.Dir.cwd().createDirPath(io, shm_path)) |_| {
-        std.Io.Dir.cwd().setFilePermissions(io, shm_path, .fromMode(0o700), .{}) catch {};
-        const dir = std.Io.Dir.cwd().openDir(io, shm_path, .{ .iterate = true }) catch |err| {
-            alloc.free(shm_path);
-            return err;
-        };
-        return .{ .dir = dir, .path = shm_path };
-    } else |_| {
-        // No tmpfs at /dev/shm: stage under the job scratch instead. The
-        // secrets are still copied into container RAM by the seeded mount; the
-        // staging copy goes away with the rest of the job scratch.
-        alloc.free(shm_path);
-        const local = try std.fmt.allocPrint(alloc, "sync-in/{s}", .{name});
-        defer alloc.free(local);
-        try job_dir.createDirPath(io, local);
-        try job_dir.setFilePermissions(io, local, .fromMode(0o700), .{});
-        const dir = try job_dir.openDir(io, local, .{ .iterate = true });
-        return .{ .dir = dir, .path = null };
-    }
-}
-
-/// writeSecretsDir writes a secrets map into `dir`: one file per entry, mode
-/// 0700 (OpenSSH accepts no-access-for-others keys, and an executable entry
-/// can ship a helper). Names must be simple file names.
-fn writeSecretsDir(io: std.Io, dir: std.Io.Dir, secrets: std.StringHashMap([]const u8)) !void {
-    var it = secrets.iterator();
-    while (it.next()) |entry| {
-        const name = entry.key_ptr.*;
-        if (name.len == 0) return error.InvalidSecretName;
-        if (std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidSecretName;
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidSecretName;
-        const file = try dir.createFile(io, name, .{
-            .read = true,
-            .truncate = true,
-            .permissions = .fromMode(0o700),
-        });
-        defer file.close(io);
-        try file.writeStreamingAll(io, entry.value_ptr.*);
-    }
 }
 
 // createStagingDir allocates a fresh empty directory `sub/<n>` under the job
