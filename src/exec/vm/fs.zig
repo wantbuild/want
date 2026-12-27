@@ -15,6 +15,7 @@
 //! the `virtiofs.Server` calls, translating FUSE node ids to overlay paths.
 
 const std = @import("std");
+const linux = std.os.linux;
 const svc = @import("dnu/svc");
 const virtiofs = svc.virtiofs;
 const wantfs = @import("wantfs");
@@ -123,6 +124,108 @@ const whiteout_prefix = ".wh.";
 /// Overlay serves one filesystem root: an optional read-only stored tree and an
 /// optional writable host directory shadowing it.
 const CachedLowerFile = struct { key: []u8, file: wantfs.File, ino: u64 };
+
+// -- safe upper-layer path resolution ----------------------------------------
+//
+// A guest can create symlinks in the writable upper layer, and it can drive
+// FUSE directly rather than through the guest kernel's own path resolution.
+// Every host-side upper operation must therefore stay anchored to the share's
+// upper directory fd and refuse symlink traversal in every path component.
+// openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) does that atomically, with a
+// component-by-component O_NOFOLLOW walk as a fallback on kernels without
+// openat2. The lower layer is never resolved on the host: its symlinks are
+// exposed through READLINK and resolved by the guest.
+
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+
+const OpenHow = extern struct {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+};
+
+/// errnoToOpenErr maps the raw errno of an upper-layer syscall onto the Zig
+/// error set the overlay callers already switch on.
+fn errnoToOpenErr(e: linux.E) anyerror {
+    return switch (e) {
+        .NOENT => error.FileNotFound,
+        .NOTDIR => error.NotDir,
+        .ACCES => error.AccessDenied,
+        .PERM => error.PermissionDenied,
+        .ISDIR => error.IsDir,
+        .EXIST => error.PathAlreadyExists,
+        .NOSPC => error.NoSpaceLeft,
+        .ROFS => error.ReadOnlyFileSystem,
+        .NAMETOOLONG => error.NameTooLong,
+        .LOOP => error.SymLinkLoop,
+        .INVAL => error.BadPathName,
+        .NOSYS => error.Unsupported,
+        else => error.Unexpected,
+    };
+}
+
+/// openBeneath opens `rel` relative to `dir_fd`, refusing both traversal that
+/// escapes the directory and any symlink component, and returns a raw fd.
+fn openBeneath(dir_fd: i32, rel: []const u8, flags: linux.O, mode: u32) !i32 {
+    const path = if (rel.len == 0) "." else rel;
+    const z = try std.posix.toPosixPath(path);
+    const how = OpenHow{
+        .flags = @as(u32, @bitCast(flags)),
+        .mode = mode,
+        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+    };
+    const rc = linux.syscall4(.openat2, @as(usize, @bitCast(@as(isize, dir_fd))), @intFromPtr(&z), @intFromPtr(&how), @sizeOf(OpenHow));
+    switch (linux.errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        // Older kernels (or ones that reject RESOLVE_*) fall back to an
+        // explicit component walk that uses O_NOFOLLOW on every step.
+        .NOSYS, .INVAL => return openBeneathWalk(dir_fd, rel, flags, mode),
+        else => |e| return errnoToOpenErr(e),
+    }
+}
+
+/// openBeneathWalk is the portable form of `openBeneath`: it descends one
+/// component at a time with O_NOFOLLOW | O_DIRECTORY and refuses `..`.
+fn openBeneathWalk(dir_fd: i32, rel: []const u8, flags: linux.O, mode: u32) !i32 {
+    if (rel.len == 0) {
+        const c = try std.posix.toPosixPath(".");
+        const rc = linux.openat(dir_fd, &c, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            else => |e| return errnoToOpenErr(e),
+        }
+    }
+    var fd = dir_fd;
+    var owned = false;
+    errdefer {
+        if (owned) _ = linux.close(fd);
+    }
+    var i: usize = 0;
+    while (i < rel.len) {
+        const end = std.mem.indexOfScalarPos(u8, rel, i, '/') orelse rel.len;
+        const comp = rel[i..end];
+        if (comp.len == 0 or std.mem.eql(u8, comp, "..")) return error.BadPathName;
+        const last = end == rel.len;
+        const c = try std.posix.toPosixPath(comp);
+        const step: linux.O = if (last) blk: {
+            var lf = flags;
+            lf.NOFOLLOW = true;
+            lf.CLOEXEC = true;
+            break :blk lf;
+        } else .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+        const rc = linux.openat(fd, &c, step, mode);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            else => |e| return errnoToOpenErr(e),
+        }
+        if (owned) _ = linux.close(fd);
+        fd = @intCast(rc);
+        owned = true;
+        i = end + 1;
+    }
+    return fd;
+}
 
 pub const Overlay = struct {
     alloc: std.mem.Allocator,
@@ -289,8 +392,7 @@ pub const Overlay = struct {
         if (file.clone(self.alloc)) |copy| {
             if (self.alloc.dupe(u8, rel)) |key| {
                 const ino = lowerIno(rel, copy.mode(), copy.extents());
-                if (self.lower_files.put(self.alloc, key, .{ .key = key, .file = copy, .ino = ino })) |_| {
-                } else |_| {
+                if (self.lower_files.put(self.alloc, key, .{ .key = key, .file = copy, .ino = ino })) |_| {} else |_| {
                     self.alloc.free(key);
                     var c = copy;
                     c.close(self.alloc);
@@ -332,6 +434,10 @@ pub const Overlay = struct {
     fn whiteoutRel(alloc: std.mem.Allocator, abs: []const u8) ![]u8 {
         const parent = std.fs.path.dirname(abs) orelse "/";
         const base = std.fs.path.basename(abs);
+        // A root-level entry's parent is "/", so avoid producing a "//" that
+        // relOf would leave as a leading slash (an absolute host path).
+        if (std.mem.eql(u8, parent, "/"))
+            return std.fmt.allocPrint(alloc, "/{s}{s}", .{ whiteout_prefix, base });
         return std.fmt.allocPrint(alloc, "{s}/{s}{s}", .{ parent, whiteout_prefix, base });
     }
 
@@ -340,10 +446,10 @@ pub const Overlay = struct {
         // The root has no parent to hold a whiteout, and whiteoutRel would
         // build a malformed path for it.
         if (abs.len <= 1) return false;
-        const upper = self.upper orelse return false;
+        if (self.upper == null) return false;
         const wh = whiteoutRel(self.alloc, abs) catch return false;
         defer self.alloc.free(wh);
-        _ = upper.statFile(self.io, relOf(wh), .{}) catch return false;
+        _ = self.statUpperNoFollow(relOf(wh)) catch return false;
         return true;
     }
 
@@ -380,8 +486,8 @@ pub const Overlay = struct {
     /// lower directory is one with children.
     fn isDir(self: *Overlay, rel: []const u8) bool {
         if (rel.len == 0) return true;
-        if (self.upper) |upper| {
-            if (upper.statFile(self.io, rel, .{})) |st| {
+        if (self.upper != null) {
+            if (self.statUpperNoFollow(rel)) |st| {
                 return st.kind == .directory;
             } else |_| {}
         }
@@ -403,14 +509,98 @@ pub const Overlay = struct {
 
     // -- upper layer ---------------------------------------------------------
 
+    /// ParentDir is an upper directory fd and the final component of a path
+    /// relative to it. Single-component operations on `dir` cannot traverse an
+    /// intermediate symlink, and the final component's follow behavior is
+    /// chosen by each operation.
+    const ParentDir = struct {
+        dir: std.Io.Dir,
+        base: []const u8,
+        owned: bool,
+
+        fn close(self: ParentDir) void {
+            if (self.owned) _ = linux.close(self.dir.handle);
+        }
+    };
+
+    /// upperOpenRaw resolves `rel` beneath the upper root with no symlink
+    /// traversal and returns a raw fd.
+    fn upperOpenRaw(self: *Overlay, rel: []const u8, flags: linux.O, mode: u32) !i32 {
+        const upper = self.upper orelse return error.FileNotFound;
+        return openBeneath(upper.handle, rel, flags, mode);
+    }
+
+    /// upperParent returns the safe parent directory of `rel` and the final
+    /// component. The final component itself is not resolved.
+    fn upperParent(self: *Overlay, rel: []const u8) !ParentDir {
+        const upper = self.upper orelse return error.FileNotFound;
+        if (std.fs.path.dirname(rel)) |parent| {
+            if (parent.len != 0) {
+                const fd = try openBeneath(upper.handle, parent, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+                return .{ .dir = .{ .handle = fd }, .base = std.fs.path.basename(rel), .owned = true };
+            }
+        }
+        return .{ .dir = upper, .base = std.fs.path.basename(rel), .owned = false };
+    }
+
+    /// statUpperNoFollow stats `rel` without following a final symlink, and
+    /// without traversing any leading symlink.
+    fn statUpperNoFollow(self: *Overlay, rel: []const u8) !std.Io.File.Stat {
+        const fd = try self.upperOpenRaw(rel, .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        defer _ = linux.close(fd);
+        return (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).stat(self.io);
+    }
+
+    /// openUpperDir opens `rel` as a directory with no symlink traversal.
+    fn openUpperDir(self: *Overlay, rel: []const u8) !std.Io.Dir {
+        const fd = try self.upperOpenRaw(rel, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        return .{ .handle = fd };
+    }
+
+    /// createUpperDirPath creates `rel` and every missing ancestor as real
+    /// directories, refusing to descend through a symlink component.
+    fn createUpperDirPath(self: *Overlay, rel: []const u8) !void {
+        if (rel.len == 0) return;
+        var i: usize = 0;
+        while (i < rel.len) {
+            const end = std.mem.indexOfScalarPos(u8, rel, i, '/') orelse rel.len;
+            const prefix = rel[0..end];
+            if (prefix.len != 0) {
+                if (self.statUpperNoFollow(prefix)) |st| {
+                    if (st.kind != .directory) return error.NotDir;
+                } else |err| switch (err) {
+                    error.FileNotFound => {
+                        const p = try self.upperParent(prefix);
+                        defer p.close();
+                        const c = try std.posix.toPosixPath(p.base);
+                        const rc = linux.mkdirat(p.dir.handle, &c, 0o777);
+                        switch (linux.errno(rc)) {
+                            .SUCCESS, .EXIST => {},
+                            else => |e| return errnoToOpenErr(e),
+                        }
+                    },
+                    else => return err,
+                }
+            }
+            i = end + 1;
+        }
+    }
+
+    /// openUpperRawFile opens or creates the file `rel` with no symlink
+    /// traversal and wraps the fd as a `std.Io.File`.
+    fn openUpperRawFile(self: *Overlay, rel: []const u8, flags: linux.O, mode: u32) !std.Io.File {
+        const fd = try self.upperOpenRaw(rel, flags, mode);
+        return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    }
+
     fn openUpper(self: *Overlay, rel: []const u8, write_mode: bool, trunc: bool, create: bool) !?std.Io.File {
-        const upper = self.upper orelse return null;
+        _ = self.upper orelse return null;
         // Writable upper files are opened read-write even for O_WRONLY guest
         // opens: with FUSE writeback caching the kernel may issue a READ on a
         // write-only handle to fill a partial page before writing it back, and
         // a write-only host fd would fail that read with EIO.
-        const mode: std.Io.Dir.OpenFileOptions.Mode = if (write_mode) .read_write else .read_only;
-        const host = upper.openFile(self.io, rel, .{ .mode = mode }) catch |err| switch (err) {
+        const flags = linux.O{ .ACCMODE = if (write_mode) .RDWR else .RDONLY, .CLOEXEC = true };
+        const host = self.openUpperRawFile(rel, flags, 0) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => {
                 if (!create) return null;
                 return try self.createUpper(rel);
@@ -422,16 +612,10 @@ pub const Overlay = struct {
     }
 
     fn createUpper(self: *Overlay, rel: []const u8) !std.Io.File {
-        const upper = self.upper.?;
-        if (std.fs.path.dirname(rel)) |parent| {
-            upper.createDirPath(self.io, parent) catch |err| switch (err) {
-                error.PathAlreadyExists => {},
-                else => return err,
-            };
-        }
+        if (std.fs.path.dirname(rel)) |parent| try self.createUpperDirPath(parent);
         // Keep the host file readable: FUSE writeback may READ an O_WRONLY
         // handle to fill a page before modifying it.
-        return upper.createFile(self.io, rel, .{ .read = true, .truncate = true });
+        return self.openUpperRawFile(rel, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o644);
     }
 
     /// copyUp creates the upper file for `rel` and fills it with `data`.
@@ -475,8 +659,8 @@ pub const Overlay = struct {
         // Handle upper directories explicitly so openUpper never treats a
         // directory as an error. Lower files are opened before the more
         // expensive implicit-directory probe below.
-        if (self.upper) |upper| {
-            if (upper.statFile(io, rel, .{ .follow_symlinks = false })) |st| {
+        if (self.upper != null) {
+            if (self.statUpperNoFollow(rel)) |st| {
                 if (st.kind == .directory) {
                     if (write_mode) return -Errno.ISDIR;
                     return self.fdFor(io, abs, .{ .dir = true, .writable = false });
@@ -613,6 +797,7 @@ pub const Overlay = struct {
     }
 
     fn statFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8, out: *Stat) i64 {
+        _ = io;
         const self = ov(ud);
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
@@ -631,8 +816,8 @@ pub const Overlay = struct {
             };
             return 0;
         }
-        if (self.upper) |upper| {
-            if (upper.statFile(io, rel, .{ .follow_symlinks = false })) |st| {
+        if (self.upper != null) {
+            if (self.statUpperNoFollow(rel)) |st| {
                 out.* = statFromHost(st);
                 return 0;
             } else |err| switch (err) {
@@ -717,8 +902,8 @@ pub const Overlay = struct {
     /// whiteouts folded) to `names`, each owned by the overlay's allocator.
     fn collectNames(self: *Overlay, io: std.Io, abs: []const u8, names: *std.ArrayListUnmanaged([]const u8)) !void {
         const rel = relOf(abs);
-        if (self.upper) |upper| {
-            if (upper.openDir(io, if (rel.len == 0) "." else rel, .{ .iterate = true })) |dir| {
+        if (self.upper != null) {
+            if (self.openUpperDir(rel)) |dir| {
                 defer dir.close(io);
                 var it = dir.iterate();
                 while (it.next(io) catch null) |entry| {
@@ -765,16 +950,19 @@ pub const Overlay = struct {
     fn mkdirFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8, mode: u32) i64 {
         const self = ov(ud);
         if (self.read_only) return -Errno.ROFS;
-        const upper = self.upper orelse return -Errno.ROFS;
+        if (self.upper == null) return -Errno.ROFS;
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
         if (self.hasWhiteout(abs)) {
             self.removeWhiteout(abs);
         }
+        const rel = relOf(abs);
         // Create missing parents too: a guest that writes a nested cache path
         // under /tmp has no way to make /tmp itself first.
-        upper.createDirPath(io, relOf(abs)) catch |err| return openErrno(err);
-        upper.setFilePermissions(io, relOf(abs), .fromMode(mode & 0o7777), .{}) catch |err| switch (err) {
+        self.createUpperDirPath(rel) catch |err| return openErrno(err);
+        const p = self.upperParent(rel) catch |err| return openErrno(err);
+        defer p.close();
+        p.dir.setFilePermissions(io, p.base, .fromMode(mode & 0o7777), .{ .follow_symlinks = false }) catch |err| switch (err) {
             // Some filesystems reject chmod on a directory we just made; the
             // directory exists with default permissions, which is enough.
             error.AccessDenied => {},
@@ -790,22 +978,34 @@ pub const Overlay = struct {
     fn setModeFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8, mode: u32) i64 {
         const self = ov(ud);
         if (self.read_only) return -Errno.ROFS;
-        const upper = self.upper orelse return -Errno.ROFS;
+        if (self.upper == null) return -Errno.ROFS;
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
         const rel = relOf(abs);
         if (rel.len == 0) return 0;
-        upper.setFilePermissions(io, rel, .fromMode(mode & 0o7777), .{}) catch |err| switch (err) {
-            error.FileNotFound => {
-                if (self.lowerIsDir(rel)) {
-                    upper.createDirPath(io, rel) catch |e| return openErrno(e);
-                } else if ((self.lowerRead(rel) catch null)) |bytes| {
-                    defer self.alloc.free(bytes);
-                    const h = self.copyUp(rel, bytes, true) catch |e| return openErrno(e);
-                    h.close(io);
-                } else return -Errno.NOENT;
-                upper.setFilePermissions(io, rel, .fromMode(mode & 0o7777), .{}) catch |e| return openErrno(e);
-            },
+        if (self.setUpperMode(io, rel, mode)) |r| return r;
+        // The path lives only in the lower layer (or its upper parent does not
+        // exist yet): copy it up, then retry the chmod.
+        if (self.lowerIsDir(rel)) {
+            self.createUpperDirPath(rel) catch |e| return openErrno(e);
+        } else if ((self.lowerRead(rel) catch null)) |bytes| {
+            defer self.alloc.free(bytes);
+            const h = self.copyUp(rel, bytes, true) catch |e| return openErrno(e);
+            h.close(io);
+        } else return -Errno.NOENT;
+        return self.setUpperMode(io, rel, mode) orelse -Errno.NOENT;
+    }
+
+    /// setUpperMode applies a chmod to `rel` in the upper layer. Null means the
+    /// path is absent there, including when its parent directory is lower-only.
+    fn setUpperMode(self: *Overlay, io: std.Io, rel: []const u8, mode: u32) ?i64 {
+        const p = self.upperParent(rel) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return null,
+            else => return openErrno(err),
+        };
+        defer p.close();
+        p.dir.setFilePermissions(io, p.base, .fromMode(mode & 0o7777), .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
             else => return openErrno(err),
         };
         return 0;
@@ -814,17 +1014,15 @@ pub const Overlay = struct {
     fn symlinkFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, target: []const u8, path: []const u8) i64 {
         const self = ov(ud);
         if (self.read_only) return -Errno.ROFS;
-        const upper = self.upper orelse return -Errno.ROFS;
+        if (self.upper == null) return -Errno.ROFS;
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
         if (self.hasWhiteout(abs)) self.removeWhiteout(abs);
-        if (std.fs.path.dirname(relOf(abs))) |parent| {
-            upper.createDirPath(io, parent) catch |err| switch (err) {
-                error.PathAlreadyExists => {},
-                else => return openErrno(err),
-            };
-        }
-        upper.symLink(io, target, relOf(abs), .{}) catch |err| return openErrno(err);
+        const rel = relOf(abs);
+        if (std.fs.path.dirname(rel)) |parent| self.createUpperDirPath(parent) catch |err| return openErrno(err);
+        const p = self.upperParent(rel) catch |err| return openErrno(err);
+        defer p.close();
+        p.dir.symLink(io, target, p.base, .{}) catch |err| return openErrno(err);
         return 0;
     }
 
@@ -833,28 +1031,41 @@ pub const Overlay = struct {
     fn linkFn(ud: ?*anyopaque, io: std.Io, old: []const u8, new: []const u8) i64 {
         const self = ov(ud);
         if (self.read_only) return -Errno.ROFS;
-        const upper = self.upper orelse return -Errno.ROFS;
+        if (self.upper == null) return -Errno.ROFS;
         const old_abs = self.resolve(old) catch return -Errno.NOMEM;
         defer self.alloc.free(old_abs);
         const new_abs = self.resolve(new) catch return -Errno.NOMEM;
         defer self.alloc.free(new_abs);
         const old_rel = relOf(old_abs);
         const new_rel = relOf(new_abs);
-        if (std.fs.path.dirname(new_rel)) |parent| {
-            upper.createDirPath(io, parent) catch |err| switch (err) {
-                error.PathAlreadyExists => {},
-                else => return openErrno(err),
-            };
+        if (std.fs.path.dirname(new_rel)) |parent| self.createUpperDirPath(parent) catch |err| return openErrno(err);
+        if (self.linkUpper(io, old_rel, new_rel)) |r| return r;
+        // The source is lower-only (or its upper parent does not exist yet):
+        // copy it up and retry.
+        if ((self.lowerRead(old_rel) catch null)) |bytes| {
+            defer self.alloc.free(bytes);
+            const h = self.copyUp(old_rel, bytes, true) catch |e| return openErrno(e);
+            h.close(io);
+            return self.linkUpper(io, old_rel, new_rel) orelse -Errno.NOENT;
         }
-        upper.hardLink(old_rel, upper, new_rel, io, .{}) catch |err| switch (err) {
-            error.FileNotFound => {
-                if ((self.lowerRead(old_rel) catch null)) |bytes| {
-                    defer self.alloc.free(bytes);
-                    const h = self.copyUp(old_rel, bytes, true) catch |e| return openErrno(e);
-                    h.close(io);
-                    upper.hardLink(old_rel, upper, new_rel, io, .{}) catch |e| return openErrno(e);
-                } else return -Errno.NOENT;
-            },
+        return -Errno.NOENT;
+    }
+
+    /// linkUpper hard-links `old_rel` to `new_rel` in the upper. Null means the
+    /// source, its parent, or the destination's parent is absent from the upper.
+    fn linkUpper(self: *Overlay, io: std.Io, old_rel: []const u8, new_rel: []const u8) ?i64 {
+        const old_p = self.upperParent(old_rel) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return null,
+            else => return openErrno(err),
+        };
+        defer old_p.close();
+        const new_p = self.upperParent(new_rel) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return null,
+            else => return openErrno(err),
+        };
+        defer new_p.close();
+        old_p.dir.hardLink(old_p.base, new_p.dir, new_p.base, io, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return null,
             else => return openErrno(err),
         };
         return 0;
@@ -863,42 +1074,53 @@ pub const Overlay = struct {
     fn unlinkFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8) i64 {
         const self = ov(ud);
         if (self.read_only) return -Errno.ROFS;
-        const upper = self.upper orelse return -Errno.ROFS;
+        if (self.upper == null) return -Errno.ROFS;
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
         const rel = relOf(abs);
-        upper.deleteFile(io, rel) catch |err| switch (err) {
-            error.FileNotFound => {
-                if ((self.lowerRead(rel) catch null)) |bytes| {
-                    self.alloc.free(bytes);
-                    return self.addWhiteout(abs);
-                }
-                return -Errno.NOENT;
-            },
+        const p = self.upperParent(rel) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return self.unlinkLower(abs, rel),
+            else => return openErrno(err),
+        };
+        defer p.close();
+        p.dir.deleteFile(io, p.base) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return self.unlinkLower(abs, rel),
             else => return openErrno(err),
         };
         return 0;
     }
 
+    /// unlinkLower whiteouts the lower-only file `abs`, or returns ENOENT when
+    /// the lower layer has no such file either.
+    fn unlinkLower(self: *Overlay, abs: []const u8, rel: []const u8) i64 {
+        if ((self.lowerRead(rel) catch null)) |bytes| {
+            self.alloc.free(bytes);
+            return self.addWhiteout(abs);
+        }
+        return -Errno.NOENT;
+    }
+
     fn rmdirFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8) i64 {
         const self = ov(ud);
         if (self.read_only) return -Errno.ROFS;
-        const upper = self.upper orelse return -Errno.ROFS;
+        if (self.upper == null) return -Errno.ROFS;
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
-        upper.deleteDir(io, relOf(abs)) catch |err| switch (err) {
-            error.FileNotFound => {
-                if (self.lowerIsDir(relOf(abs))) return self.addWhiteout(abs);
-                return -Errno.NOENT;
-            },
+        const rel = relOf(abs);
+        const p = self.upperParent(rel) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return self.rmdirLower(abs, rel),
+            else => return openErrno(err),
+        };
+        defer p.close();
+        p.dir.deleteDir(io, p.base) catch |err| switch (err) {
+            error.FileNotFound => return self.rmdirLower(abs, rel),
             error.DirNotEmpty => {
                 // The guest is removing the whole directory (its recursive
                 // remove has already unlinked the visible children; only
                 // whiteout markers remain). Drop the overlay's upper subtree
                 // and hide any lower directory behind a whiteout, so rmdir
                 // never leaves a partially deleted overlay behind.
-                const rel = relOf(abs);
-                upper.deleteTree(io, rel) catch {};
+                p.dir.deleteTree(io, p.base) catch {};
                 if (self.lowerIsDir(rel)) _ = self.addWhiteout(abs);
             },
             else => return openErrno(err),
@@ -906,10 +1128,17 @@ pub const Overlay = struct {
         return 0;
     }
 
+    /// rmdirLower whiteouts the lower-only directory `abs`, or returns ENOENT
+    /// when the lower layer has no such directory either.
+    fn rmdirLower(self: *Overlay, abs: []const u8, rel: []const u8) i64 {
+        if (self.lowerIsDir(rel)) return self.addWhiteout(abs);
+        return -Errno.NOENT;
+    }
+
     fn renameFn(ud: ?*anyopaque, io: std.Io, old: []const u8, new: []const u8) i64 {
         const self = ov(ud);
         if (self.read_only) return -Errno.ROFS;
-        const upper = self.upper orelse return -Errno.ROFS;
+        if (self.upper == null) return -Errno.ROFS;
         const old_abs = self.resolve(old) catch return -Errno.NOMEM;
         defer self.alloc.free(old_abs);
         const new_abs = self.resolve(new) catch return -Errno.NOMEM;
@@ -918,7 +1147,7 @@ pub const Overlay = struct {
         const new_rel = relOf(new_abs);
 
         // A lower-only source is copied up so the rename can move it.
-        if (upper.statFile(io, old_rel, .{ .follow_symlinks = false })) |_| {} else |_| {
+        if (self.statUpperNoFollow(old_rel)) |_| {} else |_| {
             if ((self.lowerRead(old_rel) catch null)) |bytes| {
                 defer self.alloc.free(bytes);
                 const host = self.copyUp(old_rel, bytes, false) catch |err| return openErrno(err);
@@ -930,10 +1159,12 @@ pub const Overlay = struct {
         // Renaming into a directory that exists only in the lower layer
         // otherwise fails with ENOENT in the upper. Materialize just the
         // destination's ancestry; the directory's contents stay lazy.
-        if (std.fs.path.dirname(new_rel)) |parent| {
-            upper.createDirPath(io, parent) catch |err| return openErrno(err);
-        }
-        upper.rename(old_rel, upper, new_rel, io) catch |err| return openErrno(err);
+        if (std.fs.path.dirname(new_rel)) |parent| self.createUpperDirPath(parent) catch |err| return openErrno(err);
+        const old_p = self.upperParent(old_rel) catch |err| return openErrno(err);
+        defer old_p.close();
+        const new_p = self.upperParent(new_rel) catch |err| return openErrno(err);
+        defer new_p.close();
+        old_p.dir.rename(old_p.base, new_p.dir, new_p.base, io) catch |err| return openErrno(err);
         return 0;
     }
 
@@ -945,12 +1176,21 @@ pub const Overlay = struct {
         // the upper, a snapshot's symlinks (e.g. Alpine's /bin -> usr/bin) in
         // the lower. Try the upper, then read the lower file's bytes.
         const rel = relOf(abs);
-        if (self.upper) |upper| {
-            if (upper.readLink(io, rel, buf)) |n| return @intCast(n) else |err| switch (err) {
-                // An existing non-symlink in the upper layer shadows the lower
-                // layer; readlink must fail rather than expose lower bytes.
-                error.NotLink => return -Errno.INVAL,
-                error.FileNotFound => {},
+        if (self.upper != null) {
+            if (self.upperParent(rel)) |p| {
+                defer p.close();
+                if (p.dir.readLink(io, p.base, buf)) |n| return @intCast(n) else |err| switch (err) {
+                    // An existing non-symlink in the upper layer shadows the
+                    // lower layer; readlink must fail rather than expose lower
+                    // bytes.
+                    error.NotLink => return -Errno.INVAL,
+                    error.FileNotFound => {},
+                    else => return -Errno.IO,
+                }
+            } else |err| switch (err) {
+                // The parent directory (or the link itself) lives only in the
+                // lower layer; fall through and read it there.
+                error.FileNotFound, error.NotDir => {},
                 else => return -Errno.IO,
             }
         }
@@ -1009,21 +1249,22 @@ pub const Overlay = struct {
 
     fn accessFn(ud: ?*anyopaque, io: std.Io, dirfd: i64, path: []const u8, mode: u32) i64 {
         _ = mode;
+        _ = io;
         const self = ov(ud);
         const abs = self.resolveAt(dirfd, path) catch return -Errno.NOMEM;
         defer self.alloc.free(abs);
         if (self.hasWhiteout(abs)) return -Errno.NOENT;
         const rel = relOf(abs);
-        if (self.upper) |upper| {
-            _ = upper.statFile(io, rel, .{}) catch {};
+        if (self.upper != null) {
+            _ = self.statUpperNoFollow(rel) catch {};
         }
         if ((self.lowerRead(rel) catch null)) |bytes| {
             self.alloc.free(bytes);
             return 0;
         }
         if (self.lowerIsDir(rel)) return 0;
-        if (self.upper) |upper| {
-            if (upper.statFile(io, rel, .{})) |_| return 0 else |_| {}
+        if (self.upper != null) {
+            if (self.statUpperNoFollow(rel)) |_| return 0 else |_| {}
         }
         return -Errno.NOENT;
     }
@@ -1044,26 +1285,22 @@ pub const Overlay = struct {
     }
 
     fn addWhiteout(self: *Overlay, abs: []const u8) i64 {
-        const upper = self.upper.?;
         const wh = whiteoutRel(self.alloc, abs) catch return -Errno.NOSPC;
         defer self.alloc.free(wh);
         const rel = relOf(wh);
-        if (std.fs.path.dirname(rel)) |parent| {
-            upper.createDirPath(self.io, parent) catch |err| switch (err) {
-                error.PathAlreadyExists => {},
-                else => return openErrno(err),
-            };
-        }
-        const host = upper.createFile(self.io, rel, .{ .truncate = true }) catch |err| return openErrno(err);
+        if (std.fs.path.dirname(rel)) |parent| self.createUpperDirPath(parent) catch |err| return openErrno(err);
+        const host = self.openUpperRawFile(rel, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o644) catch |err| return openErrno(err);
         host.close(self.io);
         return 0;
     }
 
     fn removeWhiteout(self: *Overlay, abs: []const u8) void {
-        const upper = self.upper orelse return;
+        if (self.upper == null) return;
         const wh = whiteoutRel(self.alloc, abs) catch return;
         defer self.alloc.free(wh);
-        upper.deleteFile(self.io, relOf(wh)) catch {};
+        const p = self.upperParent(relOf(wh)) catch return;
+        defer p.close();
+        p.dir.deleteFile(self.io, p.base) catch {};
     }
 
     fn readAt(self: *Overlay, io: std.Io, f: *Fd, buf: []u8, offset: u64) i64 {
@@ -1167,8 +1404,8 @@ pub const Overlay = struct {
         const abs = try self.resolve(rel);
         defer self.alloc.free(abs);
         const rel_abs = relOf(abs);
-        if (self.upper) |upper| {
-            if (upper.openDir(self.io, if (rel_abs.len == 0) "." else rel_abs, .{ .iterate = true })) |dir| {
+        if (self.upper != null) {
+            if (self.openUpperDir(rel_abs)) |dir| {
                 defer dir.close(self.io);
                 var it = dir.iterate();
                 while (it.next(self.io) catch null) |entry| {
@@ -1464,6 +1701,16 @@ pub const Vfs = struct {
         return std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ pp, name });
     }
 
+    /// isDirNode reports whether the FUSE node names a directory. Handlers
+    /// that take a parent nodeid reject non-directory parents with ENOTDIR
+    /// rather than relying on host path resolution to fail.
+    fn isDirNode(self: *Vfs, id: u64) bool {
+        const abs = self.nodes.get(id) orelse return false;
+        var st: Stat = undefined;
+        if (self.statAbs(abs, &st) < 0) return false;
+        return st.mode & 0o170000 == 0o040000;
+    }
+
     fn statAbs(self: *Vfs, abs: []const u8, st: *Stat) i32 {
         const cacheable = self.overlay.lower != null;
         if (cacheable) {
@@ -1553,6 +1800,7 @@ pub const Vfs = struct {
 
     fn lookupFn(ctx: ?*anyopaque, parent: u64, name: []const u8, out: *virtiofs.EntryOut) i32 {
         const self = vfs(ctx);
+        if (!self.isDirNode(parent)) return virtiofs.Errno.notdir;
         const abs = self.childPath(parent, name) catch return virtiofs.Errno.noent;
         defer self.alloc.free(abs);
         var st: Stat = undefined;
@@ -1598,6 +1846,7 @@ pub const Vfs = struct {
 
     fn symlinkFn(ctx: ?*anyopaque, parent: u64, name: []const u8, target: []const u8, out: *virtiofs.EntryOut) i32 {
         const self = vfs(ctx);
+        if (!self.isDirNode(parent)) return virtiofs.Errno.notdir;
         self.clearCaches();
         const abs = self.childPath(parent, name) catch return virtiofs.Errno.noent;
         defer self.alloc.free(abs);
@@ -1617,6 +1866,7 @@ pub const Vfs = struct {
 
     fn mkdirFn(ctx: ?*anyopaque, parent: u64, in: *const virtiofs.MkdirIn, name: []const u8, out: *virtiofs.EntryOut) i32 {
         const self = vfs(ctx);
+        if (!self.isDirNode(parent)) return virtiofs.Errno.notdir;
         self.clearCaches();
         const abs = self.childPath(parent, name) catch return virtiofs.Errno.noent;
         defer self.alloc.free(abs);
@@ -1627,6 +1877,7 @@ pub const Vfs = struct {
 
     fn unlinkFn(ctx: ?*anyopaque, parent: u64, name: []const u8) i32 {
         const self = vfs(ctx);
+        if (!self.isDirNode(parent)) return virtiofs.Errno.notdir;
         self.clearCaches();
         const abs = self.childPath(parent, name) catch return virtiofs.Errno.noent;
         defer self.alloc.free(abs);
@@ -1637,6 +1888,7 @@ pub const Vfs = struct {
 
     fn rmdirFn(ctx: ?*anyopaque, parent: u64, name: []const u8) i32 {
         const self = vfs(ctx);
+        if (!self.isDirNode(parent)) return virtiofs.Errno.notdir;
         self.clearCaches();
         const abs = self.childPath(parent, name) catch return virtiofs.Errno.noent;
         defer self.alloc.free(abs);
@@ -1648,6 +1900,7 @@ pub const Vfs = struct {
     fn renameFn(ctx: ?*anyopaque, parent: u64, name: []const u8, newparent: u64, newname: []const u8, flags: u32) i32 {
         _ = flags;
         const self = vfs(ctx);
+        if (!self.isDirNode(parent) or !self.isDirNode(newparent)) return virtiofs.Errno.notdir;
         self.clearCaches();
         const old = self.childPath(parent, name) catch return virtiofs.Errno.noent;
         defer self.alloc.free(old);
@@ -1663,6 +1916,7 @@ pub const Vfs = struct {
 
     fn linkFn(ctx: ?*anyopaque, nodeid: u64, newparent: u64, name: []const u8, out: *virtiofs.EntryOut) i32 {
         const self = vfs(ctx);
+        if (!self.isDirNode(newparent)) return virtiofs.Errno.notdir;
         self.clearCaches();
         const old_abs = self.nodes.get(nodeid) orelse return virtiofs.Errno.noent;
         const new_abs = self.childPath(newparent, name) catch return virtiofs.Errno.noent;
@@ -1748,7 +2002,7 @@ pub const Vfs = struct {
             for (names.items, 0..) |name, ni| {
                 const cabs = self.childPath(nodeid, name) catch continue;
                 defer self.alloc.free(cabs);
-                const kind: Kind = @enumFromInt(kinds.get(name) orelse @backingInt(Kind.regular));
+                const kind: Kind = @fromBackingInt(@intCast(kinds.get(name) orelse @backingInt(Kind.regular)));
                 const typ: u32 = switch (kind) {
                     .directory => 4,
                     .symlink => 10,
@@ -1882,6 +2136,7 @@ pub const Vfs = struct {
         self.clearCaches();
         const abs = self.childPath(parent, name) catch return virtiofs.Errno.noent;
         defer self.alloc.free(abs);
+        if (!self.isDirNode(parent)) return virtiofs.Errno.notdir;
         const fd = Overlay.openFn(self.overlay, self.overlay.io, at_fdcwd, abs, in.flags | O.CREAT);
         if (fd < 0) return @intCast(fd);
         const id = self.nodeFor(abs);
@@ -2290,4 +2545,125 @@ test "overlay allows reads on write-only handles for FUSE writeback" {
     try std.testing.expectEqual(@as(i64, 5), ovl.readRel(fd3, &buf, 0));
     try std.testing.expectEqualStrings("abcde", buf[0..5]);
     try std.testing.expectEqual(@as(i64, 0), ovl.closeRel(fd3));
+}
+
+test "overlay never follows upper-layer symlinks on the host" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+
+    // A secret outside the share root that must stay unreachable.
+    var outside = std.testing.tmpDir(.{});
+    defer outside.cleanup();
+    try outside.dir.writeFile(io, .{ .sub_path = "secret", .data = "top secret" });
+    var out_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const on = try outside.dir.realPath(io, &out_buf);
+    const target = try std.fmt.allocPrint(a, "{s}/secret", .{out_buf[0..on]});
+    defer a.free(target);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.symLink(io, target, "escape", .{});
+    try tmp.dir.createDirPath(io, "d");
+    try tmp.dir.symLink(io, target, "d/deep", .{});
+
+    var ovl = try Overlay.init(a, io, mem.ro(), null, tmp.dir);
+    defer ovl.deinit();
+
+    // READLINK and lstat still expose the guest-created symlink itself.
+    var lbuf: [512]u8 = undefined;
+    try std.testing.expect(ovl.readlinkRel("escape", &lbuf) > 0);
+    var st: Stat = .{};
+    try std.testing.expectEqual(@as(i64, 0), ovl.statRel("escape", &st));
+    try std.testing.expectEqual(@as(u8, @backingInt(Kind.symlink)), st.kind);
+
+    // Host path operations must not traverse it, as a final component or as
+    // an intermediate one.
+    try std.testing.expect(ovl.openRel("escape", 0) < 0);
+    try std.testing.expect(ovl.statRel("escape/secret", &st) != 0);
+    try std.testing.expectEqual(@as(i64, 0), ovl.statRel("d/deep", &st));
+    try std.testing.expect(ovl.openRel("d/deep", 0) < 0);
+    try std.testing.expect(ovl.statRel("d/deep/secret", &st) != 0);
+
+    // Creating beneath a symlink cannot escape the root either.
+    try std.testing.expect(ovl.mkdirRel("escape/sub") != 0);
+    try std.testing.expect(ovl.statRel("escape/sub", &st) != 0);
+
+    // The outside file is never reachable through the share.
+    const fd = ovl.openRel("escape/secret", 0);
+    try std.testing.expect(fd < 0);
+}
+
+test "component walk refuses upper symlink traversal" {
+    const io = std.testing.io;
+    var outside = std.testing.tmpDir(.{});
+    defer outside.cleanup();
+    try outside.dir.writeFile(io, .{ .sub_path = "secret", .data = "x" });
+    var out_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const on = try outside.dir.realPath(io, &out_buf);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.symLink(io, out_buf[0..on], "escape", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "real", .data = "ok" });
+    const fd = tmp.dir.handle;
+
+    // The openat2 fallback must refuse a final symlink...
+    try std.testing.expectError(error.SymLinkLoop, openBeneathWalk(fd, "escape", .{ .ACCMODE = .RDONLY }, 0));
+    // ... and any traversal through it. The intermediate open rejects the
+    // symlink component as either a loop or a non-directory.
+    if (openBeneathWalk(fd, "escape/secret", .{ .ACCMODE = .RDONLY }, 0)) |okfd| {
+        _ = linux.close(okfd);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    // A real file still opens.
+    const rfd = try openBeneathWalk(fd, "real", .{ .ACCMODE = .RDONLY }, 0);
+    _ = linux.close(rfd);
+}
+
+test "overlay operations fall through to lower-only paths" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+    var writer = try wantfs.Writer.init(a, mem.wo());
+    defer writer.deinit();
+    // Each operation gets its own lower-only parent directory, so the upper
+    // never has the parent and the operation must fall through to the lower.
+    // The writer requires entries in lexicographic order.
+    try writer.putFile(io, "deldir/f", 0o100644, "d");
+    try writer.putFile(io, "l/f", 0o100644, "l");
+    try writer.putFile(io, "m/f", 0o100644, "m");
+    try writer.putFile(io, "r/sh", 0o120000, "busybox");
+    try writer.putFile(io, "u/f", 0o100644, "u");
+    var seg = try (try writer.flush(io)).clone(a);
+    defer seg.deinit(a);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ovl = try Overlay.init(a, io, mem.ro(), seg, tmp.dir);
+    defer ovl.deinit();
+
+    // READLINK: a lower-only symlink under a lower-only directory.
+    var lbuf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("busybox", lbuf[0..@intCast(ovl.readlinkRel("r/sh", &lbuf))]);
+
+    // chmod: the lower file is copied up, then the mode is set.
+    try std.testing.expectEqual(@as(i32, 0), ovl.setModeRel("m/f", 0o100700));
+    var st: Stat = .{};
+    try std.testing.expectEqual(@as(i64, 0), ovl.statRel("m/f", &st));
+    try std.testing.expectEqual(@as(u32, 0o700), st.mode & 0o7777);
+
+    // unlink: a whiteout hides the lower file.
+    try std.testing.expectEqual(@as(i32, 0), ovl.unlinkRel("u/f"));
+    try std.testing.expect(ovl.statRel("u/f", &st) != 0);
+
+    // rmdir: a whiteout hides the lower directory.
+    try std.testing.expectEqual(@as(i32, 0), ovl.rmdirRel("deldir"));
+    try std.testing.expect(ovl.statRel("deldir", &st) != 0);
+
+    // hard link: the lower source is copied up and linked.
+    try std.testing.expectEqual(@as(i32, 0), ovl.linkRel("l/f", "l/g"));
+    try std.testing.expectEqual(@as(i64, 0), ovl.statRel("l/g", &st));
 }

@@ -113,23 +113,37 @@ pub fn recvMessage(sock: i32, buf: []u8, fds: []i32) !struct { n: usize, nfds: u
     return .{ .n = 12 + size, .nfds = nfds };
 }
 
-/// collectFds walks the SCM_RIGHTS ancillary data from one recvmsg.
+/// collectFds walks the SCM_RIGHTS ancillary data from one recvmsg. Ancillary
+/// data is attacker-controlled when the frontend is untrusted, so every cmsg
+/// length is validated against the received control length before it is used
+/// or advanced over.
 fn collectFds(control: []const u8, controllen: usize, fds: []i32, nfds: *usize) void {
+    const ctl = @min(controllen, control.len);
     var off: usize = 0;
-    while (off + @sizeOf(linux.cmsghdr) <= controllen) {
+    while (off + @sizeOf(linux.cmsghdr) <= ctl) {
         const c: *const linux.cmsghdr = @ptrCast(@alignCast(&control[off]));
+        // c.len counts the whole cmsg including the header. It must cover the
+        // header and stay inside the received region; anything else is
+        // malformed and stops the walk rather than reading out of bounds.
+        if (c.len < @sizeOf(linux.cmsghdr) or c.len > ctl - off) break;
         if (c.level == linux.SOL.SOCKET and c.type == linux.SCM.RIGHTS) {
             const data_off = off + cmsgAlign(@sizeOf(linux.cmsghdr));
             const data_len = c.len - @sizeOf(linux.cmsghdr);
-            const count = data_len / @sizeOf(i32);
-            var i: usize = 0;
-            while (i < count and nfds.* < fds.len) : (i += 1) {
-                const fd_ptr: *const i32 = @ptrCast(@alignCast(&control[data_off + i * @sizeOf(i32)]));
-                fds[nfds.*] = fd_ptr.*;
-                nfds.* += 1;
+            // The aligned payload start may sit past the declared cmsg length
+            // only when cmsgAlign over-padded; require it to stay in range.
+            if (data_off <= ctl and data_len <= ctl - data_off) {
+                const count = data_len / @sizeOf(i32);
+                var i: usize = 0;
+                while (i < count and nfds.* < fds.len) : (i += 1) {
+                    const fd_ptr: *const i32 = @ptrCast(@alignCast(&control[data_off + i * @sizeOf(i32)]));
+                    fds[nfds.*] = fd_ptr.*;
+                    nfds.* += 1;
+                }
             }
         }
-        off += cmsgAlign(c.len);
+        const step = cmsgAlign(c.len);
+        if (step == 0) break;
+        off += step;
     }
 }
 
@@ -235,33 +249,47 @@ pub const GuestMem = struct {
         }
     }
 
-    /// regionForGpa translates a guest physical address to a host pointer, or
+    /// RegionView is a translation result: a start pointer plus how many bytes
+    /// remain in the region from that address to its end. Callers must never
+    /// slice more than `len` bytes, so a descriptor length cannot run past the
+    /// end of guest RAM.
+    pub const RegionView = struct {
+        ptr: [*]u8,
+        len: usize,
+    };
+
+    /// regionForGpa translates a guest physical address to a bounded view, or
     /// null when the address falls outside every mapped region.
-    pub fn regionForGpa(self: *GuestMem, gpa: u64) ?[*]u8 {
+    pub fn regionForGpa(self: *GuestMem, gpa: u64) ?RegionView {
         for (self.regions.items) |r| {
-            if (gpa >= r.gpa and gpa < r.gpa + r.size) {
+            const end = std.math.add(u64, r.gpa, r.size) catch continue;
+            if (gpa >= r.gpa and gpa < end) {
                 const off: usize = @intCast(gpa - r.gpa);
-                return r.base + off;
+                const rem: usize = @intCast(r.size - off);
+                return .{ .ptr = r.base + off, .len = rem };
             }
         }
         return null;
     }
 
     /// regionForUser translates a frontend userspace address (the form the
-    /// vring base addresses arrive in) to a host pointer.
-    pub fn regionForUser(self: *GuestMem, user: u64) ?[*]u8 {
+    /// vring base addresses arrive in) to a bounded view.
+    pub fn regionForUser(self: *GuestMem, user: u64) ?RegionView {
         for (self.regions.items) |r| {
-            if (user >= r.user_addr and user < r.user_addr + r.size) {
+            const end = std.math.add(u64, r.user_addr, r.size) catch continue;
+            if (user >= r.user_addr and user < end) {
                 const off: usize = @intCast(user - r.user_addr);
-                return r.base + off;
+                const rem: usize = @intCast(r.size - off);
+                return .{ .ptr = r.base + off, .len = rem };
             }
         }
         return null;
     }
 
     pub fn ptrAtUser(self: *GuestMem, user: u64, comptime T: type) ?*T {
-        const p = self.regionForUser(user) orelse return null;
-        return @ptrCast(@alignCast(p));
+        const v = self.regionForUser(user) orelse return null;
+        if (v.len < @sizeOf(T)) return null;
+        return @ptrCast(@alignCast(v.ptr));
     }
 };
 
@@ -283,6 +311,11 @@ pub const VringDesc = extern struct {
 /// Vring is one split virtqueue: its geometry in guest physical addresses, the
 /// eventfds the frontend handed us, and our cursor into the available ring.
 pub const Vring = struct {
+    // The virtio spec caps a split ring at 32768 descriptors. Rejecting larger
+    // values also keeps every u32 index representable as the u16 offsets used
+    // below, so none of the ring arithmetic can truncate.
+    pub const MAX_NUM: u32 = 0x8000;
+
     num: u32 = 0,
     desc_addr: u64 = 0,
     avail_addr: u64 = 0,
@@ -297,31 +330,56 @@ pub const Vring = struct {
         if (self.call_fd >= 0) _ = linux.close(self.call_fd);
     }
 
+    /// setNum validates and installs the queue size from SET_VRING_NUM. A
+    /// split ring must be a non-zero power of two no larger than MAX_NUM;
+    /// anything else is rejected rather than trusted.
+    pub fn setNum(self: *Vring, num: u32) bool {
+        if (num == 0 or num > MAX_NUM or (num & (num - 1)) != 0) return false;
+        self.num = num;
+        return true;
+    }
+
+    /// availRing returns a bounded view of the available ring header and
+    /// entries, or null when the ring does not fit in guest memory.
+    fn availRing(self: *Vring, mem: *GuestMem) ?GuestMem.RegionView {
+        if (self.num == 0) return null;
+        const v = mem.regionForUser(self.avail_addr) orelse return null;
+        const need = 4 + @as(usize, self.num) * 2;
+        if (v.len < need) return null;
+        return v;
+    }
+
     /// popAvail removes the next available descriptor head from the ring and
-    /// advances the cursor. Null means the queue is drained or not yet set up.
+    /// advances the cursor. Null means the queue is drained, not yet set up, or
+    /// malformed.
     pub fn popAvail(self: *Vring, mem: *GuestMem) ?u16 {
         if (!self.enabled or self.num == 0 or self.avail_addr == 0 or self.desc_addr == 0) return null;
-        const avail = mem.regionForUser(self.avail_addr) orelse return null;
-        const avail_idx = readU16(avail, 2);
+        const avail = self.availRing(mem) orelse return null;
+        const avail_idx = readU16(avail.ptr, 2);
         if (self.last_avail == avail_idx) return null;
         const ring_off = 4 + @as(usize, self.last_avail % @as(u16, @intCast(self.num))) * 2;
-        const head = readU16(avail, ring_off);
+        const head = readU16(avail.ptr, ring_off);
         self.last_avail +%= 1;
         return head;
     }
 
     pub fn descAt(self: *Vring, mem: *GuestMem, idx: u16) ?*VringDesc {
-        return mem.ptrAtUser(self.desc_addr + @as(u64, idx) * @sizeOf(VringDesc), VringDesc);
+        if (idx >= self.num) return null;
+        const base = std.math.add(u64, self.desc_addr, @as(u64, idx) * @sizeOf(VringDesc)) catch return null;
+        return mem.ptrAtUser(base, VringDesc);
     }
 
     /// addUsed returns a descriptor head to the used ring and kicks the queue.
     pub fn addUsed(self: *Vring, mem: *GuestMem, head: u16, len: u32) void {
+        if (self.num == 0) return;
         const used = mem.regionForUser(self.used_addr) orelse return;
-        const used_idx = readU16(used, 2);
+        const need = 4 + @as(usize, self.num) * 8;
+        if (used.len < need) return;
+        const used_idx = readU16(used.ptr, 2);
         const elem_off = 4 + @as(usize, used_idx % @as(u16, @intCast(self.num))) * 8;
-        std.mem.writeInt(u32, used[elem_off..][0..4], head, .little);
-        std.mem.writeInt(u32, used[elem_off + 4 ..][0..4], len, .little);
-        writeU16(used, 2, used_idx +% 1);
+        std.mem.writeInt(u32, used.ptr[elem_off..][0..4], head, .little);
+        std.mem.writeInt(u32, used.ptr[elem_off + 4 ..][0..4], len, .little);
+        writeU16(used.ptr, 2, used_idx +% 1);
         if (self.call_fd >= 0) {
             var one: u64 = 1;
             _ = linux.write(self.call_fd, std.mem.asBytes(&one).ptr, 8);
@@ -417,4 +475,66 @@ pub fn epollAdd(epfd: i32, fd: i32, events: u32) !void {
     _ = try checkRc(linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, fd, &ev));
 }
 
-test {}
+test "guest memory translations are bounded" {
+    const a = std.testing.allocator;
+    var buf: [64]u8 = @splat(0);
+    var mem = GuestMem{ .alloc = a };
+    defer mem.regions.deinit(a);
+    try mem.regions.append(a, .{ .gpa = 0x1000, .user_addr = 0x2000, .size = buf.len, .base = &buf });
+
+    const v = mem.regionForGpa(0x1000 + 60).?;
+    try std.testing.expectEqual(@as(usize, 4), v.len);
+    try std.testing.expect(mem.regionForGpa(0x1000 + 64) == null);
+    try std.testing.expect(mem.regionForGpa(0xfff) == null);
+    // A pointer request that would exceed the remaining bytes is rejected.
+    try std.testing.expect(mem.ptrAtUser(0x2000 + 60, u64) == null);
+    try std.testing.expect(mem.ptrAtUser(0x2000, u64) != null);
+}
+
+test "vring geometry and descriptor indexes are validated" {
+    const a = std.testing.allocator;
+    var ram: [64]u8 align(16) = @splat(0);
+    var mem = GuestMem{ .alloc = a };
+    defer mem.regions.deinit(a);
+    try mem.regions.append(a, .{ .gpa = 0x1000, .user_addr = 0x1000, .size = ram.len, .base = &ram });
+
+    var v = Vring{ .num = 0 };
+    try std.testing.expect(!v.setNum(0));
+    try std.testing.expect(!v.setNum(3));
+    try std.testing.expect(!v.setNum(Vring.MAX_NUM * 2));
+    try std.testing.expect(v.setNum(2));
+
+    v.desc_addr = 0x1000;
+    try std.testing.expect(v.descAt(&mem, 1) != null);
+    try std.testing.expect(v.descAt(&mem, 2) == null);
+
+    // The available ring needs 4 + num*2 bytes; a four-byte mapping is too
+    // small for a two-entry queue, so popAvail must not read it.
+    v.enabled = true;
+    v.avail_addr = 0x1000 + 60;
+    try std.testing.expect(v.popAvail(&mem) == null);
+}
+
+test "collectFds rejects malformed ancillary data" {
+    var control: [64]u8 align(@alignOf(linux.cmsghdr)) = @splat(0);
+    var fds: [4]i32 = undefined;
+    var nfds: usize = 0;
+    const c: *linux.cmsghdr = @ptrCast(@alignCast(&control[0]));
+    c.level = linux.SOL.SOCKET;
+    c.type = linux.SCM.RIGHTS;
+
+    // A zero-length cmsg must not advance the walk or read data.
+    c.len = 0;
+    collectFds(&control, control.len, &fds, &nfds);
+    try std.testing.expectEqual(@as(usize, 0), nfds);
+
+    // A cmsg that claims to run past the received region is rejected.
+    c.len = control.len + 100;
+    collectFds(&control, control.len, &fds, &nfds);
+    try std.testing.expectEqual(@as(usize, 0), nfds);
+
+    // A cmsg shorter than its own header is rejected.
+    c.len = @sizeOf(linux.cmsghdr) - 1;
+    collectFds(&control, control.len, &fds, &nfds);
+    try std.testing.expectEqual(@as(usize, 0), nfds);
+}

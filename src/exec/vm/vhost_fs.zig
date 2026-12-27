@@ -323,6 +323,16 @@ const Fs = struct {
         return self.nodes.get(id);
     }
 
+    /// nodeIsDir reports whether `id` names a directory. FUSE handlers that
+    /// take a parent nodeid use this to reject non-directory parents with
+    /// ENOTDIR instead of letting host path operations decide.
+    fn nodeIsDir(self: *Fs, id: u64) bool {
+        const n = self.node(id) orelse return false;
+        var st: fs.Stat = .{};
+        if (self.statPath(n.path, &st) != 0) return false;
+        return st.kind == 1;
+    }
+
     /// route returns the mount governing `path` (a guest-relative path, "" for
     /// the root) and the path relative to that mount's overlay root.
     fn route(self: *Fs, path: []const u8) ?Route {
@@ -798,17 +808,23 @@ const Backend = struct {
         var hops: usize = 0;
         while (hops < 256) : (hops += 1) {
             const d = v.descAt(&self.mem, idx) orelse return false;
-            const base = self.mem.regionForGpa(d.addr) orelse return false;
+            // The descriptor's whole [addr, addr+len) range must lie inside a
+            // single mapped region; regionForGpa returns how many bytes are
+            // left from addr to the region end, and a longer descriptor is
+            // rejected before any slice is formed.
+            const view = self.mem.regionForGpa(d.addr) orelse return false;
+            if (view.len < d.len) return false;
+            const base = view.ptr[0..d.len];
             if (d.flags & vhost_user.VRING_DESC_F_WRITE != 0) {
                 if (sc.n_outs == sc.outs.len) return false;
-                sc.outs[sc.n_outs] = base[0..d.len];
+                sc.outs[sc.n_outs] = base;
                 sc.n_outs += 1;
                 sc.out_cap += d.len;
             } else {
                 if (sc.n_ins == sc.ins.len) return false;
-                sc.ins[sc.n_ins] = base[0..d.len];
+                sc.ins[sc.n_ins] = base;
                 sc.n_ins += 1;
-                var src = base[0..d.len];
+                var src = base;
                 while (src.len > 0 and staged < stage_limit) {
                     const need_header = staged < in_header_bytes;
                     const limit = if (need_header) @min(stage_limit, in_header_bytes) else stage_limit;
@@ -938,6 +954,7 @@ const Backend = struct {
                 if (in.nodeid == 0) return .{ .err = err_inval };
                 const name = cstr(args, 0) orelse return .{ .err = err_inval };
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
+                if (!self.fs.nodeIsDir(in.nodeid)) return .{ .err = err_notdir };
                 if (name.len == 0 or name.len > 255 or std.mem.indexOfScalar(u8, name, '/') != null or
                     std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))
                     return .{ .err = err_inval };
@@ -1177,6 +1194,7 @@ const Backend = struct {
                 const ci = get(CreateIn, args, 0);
                 const name = cstr(args, @sizeOf(CreateIn)) orelse return .{ .err = err_inval };
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
+                if (!self.fs.nodeIsDir(in.nodeid)) return .{ .err = err_notdir };
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
                 const cr = self.fs.route(path) orelse {
@@ -1218,6 +1236,7 @@ const Backend = struct {
                 const is_socket = type_bits == 0o140000;
                 if (type_bits != 0o100000 and !is_socket) return .{ .err = err_nosys };
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
+                if (!self.fs.nodeIsDir(in.nodeid)) return .{ .err = err_notdir };
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
                 const cr = self.fs.route(path) orelse {
@@ -1255,6 +1274,7 @@ const Backend = struct {
                 const name = cstr(args, @sizeOf(MkdirIn)) orelse return .{ .err = err_inval };
                 const mk = get(MkdirIn, args, 0);
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
+                if (!self.fs.nodeIsDir(in.nodeid)) return .{ .err = err_notdir };
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
                 const mr = self.fs.mkdirPath(path);
@@ -1279,6 +1299,7 @@ const Backend = struct {
             .unlink => {
                 const name = cstr(args, 0) orelse return .{ .err = err_inval };
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
+                if (!self.fs.nodeIsDir(in.nodeid)) return .{ .err = err_notdir };
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
                 defer self.fs.alloc.free(path);
@@ -1290,6 +1311,7 @@ const Backend = struct {
             .rmdir => {
                 const name = cstr(args, 0) orelse return .{ .err = err_inval };
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
+                if (!self.fs.nodeIsDir(in.nodeid)) return .{ .err = err_notdir };
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
                 defer self.fs.alloc.free(path);
@@ -1311,6 +1333,7 @@ const Backend = struct {
                 const newname = cstr(args, base + oldname.len + 1) orelse return .{ .err = err_inval };
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
                 const np = self.fs.node(newdir) orelse return .{ .err = err_noent };
+                if (!self.fs.nodeIsDir(in.nodeid) or !self.fs.nodeIsDir(newdir)) return .{ .err = err_notdir };
                 if (!validName(oldname) or !validName(newname)) return .{ .err = err_inval };
                 const oldpath = self.fs.childPath(parent, oldname) catch return .{ .err = err_io };
                 defer self.fs.alloc.free(oldpath);
@@ -1327,6 +1350,7 @@ const Backend = struct {
                 const name = cstr(args, @sizeOf(LinkIn)) orelse return .{ .err = err_inval };
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
                 const old = self.fs.node(li.oldnodeid) orelse return .{ .err = err_noent };
+                if (!self.fs.nodeIsDir(in.nodeid)) return .{ .err = err_notdir };
                 if (!validName(name)) return .{ .err = err_inval };
                 const newpath = self.fs.childPath(parent, name) catch return .{ .err = err_io };
                 const rr = self.fs.linkPath(old.path, newpath);
@@ -1351,6 +1375,7 @@ const Backend = struct {
                 const name = cstr(args, 0) orelse return .{ .err = err_inval };
                 const target = cstr(args, name.len + 1) orelse return .{ .err = err_inval };
                 const parent = self.fs.node(in.nodeid) orelse return .{ .err = err_noent };
+                if (!self.fs.nodeIsDir(in.nodeid)) return .{ .err = err_notdir };
                 if (!validName(name)) return .{ .err = err_inval };
                 const path = self.fs.childPath(parent, name) catch return .{ .err = err_io };
                 const rr = self.fs.symlinkPath(target, path);
@@ -1614,7 +1639,7 @@ pub fn serve(alloc: std.mem.Allocator, io: std.Io, listener_fd: i32, cfg: Config
                 if (body.len >= 8) {
                     const index = std.mem.readInt(u32, body[0..4], .little);
                     const num = std.mem.readInt(u32, body[4..8], .little);
-                    if (index < MAX_QUEUE_NUM) backend.vrings[index].num = num;
+                    if (index < MAX_QUEUE_NUM) _ = backend.vrings[index].setNum(num);
                 }
             },
             .set_vring_addr => {
@@ -1634,7 +1659,7 @@ pub fn serve(alloc: std.mem.Allocator, io: std.Io, listener_fd: i32, cfg: Config
                     const num = std.mem.readInt(u32, body[4..8], .little);
                     if (index < MAX_QUEUE_NUM) {
                         if (req == .set_vring_base) {
-                            backend.vrings[index].last_avail = @intCast(num);
+                            backend.vrings[index].last_avail = @truncate(num);
                         } else {
                             backend.vrings[index].enabled = num == 1;
                         }
@@ -2422,4 +2447,75 @@ test "mknod creates a socket node and unlink removes it" {
     try std.testing.expectEqual(err_ok, r.err);
     r = backend.dispatch(&sc, .lookup, .{ .nodeid = root_nodeid, .unique = 6 }, lookup_args[0..5]);
     try std.testing.expectEqual(err_noent, r.err);
+}
+
+test "gather rejects descriptors past the end of guest memory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+    var backend = try Backend.init(a, io, .{ .mounts = &.{}, .ro = mem.ro(), .tag = "fs0" });
+    defer backend.deinit();
+    var sc = try Scratch.init(a);
+    defer sc.deinit(a);
+
+    // One page we own, registered as guest RAM so Backend.deinit unmaps it.
+    const map = try std.posix.mmap(null, 4096, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    try backend.mem.regions.append(a, .{
+        .gpa = 0x1000,
+        .user_addr = @intFromPtr(map.ptr),
+        .size = map.len,
+        .base = map.ptr,
+    });
+
+    var v = vhost_user.Vring{
+        .num = 4,
+        .desc_addr = @intFromPtr(map.ptr),
+        .avail_addr = @intFromPtr(map.ptr),
+        .used_addr = @intFromPtr(map.ptr),
+    };
+    const descs: [*]vhost_user.VringDesc = @ptrCast(@alignCast(map.ptr));
+
+    // A descriptor whose whole range fits is accepted.
+    descs[0] = .{ .addr = 0x1000 + 4096 - 16, .len = 16, .flags = 0, .next = 0 };
+    try std.testing.expect(backend.gather(&sc, &v, 0));
+
+    // The same start with a length that runs past the region is rejected.
+    descs[0] = .{ .addr = 0x1000 + 4096 - 16, .len = 64, .flags = 0, .next = 0 };
+    try std.testing.expect(!backend.gather(&sc, &v, 0));
+
+    // A next index outside the ring is rejected.
+    descs[0] = .{ .addr = 0x1000, .len = 16, .flags = vhost_user.VRING_DESC_F_NEXT, .next = 10 };
+    try std.testing.expect(!backend.gather(&sc, &v, 0));
+}
+
+test "non-directory parent nodes are rejected with ENOTDIR" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "x" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+
+    var mem = stores.Mem.init(a);
+    defer mem.deinit();
+    var backend = try Backend.init(a, io, .{ .mounts = &.{.{ .dst = "/", .upper_path = path_buf[0..n] }}, .ro = mem.ro(), .tag = "fs0" });
+    defer backend.deinit();
+    var sc = try Scratch.init(a);
+    defer sc.deinit(a);
+    sc.out_cap = sc.out_buf.len;
+
+    var name: [8]u8 = @splat(0);
+    @memcpy(name[0..5], "file\x00");
+    var r = backend.dispatch(&sc, .lookup, .{ .nodeid = root_nodeid, .unique = 1 }, name[0..5]);
+    try std.testing.expectEqual(err_ok, r.err);
+    const entry = get(EntryOut, sc.out_buf, out_header_bytes);
+
+    // A LOOKUP whose parent is a regular file must fail with ENOTDIR rather
+    // than building a path through it.
+    @memcpy(name[0..5], "child");
+    name[5] = 0;
+    r = backend.dispatch(&sc, .lookup, .{ .nodeid = entry.nodeid, .unique = 2 }, name[0..6]);
+    try std.testing.expectEqual(err_notdir, r.err);
 }

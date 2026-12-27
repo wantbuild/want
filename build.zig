@@ -716,7 +716,7 @@ pub fn build(b: *std.Build) void {
         .{ .step = "exec-mvm", .desc = "Build and test the mvm executor", .filters = &.{"mvm.mvm."} },
         .{ .step = "exec-spore", .desc = "Build and test the spore executor", .filters = &.{"spore."} },
         .{ .step = "exec-want", .desc = "Build and test the want executor", .filters = &.{"want."} },
-        .{ .step = "exec-vm", .desc = "Build and test the vm executor", .filters = &.{ "vm.root_test.", "vm.vhost_fs.", "vm.fs.", "vm.http." } },
+        .{ .step = "exec-vm", .desc = "Build and test the vm executor", .filters = &.{ "vm.root_test.", "vm.vhost_fs.", "vm.vhost_user.", "vm.fs.", "vm.http." } },
         .{ .step = "exec-vm-native", .desc = "Build and test direct-KVM vm host<->userspace communication (no QEMU)", .filters = &.{"vm.native_test."} },
         .{ .step = "exec-cache", .desc = "Build and test the task cache and single-flight", .filters = &.{ "cache.", "cache_dir.", "singleflight." } },
     };
