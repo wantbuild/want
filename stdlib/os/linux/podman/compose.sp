@@ -1098,7 +1098,7 @@ composeTask = \(jc: build.JobCtx, spec: ComposeSpec) vm.AMD64Task {
 	fsMounts  = (#concat
 		(#concat
 		(#concat
-		(#concat [(vm.mount "/" (vm.overlayFS root (B64 4294967296)))] imgs)
+		(#concat [(vm.mount "/" (vm.overlayFS (vm.snapshotFS root) (vm.scratchFS (B64 4294967296))))] imgs)
 		binds)
 		outs)
 		logs)

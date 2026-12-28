@@ -1609,3 +1609,70 @@ test "check requires an opaque blob to be present" {
     const missing = values.Ref(values.Opaque){ .cid = stores.hash(0, "nope") };
     try std.testing.expectError(error.RefMissing, mycelium.check(values.Ref(values.Opaque), io, allocator, src.ro(), missing));
 }
+
+fn testSetBit(buf: []u8, off: usize, value: bool) void {
+    const mask: u8 = @as(u8, 1) << @intCast(off % 8);
+    if (value) buf[off / 8] |= mask else buf[off / 8] &= ~mask;
+}
+
+fn testWriteBits(buf: []u8, off: usize, src: []const u8, nbits: usize) void {
+    var i: usize = 0;
+    while (i < nbits) : (i += 1) {
+        const b = (src[i / 8] >> @intCast(i % 8)) & 1;
+        testSetBit(buf, off + i, b == 1);
+    }
+}
+
+test "Tree: descriptor, size, refs, value check/sync/print" {
+    const allocator = std.testing.allocator;
+    var src = stores.Mem.init(allocator);
+    defer src.deinit();
+    var dst = stores.Mem.init(allocator);
+    defer dst.deinit();
+    const io = std.testing.io;
+    const rw = src.rw();
+    const wo = rw.wo();
+    const ro = rw.ro();
+
+    const bit_at = try mycelium.AnyType.initDyn(io, wo, .{ .bit = .{} });
+    const self_at = mycelium.Self();
+    const ref_at = try mycelium.AnyType.initDyn(io, wo, .{ .ref = .{ .elem = self_at } });
+    const pair_fields = [_]mycelium.AnyType{ bit_at, ref_at };
+    const pair_at = try mycelium.AnyType.initDyn(io, wo, .{ .product = &pair_fields });
+    const unit_at = try mycelium.AnyType.initDyn(io, wo, .{ .product = &.{} });
+    const sum_fields = [_]mycelium.AnyType{ unit_at, pair_at };
+    const sum_at = try mycelium.AnyType.initDyn(io, wo, .{ .sum = &sum_fields });
+    const tree_at = try mycelium.AnyType.initDyn(io, wo, .{ .tree = .{ .node = sum_at } });
+
+    // Descriptor check traverses the Tree node and treats Self as a binder.
+    try tree_at.check(io, allocator, ro);
+
+    var mt = try dyn.ManType.init(io, allocator, ro, tree_at);
+    defer mt.deinit();
+    try std.testing.expect(mt.x == .tree);
+    try std.testing.expectEqual(@as(mycelium.Size, 258), try mt.x.sizeOf(io, allocator, ro));
+    try std.testing.expect(try mt.x.containsRefs(io, allocator, ro));
+
+    // Inner value: Sum case 0 (Unit), all zero bits.
+    const inner_bytes = try allocator.alloc(u8, (258 + 7) / 8);
+    defer allocator.free(inner_bytes);
+    @memset(inner_bytes, 0);
+    const inner_cid = try wo.post(io, tree_at.ref.cid, inner_bytes);
+    var inner_ref_cid: [32]u8 = undefined;
+    @memcpy(&inner_ref_cid, std.mem.asBytes(&inner_cid));
+
+    // Outer value: Sum case 1 -> Product[Bit, Ref[Self]] with bit=1 and a
+    // Ref to the inner value.
+    const outer_bytes = try allocator.alloc(u8, (258 + 7) / 8);
+    defer allocator.free(outer_bytes);
+    @memset(outer_bytes, 0);
+    testSetBit(outer_bytes, 0, true); // Bit field
+    testWriteBits(outer_bytes, 1, &inner_ref_cid, 256); // Ref field
+    testSetBit(outer_bytes, 257, true); // Sum tag = 1
+    const outer_cid = try wo.post(io, tree_at.ref.cid, outer_bytes);
+    const av = values.AnyValue{ .ref = .{ .cid = outer_cid }, ._type = tree_at };
+
+    try av.check(io, allocator, ro);
+    try av.sync(io, allocator, ro, dst.wo());
+    try av.check(io, allocator, dst.ro());
+}

@@ -645,7 +645,7 @@ pub fn boundParam(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: store
     return switch (ty) {
         // A Bit annotation carries the leaf Bit (its width is 1), so
         // `#check`, `#eq` and call sites can see the parameter's type.
-        .bit, .array, .list, .product, .sum, .distinct => .{ .node = node, .bits = dynTypeBits(ty), .ty = ty },
+        .bit, .array, .list, .product, .sum, .distinct, .tree => .{ .node = node, .bits = dynTypeBits(ty), .ty = ty },
         // Ports, Proc, Ref and Lazy have no static bit width, but the type is
         // known, so the binding checks against typed slots instead of being
         // rejected as untyped. A Proc binding in particular lets `#loop`/`#map`
@@ -902,8 +902,12 @@ pub const Gen = struct {
     /// store, copying slice-backed variants (product/sum field lists) into
     /// the compile allocator so the result outlives the loader's arena.
     pub fn loadDynType(self: *Gen, io: std.Io, wo: stores.WO, at: myc.AnyType) !myc.DynType {
+        return self.loadDynTypeCtx(io, wo, at, null);
+    }
+
+    pub fn loadDynTypeCtx(self: *Gen, io: std.Io, wo: stores.WO, at: myc.AnyType, binder: ?myc.AnyType) !myc.DynType {
         _ = try wo.post(io, 0, &.{}); // Bit's empty descriptor blob
-        var ht = myc.ManagedType.init(io, self.alloc, self.ro, at) catch return error.CannotInfer;
+        var ht = myc.ManagedType.initCtx(io, self.alloc, self.ro, at, binder) catch return error.CannotInfer;
         defer ht.deinit();
         // The loaded structure outlives the loader's arena; allocate from
         // the page allocator so per-test leak checking does not flag it.
@@ -1480,11 +1484,64 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
 ///
 /// Errors are recorded into `diags` as well as returned, so callers that
 /// recover (e.g. a definition's body) observe them.
+/// treeNodeType resolves a Tree type to its unfolded node type, binding Self
+/// to the Tree descriptor itself.
+fn treeNodeType(io: std.Io, wo: stores.WO, gen: *Gen, ty: myc.DynType) !myc.DynType {
+    const root = try myc.DynType.treeRoot(io, ty.tree);
+    return gen.loadDynTypeCtx(io, wo, ty.tree.node, root);
+}
+
+const ShapeView = struct {
+    ty: myc.DynType,
+    binder: ?myc.AnyType = null,
+    distinct: ?myc.DistinctType = null,
+};
+
+/// shapeView unfolds Tree wrappers and Distinct bases to the container shape
+/// a field/case/slot access operates on, retaining the Tree binder and the
+/// last Distinct mark.
+fn shapeView(io: std.Io, wo: stores.WO, gen: *Gen, ty: myc.DynType) !ShapeView {
+    var cur = ty;
+    var binder: ?myc.AnyType = null;
+    var distinct: ?myc.DistinctType = null;
+    while (true) {
+        switch (cur) {
+            .tree => {
+                const root = try myc.DynType.treeRoot(io, cur.tree);
+                binder = root;
+                cur = try gen.loadDynTypeCtx(io, wo, cur.tree.node, root);
+            },
+            .distinct => {
+                distinct = cur.distinct;
+                cur = try gen.loadDynTypeCtx(io, wo, cur.distinct.base, binder);
+            },
+            else => return .{ .ty = cur, .binder = binder, .distinct = distinct },
+        }
+    }
+}
+
+/// wrapTreeCode annotates a value of the unfolded node layout as the Tree
+/// type without changing its bits.
+fn wrapTreeCode(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, tree_ty: myc.DynType) !Code {
+    if (result.ty) |got| {
+        if (got == .tree and got.tree.node == tree_ty.tree.node) return result;
+    }
+    const at = try anyTypeFor(io, wo, tree_ty);
+    const exemplar = try gen.typeNode(io, wo, at);
+    const cast = try gen.pb.castDyn(exemplar, result.node);
+    return .{ .node = cast, .bits = result.bits, .ty = tree_ty };
+}
+
 pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
     const tree = gen.ab.tree();
+    const want = expected;
+    var work_expected = expected;
+    if (expected) |exp| {
+        if (exp == .tree) work_expected = try treeNodeType(io, wo, gen, exp);
+    }
     const code = try switch (tree.asUnion(node)) {
-        .Number => |s| compileNumber(io, wo, gen, diags, node, s, expected),
-        .Symbol => |s| compileSymbolRef(io, wo, gen, scope, diags, node, s, expected),
+        .Number => |s| compileNumber(io, wo, gen, diags, node, s, work_expected),
+        .Symbol => |s| compileSymbolRef(io, wo, gen, scope, diags, node, s, work_expected),
         // A dotted name resolves as a whole first (an imported package's
         // symbol, e.g. `ns.get`, or a type alias); failing that, its first
         // segment is a value and the rest are symbolically named field/case
@@ -1496,46 +1553,46 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
                     gen.values.get(s) != null or gen.builtins.get(s) != null or
                     std.mem.eql(u8, s, "self"))
                 {
-                    break :blk try compileSymbolRef(io, wo, gen, scope, diags, node, s, expected);
+                    break :blk try compileSymbolRef(io, wo, gen, scope, diags, node, s, work_expected);
                 }
             }
-            break :blk try compileDotAccess(io, wo, gen, scope, diags, node, pair, expected);
+            break :blk try compileDotAccess(io, wo, gen, scope, diags, node, pair, work_expected);
         },
-        .SExpr => |children| compileSExpr(io, wo, gen, scope, diags, node, children, expected),
+        .SExpr => |children| compileSExpr(io, wo, gen, scope, diags, node, children, work_expected),
         // A Lambda compiles to a Proc value, referenced as the program's
         // data. A bare lambda uses the auto rule: a closure only when it
         // closes over enclosing-scope variables.
-        .Lambda => compileLambdaExpr(io, wo, gen, scope, diags, node, expected, .auto),
+        .Lambda => compileLambdaExpr(io, wo, gen, scope, diags, node, work_expected, .auto),
         // A Lazy compiles to a zero-input program wrapped as a Lazy value
         // whose output type comes from the annotation (or the expected Lazy
         // type when one is given).
-        .Lazy => compileLazyExpr(io, wo, gen, scope, diags, node, expected),
-        .String => compileStringLiteral(io, wo, gen, scope, diags, node, expected),
-        .Array => |items| compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
-        .Tuple => |items| compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
-        .ColonPair => |pair| compileColonPair(io, wo, gen, scope, diags, node, pair, expected),
+        .Lazy => compileLazyExpr(io, wo, gen, scope, diags, node, work_expected),
+        .String => compileStringLiteral(io, wo, gen, scope, diags, node, work_expected),
+        .Array => |items| compileListLiteral(io, wo, gen, scope, diags, node, items, work_expected),
+        .Tuple => |items| compileProductLiteral(io, wo, gen, scope, diags, node, items, work_expected),
+        .ColonPair => |pair| compileColonPair(io, wo, gen, scope, diags, node, pair, work_expected),
         // A LUT compiles to a Proc value: an expected Proc type supplies its
         // input/output types, otherwise they are inferred from the cases.
-        .LUT => compileLutExpr(io, wo, gen, scope, diags, node, expected),
+        .LUT => compileLutExpr(io, wo, gen, scope, diags, node, work_expected),
         // A `{stmt...}` block evaluates to its last single expression
         // (assignments and earlier expressions are statements with no
         // expected type). Against an expected Struct or TaggedUnion the
         // block is that type's value body: its exports name the fields.
         .Spore => blk: {
-            if (expected) |exp| {
+            if (work_expected) |exp| {
                 if (exp == .distinct) {
                     if (gen.loadDynType(io, wo, exp.distinct.base)) |base| {
                         switch (base) {
                             .product => |fs| {
                                 if (try structLayoutFromMark(io, wo, gen, exp.distinct, fs, StructLayout)) |layout| {
                                     defer gen.alloc.free(layout.fields);
-                                    break :blk try compileStructLiteral(io, wo, gen, scope, diags, node, layout, expected, false);
+                                    break :blk try compileStructLiteral(io, wo, gen, scope, diags, node, layout, work_expected, false);
                                 }
                             },
                             .sum => |cases| {
                                 if (try structLayoutFromMark(io, wo, gen, exp.distinct, cases, UnionLayout)) |layout| {
                                     defer gen.alloc.free(layout.fields);
-                                    break :blk try compileUnionLiteral(io, wo, gen, scope, diags, node, layout, expected, false);
+                                    break :blk try compileUnionLiteral(io, wo, gen, scope, diags, node, layout, work_expected, false);
                                 }
                             },
                             else => {},
@@ -1543,9 +1600,9 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
                     } else |_| {}
                 }
             }
-            break :blk compileBodyExpr(io, wo, gen, scope, diags, node, expected);
+            break :blk compileBodyExpr(io, wo, gen, scope, diags, node, work_expected);
         },
-        .CID => |cid| compileCidLiteral(io, wo, gen, scope, diags, node, cid.cid, expected),
+        .CID => |cid| compileCidLiteral(io, wo, gen, scope, diags, node, cid.cid, work_expected),
         // A quote stops compilation: the quoted node is translated into a
         // #AST value (recorded as a constant) instead of being compiled, and
         // its node rides along on the Code for #compileAST/#TypeOfEval.
@@ -1566,7 +1623,11 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     // through: a concrete value in an AnyValue position is erased into a real
     // AnyValue cell, and a concrete mismatch is reported. Lowering functions
     // that already conform are unaffected (conform is idempotent).
-    return conform(io, wo, gen, scope, diags, code, expected, node);
+    var out = code;
+    if (want) |exp| {
+        if (exp == .tree) out = try wrapTreeCode(io, wo, gen, out, exp);
+    }
+    return conform(io, wo, gen, scope, diags, out, want, node);
 }
 
 /// astAnyType returns the #AST AnyType descriptor for this compilation,
@@ -1886,6 +1947,14 @@ pub fn compileNumber(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
     return .{ .node = n, .bits = width, .ty = try bitWidthTy(io, wo, width) };
 }
 
+/// treeMatchesExpected reports whether a Tree-typed value satisfies an
+/// expected value of its unfolded node type (Tree is layout-transparent).
+fn treeMatchesExpected(io: std.Io, wo: stores.WO, gen: *Gen, got: myc.DynType, exp: myc.DynType) bool {
+    if (got != .tree or exp == .tree) return false;
+    const node_ty = treeNodeType(io, wo, gen, got) catch return false;
+    return typesMatch(node_ty, exp) and layoutsAgree(io, wo, gen, node_ty, exp);
+}
+
 /// compileSymbolRef resolves a symbol to a previously-bound Code. When a
 /// static type is known it must match the expected type; a dynamic symbol
 /// (e.g. an untyped parameter) is only acceptable under an `any` expected
@@ -1951,6 +2020,7 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     if (expected) |exp| {
         if (b.ty) |got| {
             if (!typesMatch(got, exp)) {
+                if (treeMatchesExpected(io, wo, gen, got, exp)) return b;
                 if (try castUnitWrap(io, wo, gen, b, got, exp)) |wrapped| return wrapped;
                 // An erased (any) expected type defers to conform, which
                 // erases a concrete value into an AnyValue cell; only a
@@ -2199,7 +2269,16 @@ pub fn layoutsAgree(io: std.Io, wo: stores.WO, gen: *Gen, a: myc.DynType, b: myc
 /// move at runtime.
 pub fn conform(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, result: Code, expected: ?myc.DynType, node: ast_mod.Node) anyerror!Code {
     _ = .{ scope, diags, node };
-    const exp = expected orelse return result;
+    const exp0 = expected orelse return result;
+    var exp = exp0;
+    var tree_expected: ?myc.DynType = null;
+    if (exp == .tree) {
+        tree_expected = exp;
+        if (result.ty) |got| {
+            if (got == .tree and got.tree.node == exp.tree.node) return result;
+        }
+        exp = treeNodeType(io, wo, gen, exp) catch return error.CannotInfer;
+    }
     // A bottom-typed result (the empty Sum a `#panic` produces) never yields
     // a value, so it conforms to any expected type, including AnyValue. Adopt
     // the expected type and width so the surrounding context (a `#match` arm,
@@ -2230,18 +2309,26 @@ pub fn conform(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diag
     if (classifyExpected(exp) == .any) return result;
     if (result.ty) |got| {
         if (classifyExpected(got) == .any) return result;
+        if (treeMatchesExpected(io, wo, gen, got, exp)) return result;
         if (typesMatch(got, exp)) {
-            // A coarse tag match (two Distincts, Products, Sums, Lists) does
-            // not imply the same concrete layout: a value of a
-            // differently-shaped same-tag type would otherwise be packed at
-            // the wrong width and the enclosing CAST would fail the
-            // analyzer's size check. Only accept the result when the two
-            // types have the same bit width; anything else is a genuine type
-            // mismatch the caller reports as a diagnostic.
-            if (layoutsAgree(io, wo, gen, got, exp)) return result;
+            if (layoutsAgree(io, wo, gen, got, exp)) {
+                if (tree_expected) |te| return try wrapTreeCode(io, wo, gen, result, te);
+                return result;
+            }
             return error.CannotInfer;
         }
         if (try castUnitWrap(io, wo, gen, result, got, exp)) |wrapped| return wrapped;
+        if (tree_expected) |te| {
+            if (typesMatch(got, exp) and layoutsAgree(io, wo, gen, got, exp)) {
+                return try wrapTreeCode(io, wo, gen, result, te);
+            }
+        }
+    } else if (tree_expected) |te| {
+        if (result.ty) |got| {
+            if (typesMatch(got, exp) and layoutsAgree(io, wo, gen, got, exp)) {
+                return try wrapTreeCode(io, wo, gen, result, te);
+            }
+        }
     }
     return error.CannotInfer;
 }
@@ -3110,20 +3197,28 @@ fn compileTypeApp(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     // The expansion above may have reallocated the Builder's node array, so
     // take the tree only after it.
     const tree = gen.ab.tree();
+    const ty_opt = resolveType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, tree, type_expr) catch |e| switch (e) {
+        error.InvalidTypeExpr => null,
+        else => return e,
+    };
+    const tree_ty: ?myc.DynType = if (ty_opt) |t| (if (t == .tree) t else null) else null;
     // A Struct type compiles its value as a name-keyed body literal.
     if (try resolveStructLayout(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, tree, type_expr)) |layout| {
         defer gen.alloc.free(layout.fields);
-        return try compileStructLiteral(io, wo, gen, scope, diags, children[1], layout, expected, false);
+        var res = try compileStructLiteral(io, wo, gen, scope, diags, children[1], layout, if (tree_ty == null) expected else null, false);
+        if (tree_ty) |tt| res = try wrapTreeCode(io, wo, gen, res, tt);
+        if (tree_ty != null and expected != null and expected.? != .tree) return res;
+        return try conform(io, wo, gen, scope, diags, res, if (tree_ty != null) null else expected, node);
     }
     // A TaggedUnion compiles its value as a single-case, name-keyed body.
     if (try resolveUnionLayout(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, tree, type_expr)) |layout| {
         defer gen.alloc.free(layout.fields);
-        return try compileUnionLiteral(io, wo, gen, scope, diags, children[1], layout, expected, false);
+        var res = try compileUnionLiteral(io, wo, gen, scope, diags, children[1], layout, if (tree_ty == null) expected else null, false);
+        if (tree_ty) |tt| res = try wrapTreeCode(io, wo, gen, res, tt);
+        if (tree_ty != null and expected != null and expected.? != .tree) return res;
+        return try conform(io, wo, gen, scope, diags, res, if (tree_ty != null) null else expected, node);
     }
-    const ty = resolveType(gen.alloc, io, wo, gen.ro, gen.file_scope, gen.asts, tree, type_expr) catch |e| switch (e) {
-        error.InvalidTypeExpr => return null,
-        else => return e,
-    };
+    const ty = ty_opt orelse return null;
     // A SmallString product applied to a String literal packs the bytes inline
     // at compile time: `(SmallString "want.pick")`. The literal's escapes are
     // decoded first, so the packed bytes are the string's value.
@@ -3136,6 +3231,15 @@ fn compileTypeApp(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         return try conform(io, wo, gen, scope, diags, result, expected, node);
     }
     const result = try compileAST(io, wo, gen, scope, diags, children[1], ty);
+    if (tree_ty != null) {
+        if (expected != null and expected.? != .tree) {
+            if (expected) |ex| {
+                const node_ty = treeNodeType(io, wo, gen, tree_ty.?) catch return error.CannotInfer;
+                if (typesMatch(node_ty, ex)) return result;
+            }
+        }
+        return try conform(io, wo, gen, scope, diags, result, if (expected != null and expected.? == .tree) expected else null, node);
+    }
     return try conform(io, wo, gen, scope, diags, result, expected, node);
 }
 
@@ -3838,6 +3942,7 @@ fn matchAnd(gen: *Gen, gate: ?myc.Builder.Node, cond: myc.Builder.Node) !myc.Bui
 /// FIELD can extract a member; a non-Distinct value is returned unchanged.
 fn matchBaseValue(io: std.Io, wo: stores.WO, gen: *Gen, value: Code) !Code {
     const t = value.ty orelse return value;
+    if (t == .tree) return value;
     if (t != .distinct) return value;
     const base_ty = try gen.loadDynType(io, wo, t.distinct.base);
     const exemplar = try gen.typeNode(io, wo, t.distinct.base);
@@ -3846,9 +3951,9 @@ fn matchBaseValue(io: std.Io, wo: stores.WO, gen: *Gen, value: Code) !Code {
 
 /// matchMember extracts field/case `index` from a product/sum value (casting
 /// a Distinct to its base first).
-fn matchMember(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, value: Code, field_at: myc.AnyType, index: u32) !Code {
+fn matchMember(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, value: Code, field_at: myc.AnyType, index: u32, binder: ?myc.AnyType) !Code {
     const base = try matchBaseValue(io, wo, gen, value);
-    return (try fieldAccessCode(io, wo, gen, scope, diags, node, base, field_at, index, null)).?;
+    return (try fieldAccessCodeCtx(io, wo, gen, scope, diags, node, base, field_at, index, null, binder)).?;
 }
 
 /// matchWhich evaluates the active Sum case index of a Sum/TaggedUnion value.
@@ -3914,17 +4019,14 @@ fn bindPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diag
 fn bindProductPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, value: Code, items: []const ast_mod.Node, bindings: *std.ArrayList(PatternBinding), gate: *?myc.Builder.Node) anyerror!void {
     if (items.len == 0) return;
     const t = value.ty orelse return error.MatchPatternNeedsType;
-    const base = switch (t) {
-        .distinct => try gen.loadDynType(io, wo, t.distinct.base),
-        else => t,
-    };
-    const fields: []align(1) const myc.AnyType = switch (base) {
+    const view = try shapeView(io, wo, gen, t);
+    const fields: []align(1) const myc.AnyType = switch (view.ty) {
         .product => |fs| fs,
         else => return error.MatchPatternNonContainer,
     };
     if (items.len != fields.len) return error.MatchPatternArity;
     for (items, 0..) |sub, i| {
-        const code = try matchMember(io, wo, gen, scope, diags, node, value, fields[i], @intCast(i));
+        const code = try matchMember(io, wo, gen, scope, diags, node, value, fields[i], @intCast(i), view.binder);
         try bindPattern(io, wo, gen, scope, diags, node, code, sub, bindings, gate);
     }
 }
@@ -3935,10 +4037,11 @@ fn bindProductPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
 /// (use `_` subpatterns for ignored elements).
 fn bindElementPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, value: Code, items: []const ast_mod.Node, bindings: *std.ArrayList(PatternBinding), gate: *?myc.Builder.Node) anyerror!void {
     const t = value.ty orelse return error.MatchPatternNeedsType;
-    switch (t) {
+    const view = try shapeView(io, wo, gen, t);
+    switch (view.ty) {
         .array => |a| {
             if (items.len != a.len) return error.MatchPatternArity;
-            const elem = try gen.loadDynType(io, wo, a.elem);
+            const elem = try gen.loadDynTypeCtx(io, wo, a.elem, view.binder);
             for (items, 0..) |sub, i| {
                 const idx = try gen.imm(io, wo, 32, @intCast(i));
                 const code = Code{ .node = try gen.pb.slot(value.node, idx), .bits = dynTypeBits(elem), .ty = elem };
@@ -3946,10 +4049,10 @@ fn bindElementPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
             }
         },
         .list => |l| {
-            const len = try gen.listLenNode(io, wo, value.node, t);
+            const len = try gen.listLenNode(io, wo, value.node, view.ty);
             const want = try gen.imm(io, wo, 32, @intCast(items.len));
             gate.* = try matchAnd(gen, gate.*, try gen.pb.eq(len, want));
-            const elem = try gen.loadDynType(io, wo, l.elem);
+            const elem = try gen.loadDynTypeCtx(io, wo, l.elem, view.binder);
             for (items, 0..) |sub, i| {
                 const idx = try gen.imm(io, wo, 32, @intCast(i));
                 const code = Code{ .node = try gen.pb.listSlot(value.node, idx), .bits = dynTypeBits(elem), .ty = elem };
@@ -3966,18 +4069,18 @@ fn bindElementPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
 fn bindNamedPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, value: Code, body: ast_mod.Spore, bindings: *std.ArrayList(PatternBinding), gate: *?myc.Builder.Node) anyerror!void {
     const tree = gen.ab.tree();
     const t = value.ty orelse return error.MatchPatternNeedsType;
-    if (t != .distinct) return error.MatchPatternShape;
-    const base = try gen.loadDynType(io, wo, t.distinct.base);
-    switch (base) {
+    const view = try shapeView(io, wo, gen, t);
+    const dt = view.distinct orelse return error.MatchPatternShape;
+    switch (view.ty) {
         .product => |fields| {
             var it = astx.ElementIterator{ .tree = tree, .spore = body };
             while (it.next()) |elem| switch (elem) {
                 .bind => |b| switch (classifyLabel(tree, b.label)) {
                     .@"export" => {
                         const nm = tree.labelName(b.label);
-                        const si = try resolveMemberIndex(io, gen, t.distinct, nm, error.StructUnknownField);
+                        const si = try resolveMemberIndex(io, gen, dt, nm, error.StructUnknownField);
                         if (si >= fields.len) return error.StructUnknownField;
-                        const code = try matchMember(io, wo, gen, scope, diags, node, value, fields[si], si);
+                        const code = try matchMember(io, wo, gen, scope, diags, node, value, fields[si], si, view.binder);
                         try bindPattern(io, wo, gen, scope, diags, node, code, b.value, bindings, gate);
                     },
                     .qualifier_error => return error.ExportQualifier,
@@ -3995,12 +4098,12 @@ fn bindNamedPattern(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                         if (matched_case) return error.UnionNotSingleCase;
                         matched_case = true;
                         const nm = tree.labelName(b.label);
-                        const si = try resolveMemberIndex(io, gen, t.distinct, nm, error.UnionUnknownCase);
+                        const si = try resolveMemberIndex(io, gen, dt, nm, error.UnionUnknownCase);
                         if (si >= cases.len) return error.UnionUnknownCase;
                         const which = try matchWhich(io, wo, gen, value);
                         const want = try gen.imm(io, wo, 32, si);
                         gate.* = try matchAnd(gen, gate.*, try gen.pb.eq(which, want));
-                        const payload = try matchMember(io, wo, gen, scope, diags, node, value, cases[si], si);
+                        const payload = try matchMember(io, wo, gen, scope, diags, node, value, cases[si], si, view.binder);
                         try bindPattern(io, wo, gen, scope, diags, node, payload, b.value, bindings, gate);
                     },
                     .qualifier_error => return error.ExportQualifier,
@@ -5815,7 +5918,34 @@ pub fn argsFlatType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, codes: 
 ///   (u name)    TaggedUnion case access by name (SumInfo mark)
 ///
 pub fn compileContainerCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, callee: Code, expected: ?myc.DynType) anyerror!?Code {
-    const cont = callee.ty orelse return null;
+    const cont0 = callee.ty orelse return null;
+    if (cont0 == .tree) {
+        const view = try shapeView(io, wo, gen, cont0);
+        switch (view.ty) {
+            .product, .sum => {
+                if (children.len == 1) {
+                    if (view.ty != .sum) return null;
+                    const which_node = try gen.pb.which(callee.node);
+                    const code = Code{ .node = which_node, .bits = @as(?u16, 32), .ty = try bitWidthTy(io, wo, 32) };
+                    return try conform(io, wo, gen, scope, diags, code, expected, node);
+                }
+                if (children.len != 2) return error.UnsupportedBody;
+                const v = switch (gen.ab.tree().asUnion(children[1])) {
+                    .Number => |n| try astx.parseInt(u16, n, 0),
+                    else => return error.StaticIndexRequired,
+                };
+                const fields: []align(1) const myc.AnyType = switch (view.ty) {
+                    .product => |fs| fs,
+                    .sum => |cs| cs,
+                    else => unreachable,
+                };
+                if (v >= fields.len) return error.FieldOutOfRange;
+                return fieldAccessCodeCtx(io, wo, gen, scope, diags, node, callee, fields[v], @intCast(v), expected, view.binder);
+            },
+            else => return null,
+        }
+    }
+    const cont = cont0;
     switch (cont) {
         .array, .list => {
             if (children.len == 1) return null;
@@ -5883,7 +6013,11 @@ pub fn compileContainerCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
 /// statically-resolved index. The result carries the field/case's
 /// static type; for sums the mvm faults when the case is not active.
 pub fn fieldAccessCode(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, callee: Code, field_at: myc.AnyType, si: u32, expected: ?myc.DynType) anyerror!?Code {
-    const field_ty = try gen.loadDynType(io, wo, field_at);
+    return fieldAccessCodeCtx(io, wo, gen, scope, diags, node, callee, field_at, si, expected, null);
+}
+
+pub fn fieldAccessCodeCtx(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, callee: Code, field_at: myc.AnyType, si: u32, expected: ?myc.DynType, binder: ?myc.AnyType) anyerror!?Code {
+    const field_ty = try gen.loadDynTypeCtx(io, wo, field_at, binder);
     const field_node = try gen.pb.field(callee.node, try gen.pb.indexConst(si));
     const code = Code{ .node = field_node, .bits = dynTypeBits(field_ty), .ty = field_ty };
     return (try conform(io, wo, gen, scope, diags, code, expected, node));
@@ -6016,6 +6150,21 @@ pub fn compileDotAccess(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     };
     for (segs.items[1..]) |seg| {
         const t = cur.ty orelse return error.NoFieldNames;
+        if (t == .tree) {
+            const view = try shapeView(io, wo, gen, t);
+            const fields: []align(1) const myc.AnyType = switch (view.ty) {
+                .product => |fs| fs,
+                .sum => |cs| cs,
+                else => return error.NoFieldNames,
+            };
+            const dt = view.distinct orelse return error.NoFieldNames;
+            const unknown: anyerror = if (view.ty == .sum) error.UnionUnknownCase else error.StructUnknownField;
+            const name = gen.ab.tree().symbolText(seg) orelse return error.NoFieldNames;
+            const si = try resolveMemberIndex(io, gen, dt, name, unknown);
+            if (si >= fields.len) return unknown;
+            cur = (try fieldAccessCodeCtx(io, wo, gen, scope, diags, node, cur, fields[si], si, null, view.binder)) orelse return error.NoFieldNames;
+            continue;
+        }
         if (t != .distinct) return error.NoFieldNames;
         const base_ty = try gen.loadDynType(io, wo, t.distinct.base);
         const fields: []align(1) const myc.AnyType = switch (base_ty) {

@@ -856,6 +856,28 @@ const Lowerer = struct {
         return mt.x.sizeOf(self.io, self.alloc, self.reads) catch return error.NotImplemented;
     }
 
+    /// shapeType unfolds Tree and Distinct wrappers to the container shape
+    /// that FIELD/WHICH lower against.
+    fn shapeType(self: *Lowerer, ty: myc.DynType) !myc.DynType {
+        var cur = ty;
+        var binder: ?myc.AnyType = null;
+        while (true) {
+            switch (cur) {
+                .tree => {
+                    const root = myc.DynType.treeRoot(self.io, cur.tree) catch return error.NotImplemented;
+                    binder = root;
+                    const mt = myc.ManagedType.initCtx(self.io, self.alloc, self.reads, cur.tree.node, root) catch return error.NotImplemented;
+                    cur = mt.x;
+                },
+                .distinct => {
+                    const mt = myc.ManagedType.initCtx(self.io, self.alloc, self.reads, cur.distinct.base, binder) catch return error.NotImplemented;
+                    cur = mt.x;
+                },
+                else => return cur,
+            }
+        }
+    }
+
     fn lowerI0(self: *Lowerer, abs: usize, ix: myc.I0) !void {
         _ = abs;
         switch (ix.class) {
@@ -900,7 +922,8 @@ const Lowerer = struct {
             // WHICH(x: Sum) => B32: the active tag.
             .WHICH => {
                 const x_abs = rel(abs, ix.arg0);
-                const fields = switch (self.info.nodes[x_abs].type_) {
+                const shape_ty = try self.shapeType(self.info.nodes[x_abs].type_);
+                const fields = switch (shape_ty) {
                     .sum => |fs| fs,
                     else => return error.NotImplemented,
                 };
@@ -1533,8 +1556,9 @@ const Lowerer = struct {
     /// compile-time constant index.
     fn lowerField(self: *Lowerer, prod_abs: usize, idx_abs: usize) !void {
         const prod_ty = self.info.nodes[prod_abs].type_;
+        const shape_ty = try self.shapeType(prod_ty);
         const raw_idx = self.constIndex(idx_abs) orelse return error.NotImplemented;
-        switch (prod_ty) {
+        switch (shape_ty) {
             .product => |fields| {
                 const idx: usize = @intCast(raw_idx);
                 if (idx >= fields.len) return error.NotImplemented;
@@ -1549,7 +1573,7 @@ const Lowerer = struct {
             .sum => |fields| {
                 const tag: u24 = std.math.cast(u24, raw_idx) orelse return error.NotImplemented;
                 if (tag >= fields.len) return error.NotImplemented;
-                const typeidx = try self.internType(prod_ty);
+                const typeidx = try self.internType(shape_ty);
                 try self.node(prod_abs);
                 try self.emit(.{ .opcode = .field_sum, .data = @bitCast(bc.IX.FieldSum{
                     .typeidx = typeidx,

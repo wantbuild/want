@@ -1790,3 +1790,24 @@ test "proc.spawnChild rejects an empty or NUL-bearing argv before forking" {
     try std.testing.expectError(error.InvalidArg, proc.spawnChild(io, alloc, &.{""}, devnull, devnull));
     try std.testing.expectError(error.InvalidArg, proc.spawnChild(io, alloc, &.{ "sh", "-c", "a\x00b" }, devnull, devnull));
 }
+
+test "recursive FS overlay round-trips through task marshalling" {
+    const alloc_base = std.testing.allocator;
+    const io = std.testing.io;
+    var mem = stores.Mem.init(alloc_base);
+    defer mem.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc_base);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var scratch = vm.FS{ .scratch = 77 };
+    var inner = vm.FS{ .overlay = .{ .write = &scratch, .read = &scratch } };
+    const outer = vm.FS{ .overlay = .{ .write = &inner, .read = &scratch } };
+
+    const av = try exec_root.task_marshaller.makeAnyValue(vm.FS, io, mem.wo(), outer);
+    const got = try exec_root.task_marshaller.unwrapAnyValue(vm.FS, io, alloc, mem.ro(), av);
+    try std.testing.expectEqual(@as(u64, 77), got.overlay.write.overlay.write.scratch);
+    try std.testing.expectEqual(@as(u64, 77), got.overlay.read.scratch);
+
+    try exec_root.task_marshaller.sync(vm.FS, io, alloc_base, mem.ro(), mem.wo(), outer);
+}

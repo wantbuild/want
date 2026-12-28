@@ -401,7 +401,7 @@ runTask = \(jc: build.JobCtx, args: RunArgs) vm.AMD64Task {
 	outIndex    = (#add n (B32 2))
 	fsMounts = (#concat
 		(#concat
-			[(vm.mount "/" (vm.overlayFS root (B64 4294967296)))]
+			[(vm.mount "/" (vm.overlayFS (vm.snapshotFS root) (vm.scratchFS (B64 4294967296))))]
 			[(vm.mount "/images/base" (vm.snapshot args.image))])
 		(#concat inputMounts [(vm.mount "/want/out" (vm.output (vm.none) (B64 2147483648)))]))
 	devices = (vm.fsDevice fsMounts)
@@ -421,7 +421,7 @@ buildTask = \(jc: build.JobCtx, spec: BuildSpec) vm.AMD64Task {
 		(build.ent "init" (build.file jc guestInit 0o100755))
 	]))
 	fsMounts = [
-		(vm.mount "/" (vm.overlayFS root (B64 4294967296))),
+		(vm.mount "/" (vm.overlayFS (vm.snapshotFS root) (vm.scratchFS (B64 4294967296)))),
 		(vm.mount "/images/base" (vm.snapshot spec.base)),
 		(vm.mount "/context" (vm.snapshot spec.context)),
 		(vm.mount "/want/out" (vm.output (vm.none) (B64 4294967296))),

@@ -52,12 +52,21 @@ Procs are parameterized by 2 types (input and output) and 0 values.
 # 10. Port
 A Port is a token for communication outside the Mycelium virtual machine.
 
-# 11. Distinct
+# 11. Tree
+A Tree is a recursive type binder parameterized by 1 type (its node).
+Inside the node type descriptor, a special `Self` reference denotes the
+enclosing Tree type, allowing recursive types to be represented with finite,
+content-addressed descriptors. Nested Trees bind `Self` to the innermost Tree.
+A Tree value has the same bit layout as its node unfolded with `Self` replaced
+by the Tree. Recursion must be broken by an indirect layout such as Ref or
+List; inline recursion has no known size and is invalid.
+
+# 12. Distinct
 A Distinct type is marked with a value.
 This causes the type to become distinct from its base type.
 A Distinct type is parameterized by 1 type (the base) and 1 value (the mark).
 
-# 12. Any
+# 13. Any
 Any is a family of formats that can hold a wide variety of values with different types.
 These values must be converted to another type in order to be used.
 

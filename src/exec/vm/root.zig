@@ -6,7 +6,9 @@ const std = @import("std");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
+const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
+const wantfs = @import("wantfs");
 const qemu = @import("qemu");
 
 const utasks = @import("utasks.zig");
@@ -65,14 +67,21 @@ pub const ENV_QEMU = qemu.ENV_QEMU;
 /// from one place.
 pub const Executor = @import("Executor.zig").Executor;
 
+/// fsUsesCache reports whether an FS spec includes a persistent cache layer,
+/// including through recursive overlay layers.
+fn fsUsesCache(fs: FS) bool {
+    return switch (fs) {
+        .cache => true,
+        .overlay => |o| fsUsesCache(o.write.*) or fsUsesCache(o.read.*),
+        else => false,
+    };
+}
+
 /// usermodeMountsUseCache reports whether a usermode mount table includes a
 /// persistent cache filesystem.
 fn usermodeMountsUseCache(mounts: []const utasks.Mount) bool {
     for (mounts) |m| switch (m.src) {
-        .virtiofs => |fs| switch (fs) {
-            .cache => return true,
-            else => {},
-        },
+        .virtiofs => |fs| if (fsUsesCache(fs)) return true,
         else => {},
     };
     return false;
@@ -107,10 +116,7 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
         .amd64, .arm64, .riscv64 => |vm_task| {
             for (vm_task.devices) |d| switch (d.backend) {
                 // A persistent named cache is state shared across runs.
-                .virtiofs => |v| switch (v.fs) {
-                    .cache => return true,
-                    else => {},
-                },
+                .virtiofs => |v| if (fsUsesCache(v.fs)) return true,
                 .net => return true,
                 else => {},
             };
@@ -124,6 +130,32 @@ pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: 
     }
     return false;
 }
+
+/// FSRef is the recursive edge of FS: a Ref to the enclosing FS Tree.
+const FSRef = myc.SelfRef();
+
+/// FSShape is the annotation shape of FS with recursive edges replaced by
+/// FSRef. Its auto-marshaled type is the node of the FS Tree descriptor.
+const FSShape = union(enum) {
+    scratch: u64,
+    snapshot: wantfs.Segment,
+    overlay: Overlay,
+    port: sys.System.MycPort,
+    cache: Cache,
+
+    pub const Overlay = struct {
+        write: FSRef,
+        read: FSRef,
+    };
+
+    pub const Cache = struct {
+        port: sys.System.MycPort,
+        max_size: u64,
+    };
+};
+
+const fs_shape_marshaller: zigcelium.Marshaller = .{ .marshalRefOpaque = wantfs.ref_opaque };
+const FSWire = myc.Tree(fs_shape_marshaller.typeOfMarshal(FSShape));
 
 // FS is a spec for a filesystem to provide to a guest.
 pub const FS = union(enum) {
@@ -139,11 +171,11 @@ pub const FS = union(enum) {
 
     cache: Cache, // named cache provided by build system
 
-    /// TODO: make write and read have type FS
-    /// need to implement recursive types for mycelium.
+    /// Overlay is a writable upper over a read-only lower, each itself an
+    /// FS spec. The layers are boxed as Refs into the recursive FS Tree.
     pub const Overlay = struct {
-        write: u64, // same as scratch,
-        read: wantfs.Segment, // same as snapshot,
+        write: *const FS,
+        read: *const FS,
     };
 
     pub const Cache = struct {
@@ -152,7 +184,50 @@ pub const FS = union(enum) {
         port: sys.System.MycPort,
         max_size: u64,
     };
-    const wantfs = @import("wantfs");
+
+    pub const myceliumWire = FSWire;
+
+    pub fn myceliumMarshal(self: FS, io: std.Io, wo: stores.WO) anyerror!FSWire {
+        const shape: FSShape = switch (self) {
+            .scratch => |v| .{ .scratch = v },
+            .snapshot => |seg| .{ .snapshot = seg },
+            .overlay => |o| blk: {
+                const w = try FS.myceliumMarshal(o.write.*, io, wo);
+                const r = try FS.myceliumMarshal(o.read.*, io, wo);
+                const w_ref = try myc.post(FSWire, io, wo, w);
+                const r_ref = try myc.post(FSWire, io, wo, r);
+                break :blk .{ .overlay = .{
+                    .write = .{ .cid = w_ref.cid },
+                    .read = .{ .cid = r_ref.cid },
+                } };
+            },
+            .port => |p| .{ .port = p },
+            .cache => |c| .{ .cache = .{ .port = c.port, .max_size = c.max_size } },
+        };
+        const node = try fs_shape_marshaller.marshal(FSShape, io, wo, shape);
+        return .{ .node = node };
+    }
+
+    pub fn myceliumUnmarshal(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wire: FSWire) anyerror!FS {
+        const shape = try fs_shape_marshaller.unmarshal(FSShape, alloc, io, ro, wire.node);
+        return switch (shape) {
+            .scratch => |v| .{ .scratch = v },
+            .snapshot => |seg| .{ .snapshot = seg },
+            .overlay => |o| blk: {
+                const w_wire = try myc.load(FSWire, io, ro, .{ .cid = o.write.cid });
+                const w = try alloc.create(FS);
+                errdefer alloc.destroy(w);
+                w.* = try FS.myceliumUnmarshal(io, alloc, ro, w_wire);
+                const r_wire = try myc.load(FSWire, io, ro, .{ .cid = o.read.cid });
+                const r = try alloc.create(FS);
+                errdefer alloc.destroy(r);
+                r.* = try FS.myceliumUnmarshal(io, alloc, ro, r_wire);
+                break :blk .{ .overlay = .{ .write = w, .read = r } };
+            },
+            .port => |p| .{ .port = p },
+            .cache => |c| .{ .cache = .{ .port = c.port, .max_size = c.max_size } },
+        };
+    }
 };
 
 test {

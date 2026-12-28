@@ -65,6 +65,7 @@ pub const LazyType = types.Lazy;
 pub const ProcType = types.Proc;
 pub const PortType = types.Port;
 pub const DistinctType = types.Distinct;
+pub const TreeType = types.Tree;
 
 const values = @import("values.zig");
 pub const Bit = values.Bit;
@@ -84,6 +85,8 @@ pub const AnyType = values.AnyType;
 pub const AnyValue = values.AnyValue;
 
 pub const Self = values.Self;
+pub const SelfRef = values.SelfRef;
+pub const Tree = values.Tree;
 pub const post = values.post;
 pub const load = values.load;
 pub const storeKey = values.storeKey;

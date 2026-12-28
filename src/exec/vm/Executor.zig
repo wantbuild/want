@@ -1250,8 +1250,10 @@ fn appendVirtioFs(
             upper = try stageUpper(io, alloc, job_dir, job_abs, index, staged);
         },
         .overlay => |o| {
-            lower = o.read;
-            upper = try stageUpper(io, alloc, job_dir, job_abs, index, staged);
+            lower = fsLower(o.read.*);
+            const up = try resolveUpperLayer(jc, alloc, io, self, job_dir, job_abs, index, o.write.*, staged, staged_secrets);
+            upper = up.upper;
+            read_only = up.read_only;
         },
         .cache => |c| {
             // TODO: check that the requesting proc is authorized to use this
@@ -1311,22 +1313,77 @@ fn stageUpper(
 }
 
 /// fsWritable reports whether an `FS` carries a writable upper the executor
-/// must stage: a scratch or an overlay.
+/// must stage: a scratch or an overlay whose write layer is writable.
 fn fsWritable(fs: FS) bool {
     return switch (fs) {
-        .scratch, .overlay => true,
+        .scratch => true,
+        .overlay => |o| fsWritable(o.write.*),
         else => false,
     };
 }
 
-/// fsLower is the read-only layer under an `FS`: an overlay's `read` or a
-/// snapshot's segment. Other variants have no lower.
+/// fsLower is the read-only layer under an `FS`: recursively through an
+/// overlay's `read` layer to a snapshot segment. Other variants have no
+/// lower.
 fn fsLower(fs: FS) ?wantfs.Segment {
     return switch (fs) {
         .snapshot => |seg| seg,
-        .overlay => |o| o.read,
+        .overlay => |o| fsLower(o.read.*),
         else => null,
     };
+}
+
+/// resolveUpperLayer resolves an overlay's write layer to a host upper path.
+fn resolveUpperLayer(
+    jc: *sys.Ctx,
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    self: *Executor,
+    job_dir: std.Io.Dir,
+    job_abs: []const u8,
+    index: usize,
+    fs: FS,
+    staged: *std.ArrayList(Staged),
+    staged_secrets: *std.ArrayList(secrets_mod.StagedSecrets),
+) !struct { upper: ?[]const u8, read_only: bool } {
+    switch (fs) {
+        .scratch => return .{
+            .upper = try stageUpper(io, alloc, job_dir, job_abs, index, staged),
+            .read_only = false,
+        },
+        .cache => |c| {
+            const port = jc.lookupPort(c.port) orelse return error.UnknownPort;
+            const name = switch (port) {
+                .cache => |n| n,
+                else => return error.InvalidMountPort,
+            };
+            var dir = try cache_dir.openCacheDir(io, self.state_dir, name);
+            defer dir.close(io);
+            return .{ .upper = try realDirPath(io, alloc, dir), .read_only = false };
+        },
+        .port => |token| {
+            const port = jc.lookupPort(token) orelse return error.UnknownPort;
+            switch (port) {
+                .fs => |f| return .{
+                    .upper = try fsHostPath(io, alloc, f),
+                    .read_only = !f.flags.allow_write,
+                },
+                .secrets => |map| {
+                    const staged_secret = try secrets_mod.createStagingDir(io, alloc, job_dir, @intCast(staged_secrets.items.len));
+                    errdefer secrets_mod.cleanup(io, staged_secret);
+                    try secrets_mod.writeDir(io, staged_secret.dir, map);
+                    try staged_secrets.append(alloc, staged_secret);
+                    return .{
+                        .upper = try realDirPath(io, alloc, staged_secret.dir),
+                        .read_only = true,
+                    };
+                },
+                else => return error.InvalidMountPort,
+            }
+        },
+        .overlay => |o| return resolveUpperLayer(jc, alloc, io, self, job_dir, job_abs, index, o.write.*, staged, staged_secrets),
+        .snapshot => return error.UnsupportedOverlayLayer,
+    }
 }
 
 /// makeSocketpair creates a connected AF_UNIX socket pair.

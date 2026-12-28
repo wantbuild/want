@@ -57,8 +57,9 @@ unpack uncompressed newc initramfs files.
 
 ## Choose devices and write behavior
 
-Use `snapshot` for read-only files, `overlayFS` for a writable lower tree,
-`drive` for discarded scratch, and `cacheFS` only for safely reusable data.
+Use `snapshot` for read-only files, `overlayFS` for a writable upper layer
+over a read-only lower layer (both layers are recursive `FS` specs), `drive`
+for discarded scratch, and `cacheFS` only for safely reusable data.
 Writable devices are captured only when selected in `.outputs`. A block
 `Device` can be a pinned raw/qcow2 image, scratch disk, or copy-on-write disk;
 its captured result is a flat disk image rather than `outputTree`.

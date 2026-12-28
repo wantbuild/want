@@ -47,23 +47,23 @@ pub const Printer = struct {
     pub fn print(self: *Printer, av: values.AnyValue) !void {
         const data = try self.loadBlob(av.ref.cid);
         defer self.alloc.free(data);
-        try self.printValue(av._type, data, 0);
+        try self.printValue(av._type, data, 0, null);
     }
 
-    fn printValue(self: *Printer, at: values.AnyType, data: []const u8, depth: usize) anyerror!void {
+    fn printValue(self: *Printer, at: values.AnyType, data: []const u8, depth: usize, binder: ?values.AnyType) anyerror!void {
         if (depth > max_depth) return self.w.writeAll("<...>");
 
-        var ht = try dyn.ManType.init(self.io, self.alloc, self.s, at);
+        var ht = try dyn.ManType.initCtx(self.io, self.alloc, self.s, at, binder);
         defer ht.deinit();
         switch (ht.x) {
             .bit => try self.w.print("{d}", .{@as(u32, if (data.len == 0) 0 else data[0] & 1)}),
             .run => try self.w.writeAll("<run>"),
-            .array => |a| try self.printArray(a, data, depth),
-            .list => |l| try self.printList(l, data, depth),
-            .product => |fields| try self.printProduct(fields, data, depth),
-            .sum => |fields| try self.printSum(fields, data, depth),
-            .ref => |r| try self.printRef(r, data, depth),
-            .distinct => |d| try self.printValue(d.base, data, depth),
+            .array => |a| try self.printArray(a, data, depth, binder),
+            .list => |l| try self.printList(l, data, depth, binder),
+            .product => |fields| try self.printProduct(fields, data, depth, binder),
+            .sum => |fields| try self.printSum(fields, data, depth, binder),
+            .ref => |r| try self.printRef(r, data, depth, binder),
+            .distinct => |d| try self.printValue(d.base, data, depth, binder),
             .any_value => try self.printAnyValueInner(data, depth),
             .any_type => try self.printAnyType(data),
             .type2 => try self.printType2(data),
@@ -72,12 +72,15 @@ pub const Printer = struct {
             .any_prog => try self.w.writeAll("<any-prog>"),
             .any_lazy => try self.w.writeAll("<any-lazy>"),
             .port => try self.w.writeAll("<port>"),
-            .tree => try self.w.writeAll("<tree>"),
+            .tree => |t| {
+                const root = try dyn.Type.treeRoot(self.io, t);
+                try self.printValue(t.node, data, depth, root);
+            },
             .opaque_ => try self.printHex(data),
         }
     }
 
-    fn printArray(self: *Printer, a: types.Array, data: []const u8, depth: usize) anyerror!void {
+    fn printArray(self: *Printer, a: types.Array, data: []const u8, depth: usize, binder: ?values.AnyType) anyerror!void {
         // An Array whose element is a bare Bit is an n-bit unsigned integer.
         if (a.elem.type2.code == .BIT) {
             return self.printInt(data, a.len);
@@ -89,7 +92,7 @@ pub const Printer = struct {
             defer self.alloc.free(elem);
             try self.w.writeAll("\n");
             try self.indent(depth + 1);
-            try self.printValue(a.elem, elem, depth + 1);
+            try self.printValue(a.elem, elem, depth + 1, binder);
             if (i + 1 < a.len) try self.w.writeAll(",");
         }
         if (a.len > 0) {
@@ -99,7 +102,7 @@ pub const Printer = struct {
         try self.w.writeAll("]");
     }
 
-    fn printList(self: *Printer, l: types.List, data: []const u8, depth: usize) anyerror!void {
+    fn printList(self: *Printer, l: types.List, data: []const u8, depth: usize, binder: ?values.AnyType) anyerror!void {
         const lst = decodeList(data);
         const is_string = try self.isByteType(l.elem);
         if (lst.len == 0) {
@@ -122,12 +125,12 @@ pub const Printer = struct {
             if (i != 0) try self.w.writeAll(", ");
             const elem = try sliceBits(self.alloc, blob, i * elem_bits, elem_bits);
             defer self.alloc.free(elem);
-            try self.printValue(l.elem, elem, depth);
+            try self.printValue(l.elem, elem, depth, binder);
         }
         try self.w.writeAll("]");
     }
 
-    fn printProduct(self: *Printer, fields: []align(1) const values.AnyType, data: []const u8, depth: usize) anyerror!void {
+    fn printProduct(self: *Printer, fields: []align(1) const values.AnyType, data: []const u8, depth: usize, binder: ?values.AnyType) anyerror!void {
         try self.w.writeAll("{");
         var off: usize = 0;
         for (fields, 0..) |f, i| {
@@ -137,7 +140,7 @@ pub const Printer = struct {
             try self.w.writeAll("\n");
             try self.indent(depth + 1);
             try self.w.print("{d}: ", .{i});
-            try self.printValue(f, elem, depth + 1);
+            try self.printValue(f, elem, depth + 1, binder);
             if (i + 1 < fields.len) try self.w.writeAll(",");
             off += bits;
         }
@@ -148,7 +151,7 @@ pub const Printer = struct {
         try self.w.writeAll("}");
     }
 
-    fn printSum(self: *Printer, fields: []align(1) const values.AnyType, data: []const u8, depth: usize) anyerror!void {
+    fn printSum(self: *Printer, fields: []align(1) const values.AnyType, data: []const u8, depth: usize, binder: ?values.AnyType) anyerror!void {
         var max_bits: usize = 0;
         for (fields) |f| {
             max_bits = @max(max_bits, try self.bitSize(f));
@@ -162,14 +165,14 @@ pub const Printer = struct {
         const elem = try sliceBits(self.alloc, data, 0, bits);
         defer self.alloc.free(elem);
         try self.w.print(".{d}: ", .{tag});
-        try self.printValue(active, elem, depth);
+        try self.printValue(active, elem, depth, binder);
     }
 
-    fn printRef(self: *Printer, r: types.Ref, data: []const u8, depth: usize) anyerror!void {
+    fn printRef(self: *Printer, r: types.Ref, data: []const u8, depth: usize, binder: ?values.AnyType) anyerror!void {
         const cid = readCID(data);
         const pointee = try self.loadBlob(cid);
         defer self.alloc.free(pointee);
-        try self.printValue(r.elem, pointee, depth);
+        try self.printValue(r.elem, pointee, depth + 1, binder);
     }
 
     fn printAnyValueInner(self: *Printer, data: []const u8, depth: usize) anyerror!void {
@@ -178,7 +181,7 @@ pub const Printer = struct {
         const at = readAnyType(type_data);
         const inner = try self.loadBlob(cid);
         defer self.alloc.free(inner);
-        try self.printValue(at, inner, depth);
+        try self.printValue(at, inner, depth, null);
     }
 
     fn printAnyType(self: *Printer, data: []const u8) anyerror!void {

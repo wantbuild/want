@@ -2681,3 +2681,150 @@ test "a #match pattern on a non-Distinct records a diag" {
     }
     try std.testing.expect(found);
 }
+
+test "Tree type resolves explicitly and via recursive alias sugar" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+
+    _ = try compileSource(&d.store, &d.diags,
+        \\.Explicit = (#Tree (#Sum Unit (#Product Bit (#Ref #Self))))
+        \\.Implicit = (#Sum Unit (#Product Bit (#Ref Implicit)))
+        \\.f = \(x: Explicit) B8 {1}
+        \\.g = \(x: Implicit) B8 {1}
+        \\
+    );
+    if (d.diags.count() > 0) {
+        const rendered = try d.diags.render(d.allocator);
+        defer d.allocator.free(rendered);
+        std.debug.print("Tree diags:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "Tree rejects unbound #Self and direct #Tree #Self" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".Bad = #Self\n");
+    try std.testing.expect(d.diags.count() > 0);
+    d.diags.deinit();
+    d.diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(d.allocator));
+    _ = try compileSource(&d.store, &d.diags, ".Bad = (#Tree #Self)\n");
+    try std.testing.expect(d.diags.count() > 0);
+}
+
+test "Tree type application compiles a recursive value" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const files = [_]spore.File{.{ .name = "a.sp", .contents =
+        \\.List = (#Tree (#Sum Unit (#Product Bit (#Ref #Self))))
+        \\.empty = (List 0: {})
+        \\
+    }};
+    _ = compileFiles(&d.store, &d.diags, files[0..]) catch {};
+    if (d.diags.count() > 0) {
+        const rendered = try d.diags.render(d.allocator);
+        defer d.allocator.free(rendered);
+        std.debug.print("Tree value diags:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "Tree values round-trip through #post/#load and AnyValue" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags,
+        \\.List = (#Tree (#Sum Unit (#Product Bit (#Ref #Self))))
+        \\.List2 = (#Tree (#Sum Unit (#Product Bit (#Ref List2))))
+        \\.v = (List 0: {})
+        \\.v2b = (List2 0: {})
+        \\.r = (#post v)
+        \\.v2 = (#load r)
+        \\.v3 = (#unwrap List (#anyValue v))
+        \\.M = (#Sum Unit (#Product Bit (#Ref M)))
+        \\.vi = (M 0: {})
+        \\
+    );
+    if (d.diags.count() > 0) {
+        const rendered = try d.diags.render(d.allocator);
+        defer d.allocator.free(rendered);
+        std.debug.print("Tree post/unwrap diags:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "recursive struct alias supports field access and match" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const files = [_]spore.File{.{ .name = "a.sp", .contents =
+        \\.Node = (#Struct {.v = B8 .next = (#Sum Unit (#Ref Node))})
+        \\.getV = \(x: Node) B8 {x.v}
+        \\.getV2 = \(x: Node) B8 {(x 0)}
+        \\.getV3 = \(x: Node) B8 {(#match x {{.v = 'v} => v})}
+        \\
+    }};
+    _ = compileFiles(&d.store, &d.diags, files[0..]) catch {};
+    if (d.diags.count() > 0) {
+        const rendered = try d.diags.render(d.allocator);
+        defer d.allocator.free(rendered);
+        std.debug.print("Tree struct access diags:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "Tree struct type application compiles a value" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const files = [_]spore.File{.{ .name = "a.sp", .contents =
+        \\.S = (#Tree (#Struct {.v = B8}))
+        \\.s = (S {.v = 7})
+        \\.getV = \(x: S) B8 {x.v}
+        \\
+    }};
+    _ = compileFiles(&d.store, &d.diags, files[0..]) catch {};
+    if (d.diags.count() > 0) {
+        const rendered = try d.diags.render(d.allocator);
+        defer d.allocator.free(rendered);
+        std.debug.print("Tree struct value diags:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "recursive FS union with Ref-boxed overlay layers compiles" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const files = [_]spore.File{.{ .name = "vmlike.sp", .contents =
+        \\.FS = (#TaggedUnion {
+        \\    .scratch  = B64
+        \\    .snapshot = (#Ref Opaque)
+        \\    .overlay  = FSOverlay
+        \\    .port     = (#Port Unit Unit)
+        \\    .cache    = (#Struct {.port = (#Port Unit Unit) .max_size = B64})
+        \\})
+        \\.FSOverlay = (#Struct {
+        \\    .write = (#Ref FS)
+        \\    .read  = (#Ref FS)
+        \\})
+        \\.scratchFS = \(size: B64) FS { {.scratch = size} }
+        \\.snapshotFS = \(root: (#Ref Opaque)) FS { {.snapshot = root} }
+        \\.overlayFS = \(read: FS, write: FS) FS {
+        \\    {.overlay = (FSOverlay {.write = (#post write) .read = (#post read)})}
+        \\}
+        \\.ident = \(x: FS) FS { x }
+        \\.call2 = \(read: FS, write: FS) FS { (overlayFS read write) }
+        \\
+    }};
+    _ = compileFiles(&d.store, &d.diags, files[0..]) catch {};
+    if (d.diags.count() > 0) {
+        const rendered = try d.diags.render(d.allocator);
+        defer d.allocator.free(rendered);
+        std.debug.print("FS recursive diags:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}

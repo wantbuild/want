@@ -1104,6 +1104,85 @@ fn fromBytes(comptime T: type, data: []const u8) !T {
     }
 }
 
+/// SelfRef is a fixed 256-bit reference used as the recursive edge inside a
+/// `Tree`. Its mycelium descriptor is `Ref[Self]`, so it must only appear
+/// inside a Tree node; `Tree` resolves it against the enclosing tree.
+pub fn SelfRef() type {
+    return packed struct(u256) {
+        cid: u256,
+
+        pub const is_ref = true;
+        pub const is_self_ref = true;
+
+        pub fn mtype() !dyn.Type {
+            return .{ .ref = types.Ref{ .elem = Self() } };
+        }
+
+        pub fn syncMType(_: std.Io, _: stores.WO) !dyn.Type {
+            return .{ .ref = types.Ref{ .elem = Self() } };
+        }
+
+        pub fn sync(_: @This(), _: std.Io, _: std.mem.Allocator, _: stores.RO, _: stores.WO) anyerror!void {
+            return error.UnboundSelfRef;
+        }
+
+        pub fn check(_: @This(), _: std.Io, _: std.mem.Allocator, _: stores.RO) anyerror!void {
+            return error.UnboundSelfRef;
+        }
+
+        pub fn isValue() isValuePrivate {}
+    };
+}
+
+/// Tree wraps a node type as a recursive mycelium type. Recursive edges in
+/// Node use SelfRef() (or descriptors containing Self) and are resolved to
+/// the enclosing Tree descriptor during sync/check via mycelium's dynamic
+/// binder-aware path.
+pub fn Tree(comptime Node: type) type {
+    checkIsValue(Node);
+    return packed struct {
+        node: Node,
+
+        pub const node_elem = Node;
+        pub const is_tree = true;
+
+        var once: myc.Once(dyn.Type, syncMType) = .{};
+
+        pub fn mtype() !dyn.Type {
+            return once.get();
+        }
+
+        fn syncMType(io: std.Io, s: stores.WO) !dyn.Type {
+            const node_at = try anyTypeOf(Node, io, s);
+            return .{ .tree = .{ .node = node_at } };
+        }
+
+        pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
+            var tmp = stores.Mem.init(alloc);
+            defer tmp.deinit();
+            const node_at = try anyTypeOf(Node, io, tmp.wo());
+            const root_at = try AnyType.initDyn(io, tmp.wo(), .{ .tree = .{ .node = node_at } });
+            const dt: dyn.Type = .{ .tree = .{ .node = node_at, .root = root_at } };
+            var copy = self;
+            const chain = [_]stores.RO{ src, tmp.ro() };
+            try dyn.syncBytes(io, alloc, stores.unionRO(&chain[0..]), dst, dt, asBytes(@This(), &copy));
+        }
+
+        pub fn check(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO) anyerror!void {
+            var tmp = stores.Mem.init(alloc);
+            defer tmp.deinit();
+            const node_at = try anyTypeOf(Node, io, tmp.wo());
+            const root_at = try AnyType.initDyn(io, tmp.wo(), .{ .tree = .{ .node = node_at } });
+            const dt: dyn.Type = .{ .tree = .{ .node = node_at, .root = root_at } };
+            var copy = self;
+            const chain = [_]stores.RO{ src, tmp.ro() };
+            try dyn.checkBytes(io, alloc, stores.unionRO(&chain[0..]), dt, asBytes(@This(), &copy));
+        }
+
+        pub fn isValue() isValuePrivate {}
+    };
+}
+
 const stores = @import("stores");
 
 /// asBytes is just std.mem.asBytes, but correct for packed structs.

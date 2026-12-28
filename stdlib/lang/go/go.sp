@@ -322,9 +322,9 @@ runCommand = \(ctx: Ctx, modfs: b.FS, argv: (#List String)) VmRun {
 	init = (guestInitrd jc)
 	devs = (#concat
 		(vm.fsDevice [
-		(vm.mount "/" (vm.overlayFS root (B64 0))),
+		(vm.mount "/" (vm.overlayFS (vm.snapshotFS root) (vm.scratchFS (B64 0)))),
 		(vm.mount "/src" (vm.snapshot modfs)),
-		(vm.mount "/go/pkg/mod" (vm.overlayFS ctx.modcache (B64 0))),
+		(vm.mount "/go/pkg/mod" (vm.overlayFS (vm.snapshotFS ctx.modcache) (vm.scratchFS (B64 0)))),
 		(vm.mount "/out" (vm.output (vm.none) (B64 4294967296))),
 	])
 		[(blockSnapshot "go" disk)])
@@ -510,7 +510,7 @@ goDistDisk = \(ctx: Ctx) b.FS {
 	init    = (guestInitrd jc)
 	devs    = (#concat
 		(vm.fsDevice [
-		(vm.mount "/" (vm.overlayFS lower (B64 0))),
+		(vm.mount "/" (vm.overlayFS (vm.snapshotFS lower) (vm.scratchFS (B64 0)))),
 	])
 		(#concat
 		[(blockSnapshot "go-tar" archive)]
@@ -578,8 +578,8 @@ fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 	devs = (#concat
 		(#concat
 		(vm.fsDevice [
-		(vm.mount "/" (vm.overlayFS p.root (B64 0))),
-		(vm.mount "/src" (vm.overlayFS p.mods (B64 0))),
+		(vm.mount "/" (vm.overlayFS (vm.snapshotFS p.root) (vm.scratchFS (B64 0)))),
+		(vm.mount "/src" (vm.overlayFS (vm.snapshotFS p.mods) (vm.scratchFS (B64 0)))),
 		(vm.mount "/etc/ssl/certs" (vm.snapshot p.roots)),
 		(vm.mount "/out" (vm.output (vm.none) (B64 4294967296))),
 	])

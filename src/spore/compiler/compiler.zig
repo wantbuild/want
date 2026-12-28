@@ -1004,7 +1004,10 @@ pub const Compiler = struct {
         if (is_macro) return;
 
         const expected_at = self.expected.get(name);
-        const any_val = if (resolveType(self.arena.allocator(), io, wo, self.ro, scope, ast_index, tree, value)) |ty| blk: {
+        // Resolve through the definition's symbol so implicit recursive type
+        // aliases are closed with a Tree binder rooted at this definition.
+        const resolved = sc.resolveTypeSym(self.arena.allocator(), io, wo, self.ro, scope, ast_index, tree, name);
+        const any_val = if (resolved) |ty| blk: {
             // A type alias: export the symbol as a value whose dynamic type is an
             // AnyType wrapping the resolved descriptor, so a package that imports
             // this one can reference `{pkg}.{name}` in a type position (see

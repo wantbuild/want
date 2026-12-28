@@ -475,51 +475,56 @@ fn plausibleProg(ap: myc.AnyProg) bool {
 /// embedded data blobs (for example a multi-megabyte embedded binary stored as
 /// a List(Byte) constant) just to discover they contain no programs.
 fn mayContainCallee(io: std.Io, a: std.mem.Allocator, s: stores.RO, ty: myc.DynType, depth: u32) anyerror!bool {
+    return mayContainCalleeCtx(io, a, s, ty, null, depth);
+}
+
+fn mayContainCalleeCtx(io: std.Io, a: std.mem.Allocator, s: stores.RO, ty: myc.DynType, binder: ?myc.AnyType, depth: u32) anyerror!bool {
     if (depth > 32) return true;
     return switch (ty) {
         .proc, .lazy, .any_lazy, .any_value => true,
         .bit, .any_prog, .any_type, .type2, .port, .opaque_, .run => false,
         .array => |arr| blk: {
-            var et = try myc.ManagedType.init(io, a, s, arr.elem);
+            var et = try myc.ManagedType.initCtx(io, a, s, arr.elem, binder);
             defer et.deinit();
-            break :blk try mayContainCallee(io, a, s, et.x, depth + 1);
+            break :blk try mayContainCalleeCtx(io, a, s, et.x, binder, depth + 1);
         },
         .list => |l| blk: {
-            var et = try myc.ManagedType.init(io, a, s, l.elem);
+            var et = try myc.ManagedType.initCtx(io, a, s, l.elem, binder);
             defer et.deinit();
-            break :blk try mayContainCallee(io, a, s, et.x, depth + 1);
+            break :blk try mayContainCalleeCtx(io, a, s, et.x, binder, depth + 1);
         },
         .ref => |r| blk: {
-            var et = try myc.ManagedType.init(io, a, s, r.elem);
+            var et = try myc.ManagedType.initCtx(io, a, s, r.elem, binder);
             defer et.deinit();
             if (et.x == .run) break :blk false;
-            break :blk try mayContainCallee(io, a, s, et.x, depth + 1);
+            break :blk try mayContainCalleeCtx(io, a, s, et.x, binder, depth + 1);
         },
         .product => |fields| blk: {
             for (fields) |f| {
-                var ft = try myc.ManagedType.init(io, a, s, f);
+                var ft = try myc.ManagedType.initCtx(io, a, s, f, binder);
                 defer ft.deinit();
-                if (try mayContainCallee(io, a, s, ft.x, depth + 1)) break :blk true;
+                if (try mayContainCalleeCtx(io, a, s, ft.x, binder, depth + 1)) break :blk true;
             }
             break :blk false;
         },
         .sum => |cases| blk: {
             for (cases) |c| {
-                var ct = try myc.ManagedType.init(io, a, s, c);
+                var ct = try myc.ManagedType.initCtx(io, a, s, c, binder);
                 defer ct.deinit();
-                if (try mayContainCallee(io, a, s, ct.x, depth + 1)) break :blk true;
+                if (try mayContainCalleeCtx(io, a, s, ct.x, binder, depth + 1)) break :blk true;
             }
             break :blk false;
         },
         .distinct => |d| blk: {
-            var bt = try myc.ManagedType.init(io, a, s, d.base);
+            var bt = try myc.ManagedType.initCtx(io, a, s, d.base, binder);
             defer bt.deinit();
-            break :blk try mayContainCallee(io, a, s, bt.x, depth + 1);
+            break :blk try mayContainCalleeCtx(io, a, s, bt.x, binder, depth + 1);
         },
         .tree => |t| blk: {
-            var bt = try myc.ManagedType.init(io, a, s, t.node);
+            const root = try myc.DynType.treeRoot(io, t);
+            var bt = try myc.ManagedType.initCtx(io, a, s, t.node, root);
             defer bt.deinit();
-            break :blk try mayContainCallee(io, a, s, bt.x, depth + 1);
+            break :blk try mayContainCalleeCtx(io, a, s, bt.x, root, depth + 1);
         },
     };
 }
@@ -528,8 +533,12 @@ fn mayContainCallee(io: std.Io, a: std.mem.Allocator, s: stores.RO, ty: myc.DynT
 /// program to `out`. `depth` bounds the walk so a self-referential value
 /// (e.g. a Ref cycle) cannot recurse forever.
 fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: stores.RO, ty: myc.DynType, value: []const u8, out: *std.ArrayListUnmanaged(Callee), depth: u32) anyerror!void {
+    return walkCalleesCtx(io, a, out_a, s, ty, value, out, null, depth);
+}
+
+fn walkCalleesCtx(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: stores.RO, ty: myc.DynType, value: []const u8, out: *std.ArrayListUnmanaged(Callee), binder: ?myc.AnyType, depth: u32) anyerror!void {
     if (depth > 32) return;
-    if (!try mayContainCallee(io, a, s, ty, depth)) return;
+    if (!try mayContainCalleeCtx(io, a, s, ty, binder, depth)) return;
     switch (ty) {
         .proc => |p| {
             if (value.len * 8 < myc.PROC_BITS) return;
@@ -546,59 +555,60 @@ fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: st
         .product => |fields| {
             var off: usize = 0;
             for (fields) |f| {
-                var ft = try myc.ManagedType.init(io, a, s, f);
+                var ft = try myc.ManagedType.initCtx(io, a, s, f, binder);
                 defer ft.deinit();
                 const b = try ft.x.sizeOf(io, a, s);
                 if (b > 0) {
                     const sub = try readBitsAlloc(a, value, off, b);
-                    try walkCallees(io, a, out_a, s, ft.x, sub, out, depth + 1);
+                    try walkCalleesCtx(io, a, out_a, s, ft.x, sub, out, binder, depth + 1);
                 }
                 off += b;
             }
         },
         .array => |arr| {
-            var et = try myc.ManagedType.init(io, a, s, arr.elem);
+            var et = try myc.ManagedType.initCtx(io, a, s, arr.elem, binder);
             defer et.deinit();
             const es = try et.x.sizeOf(io, a, s);
             if (es == 0) return;
             for (0..arr.len) |i| {
                 if ((i + 1) * es > value.len * 8) return;
                 const sub = try readBitsAlloc(a, value, i * es, es);
-                try walkCallees(io, a, out_a, s, et.x, sub, out, depth + 1);
+                try walkCalleesCtx(io, a, out_a, s, et.x, sub, out, binder, depth + 1);
             }
         },
         .sum => |cases| {
             if (cases.len == 0) return;
             var max_bits: usize = 0;
             for (cases) |c| {
-                var ct = try myc.ManagedType.init(io, a, s, c);
+                var ct = try myc.ManagedType.initCtx(io, a, s, c, binder);
                 defer ct.deinit();
                 max_bits = @max(max_bits, try ct.x.sizeOf(io, a, s));
             }
             const tag_bits: usize = if (cases.len <= 1) 0 else std.math.log2_int_ceil(usize, cases.len);
             const tag: usize = if (tag_bits == 0) 0 else @intCast(readUint(value, max_bits, tag_bits));
             if (tag >= cases.len) return;
-            var ct = try myc.ManagedType.init(io, a, s, cases[tag]);
+            var ct = try myc.ManagedType.initCtx(io, a, s, cases[tag], binder);
             defer ct.deinit();
             const cb = try ct.x.sizeOf(io, a, s);
             if (cb > 0) {
                 const sub = try readBitsAlloc(a, value, 0, cb);
-                try walkCallees(io, a, out_a, s, ct.x, sub, out, depth + 1);
+                try walkCalleesCtx(io, a, out_a, s, ct.x, sub, out, binder, depth + 1);
             }
         },
         .distinct => |d| {
-            var bt = try myc.ManagedType.init(io, a, s, d.base);
+            var bt = try myc.ManagedType.initCtx(io, a, s, d.base, binder);
             defer bt.deinit();
-            try walkCallees(io, a, out_a, s, bt.x, value, out, depth + 1);
+            try walkCalleesCtx(io, a, out_a, s, bt.x, value, out, binder, depth + 1);
         },
         .tree => |t| {
-            var bt = try myc.ManagedType.init(io, a, s, t.node);
+            const root = try myc.DynType.treeRoot(io, t);
+            var bt = try myc.ManagedType.initCtx(io, a, s, t.node, root);
             defer bt.deinit();
-            try walkCallees(io, a, out_a, s, bt.x, value, out, depth + 1);
+            try walkCalleesCtx(io, a, out_a, s, bt.x, value, out, root, depth + 1);
         },
         .ref => |r| {
             const cid = readCid(value);
-            var et = try myc.ManagedType.init(io, a, s, r.elem);
+            var et = try myc.ManagedType.initCtx(io, a, s, r.elem, binder);
             defer et.deinit();
             // A Ref(Run) has no stored length, so its pointee cannot be
             // walked; Run values are rejected by assertNoRun anyway.
@@ -607,33 +617,33 @@ fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: st
             if (b == 0) return;
             const buf = try a.alloc(u8, (b + 7) / 8);
             _ = s.get(io, cid, buf) catch return;
-            try walkCallees(io, a, out_a, s, et.x, buf, out, depth + 1);
+            try walkCalleesCtx(io, a, out_a, s, et.x, buf, out, binder, depth + 1);
         },
         .list => |l| {
             const cid = readCid(value);
             const len: myc.Size = @intCast(readUint(value, 256, 32));
             if (len == 0) return;
             const arr: myc.DynType = .{ .array = .{ .elem = l.elem, .len = len } };
-            var et = try myc.ManagedType.init(io, a, s, l.elem);
+            var et = try myc.ManagedType.initCtx(io, a, s, l.elem, binder);
             defer et.deinit();
             const es = try et.x.sizeOf(io, a, s);
             const total = (es * len + 7) / 8;
             const buf = try a.alloc(u8, total);
             _ = s.get(io, cid, buf) catch return;
-            try walkCallees(io, a, out_a, s, arr, buf, out, depth + 1);
+            try walkCalleesCtx(io, a, out_a, s, arr, buf, out, binder, depth + 1);
         },
         .any_value => {
             if (value.len < myc.ANY_VALUE_BYTES) return;
             var av: myc.AnyValue = std.mem.zeroes(myc.AnyValue);
             const dst: *[myc.ANY_VALUE_BYTES]u8 = @ptrCast(&av);
             @memcpy(dst, value[0..myc.ANY_VALUE_BYTES]);
-            var vt = try myc.ManagedType.init(io, a, s, av._type);
+            var vt = try myc.ManagedType.initCtx(io, a, s, av._type, binder);
             defer vt.deinit();
             const b = try vt.x.sizeOf(io, a, s);
             if (b == 0) return;
             const buf = try a.alloc(u8, (b + 7) / 8);
             _ = s.get(io, av.ref.cid, buf) catch return;
-            try walkCallees(io, a, out_a, s, vt.x, buf, out, depth + 1);
+            try walkCalleesCtx(io, a, out_a, s, vt.x, buf, out, binder, depth + 1);
         },
         .any_lazy => {
             // An AnyLazy is a Lazy whose output descriptor travels with the
@@ -904,7 +914,8 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
         .i1 => |inst| switch (inst.op) {
             // WHICH extracts the active case index of a Sum.
             .WHICH => {
-                const t = try argType(infos, i, inst.arg0);
+                var binder: ?myc.AnyType = null;
+                const t = try unwrapTreeShape(io, a, rw, try argType(infos, i, inst.arg0), &binder);
                 if (t != .sum) return error.WhichNonSum;
             },
             // MAP_ENTER maps over Arrays only: a List's length is a runtime
@@ -971,7 +982,8 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
             },
             // SLOT: a constant index must be within the array.
             .SLOT => {
-                const t = try argType(infos, i, inst.arg0);
+                var binder: ?myc.AnyType = null;
+                const t = try unwrapTreeShape(io, a, rw, try argType(infos, i, inst.arg0), &binder);
                 if (t != .array) return error.SlotNonArray;
                 try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
                 if (constIndex(io, a, rw, data, prog, try rel(i, inst.arg1))) |idx| {
@@ -981,7 +993,8 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
             // LIST_SLOT's index is a Size; list lengths are runtime
             // values, so no static bound applies.
             .LIST_SLOT => {
-                const t = try argType(infos, i, inst.arg0);
+                var binder: ?myc.AnyType = null;
+                const t = try unwrapTreeShape(io, a, rw, try argType(infos, i, inst.arg0), &binder);
                 if (t != .list) return error.SlotNonList;
                 try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
             },
@@ -1171,6 +1184,11 @@ fn checkCastDyn(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyV
 /// Ref-free runs may be re-partitioned arbitrarily, so only the non-bit
 /// segments (Refs and Sum-with-Refs atoms) must line up, offset for offset.
 fn castsRefCompatible(io: std.Io, a: std.mem.Allocator, rw: stores.RW, src: myc.DynType, dst: myc.DynType) anyerror!bool {
+    return castsRefCompatibleDepth(io, a, rw, src, dst, 0);
+}
+
+fn castsRefCompatibleDepth(io: std.Io, a: std.mem.Allocator, rw: stores.RW, src: myc.DynType, dst: myc.DynType, depth: u32) anyerror!bool {
+    if (depth > 64) return false;
     const ss = knownSize(io, a, rw, src) catch return false;
     const ds = knownSize(io, a, rw, dst) catch return false;
     if (ss != ds) return false;
@@ -1182,8 +1200,8 @@ fn castsRefCompatible(io: std.Io, a: std.mem.Allocator, rw: stores.RW, src: myc.
     defer src_segs.deinit(a);
     var dst_segs: std.ArrayList(Segment) = .empty;
     defer dst_segs.deinit(a);
-    try collectSegments(io, a, rw, src, 0, &src_segs);
-    try collectSegments(io, a, rw, dst, 0, &dst_segs);
+    try collectSegments(io, a, rw, src, 0, &src_segs, null, depth);
+    try collectSegments(io, a, rw, dst, 0, &dst_segs, null, depth);
 
     var i: usize = 0;
     var j: usize = 0;
@@ -1199,7 +1217,7 @@ fn castsRefCompatible(io: std.Io, a: std.mem.Allocator, rw: stores.RW, src: myc.
         switch (s.kind) {
             .bits => unreachable,
             .ref => |se| switch (d.kind) {
-                .ref => |de| if (!try refElemsCompatible(io, a, rw, se, de)) return false,
+                .ref => |de| if (!try refElemsCompatible(io, a, rw, se, de, depth + 1)) return false,
                 else => return false,
             },
             .sum => |sat| switch (d.kind) {
@@ -1220,13 +1238,13 @@ fn castsRefCompatible(io: std.Io, a: std.mem.Allocator, rw: stores.RW, src: myc.
 /// from `src_elem` to `dst_elem`. Equal descriptors always match; a target
 /// element of Opaque matches anything (the Opaque exception), and anything
 /// else is decided by the recursive cast-compatibility rule.
-fn refElemsCompatible(io: std.Io, a: std.mem.Allocator, rw: stores.RW, src_elem: myc.AnyType, dst_elem: myc.AnyType) anyerror!bool {
+fn refElemsCompatible(io: std.Io, a: std.mem.Allocator, rw: stores.RW, src_elem: myc.AnyType, dst_elem: myc.AnyType, depth: u32) anyerror!bool {
     if (src_elem == dst_elem) return true;
     const dst_ty = loadType(io, a, rw, dst_elem) catch return false;
     if (dst_ty == .opaque_) return true;
     const src_ty = loadType(io, a, rw, src_elem) catch return false;
     if (src_ty == .opaque_) return false;
-    return castsRefCompatible(io, a, rw, src_ty, dst_ty);
+    return castsRefCompatibleDepth(io, a, rw, src_ty, dst_ty, depth);
 }
 
 /// collectSegments appends the packed layout of `ty` to `out`, at offsets
@@ -1234,7 +1252,8 @@ fn refElemsCompatible(io: std.Io, a: std.mem.Allocator, rw: stores.RW, src_elem:
 /// a Ref-free subtree becomes one bits run; the self-describing cells
 /// contribute their canonical segments (a List is Ref[Run[T]] ++ B32, an
 /// AnyValue is Ref[Opaque] ++ AnyType, and so on).
-fn collectSegments(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType, off: myc.Size, out: *std.ArrayList(Segment)) anyerror!void {
+fn collectSegments(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType, off: myc.Size, out: *std.ArrayList(Segment), binder: ?myc.AnyType, depth: u32) anyerror!void {
+    if (depth > 64) return error.UnknownSize;
     switch (ty) {
         // No Refs: leaf types and the 256-bit host Port token.
         .bit, .type2, .port => try appendBits(io, a, rw, ty, off, out),
@@ -1242,27 +1261,29 @@ fn collectSegments(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynT
         .opaque_, .run => return error.UnknownSize,
         .ref => |r| try out.append(a, .{ .offset = off, .kind = .{ .ref = r.elem } }),
         .array => |x| {
-            const e = try loadType(io, a, rw, x.elem);
+            const e = try loadTypeCtx(io, a, rw, x.elem, binder);
             const es = try knownSize(io, a, rw, e);
             var k: myc.Size = 0;
             while (k < x.len) : (k += 1) {
-                try collectSegments(io, a, rw, e, off + k * es, out);
+                try collectSegments(io, a, rw, e, off + k * es, out, binder, depth + 1);
             }
         },
         .product => |fields| {
             var cur = off;
             for (fields) |f| {
-                const ft = try loadType(io, a, rw, f);
-                try collectSegments(io, a, rw, ft, cur, out);
+                const ft = try loadTypeCtx(io, a, rw, f, binder);
+                try collectSegments(io, a, rw, ft, cur, out, binder, depth + 1);
                 cur += try knownSize(io, a, rw, ft);
             }
         },
-        .distinct => |d| try collectSegments(io, a, rw, try loadType(io, a, rw, d.base), off, out),
-        .tree => |t| try collectSegments(io, a, rw, try loadType(io, a, rw, t.node), off, out),
+        .distinct => |d| try collectSegments(io, a, rw, try loadTypeCtx(io, a, rw, d.base, binder), off, out, binder, depth + 1),
+        .tree => |t| {
+            try collectSegments(io, a, rw, try loadTypeCtx(io, a, rw, t.node, null), off, out, null, depth + 1);
+        },
         .sum => |cases| {
             var has_refs = false;
             for (cases) |c| {
-                const ct = try loadType(io, a, rw, c);
+                const ct = try loadTypeCtx(io, a, rw, c, binder);
                 if (try ct.containsRefs(io, a, rw.ro())) {
                     has_refs = true;
                     break;
@@ -1350,6 +1371,11 @@ fn tagBits(n: usize) myc.Size {
 /// to load, or a size that overflows are all errors rather than an "unknown
 /// size".
 pub fn knownSize(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType) !myc.Size {
+    return knownSizeCtx(io, a, rw, ty, null, 0);
+}
+
+fn knownSizeCtx(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType, binder: ?myc.AnyType, depth: u32) !myc.Size {
+    if (depth > 64) return error.UnknownSize;
     return switch (ty) {
         .opaque_ => error.UnknownSize,
         // Runs have no statically known size; they only exist behind a Ref.
@@ -1366,34 +1392,35 @@ pub fn knownSize(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynTyp
         .any_value => myc.ANY_VALUE_BITS,
         .any_lazy => myc.ANY_LAZY_BITS,
         .array => |x| blk: {
-            const elem = try loadType(io, a, rw, x.elem);
-            const es = try knownSize(io, a, rw, elem);
+            const elem = try loadTypeCtx(io, a, rw, x.elem, binder);
+            const es = try knownSizeCtx(io, a, rw, elem, binder, depth + 1);
             break :blk std.math.mul(myc.Size, es, x.len) catch return error.UnknownSize;
         },
         .sum => |elems| blk: {
             var max_bits: myc.Size = 0;
             for (elems) |e| {
-                const e_ty = try loadType(io, a, rw, e);
-                max_bits = @max(max_bits, try knownSize(io, a, rw, e_ty));
+                const e_ty = try loadTypeCtx(io, a, rw, e, binder);
+                max_bits = @max(max_bits, try knownSizeCtx(io, a, rw, e_ty, binder, depth + 1));
             }
             break :blk std.math.add(myc.Size, max_bits, tagBits(elems.len)) catch return error.UnknownSize;
         },
         .product => |elems| blk: {
             var total: myc.Size = 0;
             for (elems) |e| {
-                const e_ty = try loadType(io, a, rw, e);
-                const s = try knownSize(io, a, rw, e_ty);
+                const e_ty = try loadTypeCtx(io, a, rw, e, binder);
+                const s = try knownSizeCtx(io, a, rw, e_ty, binder, depth + 1);
                 total = std.math.add(myc.Size, total, s) catch return error.UnknownSize;
             }
             break :blk total;
         },
         .tree => |t| blk: {
-            const base = try loadType(io, a, rw, t.node);
-            break :blk try knownSize(io, a, rw, base);
+            const root = try myc.DynType.treeRoot(io, t);
+            const base = try loadTypeCtx(io, a, rw, t.node, root);
+            break :blk try knownSizeCtx(io, a, rw, base, root, depth + 1);
         },
         .distinct => |d| blk: {
-            const base = try loadType(io, a, rw, d.base);
-            break :blk try knownSize(io, a, rw, base);
+            const base = try loadTypeCtx(io, a, rw, d.base, binder);
+            break :blk try knownSizeCtx(io, a, rw, base, binder, depth + 1);
         },
     };
 }
@@ -1464,7 +1491,9 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
             .PANIC => myc.DynType{ .sum = &[_]myc.AnyType{} },
             // WHICH evaluates to the active case index of a Sum as a B32.
             .WHICH => blk: {
-                _ = try argType(infos, i, inst.arg0);
+                var binder: ?myc.AnyType = null;
+                const t = try unwrapTreeShape(io, a, rw, try argType(infos, i, inst.arg0), &binder);
+                if (t != .sum) return error.WhichNonSum;
                 break :blk myc.DynType{ .array = .{ .elem = try bitElem(io, rw), .len = 32 } };
             },
             // MAP_ENTER(arr: Array[T, n]) => T: the scope's element type.
@@ -1529,12 +1558,14 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
                 return error.ConcatNonProductSum;
             },
             .SLOT => blk: {
-                const t = try argType(infos, i, inst.arg0);
+                var binder: ?myc.AnyType = null;
+                const t = try unwrapTreeShape(io, a, rw, try argType(infos, i, inst.arg0), &binder);
                 if (t != .array) return error.SlotNonArray;
-                break :blk try loadType(io, a, rw, t.array.elem);
+                break :blk try loadTypeCtx(io, a, rw, t.array.elem, binder);
             },
             .FIELD => blk: {
-                const t = try argType(infos, i, inst.arg0);
+                var binder: ?myc.AnyType = null;
+                const t = try unwrapTreeShape(io, a, rw, try argType(infos, i, inst.arg0), &binder);
                 const fields: []align(1) const myc.AnyType = switch (t) {
                     .product => |fs| fs,
                     .sum => |cs| cs,
@@ -1542,7 +1573,7 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
                 };
                 const idx = constIndex(io, a, rw, maybe_data, nodes, try rel(i, inst.arg1)) orelse return error.IndexNotConstant;
                 if (idx >= fields.len) return error.OutOfRange;
-                break :blk try loadType(io, a, rw, fields[@intCast(idx)]);
+                break :blk try loadTypeCtx(io, a, rw, fields[@intCast(idx)], binder);
             },
             .APPLY => blk: {
                 const pt = try argType(infos, i, inst.arg0);
@@ -1589,9 +1620,10 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
             .COND, .COND_NOT => try argType(infos, i, inst.arg1),
             .LIST_APPEND => try argType(infos, i, inst.arg0),
             .LIST_SLOT => blk: {
-                const t = try argType(infos, i, inst.arg0);
+                var binder: ?myc.AnyType = null;
+                const t = try unwrapTreeShape(io, a, rw, try argType(infos, i, inst.arg0), &binder);
                 if (t != .list) return error.SlotNonList;
-                break :blk try loadType(io, a, rw, t.list.elem);
+                break :blk try loadTypeCtx(io, a, rw, t.list.elem, binder);
             },
             .UNITE => blk: {
                 const ta = try argType(infos, i, inst.arg0);
@@ -1958,8 +1990,33 @@ fn bitElem(io: std.Io, rw: stores.RW) !myc.AnyType {
 /// borrows from an arena seeded by `a` that is intentionally never
 /// deinitialized, so it stays valid for the caller's analysis lifetime.
 fn loadType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, at: myc.AnyType) !myc.DynType {
-    const mt = try myc.ManagedType.init(io, a, rw.ro(), at);
+    return loadTypeCtx(io, a, rw, at, null);
+}
+
+fn loadTypeCtx(io: std.Io, a: std.mem.Allocator, rw: stores.RW, at: myc.AnyType, binder: ?myc.AnyType) !myc.DynType {
+    const mt = try myc.ManagedType.initCtx(io, a, rw.ro(), at, binder);
     return mt.x;
+}
+
+/// unwrapTreeShape unfolds a Tree type one level for container operations,
+/// returning the node type and the binder that nested Self references resolve
+/// against.
+fn unwrapTreeShape(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType, binder_out: *?myc.AnyType) !myc.DynType {
+    binder_out.* = null;
+    var cur = ty;
+    while (true) {
+        if (cur == .tree) {
+            const root = try myc.DynType.treeRoot(io, cur.tree);
+            binder_out.* = root;
+            cur = try loadTypeCtx(io, a, rw, cur.tree.node, root);
+            continue;
+        }
+        if (cur == .distinct) {
+            cur = try loadTypeCtx(io, a, rw, cur.distinct.base, binder_out.*);
+            continue;
+        }
+        return cur;
+    }
 }
 
 /// StaticIndex is a statically-known constant index: its numeric value and
@@ -2279,6 +2336,11 @@ fn anyValueAt(bits: []const u8, off: usize) myc.AnyValue {
 /// component anywhere, except that a Ref may point at opaque bytes
 /// (Ref[Opaque]).
 pub fn isConcrete(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType) bool {
+    return isConcreteCtx(io, a, rw, ty, null, 0);
+}
+
+fn isConcreteCtx(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType, binder: ?myc.AnyType, depth: u32) bool {
+    if (depth > 64) return false;
     return switch (ty) {
         .opaque_ => false,
         // A Run value has no known size, so the MVM cannot hold one in a
@@ -2287,30 +2349,31 @@ pub fn isConcrete(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynTy
         .ref => true,
         .bit, .type2, .list, .lazy, .proc, .port, .any_prog, .any_type, .any_value, .any_lazy => true,
         .array => |x| blk: {
-            const e = loadType(io, a, rw, x.elem) catch break :blk false;
-            break :blk isConcrete(io, a, rw, e);
+            const e = loadTypeCtx(io, a, rw, x.elem, binder) catch break :blk false;
+            break :blk isConcreteCtx(io, a, rw, e, binder, depth + 1);
         },
         .sum => |es| blk: {
             for (es) |e| {
-                const et = loadType(io, a, rw, e) catch break :blk false;
-                if (!isConcrete(io, a, rw, et)) break :blk false;
+                const et = loadTypeCtx(io, a, rw, e, binder) catch break :blk false;
+                if (!isConcreteCtx(io, a, rw, et, binder, depth + 1)) break :blk false;
             }
             break :blk true;
         },
         .product => |es| blk: {
             for (es) |e| {
-                const et = loadType(io, a, rw, e) catch break :blk false;
-                if (!isConcrete(io, a, rw, et)) break :blk false;
+                const et = loadTypeCtx(io, a, rw, e, binder) catch break :blk false;
+                if (!isConcreteCtx(io, a, rw, et, binder, depth + 1)) break :blk false;
             }
             break :blk true;
         },
         .tree => |t| blk: {
-            const base = loadType(io, a, rw, t.node) catch break :blk false;
-            break :blk isConcrete(io, a, rw, base);
+            const root = myc.DynType.treeRoot(io, t) catch break :blk false;
+            const base = loadTypeCtx(io, a, rw, t.node, root) catch break :blk false;
+            break :blk isConcreteCtx(io, a, rw, base, root, depth + 1);
         },
         .distinct => |d| blk: {
-            const base = loadType(io, a, rw, d.base) catch break :blk false;
-            break :blk isConcrete(io, a, rw, base);
+            const base = loadTypeCtx(io, a, rw, d.base, binder) catch break :blk false;
+            break :blk isConcreteCtx(io, a, rw, base, binder, depth + 1);
         },
     };
 }

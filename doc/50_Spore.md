@@ -274,6 +274,16 @@ A Primitive always starts with `#`, followed by alphanumerics and symbols.
 - `(#Proc Input Output)`
 - `(#Lazy Output)`
 - `(#Ref ElementType)`
+- `(#Tree NodeType)` defines a recursive type. Inside `NodeType`, `#Self` means the enclosing `#Tree` type. Recursion must pass through `#Ref`/`#List` (or another indirect value layout); inline recursion such as `(#Tree (#Product #Self Bit))` is rejected.
+- `#Self` refers to the closest enclosing `(#Tree ...)` type; it is invalid outside one.
+- A named type alias may also reference itself directly. The compiler desugars that into a `#Tree`/`#Self` binder:
+  ```spore
+  .List = (#Sum Unit (#Product Bit (#Ref List)))
+  ```
+  is equivalent to:
+  ```spore
+  .List = (#Tree (#Sum Unit (#Product Bit (#Ref #Self))))
+  ```
 - `(#Distinct BaseType anyValue)`
 - `#AnyType` a type capable of holding instances of any type.
 - `#AnyValue` a type capable of holding instances of any value (that's everything).

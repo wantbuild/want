@@ -67,6 +67,16 @@ pub fn can_marshal(x: type) bool {
     };
 }
 
+/// hasCustomWire reports whether T declares its own wire type and conversion
+/// methods (`myceliumWire`, `myceliumMarshal`, `myceliumUnmarshal`).
+pub fn hasCustomWire(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"opaque", .@"enum" => @hasDecl(T, "myceliumWire") and
+            @hasDecl(T, "myceliumMarshal") and @hasDecl(T, "myceliumUnmarshal"),
+        else => false,
+    };
+}
+
 /// Marshaller carries options that affect marshalling. All fields default,
 /// so the module-level functions are thin wrappers over `Marshaller{}`.
 ///
@@ -236,6 +246,7 @@ pub const Marshaller = struct {
 fn typeOfMarshalCtx(comptime self: Marshaller, comptime T: type) type {
     @setEvalBranchQuota(1_000_000);
     if (comptime self.isRefOpaque(T)) return myc.Ref(myc.Opaque);
+    if (comptime hasCustomWire(T)) return T.myceliumWire;
     if (comptime self.annotates(T)) {
         return values.Distinct(annotatedBase(self, T), Mark(T));
     }
@@ -336,6 +347,7 @@ pub fn enumTag(comptime Tag: type) type {
 fn marshalCtx(comptime self: Marshaller, comptime T: type, io: std.Io, s: stores.WO, x: T) !typeOfMarshalCtx(self, T) {
     @setEvalBranchQuota(1_000_000);
     if (comptime self.isRefOpaque(T)) return try x.myceliumMarshal(io, s);
+    if (comptime hasCustomWire(T)) return try x.myceliumMarshal(io, s);
     if (comptime self.annotates(T)) {
         return .{ .inner = try marshalBase(self, T, io, s, x) };
     }
@@ -431,6 +443,7 @@ fn marshalBase(comptime self: Marshaller, comptime T: type, io: std.Io, s: store
 fn unmarshalCtx(comptime self: Marshaller, comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, x: typeOfMarshalCtx(self, T)) !T {
     @setEvalBranchQuota(1_000_000);
     if (comptime self.isRefOpaque(T)) return try T.myceliumUnmarshal(io, allocator, ro, x);
+    if (comptime hasCustomWire(T)) return try T.myceliumUnmarshal(io, allocator, ro, x);
     if (comptime self.annotates(T)) {
         return unmarshalBase(self, T, allocator, io, ro, x.inner);
     }
@@ -692,6 +705,12 @@ pub fn deriveAnyType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.A
 /// comptime descriptor CIDs); unrecognized shapes fall back to the type's
 /// `mtype`, which is cheap for leaf kinds and always correct.
 fn deriveValueType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.AnyType {
+    // values.Tree wraps a recursive node type; its node descriptor contains
+    // Self sentinels for recursive edges.
+    if (comptime @hasDecl(T, "is_tree") and @hasField(T, "node")) {
+        const node_at = try deriveAnyType(@FieldType(T, "node"), io, wo);
+        return myc.AnyType.initDyn(io, wo, .{ .tree = .{ .node = node_at } });
+    }
     // values.Sum: `fields` decl plus `data`/`tag` fields.
     if (comptime @hasDecl(T, "fields") and @hasField(T, "tag")) {
         const fields = comptime @field(T, "fields");
