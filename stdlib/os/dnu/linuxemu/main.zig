@@ -114,9 +114,10 @@ fn main(init: user.Init) !void {
     const cap_pipe = dev.Pipe.init(cap_queue, &svc.kernel.client_lanes) catch user.exit(0xee);
     var caps_ask = svc.cap.proto.FixedClient(svc.kernel.client_inflight_capacity).initOn(cap_pipe, svc.kernel.cap_ask_base) catch user.exit(0xee);
     var pt_ask = svc.pagetable.proto.FixedClient(svc.kernel.client_inflight_capacity).initOn(cap_pipe, svc.kernel.page_table_ask_base) catch user.exit(0xee);
+    var devio_ask = svc.devio.proto.FixedClient(svc.kernel.client_inflight_capacity).initOn(cap_pipe, svc.kernel.devio_ask_base) catch user.exit(0xee);
     var wait_ask = svc.kernel.wait_proto.FixedClient(svc.kernel.client_inflight_capacity).initOn(cap_pipe, svc.kernel.wait_pipe_base + svc.kernel.wait_ask_base) catch user.exit(0xee);
     const watch_view = dev.PipeView{ .pipe = cap_pipe, .lane_offset = svc.kernel.watch_lane_offset };
-    var caps_client = svc.kernel.Client.init(caps_ask.service(), pt_ask.service(), wait_ask.service(), cap_pipe.lane(svc.kernel.wait_pipe_base + svc.kernel.wait_notify_lane), watch_view);
+    var caps_client = svc.kernel.Client.init(caps_ask.service(), pt_ask.service(), devio_ask.service(), wait_ask.service(), cap_pipe.lane(svc.kernel.wait_pipe_base + svc.kernel.wait_notify_lane), watch_view);
     const caps = &caps_client;
 
     const cfg_magic: *const u32 = @ptrFromInt(scenario_va);

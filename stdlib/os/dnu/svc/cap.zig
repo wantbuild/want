@@ -105,15 +105,17 @@ pub const Cap = packed struct(u128) {
     tag: Type,
 
     pub const Target = packed union(u125) {
-        /// shared is a prefix of physical memory.
-        shared: packed struct {
+        /// frames is a prefix of hardware frames: RAM or device MMIO.
+        frames: packed struct {
             prefix: MemPrefix,
             read: bool,
             write: bool,
             execute: bool,
+            /// peek allows reading the hardware address prefix through `cap.peek`.
+            peek: bool = false,
             /// refcount allows reading the frame's mount reference count.
             refcount: bool = false,
-            _pad: u57 = 0,
+            _pad: u56 = 0,
         },
         /// iden names a principal rather than a range. A packed union's fields
         /// all have to be the backing width, so the identity is padded out to
@@ -151,7 +153,23 @@ pub const Cap = packed struct(u128) {
         /// handling the interrupt in userspace.
         irq: packed struct {
             irq: u32,
-            _pad: u93 = 0,
+            /// bind allows binding the line to a guest wake word.
+            bind: bool = false,
+            /// peek allows reading the line number.
+            peek: bool = false,
+            _pad: u91 = 0,
+        },
+        /// doorbell names a guest -> device line. A holder may notify it, and
+        /// a device-side holder may watch it.
+        doorbell: packed struct {
+            line: u32,
+            /// notify allows asserting the line toward the device.
+            notify: bool = false,
+            /// watch allows binding/watching the line on the device side.
+            watch: bool = false,
+            /// peek allows reading the line number.
+            peek: bool = false,
+            _pad: u90 = 0,
         },
         /// ptnode names a run of page-table nodes.
         ptnode: PttNode,
@@ -166,6 +184,8 @@ pub const Cap = packed struct(u128) {
         irq,
         /// a run of page-table nodes
         ptnode,
+        /// a guest -> device notification line
+        doorbell,
     };
 
     /// Token is the sealed form of a `Cap`: 16 bytes of ciphertext followed by
@@ -220,6 +240,8 @@ pub const Tag = enum(u32) {
     transfer,
     /// mem_size reports how many bytes a memory capability covers.
     mem_size,
+    /// peek reports the hardware address prefix a frame capability names.
+    peek,
     /// A tag the peer invented: the server rejects it rather than trapping.
     _,
 };
@@ -238,15 +260,21 @@ const Protocol = struct {
         mem_size: extern struct {
             frame: Cap.Token,
         },
+        /// peek names the frame capability whose hardware prefix is asked for.
+        peek: extern struct {
+            frame: Cap.Token,
+        },
     }, Tag);
 
     pub const RespBody = extern union {
         /// Transfer reports the capability resealed for the destination.
         pub const Transfer = svc.Fallible(Cap.Token, WireError);
         pub const MemSize = svc.Fallible(u64, WireError);
+        pub const Peek = svc.Fallible(MemPrefix, WireError);
 
         transfer: Transfer,
         mem_size: MemSize,
+        peek: Peek,
     };
 
     pub const proto = svc.AskProtocol(@This().ReqBody, @This().RespBody, false);
@@ -451,6 +479,17 @@ pub const Client = struct {
         return r.mem_size.payload;
     }
 
+    /// peek reports the hardware address prefix named by `frame`. The
+    /// capability must carry the `peek` permission bit.
+    pub fn peek(self: *Client, io: std.Io, frame: Cap.Token) SendError!MemPrefix {
+        const r = try self.transport.ask(io, .{
+            .tag = .peek,
+            .data = .{ .peek = .{ .frame = frame } },
+        });
+        try r.peek.err.asError();
+        return r.peek.payload;
+    }
+
     /// transfer reseals `tok` for `dest` and returns the new token.
     pub fn transfer(self: *Client, io: std.Io, tok: Cap.Token, dest: Identity) SendError!Cap.Token {
         const r = try self.transport.ask(io, .{
@@ -582,7 +621,14 @@ pub const Server = struct {
                 const m = req.data.mem_size;
                 const frame = Cap.decrypt(&deriveKey(self.secret, self.id), m.frame) catch return error.CapDecryptFailed;
                 if (frame.tag != .mem) return error.CapDecryptFailed;
-                return .{ .mem_size = .{ .payload = frame.target.shared.prefix.bytes(), .err = .OK } };
+                return .{ .mem_size = .{ .payload = frame.target.frames.prefix.bytes(), .err = .OK } };
+            },
+            .peek => {
+                const m = req.data.peek;
+                const frame = Cap.decrypt(&deriveKey(self.secret, self.id), m.frame) catch return error.CapDecryptFailed;
+                if (frame.tag != .mem) return error.CapDecryptFailed;
+                if (!frame.target.frames.peek) return error.PermissionDenied;
+                return .{ .peek = .{ .payload = frame.target.frames.prefix, .err = .OK } };
             },
             else => return error.CapDecryptFailed,
         }
@@ -596,6 +642,7 @@ pub const Server = struct {
         return switch (tag) {
             .transfer => .{ .transfer = .{ .payload = @splat(0), .err = wire_err } },
             .mem_size => .{ .mem_size = .{ .payload = 0, .err = wire_err } },
+            .peek => .{ .peek = .{ .payload = .{ .start = 0, .log_size = 0 }, .err = wire_err } },
             else => .{ .transfer = .{ .payload = @splat(0), .err = wire_err } },
         };
     }

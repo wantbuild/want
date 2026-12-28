@@ -8,6 +8,7 @@ const svc = @import("dnu/svc");
 const cap = svc.cap;
 const pagetable = svc.pagetable;
 const watch = svc.watch;
+const devio = svc.devio;
 
 const root = @import("root.zig");
 const Kernel = root.Kernel;
@@ -41,6 +42,13 @@ const page_table_vtable: pagetable.Service.VTable = .{
     .getSpan = get_span,
 };
 
+/// devio_vtable routes device interrupts and doorbell lines.
+const devio_vtable: devio.Service.VTable = .{
+    .bind = devio_bind,
+    .unbind = devio_unbind,
+    .notify = devio_notify,
+};
+
 /// async_vtable powers the kernel's `waitFor`/`notify` primitive.
 const async_vtable: svc.kernel.AsyncService.VTable = .{
     .waitFor = wait_for,
@@ -64,7 +72,6 @@ const kernel_vtable: svc.kernel.Service.VTable = .{
     .destroy = destroy,
     .setState = set_state,
     .getState = get_state,
-    .irq_bind = irq_bind,
     .get_root = get_root,
     .set_root = set_root,
     .currentSlice = current_slice,
@@ -80,6 +87,7 @@ pub fn service(kernel: *Kernel) svc.kernel.Service {
         .cap = cap.Service.init(kernel, &cap_vtable),
         .page_table = pagetable.Service.init(kernel, &page_table_vtable),
         .watch = watch.Handler.init(kernel, &watch_vtable),
+        .devio = devio.Service.init(kernel, &devio_vtable),
         .async = svc.kernel.AsyncService.init(kernel, &async_vtable),
         .ctx = kernel,
         .vtable = &kernel_vtable,
@@ -164,12 +172,29 @@ fn current_slice(ctx: ?*anyopaque, caller_id: ID) cap.Error!cap.ComputeSlice {
     return kernelOf(ctx).currentSlice(caller_id) catch return error.NotScheduled;
 }
 
-/// irq_bind routes a device interrupt to a futex word in the caller's space, so
-/// the caller can sleep on the word and never handle the interrupt.
-fn irq_bind(ctx: ?*anyopaque, caller_id: ID, irq: u32, word: u64) cap.Error!void {
-    kernelOf(ctx).bindIrq(caller_id, irq, word) catch |err| switch (err) {
+/// devio_bind routes an IRQ or device watch line to a guest wake word.
+fn devio_bind(ctx: ?*anyopaque, caller_id: ID, line: devio.Line, word: u64) cap.Error!void {
+    if (line.kind != .irq) return error.NotAvailable;
+    kernelOf(ctx).bindIrq(caller_id, line.line, word) catch |err| switch (err) {
         error.EnvNotFound, error.NotMapped => return error.NotMapped,
         error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+fn devio_unbind(ctx: ?*anyopaque, caller_id: ID, line: devio.Line) cap.Error!void {
+    if (line.kind != .irq) return error.NotAvailable;
+    kernelOf(ctx).unbindIrq(caller_id, line.line) catch |err| switch (err) {
+        error.NotMapped => return error.NotMapped,
+        error.PermissionDenied => return error.PermissionDenied,
+    };
+}
+
+fn devio_notify(ctx: ?*anyopaque, caller_id: ID, line: devio.Line, num_waiters: u32) cap.Error!void {
+    _ = num_waiters;
+    if (line.kind != .doorbell) return error.NotAvailable;
+    kernelOf(ctx).notifyLine(caller_id, line.line) catch |err| switch (err) {
+        error.NotAvailable => return error.NotAvailable,
+        error.EnvNotFound => return error.NotMapped,
     };
 }
 

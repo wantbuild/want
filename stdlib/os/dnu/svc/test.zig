@@ -212,10 +212,19 @@ fn waitForStub(ctx: ?*anyopaque, _: cap.Identity, target: cap.Identity) cap.Erro
     _ = target;
     return .{ .kind = .exited, .code = 0 };
 }
-fn irqBindStub(ctx: ?*anyopaque, _: cap.Identity, irq: u32, word: u64) cap.Error!void {
-    _ = ctx;
-    _ = irq;
-    _ = word;
+fn devioBindStub(ctx: ?*anyopaque, _: cap.Identity, line: svc.devio.Line, word: u64) cap.Error!void {
+    const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+    self.bound_line = line;
+    self.bound_word = word;
+}
+fn devioUnbindStub(ctx: ?*anyopaque, _: cap.Identity, line: svc.devio.Line) cap.Error!void {
+    const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+    if (self.bound_line.line == line.line and self.bound_line.kind == line.kind) self.bound_line = .{ .kind = .irq, .line = 0 };
+}
+fn devioNotifyStub(ctx: ?*anyopaque, _: cap.Identity, line: svc.devio.Line, num_waiters: u32) cap.Error!void {
+    const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
+    self.notified_line = line;
+    self.notified_waiter = num_waiters;
 }
 fn watchRefuse(ctx: ?*anyopaque, _: cap.Identity, w: svc.watch.WatchAny) anyerror!void {
     _ = ctx;
@@ -243,7 +252,7 @@ fn resetIgnore(ctx: ?*anyopaque, _: cap.Identity) anyerror!void {
 /// blockToken seals a one-page memory capability for `iden`, the shape a
 /// `create` request carries a control block in.
 fn blockToken(secret: *[32]u8, iden: cap.Identity, prefix: cap.MemPrefix) cap.Cap.Token {
-    const c: cap.Cap = .{ .target = .{ .shared = .{
+    const c: cap.Cap = .{ .target = .{ .frames = .{
         .prefix = prefix,
         .read = true,
         .write = true,
@@ -270,6 +279,11 @@ const TestSpace = struct {
     /// count it was asked for.
     notified: u64 = 0,
     notified_waiter: u32 = 0,
+    /// bound_line/bound_word record the last devio bind.
+    bound_line: svc.devio.Line = .{},
+    bound_word: u64 = 0,
+    /// notified_line records the last devio doorbell notification.
+    notified_line: svc.devio.Line = .{},
     /// destroyed is whether `destroy` was asked for.
     destroyed: bool = false,
     /// frame_refcount is the value `refcount` reports.
@@ -310,7 +324,6 @@ const TestSpace = struct {
         .destroy = destroy,
         .setState = setState,
         .getState = getState,
-        .irq_bind = irqBindStub,
         .get_root = getRootStub,
         .set_root = setRootStub,
         .currentSlice = currentSlice,
@@ -327,6 +340,11 @@ const TestSpace = struct {
         .take = takeRefuse,
         .reset = resetIgnore,
     };
+    const devio_vtable: svc.devio.Service.VTable = .{
+        .bind = devioBindStub,
+        .unbind = devioUnbindStub,
+        .notify = devioNotifyStub,
+    };
     const async_vtable: svc.kernel.AsyncService.VTable = .{
         .waitFor = waitForStub,
         .notify = notify,
@@ -337,6 +355,7 @@ const TestSpace = struct {
             .cap = svc.cap.Service.init(self, &cap_vtable),
             .page_table = svc.pagetable.Service.init(self, &page_table_vtable),
             .watch = svc.watch.Handler.init(self, &watch_vtable),
+            .devio = svc.devio.Service.init(self, &devio_vtable),
             .async = svc.kernel.AsyncService.init(self, &async_vtable),
             .ctx = self,
             .vtable = &kernel_vtable,
@@ -415,6 +434,7 @@ const TestSpace = struct {
 const TestKernel = struct {
     cap_ask: svc.cap.proto.FixedClient(32) = undefined,
     pt_ask: svc.pagetable.proto.FixedClient(32) = undefined,
+    devio_ask: svc.devio.proto.FixedClient(32) = undefined,
     wait_ask: svc.kernel.wait_proto.FixedClient(64) = undefined,
     watch: svc.watch.Client = undefined,
     caps: svc.kernel.Client = undefined,
@@ -423,12 +443,14 @@ const TestKernel = struct {
         const pipe = dev.Pipe.init(queue_mem, &svc.kernel.client_lanes) catch unreachable;
         self.cap_ask = svc.cap.proto.FixedClient(32).initOn(pipe, svc.kernel.cap_ask_base) catch unreachable;
         self.pt_ask = svc.pagetable.proto.FixedClient(32).initOn(pipe, svc.kernel.page_table_ask_base) catch unreachable;
+        self.devio_ask = svc.devio.proto.FixedClient(32).initOn(pipe, svc.kernel.devio_ask_base) catch unreachable;
         self.wait_ask = svc.kernel.wait_proto.FixedClient(64).initOn(pipe, svc.kernel.wait_pipe_base + svc.kernel.wait_ask_base) catch unreachable;
         const watch_view = dev.PipeView{ .pipe = pipe, .lane_offset = svc.kernel.watch_lane_offset };
         self.watch = svc.watch.Client.init(watch_view);
         self.caps = svc.kernel.Client.init(
             self.cap_ask.service(),
             self.pt_ask.service(),
+            self.devio_ask.service(),
             self.wait_ask.service(),
             pipe.lane(svc.kernel.wait_pipe_base + svc.kernel.wait_notify_lane),
             watch_view,
@@ -847,6 +869,7 @@ const CapThread = struct {
             if (cs.serveOneNB()) {
                 cs.pipe.lane(svc.kernel.cap_ask_base + 1).wake(io);
                 cs.pipe.lane(svc.kernel.page_table_ask_base + 1).wake(io);
+                cs.pipe.lane(svc.kernel.devio_ask_base + 1).wake(io);
                 cs.pipe.lane(svc.kernel.wait_pipe_base + svc.kernel.wait_ask_base + 1).wake(io);
             }
             std.Thread.yield() catch {};
@@ -1319,7 +1342,7 @@ test "cache keeps the least recently used mounts and drops the rest" {
     // knows the secret, and minting one page at a time is just a span.
     var toks: [3]cap.Cap.Token = undefined;
     for (&toks, 0..) |*tok, i| {
-        const plain = cap.Cap{ .target = .{ .shared = .{
+        const plain = cap.Cap{ .target = .{ .frames = .{
             .prefix = .{ .start = @intCast(@intFromPtr(buf.ptr) + i * Space.PAGE_BYTES), .log_size = 12 },
             .read = true,
             .write = true,
@@ -1580,7 +1603,7 @@ test "time server answers the clock and fires sleeps as it advances" {
 test "cap token is authenticated and deterministic, not ECB" {
     var key: [cap.Cap.key_length]u8 = @splat(3);
     const c = cap.Cap{
-        .target = .{ .shared = .{ .prefix = .{ .start = 7, .log_size = 12 }, .read = true, .write = false, .execute = false } },
+        .target = .{ .frames = .{ .prefix = .{ .start = 7, .log_size = 12 }, .read = true, .write = false, .execute = false } },
         .tag = .mem,
     };
 
@@ -1594,7 +1617,7 @@ test "cap token is authenticated and deterministic, not ECB" {
 
     // The token round-trips, and SIV is deterministic.
     const opened = try cap.Cap.decrypt(&key, tok);
-    try std.testing.expectEqual(c.target.shared.prefix, opened.target.shared.prefix);
+    try std.testing.expectEqual(c.target.frames.prefix, opened.target.frames.prefix);
     try std.testing.expectEqual(c.tag, opened.tag);
     try std.testing.expectEqual(tok, c.encrypt(&key));
 
@@ -1628,7 +1651,7 @@ test "cap server reports a frame refcount and gates it on permission" {
     var resp: svc.pagetable.Response = undefined;
 
     // A frame capability that carries the refcount permission.
-    const frame = cap.Cap{ .target = .{ .shared = .{
+    const frame = cap.Cap{ .target = .{ .frames = .{
         .prefix = .{ .start = 0x4000, .log_size = 12 },
         .read = true,
         .write = false,
@@ -1647,7 +1670,7 @@ test "cap server reports a frame refcount and gates it on permission" {
 
     // Without the permission bit the same frame is refused.
     var no_perm: cap.Cap = frame;
-    no_perm.target.shared.refcount = false;
+    no_perm.target.frames.refcount = false;
     const no_perm_tok = no_perm.encrypt(&cap.deriveKey(&secret, 5));
     try q.lane(0).produce(io, std.mem.asBytes(&svc.pagetable.Request{
         .req_id = 2,
@@ -1706,7 +1729,7 @@ test "page-table get mints a mapped frame and mem_size reports it" {
     table.setPool(0, try tk.caps.page_table.ptnodeCreate(io, pool, 16, 0, 0), 16);
 
     const at: u64 = 0x1_0000_0000;
-    const frame = cap.Cap{ .target = .{ .shared = .{
+    const frame = cap.Cap{ .target = .{ .frames = .{
         .prefix = .{ .start = @intCast(@intFromPtr(host_buf.ptr)), .log_size = 12 },
         .read = true,
         .write = true,
@@ -1825,7 +1848,7 @@ test "cap server reads and destroys an identity only with permission" {
     // The reply names the control block page so the caller can reclaim it.
     const returned = try cap.Cap.decrypt(&cap.deriveKey(&h.secret, 5), returned_tok);
     try testing.expectEqual(cap.Cap.Type.mem, returned.tag);
-    try testing.expectEqual(h.block, returned.target.shared.prefix);
+    try testing.expectEqual(h.block, returned.target.frames.prefix);
     // Destroy unscheduled the identity and dropped its whole address space.
     try testing.expect(!h.scheduled);
     try testing.expect(!space.isMapped(mapped_at));
@@ -2324,6 +2347,165 @@ fn randomTestDtb(buf: []u8, seed: svc.Entropy256) []u8 {
 
     @memcpy(buf[off_strings..][0..strings.len], strings);
     return buf[0..total];
+}
+
+
+/// DevioProbe records the plaintext line operations the devio server hands
+/// its kernel-side Service.
+const DevioProbe = struct {
+    bound: bool = false,
+    line: svc.devio.Line = .{},
+    word: u64 = 0,
+    notified: bool = false,
+    notified_line: svc.devio.Line = .{},
+    waiters: u32 = 0,
+
+    const vtable: svc.devio.Service.VTable = .{
+        .bind = bind,
+        .unbind = unbind,
+        .notify = notify,
+    };
+
+    fn service(self: *DevioProbe) svc.devio.Service {
+        return svc.devio.Service.init(self, &vtable);
+    }
+    fn bind(ctx: ?*anyopaque, caller: cap.Identity, line: svc.devio.Line, word: u64) cap.Error!void {
+        _ = caller;
+        const self: *DevioProbe = @ptrCast(@alignCast(ctx.?));
+        self.bound = true;
+        self.line = line;
+        self.word = word;
+    }
+    fn unbind(ctx: ?*anyopaque, caller: cap.Identity, line: svc.devio.Line) cap.Error!void {
+        _ = caller;
+        const self: *DevioProbe = @ptrCast(@alignCast(ctx.?));
+        if (self.bound and self.line.kind == line.kind and self.line.line == line.line) self.bound = false;
+    }
+    fn notify(ctx: ?*anyopaque, caller: cap.Identity, line: svc.devio.Line, waiters: u32) cap.Error!void {
+        _ = caller;
+        const self: *DevioProbe = @ptrCast(@alignCast(ctx.?));
+        self.notified = true;
+        self.notified_line = line;
+        self.waiters = waiters;
+    }
+};
+
+test "devio checks direction and permission bits on line capabilities" {
+    const io = std.Io.failing;
+    var secret: [32]u8 = @splat(21);
+    const server_id: cap.Identity = 9;
+    var queue_mem: [svc.devio.Server.pipe_config.size()]u8 align(4096) = @splat(0);
+    var probe = DevioProbe{};
+    var server = try svc.devio.Server.init(&secret, server_id, &queue_mem, probe.service());
+    const q = try dev.Pipe.init(&queue_mem, &svc.devio.server_lanes);
+    var resp: svc.devio.Response = undefined;
+
+    const irq_plain = cap.Cap{ .target = .{ .irq = .{ .irq = 4, .bind = true, .peek = true } }, .tag = .irq };
+    const irq_tok = irq_plain.encrypt(&cap.deriveKey(&secret, server_id));
+    const door_plain = cap.Cap{ .target = .{ .doorbell = .{ .line = 11, .notify = true, .peek = true } }, .tag = .doorbell };
+    const door_tok = door_plain.encrypt(&cap.deriveKey(&secret, server_id));
+
+    try q.lane(0).produce(io, std.mem.asBytes(&svc.devio.Request{
+        .req_id = 1,
+        .body = .{ .tag = .bind, .data = .{ .bind = .{ .token = irq_tok, .word = 0x4000 } } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.OK, resp.body.bind.err);
+    try testing.expect(probe.bound);
+    try testing.expectEqual(@as(u64, 0x4000), probe.word);
+    try testing.expectEqual(svc.devio.LineKind.irq, probe.line.kind);
+
+    try q.lane(0).produce(io, std.mem.asBytes(&svc.devio.Request{
+        .req_id = 2,
+        .body = .{ .tag = .notify, .data = .{ .notify = .{ .token = door_tok, .num_waiters = 3 } } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.OK, resp.body.notify.err);
+    try testing.expect(probe.notified);
+    try testing.expectEqual(@as(u32, 11), probe.notified_line.line);
+    try testing.expectEqual(@as(u32, 3), probe.waiters);
+
+    try q.lane(0).produce(io, std.mem.asBytes(&svc.devio.Request{
+        .req_id = 3,
+        .body = .{ .tag = .peek, .data = .{ .peek = .{ .token = door_tok } } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.OK, resp.body.peek.err);
+    try testing.expectEqual(@as(u32, 11), resp.body.peek.payload.line);
+    try testing.expectEqual(@backingInt(svc.devio.LineKind.doorbell), resp.body.peek.payload.kind);
+
+    // A capability without the bind bit cannot bind, and the doorbell cannot
+    // satisfy an IRQ bind.
+    const no_bind = cap.Cap{ .target = .{ .irq = .{ .irq = 4, .bind = false, .peek = true } }, .tag = .irq };
+    const no_bind_tok = no_bind.encrypt(&cap.deriveKey(&secret, server_id));
+    try q.lane(0).produce(io, std.mem.asBytes(&svc.devio.Request{
+        .req_id = 4,
+        .body = .{ .tag = .bind, .data = .{ .bind = .{ .token = no_bind_tok, .word = 0x4000 } } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.PermissionDenied, resp.body.bind.err);
+
+    // Without notify permission the doorbell is refused.
+    const no_notify = cap.Cap{ .target = .{ .doorbell = .{ .line = 11, .notify = false, .watch = true, .peek = true } }, .tag = .doorbell };
+    const no_notify_tok = no_notify.encrypt(&cap.deriveKey(&secret, server_id));
+    try q.lane(0).produce(io, std.mem.asBytes(&svc.devio.Request{
+        .req_id = 5,
+        .body = .{ .tag = .notify, .data = .{ .notify = .{ .token = no_notify_tok, .num_waiters = 1 } } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.PermissionDenied, resp.body.notify.err);
+
+    try q.lane(0).produce(io, std.mem.asBytes(&svc.devio.Request{
+        .req_id = 6,
+        .body = .{ .tag = .unbind, .data = .{ .unbind = .{ .token = irq_tok } } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.OK, resp.body.unbind.err);
+    try testing.expect(!probe.bound);
+}
+
+test "cap peek reports frames address only with the peek permission" {
+    const io = std.Io.failing;
+    var secret: [32]u8 = @splat(31);
+    const id: cap.Identity = 4;
+    var queue_mem: [svc.cap.Server.pipe_config.size()]u8 align(4096) = @splat(0);
+    var server = try svc.cap.Server.init(&secret, id, &queue_mem, .init(null, &.{}));
+    const q = try dev.Pipe.init(&queue_mem, &svc.cap.server_lanes);
+    var resp: svc.cap.Response = undefined;
+
+    const frame = cap.Cap{ .target = .{ .frames = .{
+        .prefix = .{ .start = 0x1234_0000, .log_size = 16 },
+        .read = true,
+        .write = true,
+        .execute = false,
+        .peek = true,
+    } }, .tag = .mem };
+    const tok = frame.encrypt(&cap.deriveKey(&secret, id));
+    try q.lane(0).produce(io, std.mem.asBytes(&svc.cap.Request{
+        .req_id = 1,
+        .body = .{ .tag = .peek, .data = .{ .peek = .{ .frame = tok } } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.OK, resp.body.peek.err);
+    try testing.expectEqual(frame.target.frames.prefix, resp.body.peek.payload);
+
+    var no_peek = frame;
+    no_peek.target.frames.peek = false;
+    const no_peek_tok = no_peek.encrypt(&cap.deriveKey(&secret, id));
+    try q.lane(0).produce(io, std.mem.asBytes(&svc.cap.Request{
+        .req_id = 2,
+        .body = .{ .tag = .peek, .data = .{ .peek = .{ .frame = no_peek_tok } } },
+    }));
+    try server.serveOne(io);
+    _ = try q.lane(1).consume(io, std.mem.asBytes(&resp));
+    try testing.expectEqual(cap.WireError.PermissionDenied, resp.body.peek.err);
 }
 
 test {

@@ -20,6 +20,7 @@ const mach = @import("dnu/mach");
 const cap = @import("cap.zig");
 const pagetable = @import("pagetable.zig");
 const watch = @import("watch.zig");
+const devio = @import("devio.zig");
 
 /// StopKind says why a thread stopped.
 pub const StopKind = enum(u8) {
@@ -103,8 +104,6 @@ pub const Tag = enum(u32) {
     getState,
     /// destroy removes an identity.
     destroy,
-    /// irq_bind routes a device interrupt capability to a futex word.
-    irq_bind,
     /// get_root reads an identity's page-table root as a ptnode capability.
     get_root,
     /// set_root installs an identity's page-table root from a ptnode capability.
@@ -163,12 +162,6 @@ fn WaitProtocol() type {
                 /// iden names the identity to destroy.
                 iden: cap.Cap.Token,
             },
-            /// irq_bind names the interrupt capability and the futex word an
-            /// interrupt on its line should wake.
-            irq_bind: extern struct {
-                token: cap.Cap.Token,
-                word: u64,
-            },
             /// get_root names the identity whose page-table root is read.
             get_root: extern struct {
                 iden: cap.Cap.Token,
@@ -220,7 +213,6 @@ fn WaitProtocol() type {
             pub const SetState = svc.Fallible(void, cap.WireError);
             pub const GetState = svc.Fallible(mach.Thread, cap.WireError);
             pub const Destroy = svc.Fallible(cap.Cap.Token, cap.WireError);
-            pub const IrqBind = svc.Fallible(void, cap.WireError);
             pub const GetRoot = svc.Fallible(cap.Cap.Token, cap.WireError);
             pub const SetRoot = svc.Fallible(void, cap.WireError);
             pub const CurrentCompute = svc.Fallible(u64, cap.WireError);
@@ -240,7 +232,6 @@ fn WaitProtocol() type {
             setState: SetState,
             getState: GetState,
             destroy: Destroy,
-            irq_bind: IrqBind,
             get_root: GetRoot,
             set_root: SetRoot,
             current_compute: CurrentCompute,
@@ -335,6 +326,8 @@ pub const Service = struct {
     page_table: pagetable.Service,
     /// watch installs many-address watches.
     watch: watch.Handler,
+    /// devio binds IRQs and asserts doorbell lines.
+    devio: devio.Service,
     /// async answers the kernel's own waitFor and notify operations.
     async: AsyncService,
 
@@ -356,9 +349,6 @@ pub const Service = struct {
         setState: *const fn (ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity, state: mach.Thread) cap.Error!void,
         /// getState reads the hart state of `target`'s thread.
         getState: *const fn (ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!mach.Thread,
-        /// irq_bind routes the device interrupt named by `irq` to wake waiters
-        /// on the word at `word` in the caller's space.
-        irq_bind: *const fn (ctx: ?*anyopaque, caller_id: cap.Identity, irq: u32, word: u64) cap.Error!void,
         /// get_root reads `target`'s page-table root.
         get_root: *const fn (ctx: ?*anyopaque, caller_id: cap.Identity, target: cap.Identity) cap.Error!pagetable.NodeInfo,
         /// set_root installs `root` as `target`'s page-table root.
@@ -394,9 +384,6 @@ pub const Service = struct {
     pub fn getState(self: Service, caller_id: cap.Identity, target: cap.Identity) cap.Error!mach.Thread {
         return self.vtable.getState(self.ctx, caller_id, target);
     }
-    pub fn irq_bind(self: Service, caller_id: cap.Identity, irq: u32, word: u64) cap.Error!void {
-        return self.vtable.irq_bind(self.ctx, caller_id, irq, word);
-    }
     pub fn get_root(self: Service, caller_id: cap.Identity, target: cap.Identity) cap.Error!pagetable.NodeInfo {
         return self.vtable.get_root(self.ctx, caller_id, target);
     }
@@ -426,17 +413,20 @@ pub const Client = struct {
     cap: cap.Client,
     page_table: pagetable.Client,
     watch: watch.Client,
+    devio: devio.Client,
     /// wait is the transport the kernel's waitFor/notify protocol asks over.
     wait: wait_proto.Service,
     /// wait_lane is the one-way notify lane that sits beside the wait ask lanes.
     wait_lane: dev.Pipe.Lane,
 
     /// init composes the clients over one shared pipe. `cap_transport`,
-    /// `page_table_transport`, and `wait_transport` are the ask transports for
-    /// each request/response protocol; `watch` is the two-lane watch view.
+    /// `page_table_transport`, `devio_transport`, and `wait_transport` are the
+    /// ask transports for each request/response protocol; `watch` is the
+    /// two-lane watch view.
     pub fn init(
         cap_transport: cap.proto.Service,
         page_table_transport: pagetable.proto.Service,
+        devio_transport: devio.proto.Service,
         wait_transport: wait_proto.Service,
         wait_lane: dev.Pipe.Lane,
         watch_view: dev.PipeView,
@@ -444,6 +434,7 @@ pub const Client = struct {
         return .{
             .cap = cap.Client.init(cap_transport),
             .page_table = pagetable.Client.init(page_table_transport),
+            .devio = devio.Client.init(devio_transport),
             .wait = wait_transport,
             .wait_lane = wait_lane,
             .watch = watch.Client.init(watch_view),
@@ -553,10 +544,9 @@ pub const Client = struct {
     }
 
     /// bindIrq routes the device interrupt named by `token` to wake waiters on
-    /// the futex word at `word`.
-    pub fn bindIrq(self: *Client, io: std.Io, token: cap.Cap.Token, word: u64) WaitSendError!void {
-        const r = try self.wait.ask(io, .{ .tag = .irq_bind, .data = .{ .irq_bind = .{ .token = token, .word = word } } });
-        try r.irq_bind.err.asError();
+    /// the futex word at `word`. It is a convenience over `devio.bind`.
+    pub fn bindIrq(self: *Client, io: std.Io, token: cap.Cap.Token, word: u64) devio.SendError!void {
+        return self.devio.bind(io, token, word);
     }
 
     /// getRoot returns the ptnode capability naming `iden`'s page-table root.
@@ -640,6 +630,7 @@ pub const Server = struct {
     cap: cap.Server,
     page_table: pagetable.Server,
     watch: watch.Server,
+    devio: devio.Server,
     async: AsyncServer,
 
     /// serveOneNB serves one pending request or control message from any
@@ -648,6 +639,7 @@ pub const Server = struct {
         var worked = false;
         if (self.cap.serveOneNB()) worked = true;
         if (self.page_table.serveOneNB()) worked = true;
+        if (self.devio.serveOneNB()) worked = true;
         if (self.async.serveOneNB()) worked = true;
         if (self.watch.tryServeControlOne()) worked = true;
         if (self.watch.tryServeOne() catch false) worked = true;
@@ -661,6 +653,7 @@ pub const Server = struct {
             .pipe = pipe,
             .cap = cap.Server.initOn(secret, id, pipe, cap_base, service.cap),
             .page_table = pagetable.Server.initOn(secret, id, pipe, page_table_base, service.page_table),
+            .devio = devio.Server.initOn(secret, id, pipe, devio_base, service.devio),
             .watch = watch.Server.init(.{ .pipe = pipe, .lane_offset = watch_base }, secret, id, service.watch),
             .async = AsyncServer.initOn(secret, id, pipe, async_base + WaitProtocol().ask_base, service),
         };
@@ -688,11 +681,14 @@ pub const Server = struct {
 /// protocol over the same pipe.
 const cap_base = 0;
 const page_table_base = cap_base + cap.client_lanes.len;
-const watch_base = page_table_base + pagetable.client_lanes.len;
+const devio_base = page_table_base + pagetable.client_lanes.len;
+const watch_base = devio_base + devio.client_lanes.len;
 const async_base = watch_base + watch.client_lanes.len;
 
 pub const cap_ask_base = cap_base;
 pub const page_table_ask_base = page_table_base;
+/// devio is the device-I/O service's ask-lane pair.
+pub const devio_ask_base = devio_base;
 /// watch_lane_offset is where the watch service's four lanes start.
 pub const watch_lane_offset = watch_base;
 /// wait_pipe_base is where the kernel's own notify and ask lanes start; add
@@ -700,8 +696,8 @@ pub const watch_lane_offset = watch_base;
 pub const wait_pipe_base = async_base;
 
 /// client_lanes and server_lanes describe the whole kernel pipe.
-pub const client_lanes = cap.client_lanes ++ pagetable.client_lanes ++ watch.client_lanes ++ WaitProtocol().client_lanes;
-pub const server_lanes = cap.server_lanes ++ pagetable.server_lanes ++ watch.server_lanes ++ WaitProtocol().server_lanes;
+pub const client_lanes = cap.client_lanes ++ pagetable.client_lanes ++ devio.client_lanes ++ watch.client_lanes ++ WaitProtocol().client_lanes;
+pub const server_lanes = cap.server_lanes ++ pagetable.server_lanes ++ devio.server_lanes ++ watch.server_lanes ++ WaitProtocol().server_lanes;
 pub const client_config = dev.Pipe.Config{ .lanes = &client_lanes };
 pub const server_config = dev.Pipe.Config{ .lanes = &server_lanes };
 
@@ -957,7 +953,7 @@ pub const AsyncServer = struct {
                 // The wire has no tag: a zero `addr` is what "inherit" looks
                 // like, so the service only sees the override.
                 const config: ?ECallConfig = if (c.ecall.addr == 0) null else c.ecall;
-                const new_id = try self.service.create(self.id, block.target.shared.prefix, c.control_block_off, root, config);
+                const new_id = try self.service.create(self.id, block.target.frames.prefix, c.control_block_off, root, config);
                 return .{ .create = .{ .payload = .{
                     .id = new_id,
                     .cap = self.identityCap(new_id),
@@ -987,7 +983,7 @@ pub const AsyncServer = struct {
                 // The kernel returns the page the environment lived in; the
                 // server reseals it as a memory capability for the caller.
                 const prefix = try self.service.destroy(self.id, iden.target.iden.id);
-                const c: cap.Cap = .{ .target = .{ .shared = .{
+                const c: cap.Cap = .{ .target = .{ .frames = .{
                     .prefix = prefix,
                     .read = true,
                     .write = true,
@@ -995,13 +991,6 @@ pub const AsyncServer = struct {
                     .refcount = true,
                 } }, .tag = .mem };
                 return .{ .destroy = .{ .payload = c.encrypt(&cap.deriveKey(self.secret, self.id)), .err = .OK } };
-            },
-            .irq_bind => {
-                const m = req.data.irq_bind;
-                const irq_cap = cap.Cap.decrypt(&cap.deriveKey(self.secret, self.id), m.token) catch return error.CapDecryptFailed;
-                if (irq_cap.tag != .irq) return error.CapDecryptFailed;
-                try self.service.irq_bind(self.id, irq_cap.target.irq.irq, m.word);
-                return .{ .irq_bind = .{ .payload = {}, .err = .OK } };
             },
             .get_root => {
                 const m = req.data.get_root;
@@ -1105,7 +1094,6 @@ pub const AsyncServer = struct {
             .destroy => .{ .destroy = .{ .payload = @splat(0), .err = wire_err } },
             .setState => .{ .setState = .{ .payload = {}, .err = wire_err } },
             .getState => .{ .getState = .{ .payload = std.mem.zeroes(mach.Thread), .err = wire_err } },
-            .irq_bind => .{ .irq_bind = .{ .payload = {}, .err = wire_err } },
             .get_root => .{ .get_root = .{ .payload = @splat(0), .err = wire_err } },
             .set_root => .{ .set_root = .{ .payload = {}, .err = wire_err } },
             .current_compute => .{ .current_compute = .{ .payload = 0, .err = wire_err } },

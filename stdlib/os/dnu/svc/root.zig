@@ -73,8 +73,14 @@ pub const kernel = @import("kernel.zig");
 
 /// pagetable is the page-table service split out of the capability service.
 pub const pagetable = @import("pagetable.zig");
+/// devio is the device-I/O line service: IRQ binding and doorbell notify.
+pub const devio = @import("devio.zig");
 /// watch is the asynchronous wait service split out of the capability service.
 pub const watch = @import("watch.zig");
+/// blk is the guest block-device API.
+pub const blk = @import("blk.zig");
+/// virtio_blk is the virtio block device protocol and guest driver.
+pub const virtio_blk = @import("virtio_blk.zig");
 
 /// virtiofs is the FUSE protocol over a virtio split ring: a `Client` driver,
 /// a `Server` device, and the `Service` a filesystem implements.

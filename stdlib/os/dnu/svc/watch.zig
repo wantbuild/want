@@ -476,7 +476,7 @@ pub const Server = struct {
             .give => {
                 const mem = cap.Cap.decrypt(&cap.deriveKey(self.secret, self.id), req.mem) catch return error.CapDecryptFailed;
                 if (mem.tag != .mem) return error.CapDecryptFailed;
-                const count = self.handler.give(self.id, mem.target.shared.prefix) catch return error.OutOfMemory;
+                const count = self.handler.give(self.id, mem.target.frames.prefix) catch return error.OutOfMemory;
                 return .{ .tag = .gave, .count = count };
             },
             .take => {
@@ -484,7 +484,7 @@ pub const Server = struct {
                     error.NoEmptyPages => return error.NoEmptyPages,
                     else => return error.OutOfMemory,
                 };
-                const c: cap.Cap = .{ .target = .{ .shared = .{
+                const c: cap.Cap = .{ .target = .{ .frames = .{
                     .prefix = prefix,
                     .read = true,
                     .write = true,

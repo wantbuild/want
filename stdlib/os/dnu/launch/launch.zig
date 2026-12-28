@@ -523,7 +523,7 @@ fn handOffBoot(ctx: *Ctx, id: ID, config: Config, caps_addr: u64, dst: u64, imag
         var irq_i: u32 = 0;
         while (irq_i < irq_n) : (irq_i += 1) {
             const irq_cap: cap.Cap = .{
-                .target = .{ .irq = .{ .irq = v.irq_base + irq_i } },
+                .target = .{ .irq = .{ .irq = v.irq_base + irq_i, .bind = true, .peek = true } },
                 .tag = .irq,
             };
             out[irq_i] = try ctx.mint(irq_cap, id);
@@ -582,11 +582,12 @@ fn mintArenaTail(ctx: *Ctx, id: ID, config: Config, out: []cap.Cap.Token) !usize
             while (log > 12 and (at & ((@as(u64, 1) << log) - 1)) != 0) log -= 1;
             const bytes = @as(u64, 1) << log;
             const mem_cap: cap.Cap = .{
-                .target = .{ .shared = .{
+                .target = .{ .frames = .{
                     .prefix = .{ .start = @intCast(at), .log_size = log },
                     .read = true,
                     .write = true,
                     .execute = false,
+                    .peek = true,
                 } },
                 .tag = .mem,
             };
@@ -610,11 +611,12 @@ fn mintArenaTail(ctx: *Ctx, id: ID, config: Config, out: []cap.Cap.Token) !usize
         while (log > 12 and (at & ((@as(u64, 1) << log) - 1)) != 0) log -= 1;
         const bytes = @as(u64, 1) << log;
         const mem_cap: cap.Cap = .{
-            .target = .{ .shared = .{
+            .target = .{ .frames = .{
                 .prefix = .{ .start = @intCast(config.resolve(config.resolve_ctx, at)), .log_size = log },
                 .read = true,
                 .write = true,
                 .execute = false,
+                .peek = true,
             } },
             .tag = .mem,
         };

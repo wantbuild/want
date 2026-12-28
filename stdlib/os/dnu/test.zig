@@ -984,5 +984,6 @@ test "prog18: a real QEMU virtio-blk device reads and writes the ring" {
         for (readback[512..1024], 512..) |b, i| {
             try std.testing.expectEqual(@as(u8, @truncate(i ^ 0xa5)), b);
         }
+        try std.testing.expectEqualStrings("unaligned", readback[1024 + 100 ..][0..9]);
     }
 }

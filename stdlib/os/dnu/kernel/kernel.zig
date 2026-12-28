@@ -269,7 +269,10 @@ pub const Kernel = struct {
     pub fn deinit(self: *Kernel) void {
         const Cleanup = struct {
             fn run(k: *Kernel, env: *VMEnv) void {
-                if (env.kernel) |*srv| srv.async.deinitPending();
+                if (env.kernel) |srv| {
+                    srv.async.deinitPending();
+                    k.a.destroy(srv);
+                }
                 if (env.kernel_buf) |buf| k.a.free(buf);
                 env.vm.space.deinit();
             }
@@ -782,7 +785,10 @@ pub const Kernel = struct {
         self.envs_mu.lock();
         _ = self.envs.remove(target);
         self.envs_mu.unlock();
-        if (env.kernel) |*srv| srv.async.deinitPending();
+        if (env.kernel) |srv| {
+            srv.async.deinitPending();
+            self.a.destroy(srv);
+        }
         if (env.kernel_buf) |buf| self.a.free(buf);
         var last_root = true;
         if (env.ptnode_root) |r| last_root = self.refcounts.unrefKernelLast(r.base);
@@ -1199,7 +1205,7 @@ pub const Kernel = struct {
         // is not supported; it sees `Destroyed` if the identity is gone and
         // must wait before destroying.
         if (self.lookup(env.parent)) |parent| {
-            if (parent.kernel) |*server| {
+            if (parent.kernel) |server| {
                 const async = &server.async;
                 if (async.halted(caller, ev_end)) {
                     self.publishWake(self.wake_pubsub, self.resolveKernel(@intFromPtr(async.pipe.lane(async.asker.base + 1).head)), std.math.maxInt(u32), caller);
@@ -1221,7 +1227,7 @@ pub const Kernel = struct {
             self.exit(caller, s.code);
             return;
         };
-        const server = if (parent.kernel) |*c| c else {
+        const server = if (parent.kernel) |c| c else {
             self.exit(caller, s.code);
             return;
         };
@@ -1280,6 +1286,7 @@ pub const Kernel = struct {
         const bases = [_]usize{
             server.cap.asker.base,
             server.page_table.asker.base,
+            server.devio.asker.base,
             server.async.asker.base,
         };
         var before_tails: [bases.len]u64 = undefined;
@@ -1475,7 +1482,7 @@ pub const Kernel = struct {
         // If this environment owns a capability server, its held waitFor
         // targets are the precise causes of a wait on the reply lane. Only an
         // environment without one falls back to scanning its children.
-        if (env.kernel) |*server| {
+        if (env.kernel) |server| {
             const async = &server.async;
             while (!async.mu.tryLock()) {
                 mach.serviceTlbShootdown();
@@ -1704,6 +1711,23 @@ pub const Kernel = struct {
         while (core < self.cores.len) : (core += 1) mach.interruptMask(core, irq, false);
     }
 
+    /// unbindIrq removes `caller`'s route for `irq` and masks the line.
+    pub fn unbindIrq(self: *Kernel, caller: ID, irq: u32) !void {
+        const route = self.irq_routes.get(irq) orelse return error.NotMapped;
+        if (route.owner != caller) return error.PermissionDenied;
+        _ = self.irq_routes.remove(irq);
+        var core: u32 = 0;
+        while (core < self.cores.len) : (core += 1) mach.interruptMask(core, irq, true);
+    }
+
+    /// notifyLine asserts a guest -> device doorbell line through the machine's
+    /// line transport. Returns NotAvailable when the machine has no line ops.
+    pub fn notifyLine(self: *Kernel, caller: ID, line: u32) !void {
+        _ = self.lookup(caller) orelse return error.EnvNotFound;
+        const ops = self.env.line_ops orelse return error.NotAvailable;
+        ops.notify(ops.ctx, line);
+    }
+
     /// unmaskRouted unmasks any IRQ whose wake word is `phys`. An environment
     /// about to park on a bound word calls it, so a driver that has just
     /// acknowledged its device lets the line fire again.
@@ -1782,9 +1806,16 @@ pub const Kernel = struct {
                         break;
                     },
                 }
-                if (recheck and self.watchChangedLocked(env, i, wait_ptr)) {
-                    wake_index = i;
-                    break;
+                if (recheck) {
+                    if (self.watchChangedLocked(env, i, wait_ptr)) {
+                        wake_index = i;
+                        break;
+                    }
+                    // A stale level interrupt can wake the word after the
+                    // driver already consumed the used entry and acknowledged
+                    // the device. The word did not move, so re-arm the routed
+                    // line; otherwise the next real completion stays masked.
+                    self.unmaskRouted(env.watchers[i].addr);
                 }
             }
             if (overflow) {
@@ -1883,7 +1914,9 @@ pub const Kernel = struct {
             return e;
         };
         if (env.vm.space.external) self.registerSpaceTables(env);
-        const server = try KernelServer.initWithAllocator(self.secret, id, buf[0..size], kernel_service.service(self), self.a);
+        const server = try self.a.create(KernelServer);
+        errdefer self.a.destroy(server);
+        server.* = try KernelServer.initWithAllocator(self.secret, id, buf[0..size], kernel_service.service(self), self.a);
         env.kernel = server;
         env.kernel_buf = buf;
         env.kernel_addr = addr;
@@ -1925,8 +1958,7 @@ pub const Kernel = struct {
     /// kernelServer returns the capability service attached to `id`, or null.
     pub fn kernelServer(self: *Kernel, id: ID) ?*KernelServer {
         const env = self.lookup(id) orelse return null;
-        if (env.kernel) |*server| return server;
-        return null;
+        return env.kernel;
     }
 
     /// mint seals `cap` for `id`: a token that identity's key opens. The key is
@@ -2041,7 +2073,7 @@ const VMEnv = struct {
     /// cap is the environment's single capability service. It is a singleton:
     /// an environment gets at most one, though the pipe may be mounted wherever
     /// the environment likes.
-    kernel: ?KernelServer = null,
+    kernel: ?*KernelServer = null,
     /// kernel_buf is the pipe memory behind `cap`, freed with the environment.
     kernel_buf: ?[]align(4096) u8 = null,
     /// kernel_addr is where `cap`'s pipe is mapped.

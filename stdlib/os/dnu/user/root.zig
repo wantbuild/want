@@ -13,6 +13,7 @@ const caps = svc.caps;
 const kernel = svc.kernel;
 const pagetable = svc.pagetable;
 const watch_svc = svc.watch;
+const devio_svc = svc.devio;
 const mem = svc.mem;
 const virtiofs = svc.virtiofs;
 const virtio = @import("dnu/dev").virtio;
@@ -178,6 +179,7 @@ const Services = struct {
 
     cap_ask: caps.proto.FixedClient(32) = undefined,
     pt_ask: pagetable.proto.FixedClient(32) = undefined,
+    devio_ask: devio_svc.proto.FixedClient(32) = undefined,
     wait_ask: kernel.wait_proto.FixedClient(512) = undefined,
     watch_client: watch_svc.Client = undefined,
     caps_client: kernel.Client = undefined,
@@ -214,12 +216,14 @@ const Services = struct {
             const pipe = dev.Pipe.init(queue_mem, &kernel.client_lanes) catch unreachable;
             self.cap_ask = caps.proto.FixedClient(32).initOn(pipe, kernel.cap_ask_base) catch unreachable;
             self.pt_ask = pagetable.proto.FixedClient(32).initOn(pipe, kernel.page_table_ask_base) catch unreachable;
+            self.devio_ask = devio_svc.proto.FixedClient(32).initOn(pipe, kernel.devio_ask_base) catch unreachable;
             self.wait_ask = kernel.wait_proto.FixedClient(512).initOn(pipe, kernel.wait_pipe_base + kernel.wait_ask_base) catch unreachable;
             const watch_view = dev.PipeView{ .pipe = pipe, .lane_offset = kernel.watch_lane_offset };
             self.watch_client = watch_svc.Client.init(watch_view);
             self.caps_client = kernel.Client.init(
                 self.cap_ask.service(),
                 self.pt_ask.service(),
+                self.devio_ask.service(),
                 self.wait_ask.service(),
                 pipe.lane(kernel.wait_pipe_base + kernel.wait_notify_lane),
                 watch_view,
@@ -304,12 +308,14 @@ const Services = struct {
         const pipe = dev.Pipe.init(queue, &kernel.client_lanes) catch unreachable;
         self.cap_ask = caps.proto.FixedClient(32).initOn(pipe, kernel.cap_ask_base) catch unreachable;
         self.pt_ask = pagetable.proto.FixedClient(32).initOn(pipe, kernel.page_table_ask_base) catch unreachable;
+        self.devio_ask = devio_svc.proto.FixedClient(32).initOn(pipe, kernel.devio_ask_base) catch unreachable;
         self.wait_ask = kernel.wait_proto.FixedClient(512).initOn(pipe, kernel.wait_pipe_base + kernel.wait_ask_base) catch unreachable;
         const watch_view = dev.PipeView{ .pipe = pipe, .lane_offset = kernel.watch_lane_offset };
         self.watch_client = watch_svc.Client.init(watch_view);
         self.caps_client = kernel.Client.init(
             self.cap_ask.service(),
             self.pt_ask.service(),
+            self.devio_ask.service(),
             self.wait_ask.service(),
             pipe.lane(kernel.wait_pipe_base + kernel.wait_notify_lane),
             watch_view,

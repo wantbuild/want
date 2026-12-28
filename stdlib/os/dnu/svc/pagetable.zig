@@ -1063,7 +1063,7 @@ pub const Server = struct {
 
     /// sealFrame seals a frame prefix as a memory capability.
     fn sealFrame(self: *const Server, prefix: cap.MemPrefix) Token {
-        const cap_token: Cap = .{ .target = .{ .shared = .{
+        const cap_token: Cap = .{ .target = .{ .frames = .{
             .prefix = prefix,
             .read = true,
             .write = true,
@@ -1086,7 +1086,7 @@ pub const Server = struct {
                 const m = req.data.ptnode_create;
                 const mem = try self.open(m.mem);
                 if (mem.tag != .mem) return error.CapDecryptFailed;
-                const info = try self.service.ptnode_create(mem.target.shared.prefix, m.count, m.level, m.frame_off);
+                const info = try self.service.ptnode_create(mem.target.frames.prefix, m.count, m.level, m.frame_off);
                 return .{ .ptnode_create = .{ .payload = self.sealPttNode(info), .err = .OK } };
             },
             .ptnode_destroy => {
@@ -1102,7 +1102,7 @@ pub const Server = struct {
                 if (node.tag != .ptnode) return error.CapDecryptFailed;
                 const frame = try self.open(m.frame);
                 if (frame.tag != .mem) return error.CapDecryptFailed;
-                try self.service.ptnode_put_entry(node.target.ptnode, m.index, m.slot, frame.target.shared.prefix, m.frame_off, m.prot);
+                try self.service.ptnode_put_entry(node.target.ptnode, m.index, m.slot, frame.target.frames.prefix, m.frame_off, m.prot);
                 return .{ .ptnode_put_entry = .{ .payload = {}, .err = .OK } };
             },
             .ptnode_put_range => {
@@ -1111,7 +1111,7 @@ pub const Server = struct {
                 if (node.tag != .ptnode) return error.CapDecryptFailed;
                 const frame = try self.open(m.frame);
                 if (frame.tag != .mem) return error.CapDecryptFailed;
-                try self.service.ptnode_put_range(node.target.ptnode, m.index, m.slot, frame.target.shared.prefix, m.frame_off, m.count, m.prot);
+                try self.service.ptnode_put_range(node.target.ptnode, m.index, m.slot, frame.target.frames.prefix, m.frame_off, m.count, m.prot);
                 return .{ .ptnode_put_range = .{ .payload = {}, .err = .OK } };
             },
             .ptnode_put_block => {
@@ -1120,7 +1120,7 @@ pub const Server = struct {
                 if (node.tag != .ptnode) return error.CapDecryptFailed;
                 const frame = try self.open(m.frame);
                 if (frame.tag != .mem) return error.CapDecryptFailed;
-                try self.service.ptnode_put_block(node.target.ptnode, m.index, m.slot, frame.target.shared.prefix, m.frame_off, m.level, m.prot);
+                try self.service.ptnode_put_block(node.target.ptnode, m.index, m.slot, frame.target.frames.prefix, m.frame_off, m.level, m.prot);
                 return .{ .ptnode_put_block = .{ .payload = {}, .err = .OK } };
             },
             .ptnode_put_index => {
@@ -1142,7 +1142,7 @@ pub const Server = struct {
                         // A block entry carries its level, so a `ptnode_get` of a
                         // block seals the whole block, not one page of it.
                         const log_size: u6 = @intCast(Space.PAGE_LOG_BYTES + 9 * @as(u32, info.level));
-                        const frame_cap: Cap = .{ .target = .{ .shared = .{
+                        const frame_cap: Cap = .{ .target = .{ .frames = .{
                             .prefix = .{ .start = @intCast(info.phys), .log_size = log_size },
                             .read = info.read,
                             .write = info.write,
@@ -1194,14 +1194,14 @@ pub const Server = struct {
                 const m = req.data.mem_size;
                 const frame = try self.open(m.frame);
                 if (frame.tag != .mem) return error.CapDecryptFailed;
-                return .{ .mem_size = .{ .payload = frame.target.shared.prefix.bytes(), .err = .OK } };
+                return .{ .mem_size = .{ .payload = frame.target.frames.prefix.bytes(), .err = .OK } };
             },
             .refcount => {
                 const m = req.data.refcount;
                 const frame = try self.open(m.frame);
                 if (frame.tag != .mem) return error.CapDecryptFailed;
-                if (!frame.target.shared.refcount) return error.PermissionDenied;
-                const count = try self.service.refcount(frame.target.shared.prefix);
+                if (!frame.target.frames.refcount) return error.PermissionDenied;
+                const count = try self.service.refcount(frame.target.frames.prefix);
                 return .{ .refcount = .{ .payload = count, .err = .OK } };
             },
             .getSpan => {

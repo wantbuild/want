@@ -15,6 +15,7 @@ const launcher = @import("dnu/launch");
 const cap = svc.cap;
 const pagetable = svc.pagetable;
 const kernel = svc.kernel;
+const devio = svc.devio;
 
 /// ID identifies an environment.
 pub const ID = cap.Identity;
@@ -70,6 +71,7 @@ pub const Client = struct {
             .cap = svc.cap.Service.init(self, &cap_vtable),
             .page_table = pagetable.Service.init(self, &pt_vtable),
             .watch = svc.watch.Handler.init(self, &watch_vtable),
+            .devio = devio.Service.init(self, &devio_vtable),
             .async = kernel.AsyncService.init(self, &async_vtable),
             .ctx = self,
             .vtable = &kernel_vtable,
@@ -144,7 +146,7 @@ pub const Client = struct {
         const self = selfOf(ctx);
         switch (c.tag) {
             .mem => {
-                const minted = try self.mintRun(c.target.shared.prefix.start, c.target.shared.prefix.bytes());
+                const minted = try self.mintRun(c.target.frames.prefix.start, c.target.frames.prefix.bytes());
                 return self.client.cap.transfer(self.io, minted.tok, id);
             },
             // The launcher only ever passes a ptnode it already created, so
@@ -211,7 +213,6 @@ pub const Client = struct {
         .destroy = notAvailDestroy,
         .setState = setState,
         .getState = getState,
-        .irq_bind = notAvailIrq,
         .get_root = notAvailNode,
         .set_root = notAvailSetRoot,
         .currentSlice = notAvailSlice,
@@ -281,7 +282,18 @@ pub const Client = struct {
     fn notAvailDestroy(_: ?*anyopaque, _: ID, _: ID) cap.Error!cap.MemPrefix {
         return error.NotAvailable;
     }
-    fn notAvailIrq(_: ?*anyopaque, _: ID, _: u32, _: u64) cap.Error!void {
+    const devio_vtable: devio.Service.VTable = .{
+        .bind = notAvailDevioBind,
+        .unbind = notAvailDevioUnbind,
+        .notify = notAvailDevioNotify,
+    };
+    fn notAvailDevioBind(_: ?*anyopaque, _: ID, _: devio.Line, _: u64) cap.Error!void {
+        return error.NotAvailable;
+    }
+    fn notAvailDevioUnbind(_: ?*anyopaque, _: ID, _: devio.Line) cap.Error!void {
+        return error.NotAvailable;
+    }
+    fn notAvailDevioNotify(_: ?*anyopaque, _: ID, _: devio.Line, _: u32) cap.Error!void {
         return error.NotAvailable;
     }
     fn notAvailSetRoot(_: ?*anyopaque, _: ID, _: ID, _: cap.PttNode) cap.Error!void {
