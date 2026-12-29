@@ -1332,7 +1332,6 @@ const scenario_va: u64 = 0x6_0000_0000;
 const stack_top: u64 = 0x2_0000_0000;
 const stack_len: u64 = 8 << 20;
 const dnu_fs_off: u32 = 1048576;
-const dnu_fs_len: u32 = 2107024;
 const dnu_http_off: u32 = 3158016;
 const dnu_http_len: u32 = 2101248;
 
@@ -1454,13 +1453,7 @@ fn sandboxConfig(alloc: std.mem.Allocator, guest_path: []const u8, argv: []const
         argv_len: u32,
         env_off: u32,
         env_len: u32,
-        fs_queue_off: u32,
-        fs_queue_len: u32,
-        net_queue_off: u32,
-        net_queue_len: u32,
     };
-    const queue_off: u32 = 0x100000;
-    const queue_len: u32 = 2107024;
     const header_len: u32 = @sizeOf(Config);
     const path_len: u32 = @intCast(guest_path.len);
     var argv_buf: std.ArrayList(u8) = .empty;
@@ -1486,10 +1479,6 @@ fn sandboxConfig(alloc: std.mem.Allocator, guest_path: []const u8, argv: []const
         .argv_len = @intCast(argv_buf.items.len),
         .env_off = env_off,
         .env_len = @intCast(env_buf.items.len),
-        .fs_queue_off = queue_off,
-        .fs_queue_len = queue_len,
-        .net_queue_off = 0,
-        .net_queue_len = 0,
     };
     var cfg: std.ArrayList(u8) = .empty;
     errdefer cfg.deinit(alloc);
@@ -1563,23 +1552,20 @@ test "vm.amd64_u runs a Go guest and captures its output" {
     try std.testing.expectEqualStrings("sum=999000\n", out);
 }
 
-/// sandboxConfig builds the `dnu/user/sandbox` scenario blob: the magic and
-/// version, then the fs and http region offsets and lengths, all little-endian.
-/// It mirrors `stdlib/os/dnu/user/sandbox.zig`'s `Config`.
-fn dnuSandboxConfig(alloc: std.mem.Allocator, fs_off: u32, fs_len: u32, http_off: u32, http_len: u32) ![]u8 {
+/// dnuSandboxConfig builds the `dnu/user/sandbox` scenario blob: the magic and
+/// version, then the http region offset and length, all little-endian. The
+/// root filesystem comes from the tagged launch handoff. It mirrors
+/// `stdlib/os/dnu/user/sandbox.zig`'s `Config`.
+fn dnuSandboxConfig(alloc: std.mem.Allocator, http_off: u32, http_len: u32) ![]u8 {
     const Config = extern struct {
         magic: u32,
         version: u32,
-        fs_off: u32,
-        fs_len: u32,
         http_off: u32,
         http_len: u32,
     };
     const cfg = Config{
         .magic = 0x4e554448, // "HDUN"
         .version = 1,
-        .fs_off = fs_off,
-        .fs_len = fs_len,
         .http_off = http_off,
         .http_len = http_len,
     };
@@ -1617,7 +1603,7 @@ test "vm.amd64_u runs a dnu guest over the fs and http devices" {
     const lower = try importTmpFile(io, alloc, rw.wo(), tmp.dir, "lower");
     defer lower.deinit(alloc);
 
-    const config = try dnuSandboxConfig(alloc, dnu_fs_off, dnu_fs_len, dnu_http_off, dnu_http_len);
+    const config = try dnuSandboxConfig(alloc, dnu_http_off, dnu_http_len);
     defer alloc.free(config);
     const outcome = (try runDnuGuest(&system, io, alloc, rw.ro(), rw.wo(), "httpguest-amd64", config, lower, port)) orelse return error.SkipZigTest;
     defer deinitOutcome(alloc, outcome);
@@ -1662,7 +1648,7 @@ test "vm.amd64_u runs the github upload guest over the http device" {
     const lower = try importTmpFile(io, alloc, rw.wo(), tmp.dir, "lower");
     defer lower.deinit(alloc);
 
-    const config = try dnuSandboxConfig(alloc, dnu_fs_off, dnu_fs_len, dnu_http_off, dnu_http_len);
+    const config = try dnuSandboxConfig(alloc, dnu_http_off, dnu_http_len);
     defer alloc.free(config);
     const outcome = (try runDnuGuest(&system, io, alloc, rw.ro(), rw.wo(), "github-guest-amd64", config, lower, port)) orelse return error.SkipZigTest;
     defer deinitOutcome(alloc, outcome);
@@ -1742,7 +1728,7 @@ test "vm.amd64_u runs the cloudflare deploy guest over the http device" {
     const lower = try importTmpFile(io, alloc, rw.wo(), tmp.dir, "lower");
     defer lower.deinit(alloc);
 
-    const config = try dnuSandboxConfig(alloc, dnu_fs_off, dnu_fs_len, dnu_http_off, dnu_http_len);
+    const config = try dnuSandboxConfig(alloc, dnu_http_off, dnu_http_len);
     defer alloc.free(config);
     const outcome = (try runDnuGuest(&system, io, alloc, rw.ro(), rw.wo(), "cloudflare-guest-amd64", config, lower, port)) orelse return error.SkipZigTest;
     defer deinitOutcome(alloc, outcome);

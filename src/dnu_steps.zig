@@ -136,22 +136,21 @@ pub fn add(
         // httpguest is a sandbox-root guest, installed by the httpguest_* steps
         // below; it is not a testinit scenario.
         if (std.mem.eql(u8, stem, "httpguest")) continue;
-        const guest = b.addExecutable(.{
-            .name = b.fmt("faayn-riscv-{s}", .{stem}),
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(b.pathJoin(&.{ guest_dir, b.fmt("{s}.zig", .{stem}) })),
-                .target = faayn_user_target,
-                .optimize = .ReleaseSmall,
-                .imports = &.{
-                    .{ .name = "dnu/user", .module = user },
-                    .{ .name = "dnu/svc", .module = svc },
-                    .{ .name = "dnu/boot", .module = boot_mod },
-                    .{ .name = "dnu/launch", .module = launch_mod },
-                    .{ .name = "linuxemu", .module = linuxemu },
-                    .{ .name = "linux_guest", .module = linux_guest },
-                },
-            }),
-        });
+        const guest = addWrappedGuest(
+            b,
+            b.fmt("faayn-riscv-{s}", .{stem}),
+            b.pathJoin(&.{ guest_dir, b.fmt("{s}.zig", .{stem}) }),
+            faayn_user_target,
+            user,
+            &.{
+                .{ .name = "dnu/user", .module = user },
+                .{ .name = "dnu/svc", .module = svc },
+                .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
+                .{ .name = "linuxemu", .module = linuxemu },
+                .{ .name = "linux_guest", .module = linux_guest },
+            },
+        );
         guest_steps.append(b.allocator, &guest.step) catch @panic("OOM");
         _ = guest_wf.addCopyFile(guest.getEmittedBin(), stem);
         guest_module_source.appendSlice(b.allocator, b.fmt("pub const {s} = @embedFile(\"{s}\");\n", .{ stem, stem })) catch @panic("OOM");
@@ -553,22 +552,21 @@ pub fn add(
         // httpguest is a sandbox-root guest, installed by the httpguest_* steps
         // below; it is not a testinit scenario.
         if (std.mem.eql(u8, stem, "httpguest")) continue;
-        const guest = b.addExecutable(.{
-            .name = b.fmt("faayn-amd64-{s}", .{stem}),
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(b.pathJoin(&.{ guest_dir, b.fmt("{s}.zig", .{stem}) })),
-                .target = amd64_user_target,
-                .optimize = .ReleaseSmall,
-                .imports = &.{
-                    .{ .name = "dnu/user", .module = user },
-                    .{ .name = "dnu/svc", .module = svc },
-                    .{ .name = "dnu/boot", .module = boot_mod },
-                    .{ .name = "dnu/launch", .module = launch_mod },
-                    .{ .name = "linuxemu", .module = linuxemu_amd64 },
-                    .{ .name = "linux_guest", .module = linux_guest_amd64 },
-                },
-            }),
-        });
+        const guest = addWrappedGuest(
+            b,
+            b.fmt("faayn-amd64-{s}", .{stem}),
+            b.pathJoin(&.{ guest_dir, b.fmt("{s}.zig", .{stem}) }),
+            amd64_user_target,
+            user,
+            &.{
+                .{ .name = "dnu/user", .module = user },
+                .{ .name = "dnu/svc", .module = svc },
+                .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
+                .{ .name = "linuxemu", .module = linuxemu_amd64 },
+                .{ .name = "linux_guest", .module = linux_guest_amd64 },
+            },
+        );
         guest_steps.append(b.allocator, &guest.step) catch @panic("OOM");
         _ = amd64_guest_wf.addCopyFile(guest.getEmittedBin(), stem);
         amd64_guest_source.appendSlice(b.allocator, b.fmt("pub const {s} = @embedFile(\"{s}\");\n", .{ stem, stem })) catch @panic("OOM");
@@ -611,20 +609,19 @@ pub fn add(
     for (guest_stems.items) |stem| {
         if (std.mem.eql(u8, stem, "prog13")) continue;
         if (std.mem.eql(u8, stem, "httpguest")) continue;
-        const guest = b.addExecutable(.{
-            .name = b.fmt("faayn-arm64-{s}", .{stem}),
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(b.pathJoin(&.{ guest_dir, b.fmt("{s}.zig", .{stem}) })),
-                .target = arm64_user_target,
-                .optimize = .ReleaseSmall,
-                .imports = &.{
-                    .{ .name = "dnu/user", .module = user },
-                    .{ .name = "dnu/svc", .module = svc },
-                    .{ .name = "dnu/boot", .module = boot_mod },
-                    .{ .name = "dnu/launch", .module = launch_mod },
-                },
-            }),
-        });
+        const guest = addWrappedGuest(
+            b,
+            b.fmt("faayn-arm64-{s}", .{stem}),
+            b.pathJoin(&.{ guest_dir, b.fmt("{s}.zig", .{stem}) }),
+            arm64_user_target,
+            user,
+            &.{
+                .{ .name = "dnu/user", .module = user },
+                .{ .name = "dnu/svc", .module = svc },
+                .{ .name = "dnu/boot", .module = boot_mod },
+                .{ .name = "dnu/launch", .module = launch_mod },
+            },
+        );
         guest_steps.append(b.allocator, &guest.step) catch @panic("OOM");
         _ = arm64_guest_wf.addCopyFile(guest.getEmittedBin(), stem);
         arm64_guest_source.appendSlice(b.allocator, b.fmt("pub const {s} = @embedFile(\"{s}\");\n", .{ stem, stem })) catch @panic("OOM");
@@ -925,6 +922,46 @@ pub fn add(
         .cloudflare_guest_amd64 = &install_cloudflare_guest_amd64.step,
         .pipeguest_amd64 = &install_pipeguest_amd64.step,
     };
+}
+
+/// addWrappedGuest builds a guest executable whose root sets the freestanding
+/// std hooks the `dnu/user` filesystem adapter needs (`std_options_cwd` and
+/// the path limits `std.Io.Dir` asks the root for), then imports the guest
+/// program as a module so its own declarations and entrypoint exports run.
+fn addWrappedGuest(
+    b: *std.Build,
+    name: []const u8,
+    source_path: []const u8,
+    target: std.Build.ResolvedTarget,
+    user_mod: *std.Build.Module,
+    imports: []const std.Build.Module.Import,
+) *std.Build.Step.Compile {
+    const guest_mod = b.createModule(.{
+        .root_source_file = b.path(source_path),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .imports = imports,
+    });
+    const root_name = b.fmt("{s}_root.zig", .{name});
+    const root_src = std.fmt.allocPrint(b.allocator,
+        \\pub const std_options: @import("std").Options = .{{ .page_size_min = 4096, .page_size_max = 4096 }};
+        \\pub const std_options_cwd = @import("dnu/user").cwd;
+        \\pub const os = @import("dnu/user").os;
+        \\comptime {{ _ = @import("guest"); }}
+        \\
+    , .{}) catch @panic("OOM");
+    const root_wf = b.addWriteFiles();
+    const root_file = root_wf.add(root_name, root_src);
+    const root_mod = b.createModule(.{
+        .root_source_file = root_file,
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .imports = &.{
+            .{ .name = "guest", .module = guest_mod },
+            .{ .name = "dnu/user", .module = user_mod },
+        },
+    });
+    return b.addExecutable(.{ .name = name, .root_module = root_mod });
 }
 
 /// guestLessThan orders the guest program stems so the build is deterministic.

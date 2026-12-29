@@ -5,6 +5,30 @@ const svc = @import("dnu/svc");
 /// TAG_SVC_CAP is the tag that marks a pipe mount as the capability service's
 /// queue; the launcher attaches ID 1's capability server at its `dst`.
 pub const TAG_SVC_CAP = "dnu/svc/cap";
+/// TAG_SVC_VIRTIOFS marks a mount whose region is a virtio-fs service. The
+/// tag carries the device-visible physical base after a colon, in hex:
+/// `dnu/svc/virtiofs:<phys>`. The mount's `dst` and `len` name the guest
+/// mapping, so the tag carries only what the handoff source does not already
+/// expose to the service side. The parser and formatter live beside this
+/// definition so both ends agree on the wire form.
+pub const TAG_SVC_VIRTIOFS = "dnu/svc/virtiofs";
+
+/// parseVirtiofsTag returns the physical base encoded in a virtio-fs service
+/// tag, or null when `tag` is not a virtio-fs tag or is malformed.
+pub fn parseVirtiofsTag(tag: []const u8) ?u64 {
+    if (!std.mem.startsWith(u8, tag, TAG_SVC_VIRTIOFS)) return null;
+    const rest = tag[TAG_SVC_VIRTIOFS.len..];
+    if (rest.len < 2 or rest[0] != ':') return null;
+    var hex = rest[1..];
+    if (hex.len >= 2 and hex[0] == '0' and (hex[1] == 'x' or hex[1] == 'X')) hex = hex[2..];
+    if (hex.len == 0 or hex.len > 16) return null;
+    return std.fmt.parseInt(u64, hex, 16) catch null;
+}
+
+/// virtiofsTag allocates the canonical service tag carrying `phys`.
+pub fn virtiofsTag(a: std.mem.Allocator, phys: u64) ![]u8 {
+    return std.fmt.allocPrint(a, "{s}:{x}", .{ TAG_SVC_VIRTIOFS, phys });
+}
 /// TAG_CAP_MEM and TAG_CAP_COMPUTE tag the capability runs the launcher fills: the
 /// memory the first process owns and the per-core compute slices. A child
 /// filters its handoff mounts by these to find its raw resources.

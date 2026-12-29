@@ -16,11 +16,11 @@ const watch_svc = svc.watch;
 const devio_svc = svc.devio;
 const mem = svc.mem;
 const virtiofs = svc.virtiofs;
-const virtio = @import("dnu/dev").virtio;
 const time = svc.time;
 const socket = svc.socket;
 const bytestream = svc.bytestream;
 const launch = @import("dnu/launch");
+const fs_mod = @import("fs.zig");
 /// Launcher is the userspace `svc.kernel.Service` adapter `spawn` drives.
 pub const Launcher = @import("Launcher.zig");
 
@@ -93,9 +93,6 @@ pub const Init = struct {
     /// pipe for it. Its buffers must be memory the program owns: it grants them
     /// to the service through the same capability client the heap uses.
     socket: ?*socket.Client = null,
-    /// fs is the virtio-fs driver, when `Config.fs_queue` named a mount region
-    /// for it.
-    fs: ?*virtiofs.Client = null,
     /// stderr is the console writer, when `Config.console_queue` named a pipe
     /// for it: buffered, and the same sink `io.lockStderr` logs into. It is null
     /// when the program has no console, in which case logging is discarded.
@@ -133,11 +130,6 @@ pub const Config = struct {
     random_queue: ?[]const u8 = null,
     /// socket_queue is the queue memory of the socket service pipe.
     socket_queue: ?[]const u8 = null,
-    /// fs_queue is a virtio-fs mount region (the request ring followed by the
-    /// request and response buffers); fs_base is its guest physical base, which
-    /// the device-visible descriptor addresses are relative to.
-    fs_queue: ?[]u8 = null,
-    fs_base: u64 = 0,
     /// console_queue is the queue memory of the console's bytestream lane.
     console_queue: ?[]const u8 = null,
     /// futex_spin_ns is how long a futex wait polls the user word before the
@@ -175,7 +167,7 @@ const Services = struct {
     io: std.Io = undefined,
     alloc: std.mem.Allocator = std.mem.Allocator.failing,
     sock: ?*socket.Client = null,
-    fs: ?*virtiofs.Client = null,
+    fs_adapter: fs_mod.Fs = undefined,
 
     cap_ask: caps.proto.FixedClient(32) = undefined,
     pt_ask: pagetable.proto.FixedClient(32) = undefined,
@@ -277,23 +269,6 @@ const Services = struct {
             self.socket_ask.pipe.waiter = self.io_state.waiter();
             self.sock = &self.socket_client;
         }
-        if (config.fs_queue) |region| {
-            // The client's request/response buffers are large, so keep it on
-            // the heap the services above built. The device is another process,
-            // so the driver polls instead of parking on a futex.
-            const client = self.alloc.create(virtiofs.Client) catch exit(0xee);
-            const queue = virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch exit(0xee);
-            client.* = virtiofs.Client.init(
-                queue,
-                virtiofs.Layout.req(region),
-                virtiofs.Layout.resp(region),
-                virtiofs.Layout.reqAddr(config.fs_base),
-                virtiofs.Layout.respAddr(config.fs_base),
-            );
-            client.same_process = false;
-            client.start(self.io) catch exit(0xee);
-            self.fs = client;
-        }
     }
 
     /// wireBoot builds the capability client ID 1 gets from the tagged cap
@@ -321,8 +296,49 @@ const Services = struct {
             watch_view,
         );
         self.io = initIO(&self.io_state, .{ .caps = &self.caps_client, .watch = &self.watch_client });
+        self.wireVirtiofs(&config);
+    }
+
+    /// wireVirtiofs finds the handoff's root virtio-fs service tag and wires
+    /// it both as the raw client and as `std.Io`'s filesystem. A missing,
+    /// malformed, or failing region leaves the filesystem methods failing.
+    fn wireVirtiofs(self: *Services, handoff: *const launch.Handoff) void {
+        const region = launch.findVirtiofs(handoff) orelse return;
+        const bytes = @as([*]u8, @ptrFromInt(region.dst))[0..@intCast(region.bytes)];
+        fs_mod.Fs.init(&self.fs_adapter, bytes, region.phys) catch return;
+        self.fs_adapter.start(self.io) catch return;
+        self.io_state.fs = &self.fs_adapter;
     }
 };
+
+/// os carries the path limits `std.Io.Dir` asks the program root for on a
+/// freestanding target. A guest that uses directory paths or iteration can
+/// declare `pub const os = user.os;` beside its `std_options`.
+pub const os = struct {
+    pub const PATH_MAX: usize = 4096;
+    pub const NAME_MAX: usize = 255;
+};
+
+/// cwd is the `std_options_cwd` hook a freestanding dnu guest can declare so
+/// `std.Io.Dir.cwd()` works without a `std.posix.AT` table. On a target with
+/// real integer handles it is the usual fd `-100`; on a freestanding target
+/// both `Dir` and `File` handles are zero-sized and the adapter tracks the
+/// active handle itself.
+pub fn cwd() std.Io.Dir {
+    if (comptime @sizeOf(std.Io.Dir.Handle) == 0) return .{ .handle = {} };
+    return .{ .handle = @intCast(-100) };
+}
+
+/// virtiofsClient returns the virtio-fs client the entry tag-wired, or null
+/// when no valid service tag was present. It lets a boot-root program (the
+/// sandbox and linuxemu) reuse the already-initialized service instead of
+/// resetting its ring with a second client.
+pub fn virtiofsClient(io: std.Io) ?*virtiofs.Client {
+    const userdata = io.userdata orelse return null;
+    const st: *IO = @ptrCast(@alignCast(userdata));
+    const attached = st.fs orelse return null;
+    return &attached.vfs;
+}
 
 /// begin generates the entry and the thunk it jumps to.
 ///
@@ -378,7 +394,6 @@ fn entryFor(comptime main: *const Main, comptime is_boot: bool) type {
                     .io = services.io,
                     .alloc = services.alloc,
                     .socket = services.sock,
-                    .fs = services.fs,
                     .stderr = services.io_state.stderrWriter(),
                     .caps = if (config.caps_queue != null) &services.caps_client else null,
                 }) catch |err| exit(@intFromError(err));
@@ -469,4 +484,19 @@ test "spawn is reachable for userspace launchers" {
     // rotting: it is the only caller of `Launcher`.
     _ = &spawn;
     _ = &Launcher.Client.fromClient;
+}
+
+test "virtio-fs service tags round trip" {
+    const a = std.testing.allocator;
+    const tag = try launch.virtiofsTag(a, 0x1234_5000);
+    defer a.free(tag);
+    try std.testing.expectEqualStrings("dnu/svc/virtiofs:12345000", tag);
+    try std.testing.expectEqual(@as(?u64, 0x1234_5000), launch.parseVirtiofsTag(tag));
+    try std.testing.expectEqual(@as(?u64, null), launch.parseVirtiofsTag("dnu/svc/virtiofs"));
+    try std.testing.expectEqual(@as(?u64, null), launch.parseVirtiofsTag("dnu/svc/virtiofs:"));
+    try std.testing.expectEqual(@as(?u64, null), launch.parseVirtiofsTag("dnu/svc/virtiofs:xyz"));
+}
+
+test "fs adapter surface compiles" {
+    std.testing.refAllDecls(fs_mod);
 }

@@ -23,11 +23,9 @@ str   = (#import "core:strings")
 // B32-only, so the total is spelled as a literal that must move with the parts.
 .httpLen     = (B64 2101248)
 
-// Sandbox region layout. The guest reads the same offsets from `sandbox.Config`
-// (`stdlib/os/dnu/user/sandbox.zig`), and the fs length is the executor's
-// virtiofs `Layout.total`. Keep the four in step.
-.fsOff       = (B32 1048576)
-.fsLen       = (B32 2107024)
+// Sandbox region layout. The guest reads the HTTP region from
+// `sandbox.Config` (`stdlib/os/dnu/user/sandbox.zig`). The root filesystem is
+// found through its launch handoff service tag instead of a config offset.
 // httpOff is page-aligned (4 KiB) just past the fs region. The boot maps whole
 // pages, so a region whose base is not page-aligned would appear at a physical
 // base offset by its in-page offset, which the device does not share.
@@ -52,9 +50,9 @@ str   = (#import "core:strings")
 })
 
 /// mkConfig is the sandbox config blob the guest reads: the magic, version,
-/// and the four region offsets and lengths, little-endian.
-mkConfig = \(fs_off: B32, fs_len: B32, http_off: B32, http_len: B32) String {
-	(str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 "" configMagic) configVer) fs_off) fs_len) http_off) http_len)
+/// and the HTTP region offset and length, little-endian.
+mkConfig = \(http_off: B32, http_len: B32) String {
+	(str.appendB32 (str.appendB32 (str.appendB32 (str.appendB32 "" configMagic) configVer) http_off) http_len)
 }
 
 /// Image is a dnu guest image: the ELF to run and the mounts (the config blob
@@ -83,7 +81,7 @@ mkConfig = \(fs_off: B32, fs_len: B32, http_off: B32, http_len: B32) String {
 .sandboxImage = \(sb: Sandbox) Image {
 	lower = sb.lower
 	http  = sb.http
-	cfg_mount = (vm.Mount {.dst = vm.scenarioPrefix .src = (vm.MountBackend {.bytes_ro = (mkConfig fsOff fsLen httpOff httpCfgLen)})})
+	cfg_mount = (vm.Mount {.dst = vm.scenarioPrefix .src = (vm.MountBackend {.bytes_ro = (mkConfig httpOff httpCfgLen)})})
 	fs_mount = (#match (#which lower) {
 		1 => (fsMount fsPrefix (lower 1)),
 		_ => (fsMountEmpty fsPrefix),

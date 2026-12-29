@@ -17,12 +17,11 @@ str   = (#import "core:strings")
 
 // linuxemu's config v2 magic ("SBNX"), version, and mount-region layout. Each
 // mount service region is a 4 MiB guest mapping at a 1 MiB + i*4 MiB offset
-// into the scenario window; linuxemu's ConfigMount carries a fixed 128-byte
-// NUL-padded guest mount path followed by queue_off and queue_len.
+// into the scenario window, identified in the launch handoff by its
+// virtio-fs service tag. linuxemu's ConfigMount carries only the fixed
+// 128-byte NUL-padded guest mount path.
 .linuxMagic      = (B32 1481523795)
 .linuxVersion    = (B32 2)
-.linuxFsLen      = (B32 2107024)
-.linuxFsOffsets  = ((#List B32) [1048576, 5242880, 9437184, 13631488, 17825792, 22020096, 26214400, 30408704, 34603008, 38797312, 42991616, 47185920, 51380224, 55574528, 59768832, 63963136])
 .linuxFsPrefixes = ((#List vm.MemPrefix) [
 	(vm.MemPrefix {
 		.log_size = 22
@@ -154,17 +153,14 @@ padMountPath = \(s: String) String {
 	(padToLen s (B32 128))
 }
 
-mkMountRec = \(m: LinuxMount, i: B32) String {
-	path = (padMountPath m.path)
-	off  = (#listslot linuxFsOffsets i)
-
-	(str.appendB32 (str.appendB32 path off) linuxFsLen)
+mkMountRec = \(m: LinuxMount) String {
+	(padMountPath m.path)
 }
 
 mkMountsFrom = \(mounts: (#List LinuxMount), i: B32, n: B32, acc: String) String {
 	(#match i {
 		n => acc,
-		_ => (#apply self ((#Product (#List LinuxMount) B32 B32 String) {mounts, (#add i 1), n, (#concat acc (mkMountRec (mounts i) i))})),
+		_ => (#apply self ((#Product (#List LinuxMount) B32 B32 String) {mounts, (#add i 1), n, (#concat acc (mkMountRec (mounts i)))})),
 	})
 }
 

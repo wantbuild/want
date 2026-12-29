@@ -315,8 +315,12 @@ pub const Executor = struct {
                     try upper_dirs.append(alloc, dir);
                     try overlays.append(alloc, try overlay_mod.Overlay.init(jc.allocator, io, ro, fsLower(fs), dir));
                     const len = virtiofs.Layout.total;
+                    const pages: u32 = @intCast(std.mem.alignForward(u64, len, boot.page_bytes) / boot.page_bytes);
                     dev_phys = std.mem.alignForward(u64, dev_phys, boot.page_bytes);
-                    try mounts.append(alloc, .{ .dst = dst, .len = @intCast(len / boot.page_bytes), .src = .{ .dev_virtio = .{ .phys = @intCast(dev_phys), .pages = @intCast(len / boot.page_bytes) } } });
+                    const tag = try launch.virtiofsTag(alloc, @intCast(dev_phys));
+                    const tags = try alloc.alloc([]const u8, 1);
+                    tags[0] = tag;
+                    try mounts.append(alloc, .{ .dst = dst, .len = pages, .src = .{ .dev_virtio = .{ .phys = @intCast(dev_phys), .pages = pages } }, .tags = tags });
                     try vfs_phys.append(alloc, .{ .phys = dev_phys });
                     dev_phys += std.mem.alignForward(u64, len, boot.page_bytes);
                 },

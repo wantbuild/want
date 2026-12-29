@@ -21,20 +21,14 @@ const resp_queue_len: u32 = 16;
 
 fn main(init: user.Init) !void {
     var stderr = init.stderr;
-    // init.fs is a raw virtio-fs driver; linuxemu's syscall layer wants the
-    // POSIX adapter over it.
-    var fs_client: ?*linuxemu.posix.Client = null;
-    if (init.fs) |vfs| {
-        const p = init.alloc.create(linuxemu.posix.Client) catch user.exit(0xee);
-        p.* = linuxemu.posix.Client.init(init.alloc, init.io, vfs) catch user.exit(0xee);
-        fs_client = p;
-    }
+    // The scenario has no tagged virtio-fs service; the emulator's Linux
+    // guest runs with no mounted filesystem.
     var linux = linuxemu.Linux.init(
         init.caps orelse user.exit(0xee),
         init.io,
         init.alloc,
         if (stderr) |*w| w else null,
-        fs_client,
+        null,
         .{
             .req_queue_len = req_queue_len,
             .resp_queue_len = resp_queue_len,

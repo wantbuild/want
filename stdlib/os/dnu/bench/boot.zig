@@ -39,10 +39,6 @@ const ConfigV1 = extern struct {
     argv_len: u32,
     env_off: u32,
     env_len: u32,
-    fs_queue_off: u32,
-    fs_queue_len: u32,
-    net_queue_off: u32,
-    net_queue_len: u32,
 };
 
 const Patch = struct { slot: usize, off: u64, len: u64 };
@@ -178,10 +174,14 @@ fn runOnce(io: std.Io, backing: std.mem.Allocator, guest: Guest, backend: Backen
         dev_phys = std.mem.alignForward(u64, cfg.scenario_addr + page_bytes, page_bytes);
         const dev_pages: u32 = @intCast((virtiofs.Layout.total + page_bytes - 1) / page_bytes);
         if (dev_phys + @as(u64, dev_pages) * page_bytes > cfg.arena_start) return error.ScenarioTooLarge;
+        const fs_tag = try launch_mod.virtiofsTag(a, dev_phys);
+        const fs_tags = try a.alloc([]const u8, 1);
+        fs_tags[0] = fs_tag;
         try mounts.append(a, .{
             .dst = scenario_va + dnu_fs_off,
             .len = dev_pages,
             .src = .{ .dev_virtio = .{ .phys = dev_phys, .pages = dev_pages } },
+            .tags = fs_tags,
         });
     }
     try mounts.append(a, .{
@@ -387,10 +387,6 @@ fn sandboxConfig(a: std.mem.Allocator, guest_path: []const u8, argv: []const []c
         .argv_len = @intCast(argv_buf.items.len),
         .env_off = env_off,
         .env_len = @intCast(env_buf.items.len),
-        .fs_queue_off = dnu_fs_off,
-        .fs_queue_len = @intCast(virtiofs.Layout.total),
-        .net_queue_off = 0,
-        .net_queue_len = 0,
     };
     var cfg: std.ArrayList(u8) = .empty;
     errdefer cfg.deinit(a);

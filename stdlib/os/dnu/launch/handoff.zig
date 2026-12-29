@@ -303,3 +303,30 @@ pub fn findSource(h: *const Handoff, kind: Handoff.Mount.SourceType) ?Handoff.Mo
     }
     return null;
 }
+
+/// VirtiofsRegion is one virtio-fs service region found in a handoff: the
+/// guest mapping (`dst` and `bytes`) and the device-visible physical base from
+/// the service tag.
+pub const VirtiofsRegion = struct {
+    dst: u64,
+    bytes: u64,
+    phys: u64,
+};
+
+/// virtiofsRegion returns the region `m` describes when it carries a valid
+/// virtio-fs service tag, or null.
+pub fn virtiofsRegion(m: Handoff.Mount) ?VirtiofsRegion {
+    for (m.tags.slice()) |t| {
+        const phys = image.parseVirtiofsTag(t.slice()) orelse continue;
+        return .{ .dst = m.dst, .bytes = @as(u64, m.len) * page_bytes, .phys = phys };
+    }
+    return null;
+}
+
+/// findVirtiofs returns the first virtio-fs service region in `h`, or null.
+pub fn findVirtiofs(h: *const Handoff) ?VirtiofsRegion {
+    for (h.mounts.slice()) |m| {
+        if (virtiofsRegion(m)) |r| return r;
+    }
+    return null;
+}

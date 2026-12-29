@@ -53,11 +53,6 @@ pub const ConfigV1 = extern struct {
     argv_len: u32,
     env_off: u32,
     env_len: u32,
-    /// fs_queue_off/len name the one filesystem service region.
-    fs_queue_off: u32,
-    fs_queue_len: u32,
-    net_queue_off: u32 = 0,
-    net_queue_len: u32 = 0,
 };
 
 /// ConfigV2 is the multi-mount sandbox config: a mount table plus a console
@@ -84,11 +79,10 @@ pub const ConfigV2 = extern struct {
 
 /// ConfigMount is one filesystem mount in the version-2 config. The guest
 /// mount path is NUL-padded to a fixed width so the config needs no second
-/// offset table and stays easy to build from Spore.
+/// offset table and stays easy to build from Spore. The service region itself
+/// is matched from the launch handoff's virtio-fs tags, in mount order.
 pub const ConfigMount = extern struct {
     path: [128]u8,
-    queue_off: u32,
-    queue_len: u32,
 };
 
 /// mountPath returns the NUL-terminated path of a wire mount record.
@@ -160,27 +154,36 @@ fn main(init: user.Init) !void {
     const alloc = router.allocator();
 
     // Each mount is a virtio-fs device region the sandbox host serves over the
-    // shared RAM. The device is another process, so the driver polls the used
-    // ring instead of parking on a futex the device cannot reach.
+    // shared RAM, found by the service tag on its handoff mount in task order.
+    var regions: [max_mounts]launch.VirtiofsRegion = undefined;
+    var region_count: usize = 0;
+    for (boot_cfg.mounts.slice()) |m| {
+        const r = launch.virtiofsRegion(m) orelse continue;
+        if (region_count == regions.len) break;
+        regions[region_count] = r;
+        region_count += 1;
+    }
+    const attached = user.virtiofsClient(init.io);
     const mounts = alloc.alloc(linuxemu.FsMount, max_mounts) catch user.exit(0xee);
     var mount_count: usize = 0;
     var root_client: ?*posix.Client = null;
 
     if (cfg_version.* == 1) {
-        if (cfg_v1.fs_queue_len == 0) user.exit(0xe1);
-        const c = makeFsClient(init, boot_cfg, alloc, scenario_va + cfg_v1.fs_queue_off, cfg_v1.fs_queue_len) orelse user.exit(0xe2);
+        if (region_count == 0) user.exit(0xe1);
+        const c = makeFsClient(init, alloc, regions[0], attached) orelse user.exit(0xe2);
         mounts[0] = .{ .prefix = "", .client = c };
         mount_count = 1;
         root_client = c;
     } else {
         const cfg = cfg_v2;
         if (cfg.mounts_count == 0 or cfg.mounts_count > max_mounts) user.exit(0xe1);
+        if (cfg.mounts_count > region_count) user.exit(0xe2);
         const base: [*]const u8 = @ptrFromInt(scenario_va + cfg.mounts_off);
         var mi: usize = 0;
         while (mi < cfg.mounts_count) : (mi += 1) {
             const rec: *const ConfigMount = @ptrCast(@alignCast(base + mi * @sizeOf(ConfigMount)));
             const prefix = normalizeMount(mountPath(rec));
-            const c = makeFsClient(init, boot_cfg, alloc, scenario_va + rec.queue_off, rec.queue_len) orelse user.exit(0xe2);
+            const c = makeFsClient(init, alloc, regions[mi], if (mi == 0) attached else null) orelse user.exit(0xe2);
             mounts[mount_count] = .{ .prefix = prefix, .client = c };
             if (prefix.len == 0) root_client = c;
             mount_count += 1;
@@ -276,34 +279,27 @@ fn normalizeMount(raw: []const u8) []const u8 {
     return s;
 }
 
-/// makeFsClient builds a virtio-fs driver and POSIX adapter for one service
-/// region. `region_va` is where the boot mapped the queue region into this
-/// process; the handoff mount at that same dst names the hardware address the
-/// device sees, which descriptor addresses carry.
-fn makeFsClient(init: user.Init, boot_cfg: *const launch.Handoff, alloc: std.mem.Allocator, region_va: u64, region_len: u32) ?*posix.Client {
-    if (region_len == 0) return null;
-    const region = (@as([*]u8, @ptrFromInt(region_va)))[0..@intCast(region_len)];
-    const queue = virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch return null;
-    var phys: u64 = 0;
-    var found = false;
-    for (boot_cfg.mounts.slice()) |m| {
-        if (m.source_tag == .dev_virtio and m.dst == region_va) {
-            phys = m.source.dev_virtio.phys;
-            found = true;
-            break;
-        }
-    }
-    if (!found) return null;
-    const vfs = alloc.create(virtiofs.Client) catch return null;
-    vfs.* = virtiofs.Client.init(
-        queue,
-        virtiofs.Layout.req(region),
-        virtiofs.Layout.resp(region),
-        virtiofs.Layout.reqAddr(phys),
-        virtiofs.Layout.respAddr(phys),
-    );
-    vfs.same_process = false;
-    vfs.start(init.io) catch return null;
+/// makeFsClient builds a POSIX adapter for one tagged virtio-fs service
+/// region. When `reuse` is set (the root client the userspace entry already
+/// initialized from the same handoff tag), it wraps that client instead of
+/// resetting the ring with a second one.
+fn makeFsClient(init: user.Init, alloc: std.mem.Allocator, sr: launch.VirtiofsRegion, reuse: ?*virtiofs.Client) ?*posix.Client {
+    if (sr.bytes < virtiofs.Layout.total) return null;
+    const vfs = if (reuse) |v| v else blk: {
+        const region = (@as([*]u8, @ptrFromInt(sr.dst)))[0..@intCast(sr.bytes)];
+        const queue = virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch return null;
+        const vfs_new = alloc.create(virtiofs.Client) catch return null;
+        vfs_new.* = virtiofs.Client.init(
+            queue,
+            virtiofs.Layout.req(region),
+            virtiofs.Layout.resp(region),
+            virtiofs.Layout.reqAddr(sr.phys),
+            virtiofs.Layout.respAddr(sr.phys),
+        );
+        vfs_new.same_process = false;
+        vfs_new.start(init.io) catch return null;
+        break :blk vfs_new;
+    };
     const client = alloc.create(posix.Client) catch return null;
     client.* = posix.Client.init(alloc, init.io, vfs) catch return null;
     return client;

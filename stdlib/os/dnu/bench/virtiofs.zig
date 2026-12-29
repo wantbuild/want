@@ -24,6 +24,11 @@
 //! an actual positional read from that host file. The temp directory (including
 //! the shared RAM files and both host files) is deleted on every exit path.
 //!
+//! The same three in-memory workloads and the real-filesystem write/read pair
+//! are also run through the `dnu/user` tag-wired std.Io adapter (`prog27`),
+//! using a tagged `dev_virtio` mount in the launch handoff. The summary prints
+//! both sets of rates and the std.Io/old ratio for each workload.
+//!
 //! Run with `zig build dnu-bench` (or `zig build virtiofs-bench` for just this
 //! one). The benchmark always builds ReleaseFast, regardless of the top-level
 //! `-Doptimize`, so the numbers measure the code under test rather than Debug
@@ -47,7 +52,7 @@ const elf_mod = @import("elf");
 const mach = @import("dnu/mach");
 
 /// These layout and control constants must match `testdata/prog23.zig`,
-/// `testdata/prog24.zig`, and `testdata/prog25.zig`.
+/// `testdata/prog24.zig`, `testdata/prog25.zig`, and `testdata/prog27.zig`.
 const scenario_va: u64 = 0x6_0000_0000;
 const header_bytes: u64 = 4096;
 const magic: u32 = 0x5646_4231; // "VFB1"
@@ -68,7 +73,8 @@ const Control = extern struct {
     read_bytes: u64 = 0,
     write_bytes: u64 = 0,
     entries: u64 = 0,
-    _pad: [24]u8 = @splat(0),
+    mode: u32 = 0,
+    _pad: [20]u8 = @splat(0),
 };
 
 const chunk_len: usize = 1 << 20;
@@ -142,6 +148,7 @@ pub fn main() !void {
         accelerated,
         mem_control,
         mem.service(),
+        false,
     );
 
     // The real-filesystem service writes through to a real host file under the
@@ -166,6 +173,7 @@ pub fn main() !void {
         accelerated,
         fs_control,
         fs_service.service(),
+        false,
     );
     fs_service.close();
 
@@ -209,16 +217,97 @@ pub fn main() !void {
         accelerated,
         read_control,
         read_service.service(),
+        false,
     );
     read_service.close();
     tmp.deleteFile(io, read_service.file_name) catch {};
+
+    // The same three workloads through dnu/user's tag-wired std.Io adapter.
+    var mem_user = try virtiofs.Memory.init(alloc);
+    defer mem_user.deinit();
+    var mem_user_control = mem_control;
+    mem_user_control.mode = 0;
+    const mem_user_res = try runGuest(
+        io,
+        alloc,
+        arena,
+        tmp,
+        tmp_path,
+        "ram-user-mem.bin",
+        nativeGuest("prog27"),
+        arch,
+        accelerated,
+        mem_user_control,
+        mem_user.service(),
+        true,
+    );
+
+    var fs_user_service = FsService{ .io = io, .dir = tmp, .file_name = "output.bin" };
+    defer fs_user_service.deinit();
+    var fs_user_control = fs_control;
+    fs_user_control.mode = 1;
+    const fs_user_res = try runGuest(
+        io,
+        alloc,
+        arena,
+        tmp,
+        tmp_path,
+        "ram-user-fs.bin",
+        nativeGuest("prog27"),
+        arch,
+        accelerated,
+        fs_user_control,
+        fs_user_service.service(),
+        true,
+    );
+    fs_user_service.close();
+    {
+        const last_i = fs_write_iters - 1;
+        const last_off = (last_i % fs_chunks) * chunk_len;
+        var check_buf: [16]u8 = undefined;
+        var out_file = try tmp.openFile(io, fs_user_service.file_name, .{ .mode = .read_only });
+        defer out_file.close(io);
+        const got = out_file.readPositionalAll(io, &check_buf, last_off) catch return error.VerifyReadFailed;
+        if (got != check_buf.len or check_buf[0] != @as(u8, @truncate(last_i *% 29 +% 3))) {
+            return error.BadWriteData;
+        }
+    }
+    tmp.deleteFile(io, fs_user_service.file_name) catch {};
+
+    var read_user_service = FsService{ .io = io, .dir = tmp, .file_name = "source.bin" };
+    defer read_user_service.deinit();
+    try read_user_service.prepareReadFile(alloc, fs_read_chunks);
+    var read_user_control = read_control;
+    read_user_control.mode = 2;
+    const read_user_res = try runGuest(
+        io,
+        alloc,
+        arena,
+        tmp,
+        tmp_path,
+        "ram-user-read.bin",
+        nativeGuest("prog27"),
+        arch,
+        accelerated,
+        read_user_control,
+        read_user_service.service(),
+        true,
+    );
+    read_user_service.close();
+    tmp.deleteFile(io, read_user_service.file_name) catch {};
 
     const mem_read_ms = ticksToMs(io, mem_res.read_ticks, arch, accelerated);
     const mem_write_ms = ticksToMs(io, mem_res.write_ticks, arch, accelerated);
     const mem_entry_ms = ticksToMs(io, mem_res.entry_ticks, arch, accelerated);
     const fs_write_ms = ticksToMs(io, fs_res.write_ticks, arch, accelerated);
     const fs_read_ms = ticksToMs(io, read_res.read_ticks, arch, accelerated);
-    if (mem_read_ms <= 0 or mem_write_ms <= 0 or mem_entry_ms <= 0 or fs_write_ms <= 0 or fs_read_ms <= 0)
+    const user_mem_read_ms = ticksToMs(io, mem_user_res.read_ticks, arch, accelerated);
+    const user_mem_write_ms = ticksToMs(io, mem_user_res.write_ticks, arch, accelerated);
+    const user_mem_entry_ms = ticksToMs(io, mem_user_res.entry_ticks, arch, accelerated);
+    const user_fs_write_ms = ticksToMs(io, fs_user_res.write_ticks, arch, accelerated);
+    const user_fs_read_ms = ticksToMs(io, read_user_res.read_ticks, arch, accelerated);
+    if (mem_read_ms <= 0 or mem_write_ms <= 0 or mem_entry_ms <= 0 or fs_write_ms <= 0 or fs_read_ms <= 0 or
+        user_mem_read_ms <= 0 or user_mem_write_ms <= 0 or user_mem_entry_ms <= 0 or user_fs_write_ms <= 0 or user_fs_read_ms <= 0)
         return error.ZeroDuration;
 
     const mib = 1024.0 * 1024.0;
@@ -227,6 +316,11 @@ pub fn main() !void {
     const mem_entry_rate = @as(f64, @floatFromInt(mem_res.entries)) / (mem_entry_ms / 1000.0);
     const fs_write_rate = @as(f64, @floatFromInt(fs_res.write_bytes)) / mib / (fs_write_ms / 1000.0);
     const fs_read_rate = @as(f64, @floatFromInt(read_res.read_bytes)) / mib / (fs_read_ms / 1000.0);
+    const user_mem_read_rate = @as(f64, @floatFromInt(mem_user_res.read_bytes)) / mib / (user_mem_read_ms / 1000.0);
+    const user_mem_write_rate = @as(f64, @floatFromInt(mem_user_res.write_bytes)) / mib / (user_mem_write_ms / 1000.0);
+    const user_mem_entry_rate = @as(f64, @floatFromInt(mem_user_res.entries)) / (user_mem_entry_ms / 1000.0);
+    const user_fs_write_rate = @as(f64, @floatFromInt(fs_user_res.write_bytes)) / mib / (user_fs_write_ms / 1000.0);
+    const user_fs_read_rate = @as(f64, @floatFromInt(read_user_res.read_bytes)) / mib / (user_fs_read_ms / 1000.0);
 
     std.debug.print("virtiofs qemu [{s}, {s}, {s}]\n", .{
         @tagName(arch),
@@ -274,6 +368,78 @@ pub fn main() !void {
         chunk_len,
         fs_read_ms,
     });
+
+    std.debug.print("virtiofs std.Io (dnu/user) qemu [{s}, {s}, {s}]\n", .{
+        @tagName(arch),
+        if (accelerated) "kvm" else "tcg",
+        @tagName(builtin.mode),
+    });
+    std.debug.print("  host->guest    {d:>8.1} MiB/s   ({d} MiB, {d} B chunks, {d:.1} ms)\n", .{
+        user_mem_read_rate,
+        @as(f64, @floatFromInt(mem_user_res.read_bytes)) / mib,
+        chunk_len,
+        user_mem_read_ms,
+    });
+    std.debug.print("  guest->host    {d:>8.1} MiB/s   ({d} MiB, {d} B chunks, {d:.1} ms)\n", .{
+        user_mem_write_rate,
+        @as(f64, @floatFromInt(mem_user_res.write_bytes)) / mib,
+        chunk_len,
+        user_mem_write_ms,
+    });
+    std.debug.print("  create entries {d:>8.1} entries/s ({d} entries, {d:.1} ms)\n", .{
+        user_mem_entry_rate,
+        mem_user_res.entries,
+        user_mem_entry_ms,
+    });
+    std.debug.print("virtiofs std.Io real-fs write qemu [{s}, {s}, {s}]\n", .{
+        @tagName(arch),
+        if (accelerated) "kvm" else "tcg",
+        @tagName(builtin.mode),
+    });
+    std.debug.print("  guest->host    {d:>8.1} MiB/s   ({d} MiB, {d} B chunks, {d:.1} ms)\n", .{
+        user_fs_write_rate,
+        @as(f64, @floatFromInt(fs_user_res.write_bytes)) / mib,
+        chunk_len,
+        user_fs_write_ms,
+    });
+    std.debug.print("virtiofs std.Io real-fs read qemu [{s}, {s}, {s}]\n", .{
+        @tagName(arch),
+        if (accelerated) "kvm" else "tcg",
+        @tagName(builtin.mode),
+    });
+    std.debug.print("  host->guest    {d:>8.1} MiB/s   ({d} MiB, {d} B chunks, {d:.1} ms)\n", .{
+        user_fs_read_rate,
+        @as(f64, @floatFromInt(read_user_res.read_bytes)) / mib,
+        chunk_len,
+        user_fs_read_ms,
+    });
+
+    std.debug.print("virtiofs comparison: virtiofs.Client -> std.Io (ratio std.Io/old)\n", .{});
+    std.debug.print("  host->guest    old {d:>8.1} MiB/s   std.Io {d:>8.1} MiB/s   {d:>5.2}x\n", .{
+        mem_read_rate,
+        user_mem_read_rate,
+        user_mem_read_rate / mem_read_rate,
+    });
+    std.debug.print("  guest->host    old {d:>8.1} MiB/s   std.Io {d:>8.1} MiB/s   {d:>5.2}x\n", .{
+        mem_write_rate,
+        user_mem_write_rate,
+        user_mem_write_rate / mem_write_rate,
+    });
+    std.debug.print("  create entries old {d:>8.1} ent/s   std.Io {d:>8.1} ent/s   {d:>5.2}x\n", .{
+        mem_entry_rate,
+        user_mem_entry_rate,
+        user_mem_entry_rate / mem_entry_rate,
+    });
+    std.debug.print("  real-fs write  old {d:>8.1} MiB/s   std.Io {d:>8.1} MiB/s   {d:>5.2}x\n", .{
+        fs_write_rate,
+        user_fs_write_rate,
+        user_fs_write_rate / fs_write_rate,
+    });
+    std.debug.print("  real-fs read   old {d:>8.1} MiB/s   std.Io {d:>8.1} MiB/s   {d:>5.2}x\n", .{
+        fs_read_rate,
+        user_fs_read_rate,
+        user_fs_read_rate / fs_read_rate,
+    });
 }
 
 /// runGuest boots `guest_elf` as PID 1 under QEMU with a fresh shared RAM file
@@ -290,6 +456,7 @@ fn runGuest(
     accelerated: bool,
     control_init: Control,
     service: virtiofs.Service,
+    tagged_fs: bool,
 ) !Control {
     _ = accelerated;
     const ram_bytes: u64 = boot_mod.default_ram;
@@ -310,7 +477,7 @@ fn runGuest(
     ctrl_init.delta = @as(i64, @intCast(cfg.scenario_addr)) - @as(i64, @intCast(scenario_va));
 
     const serial_arg = try std.fmt.allocPrint(arena, "file:{s}/serial-{s}.txt", .{ tmp_path, ram_name });
-    const image = try imageFromProgram(arena, guest_elf, &scenario_buf);
+    const image = try imageFromProgram(arena, guest_elf, &scenario_buf, tagged_fs);
     const boot_image_obj = try boot_mod.createBootImage(nativeKernel(), image, .{
         .arch = arch,
         .serial = serial_arg,
@@ -496,6 +663,7 @@ const FsService = struct {
         const self = fs(ctx);
         if (parent != virtiofs.root_nodeid or !std.mem.eql(u8, name, self.file_name))
             return virtiofs.Errno.noent;
+        if (self.file == null) return virtiofs.Errno.noent;
         const attr = virtiofs.Attr{
             .ino = 2,
             .size = self.size,
@@ -791,7 +959,7 @@ fn qemuExe(a: std.mem.Allocator, arch: boot_mod.Arch) ![]const u8 {
 /// imageFromProgram is the native-arch counterpart of the test harness's
 /// image builder: it lays the guest ELF and the scenario region the same way
 /// the dnu integration tests boot a PID-1 userspace program.
-fn imageFromProgram(a: std.mem.Allocator, elf_bytes: []const u8, scenario: ?[]const u8) !launch_mod.Image {
+fn imageFromProgram(a: std.mem.Allocator, elf_bytes: []const u8, scenario: ?[]const u8, tagged_fs: bool) !launch_mod.Image {
     const arch = nativeArch();
     const parsed = try elf_mod.parse(a, elf_bytes);
     const cfg = boot_mod.archConfig(arch);
@@ -817,8 +985,28 @@ fn imageFromProgram(a: std.mem.Allocator, elf_bytes: []const u8, scenario: ?[]co
     var scenario_len: u64 = 0;
     if (scenario) |s| {
         if (s.len > scenario_max) return error.ScenarioTooLarge;
-        scenario_len = scenario_max;
-        try mounts.append(a, .{ .dst = scenario_va, .len = @intCast(scenario_max / page_bytes), .src = .{ .seeded = .{ .phys = cfg.scenario_addr, .data = s } } });
+        if (tagged_fs) {
+            const scenario_pages: u64 = @max(1, (s.len + page_bytes - 1) / page_bytes);
+            scenario_len = scenario_pages * page_bytes;
+            try mounts.append(a, .{ .dst = scenario_va, .len = @intCast(scenario_pages), .src = .{ .seeded = .{ .phys = cfg.scenario_addr, .data = s } } });
+        } else {
+            scenario_len = scenario_max;
+            try mounts.append(a, .{ .dst = scenario_va, .len = @intCast(scenario_max / page_bytes), .src = .{ .seeded = .{ .phys = cfg.scenario_addr, .data = s } } });
+        }
+    }
+    if (tagged_fs) {
+        const fs_va = scenario_va + header_bytes;
+        const fs_phys = cfg.scenario_addr + header_bytes;
+        const fs_pages: u32 = @intCast(std.mem.alignForward(u64, virtiofs.Layout.total, page_bytes) / page_bytes);
+        const tag = try launch_mod.virtiofsTag(a, fs_phys);
+        const tags = try a.alloc([]const u8, 1);
+        tags[0] = tag;
+        try mounts.append(a, .{
+            .dst = fs_va,
+            .len = fs_pages,
+            .src = .{ .dev_virtio = .{ .phys = fs_phys, .pages = fs_pages } },
+            .tags = tags,
+        });
     }
 
     const stack_len = stack_pages * page_bytes;

@@ -29,6 +29,7 @@ const kernel = @import("dnu/svc").kernel;
 const random_svc = @import("dnu/svc").random;
 const time = @import("dnu/svc").time;
 const watch = @import("dnu/svc").watch;
+const fs_svc = @import("fs.zig");
 
 const WatchAny = user.WatchAny;
 
@@ -127,6 +128,10 @@ pub const IO = struct {
     /// `randomSecure` draw from. Without one `randomSecure` reports
     /// `EntropyUnavailable` and `random` fills zeros, as in `std.Io.failing`.
     entropy: ?*random_svc.Client256 = null,
+    /// fs, when given, is the tag-wired virtio-fs filesystem behind the
+    /// `std.Io` directory and file methods. Without one those methods keep
+    /// the `std.Io.failing` behavior.
+    fs: ?*fs_svc.Fs = null,
     /// entropy_lock serializes the random pipe's single consumer across tasks:
     /// a draw can block on the lane, so only one task may be in `take` at a
     /// time.
@@ -194,6 +199,9 @@ pub const IO = struct {
         /// entropy, when given, is the random service client the random
         /// methods draw from.
         entropy: ?*random_svc.Client256 = null,
+        /// fs, when given, implements the `std.Io` filesystem methods over a
+        /// virtio-fs service region.
+        fs: ?*fs_svc.Fs = null,
         /// futex_spin_ns is how long a futex wait busy-polls its word before
         /// issuing the await ecall. Zero disables the spin.
         futex_spin_ns: u64 = default_futex_spin_ns,
@@ -209,6 +217,7 @@ pub const IO = struct {
             .caps = options.caps,
             .watch = options.watch,
             .entropy = options.entropy,
+            .fs = options.fs,
             .futex_spin_ns = options.futex_spin_ns,
         };
     }
@@ -1059,6 +1068,212 @@ const trampolines = struct {
     fn cancel(userdata: ?*anyopaque, any_future: *std.Io.AnyFuture, result: []u8, result_alignment: std.mem.Alignment) void {
         stateOf(userdata).awaitTask(any_future, result, result_alignment, true);
     }
+
+    fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingOperate(userdata, operation);
+        return switch (operation) {
+            .file_read_streaming => |op| .{ .file_read_streaming = fs.readStreaming(st.io(), op.file, op.data) },
+            .file_write_streaming => |op| .{ .file_write_streaming = fs.writeStreaming(st.io(), op.file, op.header, op.data, op.splat) },
+            else => std.Io.failingOperate(userdata, operation),
+        };
+    }
+
+    fn dirCreateDir(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, permissions: std.Io.Dir.Permissions) std.Io.Dir.CreateDirError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirCreateDir(null, dir, sub_path, permissions);
+        return fs.dirCreateDir(st.io(), dir, sub_path, permissions);
+    }
+    fn dirCreateDirPath(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, permissions: std.Io.Dir.Permissions) std.Io.Dir.CreateDirPathError!std.Io.Dir.CreatePathStatus {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirCreateDirPath(null, dir, sub_path, permissions);
+        return fs.dirCreateDirPath(st.io(), dir, sub_path, permissions);
+    }
+    fn dirCreateDirPathOpen(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, permissions: std.Io.Dir.Permissions, options: std.Io.Dir.OpenOptions) std.Io.Dir.CreateDirPathOpenError!std.Io.Dir {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirCreateDirPathOpen(null, dir, sub_path, permissions, options);
+        return fs.dirCreateDirPathOpen(st.io(), dir, sub_path, permissions, options);
+    }
+    fn dirOpenDir(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirOpenDir(null, dir, sub_path, options);
+        return fs.dirOpenDir(st.io(), dir, sub_path, options);
+    }
+    fn dirStat(userdata: ?*anyopaque, dir: std.Io.Dir) std.Io.Dir.StatError!std.Io.Dir.Stat {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirStat(null, dir);
+        return fs.dirStat(st.io(), dir);
+    }
+    fn dirStatFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirStatFile(null, dir, sub_path, options);
+        return fs.dirStatFile(st.io(), dir, sub_path, options);
+    }
+    fn dirAccess(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.AccessOptions) std.Io.Dir.AccessError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirAccess(null, dir, sub_path, options);
+        return fs.dirAccess(st.io(), dir, sub_path, options);
+    }
+    fn dirCreateFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.CreateFileOptions) std.Io.File.OpenError!std.Io.File {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirCreateFile(null, dir, sub_path, options);
+        return fs.dirCreateFile(st.io(), dir, sub_path, options);
+    }
+    fn dirOpenFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirOpenFile(null, dir, sub_path, options);
+        return fs.dirOpenFile(st.io(), dir, sub_path, options);
+    }
+    fn dirClose(userdata: ?*anyopaque, dirs: []const std.Io.Dir) void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return;
+        return fs.dirClose(st.io(), dirs);
+    }
+    fn dirRead(userdata: ?*anyopaque, r: *std.Io.Dir.Reader, buffer: []std.Io.Dir.Entry) std.Io.Dir.Reader.Error!usize {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.noDirRead(null, r, buffer);
+        return fs.dirRead(st.io(), r, buffer);
+    }
+    fn dirRealPath(userdata: ?*anyopaque, dir: std.Io.Dir, out_buffer: []u8) std.Io.Dir.RealPathError!usize {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirRealPath(null, dir, out_buffer);
+        return fs.dirRealPath(st.io(), dir, out_buffer);
+    }
+    fn dirRealPathFile(userdata: ?*anyopaque, dir: std.Io.Dir, path_name: []const u8, out_buffer: []u8) std.Io.Dir.RealPathFileError!usize {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirRealPathFile(null, dir, path_name, out_buffer);
+        return fs.dirRealPathFile(st.io(), dir, path_name, out_buffer);
+    }
+    fn dirDeleteFile(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8) std.Io.Dir.DeleteFileError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirDeleteFile(null, dir, sub_path);
+        return fs.dirDeleteFile(st.io(), dir, sub_path);
+    }
+    fn dirDeleteDir(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8) std.Io.Dir.DeleteDirError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirDeleteDir(null, dir, sub_path);
+        return fs.dirDeleteDir(st.io(), dir, sub_path);
+    }
+    fn dirRename(userdata: ?*anyopaque, old_dir: std.Io.Dir, old_sub_path: []const u8, new_dir: std.Io.Dir, new_sub_path: []const u8) std.Io.Dir.RenameError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirRename(null, old_dir, old_sub_path, new_dir, new_sub_path);
+        return fs.dirRename(st.io(), old_dir, old_sub_path, new_dir, new_sub_path);
+    }
+    fn dirRenamePreserve(userdata: ?*anyopaque, old_dir: std.Io.Dir, old_sub_path: []const u8, new_dir: std.Io.Dir, new_sub_path: []const u8) std.Io.Dir.RenamePreserveError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirRenamePreserve(null, old_dir, old_sub_path, new_dir, new_sub_path);
+        return fs.dirRenamePreserve(st.io(), old_dir, old_sub_path, new_dir, new_sub_path);
+    }
+    fn dirSymLink(userdata: ?*anyopaque, dir: std.Io.Dir, target_path: []const u8, sym_link_path: []const u8, flags: std.Io.Dir.SymLinkFlags) std.Io.Dir.SymLinkError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirSymLink(null, dir, target_path, sym_link_path, flags);
+        return fs.dirSymLink(st.io(), dir, target_path, sym_link_path, flags);
+    }
+    fn dirReadLink(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, buffer: []u8) std.Io.Dir.ReadLinkError!usize {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirReadLink(null, dir, sub_path, buffer);
+        return fs.dirReadLink(st.io(), dir, sub_path, buffer);
+    }
+    fn dirSetOwner(userdata: ?*anyopaque, dir: std.Io.Dir, owner: ?std.Io.File.Uid, group: ?std.Io.File.Gid) std.Io.Dir.SetOwnerError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirSetOwner(null, dir, owner, group);
+        return fs.dirSetOwner(st.io(), dir, owner, group);
+    }
+    fn dirSetFileOwner(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, owner: ?std.Io.File.Uid, group: ?std.Io.File.Gid, options: std.Io.Dir.SetFileOwnerOptions) std.Io.Dir.SetFileOwnerError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirSetFileOwner(null, dir, sub_path, owner, group, options);
+        return fs.dirSetFileOwner(st.io(), dir, sub_path, owner, group, options);
+    }
+    fn dirSetPermissions(userdata: ?*anyopaque, dir: std.Io.Dir, permissions: std.Io.Dir.Permissions) std.Io.Dir.SetPermissionsError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirSetPermissions(null, dir, permissions);
+        return fs.dirSetPermissions(st.io(), dir, permissions);
+    }
+    fn dirSetFilePermissions(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, permissions: std.Io.File.Permissions, options: std.Io.Dir.SetFilePermissionsOptions) std.Io.Dir.SetFilePermissionsError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirSetFilePermissions(null, dir, sub_path, permissions, options);
+        return fs.dirSetFilePermissions(st.io(), dir, sub_path, permissions, options);
+    }
+    fn dirSetTimestamps(userdata: ?*anyopaque, dir: std.Io.Dir, sub_path: []const u8, options: std.Io.Dir.SetTimestampsOptions) std.Io.Dir.SetTimestampsError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.noDirSetTimestamps(null, dir, sub_path, options);
+        return fs.dirSetTimestamps(st.io(), dir, sub_path, options);
+    }
+    fn dirHardLink(userdata: ?*anyopaque, old_dir: std.Io.Dir, old_sub_path: []const u8, new_dir: std.Io.Dir, new_sub_path: []const u8, options: std.Io.Dir.HardLinkOptions) std.Io.Dir.HardLinkError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingDirHardLink(null, old_dir, old_sub_path, new_dir, new_sub_path, options);
+        return fs.dirHardLink(st.io(), old_dir, old_sub_path, new_dir, new_sub_path, options);
+    }
+    fn fileStat(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.StatError!std.Io.File.Stat {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingFileStat(null, file);
+        return fs.fileStat(st.io(), file);
+    }
+    fn fileLength(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.LengthError!u64 {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingFileLength(null, file);
+        return fs.fileLength(st.io(), file);
+    }
+    fn fileClose(userdata: ?*anyopaque, files: []const std.Io.File) void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return;
+        return fs.fileClose(st.io(), files);
+    }
+    fn fileWritePositional(userdata: ?*anyopaque, file: std.Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingFileWritePositional(null, file, header, data, splat, offset);
+        return fs.fileWritePositional(st.io(), file, header, data, splat, offset);
+    }
+    fn fileReadPositional(userdata: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingFileReadPositional(null, file, data, offset);
+        return fs.fileReadPositional(st.io(), file, data, offset);
+    }
+    fn fileSeekBy(userdata: ?*anyopaque, file: std.Io.File, relative_offset: i64) std.Io.File.SeekError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingFileSeekBy(null, file, relative_offset);
+        return fs.fileSeekBy(st.io(), file, relative_offset);
+    }
+    fn fileSeekTo(userdata: ?*anyopaque, file: std.Io.File, absolute_offset: u64) std.Io.File.SeekError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingFileSeekTo(null, file, absolute_offset);
+        return fs.fileSeekTo(st.io(), file, absolute_offset);
+    }
+    fn fileSync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingFileSync(null, file);
+        return fs.fileSync(st.io(), file);
+    }
+    fn fileSetLength(userdata: ?*anyopaque, file: std.Io.File, length: u64) std.Io.File.SetLengthError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingFileSetLength(null, file, length);
+        return fs.fileSetLength(st.io(), file, length);
+    }
+    fn fileSetOwner(userdata: ?*anyopaque, file: std.Io.File, owner: ?std.Io.File.Uid, group: ?std.Io.File.Gid) std.Io.File.SetOwnerError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingFileSetOwner(null, file, owner, group);
+        return fs.fileSetOwner(st.io(), file, owner, group);
+    }
+    fn fileSetPermissions(userdata: ?*anyopaque, file: std.Io.File, permissions: std.Io.File.Permissions) std.Io.File.SetPermissionsError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingFileSetPermissions(null, file, permissions);
+        return fs.fileSetPermissions(st.io(), file, permissions);
+    }
+    fn fileSetTimestamps(userdata: ?*anyopaque, file: std.Io.File, options: std.Io.File.SetTimestampsOptions) std.Io.File.SetTimestampsError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.noFileSetTimestamps(null, file, options);
+        return fs.fileSetTimestamps(st.io(), file, options);
+    }
+    fn fileRealPath(userdata: ?*anyopaque, file: std.Io.File, out_buffer: []u8) std.Io.File.RealPathError!usize {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingFileRealPath(null, file, out_buffer);
+        return fs.fileRealPath(st.io(), file, out_buffer);
+    }
+    fn fileHardLink(userdata: ?*anyopaque, file: std.Io.File, new_dir: std.Io.Dir, new_sub_path: []const u8, options: std.Io.File.HardLinkOptions) std.Io.File.HardLinkError!void {
+        const st = stateOf(userdata);
+        const fs = st.fs orelse return std.Io.failingFileHardLink(null, file, new_dir, new_sub_path, options);
+        return fs.fileHardLink(st.io(), file, new_dir, new_sub_path, options);
+    }
 };
 
 const vtable: std.Io.VTable = blk: {
@@ -1087,6 +1302,48 @@ const vtable: std.Io.VTable = blk: {
     vt.concurrent = trampolines.concurrent;
     vt.await = trampolines.await;
     vt.cancel = trampolines.cancel;
+    // Filesystem: a tag-wired virtio-fs service implements the directory and
+    // file operations; without one the failing table remains.
+    vt.operate = trampolines.operate;
+    vt.dirCreateDir = trampolines.dirCreateDir;
+    vt.dirCreateDirPath = trampolines.dirCreateDirPath;
+    vt.dirCreateDirPathOpen = trampolines.dirCreateDirPathOpen;
+    vt.dirOpenDir = trampolines.dirOpenDir;
+    vt.dirStat = trampolines.dirStat;
+    vt.dirStatFile = trampolines.dirStatFile;
+    vt.dirAccess = trampolines.dirAccess;
+    vt.dirCreateFile = trampolines.dirCreateFile;
+    vt.dirOpenFile = trampolines.dirOpenFile;
+    vt.dirClose = trampolines.dirClose;
+    vt.dirRead = trampolines.dirRead;
+    vt.dirRealPath = trampolines.dirRealPath;
+    vt.dirRealPathFile = trampolines.dirRealPathFile;
+    vt.dirDeleteFile = trampolines.dirDeleteFile;
+    vt.dirDeleteDir = trampolines.dirDeleteDir;
+    vt.dirRename = trampolines.dirRename;
+    vt.dirRenamePreserve = trampolines.dirRenamePreserve;
+    vt.dirSymLink = trampolines.dirSymLink;
+    vt.dirReadLink = trampolines.dirReadLink;
+    vt.dirSetOwner = trampolines.dirSetOwner;
+    vt.dirSetFileOwner = trampolines.dirSetFileOwner;
+    vt.dirSetPermissions = trampolines.dirSetPermissions;
+    vt.dirSetFilePermissions = trampolines.dirSetFilePermissions;
+    vt.dirSetTimestamps = trampolines.dirSetTimestamps;
+    vt.dirHardLink = trampolines.dirHardLink;
+    vt.fileStat = trampolines.fileStat;
+    vt.fileLength = trampolines.fileLength;
+    vt.fileClose = trampolines.fileClose;
+    vt.fileWritePositional = trampolines.fileWritePositional;
+    vt.fileReadPositional = trampolines.fileReadPositional;
+    vt.fileSeekBy = trampolines.fileSeekBy;
+    vt.fileSeekTo = trampolines.fileSeekTo;
+    vt.fileSync = trampolines.fileSync;
+    vt.fileSetLength = trampolines.fileSetLength;
+    vt.fileSetOwner = trampolines.fileSetOwner;
+    vt.fileSetPermissions = trampolines.fileSetPermissions;
+    vt.fileSetTimestamps = trampolines.fileSetTimestamps;
+    vt.fileRealPath = trampolines.fileRealPath;
+    vt.fileHardLink = trampolines.fileHardLink;
     break :blk vt;
 };
 

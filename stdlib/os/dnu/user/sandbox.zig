@@ -21,6 +21,7 @@ const dev = @import("dnu/dev");
 const svc = @import("dnu/svc");
 const virtiofs = svc.virtiofs;
 const http = svc.http;
+const user_root = @import("root.zig");
 
 /// scenario_va is where the boot maps the host's scenario blob; it is fixed by
 /// the boot for the architectures that can host a dnu guest.
@@ -40,11 +41,9 @@ pub const magic: u32 = 0x4e554448; // "HDUN"
 pub const Config = extern struct {
     magic: u32 = magic,
     version: u32 = 1,
-    /// fs_off/fs_len describe the virtual file system's service region: the
-    /// virtio-fs ring followed by its request and response buffers.
-    fs_off: u32 = 0,
-    fs_len: u32 = 0,
-    /// http_off/http_len describe the HTTP device's shared region.
+    /// http_off/http_len describe the HTTP device's shared region. The root
+    /// filesystem is not in the config: it is found by its launch handoff
+    /// service tag.
     http_off: u32 = 0,
     http_len: u32 = 0,
 };
@@ -55,9 +54,9 @@ pub const Config = extern struct {
 pub const Sandbox = struct {
     io: std.Io,
     pool: Pool,
-    /// vfs is the virtio-fs device driver, present when the config names an fs
-    /// region.
-    vfs: virtiofs.Client,
+    /// vfs is the tag-wired virtio-fs driver, when the handoff named a root
+    /// filesystem.
+    vfs: ?*virtiofs.Client = null,
     /// http is the request/response HTTP device.
     http: http.Client,
     has_fs: bool = false,
@@ -80,28 +79,35 @@ pub const Sandbox = struct {
         const scratch_len = launch.mountMemory(caps, io, me.cap, launch.runTokens(mem_region), launch.runTokens(ptt_region), boot_cfg.ptt_pages, mem_va) catch return error.MemMountFailed;
         self.pool = Pool.init((@as([*]u8, @ptrFromInt(mem_va)))[0..@intCast(scratch_len)]);
 
-        self.has_fs = cfg.fs_len != 0;
-        if (self.has_fs) {
-            const vfs = launch.findSource(boot_cfg, .dev_virtio) orelse return error.MissingRegion;
-            const region = (@as([*]u8, @ptrFromInt(vfs.dst)))[0..@intCast(@as(usize, vfs.len) * 4096)];
-            const queue = dev.virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch return error.FsQueue;
-            const hw = vfs.source.dev_virtio.phys;
-            self.vfs = virtiofs.Client.init(
-                queue,
-                virtiofs.Layout.req(region),
-                virtiofs.Layout.resp(region),
-                virtiofs.Layout.reqAddr(hw),
-                virtiofs.Layout.respAddr(hw),
-            );
-            // The device is another process, so the driver polls instead of
-            // parking on a futex the device cannot reach.
-            self.vfs.same_process = false;
-            self.vfs.start(io) catch |err| switch (err) {
-                error.BadReply => return error.FsBadReply,
-                error.FuseError => return error.FsFuseError,
-                error.QueueFull => return error.FsQueueFull,
-                else => return error.FsStart,
-            };
+        self.has_fs = false;
+        self.vfs = null;
+        if (launch.findVirtiofs(boot_cfg)) |fs_region| {
+            if (user_root.virtiofsClient(io)) |attached| {
+                self.vfs = attached;
+                self.has_fs = true;
+            } else {
+                const region = (@as([*]u8, @ptrFromInt(fs_region.dst)))[0..@intCast(fs_region.bytes)];
+                const client = self.pool.allocator().create(virtiofs.Client) catch return error.FsQueue;
+                const queue = dev.virtio.Queue.init(virtiofs.Layout.ring(region), virtiofs.Layout.num) catch return error.FsQueue;
+                client.* = virtiofs.Client.init(
+                    queue,
+                    virtiofs.Layout.req(region),
+                    virtiofs.Layout.resp(region),
+                    virtiofs.Layout.reqAddr(fs_region.phys),
+                    virtiofs.Layout.respAddr(fs_region.phys),
+                );
+                // The device is another process, so the driver polls instead of
+                // parking on a futex the device cannot reach.
+                client.same_process = false;
+                client.start(io) catch |err| switch (err) {
+                    error.BadReply => return error.FsBadReply,
+                    error.FuseError => return error.FsFuseError,
+                    error.QueueFull => return error.FsQueueFull,
+                    else => return error.FsStart,
+                };
+                self.vfs = client;
+                self.has_fs = true;
+            }
         }
 
         self.has_http = cfg.http_len != 0;
@@ -115,7 +121,7 @@ pub const Sandbox = struct {
     /// no fs region. A caller that wants a path API builds a `posix.Client`
     /// over it (see `stdlib/os/dnu/svc/posix.zig`).
     pub fn vfsClient(self: *Sandbox) ?*virtiofs.Client {
-        return if (self.has_fs) &self.vfs else null;
+        return if (self.has_fs) self.vfs else null;
     }
 
     /// httpClient returns the HTTP device, or null when the config named no
