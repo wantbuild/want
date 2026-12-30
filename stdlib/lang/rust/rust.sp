@@ -17,7 +17,7 @@ downloadBudget = (b.Cost {
 /// resource ceiling they run under, the platform and version of the toolchain
 /// to use, the vendored dependency directory builds read crates from, and a
 /// command-wide environment. Callers set it up once with new and hand it to
-/// every rust command; withVendor and withEnv return a copy with those slots
+/// every rust command; setVendor and setEnv return a copy with those slots
 /// rebound.
 ///
 /// The pinned toolchain is the musl-hosted distribution: the build containers
@@ -36,8 +36,8 @@ downloadBudget = (b.Cost {
 /// new creates a new Ctx. `platform` and `version` select the toolchain to
 /// fetch (see dist); `jc` and `budget` are the job resources commands run
 /// under. The vendor directory starts empty, so a crate with no dependencies
-/// builds as-is; point it at a fetched directory with withVendor. `env` starts
-/// empty; fill it with withEnv. `version` is any Version value, so a caller
+/// builds as-is; point it at a fetched directory with setVendor. `env` starts
+/// empty; fill it with setEnv. `version` is any Version value, so a caller
 /// can force a newer rust than LATEST tracks by passing its own pin (or one
 /// exported from versions.sp) without editing the stdlib.
 .new = \(jc: b.JobCtx, budget: b.Cost, platform: Platform, version: Version) Ctx {
@@ -51,35 +51,21 @@ downloadBudget = (b.Cost {
 	})
 }
 
-/// withVendor returns the context with its vendor directory rebound to
+/// setVendor returns the context with its vendor directory rebound to
 /// `vendor`: the tree pkg returned. Commands mount it at /vendor and use it
 /// as CARGO_HOME, so the config.toml pkg captured there replaces every
 /// source with the vendored directory and cargo never reaches the network.
-.withVendor = \(ctx: Ctx, vendor: b.FS) Ctx {
-	(Ctx {
-		.jc       = ctx.jc
-		.budget   = ctx.budget
-		.platform = ctx.platform
-		.version  = ctx.version
-		.vendor   = vendor
-		.env      = ctx.env
-	})
+.setVendor = \(ctx: Ctx, vendor: b.FS) Ctx {
+	(#modify ctx {.vendor = vendor})
 }
 
-/// withEnv returns the context with its command-wide environment rebound to
+/// setEnv returns the context with its command-wide environment rebound to
 /// `env`. Commands prepend the entries to their fixed environment, and the
 /// first entry for a variable wins, so an entry here overrides the fixed
 /// value: pass e.g. ["RUSTFLAGS=-C target-feature=+crt-static"] or
 /// ["CARGO_PROFILE_RELEASE_LTO=true"].
-.withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
-	(Ctx {
-		.jc       = ctx.jc
-		.budget   = ctx.budget
-		.platform = ctx.platform
-		.version  = ctx.version
-		.vendor   = ctx.vendor
-		.env      = env
-	})
+.setEnv = \(ctx: Ctx, env: (#List String)) Ctx {
+	(#modify ctx {.env = env})
 }
 
 /// linkStubs assembles the libraries the musl-hosted toolchain needs from the
@@ -214,7 +200,7 @@ fetchVendor = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// result is audited by download.checked against `hash`: on a checksum
 /// mismatch the build faults with the actual checksum, which should be pasted
 /// back into the caller's pin. Mount the returned tree on the context with
-/// withVendor before building.
+/// setVendor before building.
 .pkg = \(ctx: Ctx, src: b.FS, hash: B256) b.FS {
 	pin = (Pin {
 		.src    = src
@@ -322,7 +308,7 @@ spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CS
 /// command's working directory; `args` is the full argv (normally starting
 /// with "cargo", e.g. ["cargo", "build", "--release", "--bin", "app"]).
 /// Everything is offline and resolves from the vendored directory (see
-/// withVendor), so only commands cargo can run without the network succeed.
+/// setVendor), so only commands cargo can run without the network succeed.
 .cmd = \(ctx: Ctx, cwd: b.FS, args: (#List String)) linux.CSpawnResult {
 	(spawn ctx cwd "/cargo/bin/cargo" args)
 }
@@ -337,7 +323,7 @@ sh = \(ctx: Ctx, cwd: b.FS, script: String) linux.CSpawnResult {
 /// build compiles the binary target `bin` in release mode into a static
 /// executable and returns it at the root of a wantfs tree as "app". The
 /// command runs with --locked, so it fails rather than updating Cargo.lock.
-/// Dependencies come from ctx.vendor (see withVendor); a path dependency in
+/// Dependencies come from ctx.vendor (see setVendor); a path dependency in
 /// the source tree is read directly. The container's exit code is not checked
 /// here: a failed build yields whatever cargo wrote before failing, which the
 /// caller observes as a missing or partial tree. Use checkExit when a failure

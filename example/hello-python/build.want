@@ -44,7 +44,7 @@ script = "set -e; python3 hello.py > /out/report.txt; python3 -m unittest test_h
 	// the fetched venv.
 	pctx = (python.new jc scriptBudget python.x86_64_linux python.UV_LATEST python.PYTHON_LATEST)
 	venv = (python.pkg pctx src pkgHash)
-	pctx = (python.withVenv pctx venv)
+	pctx = (python.setVenv pctx venv)
 	// Run the project; a failure faults the target and the build.
 	res = (python.sh pctx src script)
 	_ = (#check (res 0) (B8 0))

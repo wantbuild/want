@@ -60,7 +60,7 @@ empty = (build.emptyDir ctx.jobs)
 
 `filterPaths` preserves paths; `merge` overlays trees with later entries
 winning. `build.ls jc tree ""` lists root children. To pass a derived tree to
-another build procedure, use `build.withInput ctx tree`.
+another build procedure, use `build.setInput ctx tree`.
 
 ## Produce several named files
 

@@ -41,7 +41,7 @@ smokeBudget = (build.Cost {
 	// with an empty vendor directory; pkg replaces it with the fetched one.
 	rctx   = (rust.new jc smokeBudget rust.x86_64_linux rust.LATEST)
 	vendor = (rust.pkg rctx src pkgHash)
-	rctx   = (rust.withVendor rctx vendor)
+	rctx   = (rust.setVendor rctx vendor)
 	// Run the fixture's tests; a failure faults the target.
 	res = (rust.test rctx src)
 	_ = (rust.checkExit (res 0))

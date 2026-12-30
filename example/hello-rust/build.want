@@ -39,7 +39,7 @@ pkgHash = (B256 @e422ec84f3d025d30a68ae2b0096fad647e5b11276a5e3f71ef9beffb05ae1f
 	// with an empty vendor directory; pkg replaces it with the fetched one.
 	rctx   = (rust.new jc scriptBudget rust.x86_64_linux rust.LATEST)
 	vendor = (rust.pkg rctx src pkgHash)
-	rctx   = (rust.withVendor rctx vendor)
+	rctx   = (rust.setVendor rctx vendor)
 	// Tests first: the binary is only built when they pass.
 	res = (rust.test rctx src)
 	_ = (rust.checkExit (res 0))

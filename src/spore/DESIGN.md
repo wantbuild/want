@@ -19,6 +19,7 @@ Below are some examples
 #=>
 #list
 #match
+#modify
 #loop
 #map
 #filter
@@ -403,6 +404,16 @@ must match the struct's fields exactly (every field exported exactly once;
 no extra exports). A TaggedUnion value body exports exactly one name: the
 active case. Bare expressions are not allowed in these bodies.
 `myStructTheValue.fieldA` reads a field back out.
+
+`(#modify value {.field = expr, ...})` overrides selected fields of a `#Struct`
+value. It evaluates to the same struct type with each named field replaced and
+every other field unchanged; the namespace may name any subset of the struct's
+fields, and its override expressions compile against those fields' declared
+types. It lowers to `SET_FIELD` instructions on the struct's base Product, so
+the struct's mark (and field names) are preserved:
+```spore
+value2 = (#modify value {.fieldB = "override"})
+```
 
 Products are constructed from tuples `{a, b, c}` and colon pairs `a: b`. A
 bare Sum value is a colon pair with a numeral key naming the active case:

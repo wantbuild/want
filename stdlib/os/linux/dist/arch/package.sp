@@ -27,7 +27,7 @@ linux = (#import "os/linux")
 })
 
 /// Meta is a fully-specified package: every .PKGINFO field the packager can
-/// emit.  Build one with `meta` and the `with*` functions, which fill the
+/// emit.  Build one with `meta` and the `set*` functions, which fill the
 /// fields Spec leaves out.
 .Meta = (#Struct {
 	.name       = String
@@ -57,48 +57,48 @@ linux = (#import "os/linux")
 	{.name = s.name .base = s.name .version = s.version .arch = s.arch .desc = s.desc .url = "" .builddate = s.builddate .packager = "Unknown Packager" .license = [] .replaces = [] .groups = [] .conflicts = [] .provides = [] .backup = [] .depends = [] .optdepends = [] .install = "" .files = s.files}
 }
 
-.withUrl = \(m: Meta, url: String) Meta {
-	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+.setUrl = \(m: Meta, url: String) Meta {
+	(#modify m {.url = url})
 }
 
-.withPackager = \(m: Meta, packager: String) Meta {
-	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+.setPackager = \(m: Meta, packager: String) Meta {
+	(#modify m {.packager = packager})
 }
 
-.withLicense = \(m: Meta, license: (#List String)) Meta {
-	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+.setLicense = \(m: Meta, license: (#List String)) Meta {
+	(#modify m {.license = license})
 }
 
-.withDepends = \(m: Meta, depends: (#List String)) Meta {
-	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = depends .optdepends = m.optdepends .install = m.install .files = m.files}
+.setDepends = \(m: Meta, depends: (#List String)) Meta {
+	(#modify m {.depends = depends})
 }
 
-.withOptdepends = \(m: Meta, optdepends: (#List String)) Meta {
-	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = optdepends .install = m.install .files = m.files}
+.setOptdepends = \(m: Meta, optdepends: (#List String)) Meta {
+	(#modify m {.optdepends = optdepends})
 }
 
-.withProvides = \(m: Meta, provides: (#List String)) Meta {
-	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+.setProvides = \(m: Meta, provides: (#List String)) Meta {
+	(#modify m {.provides = provides})
 }
 
-.withConflicts = \(m: Meta, conflicts: (#List String)) Meta {
-	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+.setConflicts = \(m: Meta, conflicts: (#List String)) Meta {
+	(#modify m {.conflicts = conflicts})
 }
 
-.withReplaces = \(m: Meta, replaces: (#List String)) Meta {
-	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+.setReplaces = \(m: Meta, replaces: (#List String)) Meta {
+	(#modify m {.replaces = replaces})
 }
 
-.withGroups = \(m: Meta, groups: (#List String)) Meta {
-	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+.setGroups = \(m: Meta, groups: (#List String)) Meta {
+	(#modify m {.groups = groups})
 }
 
-.withBackup = \(m: Meta, backup: (#List String)) Meta {
-	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+.setBackup = \(m: Meta, backup: (#List String)) Meta {
+	(#modify m {.backup = backup})
 }
 
-.withInstall = \(m: Meta, install: String) Meta {
-	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = install .files = m.files}
+.setInstall = \(m: Meta, install: String) Meta {
+	(#modify m {.install = install})
 }
 
 /// nl is a newline.

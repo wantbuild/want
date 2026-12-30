@@ -544,6 +544,65 @@ test "typed struct literal duplicates a field" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
+test "#modify overrides a struct field and checks its namespace" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags,
+        \\.S = (#Struct {.a = B8 .b = B16})
+        \\.f = \(s: S) S {(#modify s {.b = 300})}
+        \\.g = \() S {(#modify {.a = 1 .b = 2} {.b = 300})}
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "#modify requires a struct value" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() B8 {0}\n" ++
+        ".g = \\(x: B8) B8 {(#modify x {.a = 1})}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("#modify requires a #Struct value", d.diags.items.items[0].msg);
+}
+
+test "#modify rejects an undeclared field and a duplicate field" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".S = (#Struct {.a = B8})\n" ++
+        ".f = \\() S {(#modify (S {.a = 1}) {.b = 2})}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("#modify names an undeclared field", d.diags.items.items[0].msg);
+
+    var d2 = fresh();
+    defer d2.store.deinit();
+    defer d2.diags.deinit();
+    _ = try compileSource(&d2.store, &d2.diags, ".S = (#Struct {.a = B8})\n" ++
+        ".f = \\() S {(#modify (S {.a = 1}) {.a = 2 .a = 3})}\n");
+    try std.testing.expectEqual(@as(usize, 1), d2.diags.count());
+    try std.testing.expectEqualStrings("#modify names a field more than once", d2.diags.items.items[0].msg);
+}
+
+test "#modify requires a namespace body and two arguments" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".S = (#Struct {.a = B8})\n" ++
+        ".f = \\(s: S) S {(#modify s 1)}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("#modify requires a namespace of field overrides: {.field = value}", d.diags.items.items[0].msg);
+
+    var d2 = fresh();
+    defer d2.store.deinit();
+    defer d2.diags.deinit();
+    _ = try compileSource(&d2.store, &d2.diags, ".S = (#Struct {.a = B8})\n" ++
+        ".f = \\(s: S) S {(#modify s)}\n");
+    try std.testing.expectEqual(@as(usize, 1), d2.diags.count());
+    try std.testing.expectEqualStrings("#modify takes an initial value and a namespace of fields to override", d2.diags.items.items[0].msg);
+}
+
 test "typed struct literal omits a field" {
     var d = fresh();
     defer d.store.deinit();

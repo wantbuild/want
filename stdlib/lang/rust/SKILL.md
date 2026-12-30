@@ -23,7 +23,7 @@ Inside `.do`, let `src` be the crate-root filesystem and `pkgHash` its reviewed
 ```spore
 rctx = (rust.new ctx.jobs (build.budget ctx.jobs) rust.x86_64_linux rust.LATEST)
 vendor = (rust.pkg rctx src pkgHash)
-ready = (rust.withVendor rctx vendor)
+ready = (rust.setVendor rctx vendor)
 res = (rust.test ready src)
 _ = (rust.checkExit (res 0))
 exe = (rust.build ready src "my-app")
@@ -53,7 +53,7 @@ _ = (rust.checkExit (res 0))
 ((res 1) 1)
 ```
 
-Use `rust.withEnv` for environment entries. `rust.LATEST` is pinned by this
+Use `rust.setEnv` for environment entries. `rust.LATEST` is pinned by this
 Want distribution; pass an exported [version](./versions.sp) for a specific
 release. `rustcDist`, `cargoDist`, and `stdDist` expose the component trees.
 The default build targets static musl in an Alpine environment; do not assume

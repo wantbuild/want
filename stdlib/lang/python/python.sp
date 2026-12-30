@@ -15,7 +15,7 @@ downloadBudget = (b.Cost {
 /// resource ceiling they run under, the platform and versions of the uv and
 /// CPython toolchains to use, the project environment builds read packages
 /// from, and a command-wide environment. Callers set it up once with new and
-/// hand it to every python command; withVenv and withEnv return a copy with
+/// hand it to every python command; setVenv and setEnv return a copy with
 /// those slots rebound.
 ///
 /// Two toolchains are pinned, because they do different jobs: uv resolves and
@@ -37,8 +37,8 @@ downloadBudget = (b.Cost {
 /// dist); `uv` and `python` pin their versions. `jc` and `budget` are the job
 /// resources commands run under. The project environment starts empty, so a
 /// project with no dependencies runs against the bare interpreter; point it at
-/// a fetched environment with withVenv. `env` starts empty; fill it with
-/// withEnv.
+/// a fetched environment with setVenv. `env` starts empty; fill it with
+/// setEnv.
 .new = \(jc: b.JobCtx, budget: b.Cost, platform: Platform, uv: UvVersion, python: PythonVersion) Ctx {
 	(Ctx {
 		.jc       = jc
@@ -51,40 +51,24 @@ downloadBudget = (b.Cost {
 	})
 }
 
-/// withVenv returns the context with its project environment rebound to
+/// setVenv returns the context with its project environment rebound to
 /// `venv`: the tree pkg returned. Commands mount it at /venv over a discarded
 /// writable upper; python3 on PATH resolves through /venv/bin when it exists,
 /// so the interpreter sees the environment's site-packages. A venv records the
 /// interpreter path it was created with, so pkg and every command must agree
 /// on /python and /venv; they do, because this module always mounts them
 /// there.
-.withVenv = \(ctx: Ctx, venv: b.FS) Ctx {
-	(Ctx {
-		.jc       = ctx.jc
-		.budget   = ctx.budget
-		.platform = ctx.platform
-		.uv       = ctx.uv
-		.python   = ctx.python
-		.venv     = venv
-		.env      = ctx.env
-	})
+.setVenv = \(ctx: Ctx, venv: b.FS) Ctx {
+	(#modify ctx {.venv = venv})
 }
 
-/// withEnv returns the context with its command-wide environment rebound to
+/// setEnv returns the context with its command-wide environment rebound to
 /// `env`. Commands prepend the entries to their fixed environment, and the
 /// first entry for a variable wins, so an entry here overrides the fixed
 /// value: pass e.g. ["UV_NO_DEV=1"] to make pkg skip dev dependencies, or
 /// ["UV_COMPILE_BYTECODE=1"] to compile bytecode while fetching.
-.withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
-	(Ctx {
-		.jc       = ctx.jc
-		.budget   = ctx.budget
-		.platform = ctx.platform
-		.uv       = ctx.uv
-		.python   = ctx.python
-		.venv     = ctx.venv
-		.env      = env
-	})
+.setEnv = \(ctx: Ctx, env: (#List String)) Ctx {
+	(#modify ctx {.env = env})
 }
 
 /// Pin is the download.checked input behind pkg: the project tree (the
@@ -193,7 +177,7 @@ fetchVenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// caller set on the context. The result is audited by download.checked against
 /// `hash`: on a checksum mismatch the build faults with the actual checksum,
 /// which should be pasted back into the caller's pin. Mount the returned tree
-/// on the context with withVenv before running commands. If the project is a
+/// on the context with setVenv before running commands. If the project is a
 /// package (it declares a build system), --frozen also installs it editable;
 /// for a virtual project (a plain application or script tree) only the
 /// dependencies are installed.
@@ -313,7 +297,7 @@ spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CS
 
 /// python runs the pinned CPython interpreter over `cwd` with `args`: it is
 /// cmd with "python3" prepended. When the context has a project environment
-/// (see withVenv), PATH resolves "python3" to the venv's interpreter, so
+/// (see setVenv), PATH resolves "python3" to the venv's interpreter, so
 /// imports see the fetched packages; otherwise it is the bare interpreter. Use
 /// ["-m", "pytest", ...] or ["-m", "unittest", ...] for test frameworks
 /// installed in the environment, or ["-c", script] for one-liners.

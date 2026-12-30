@@ -45,7 +45,7 @@ fingerprint of its module cache:
 
 ```spore
 mods = (go.modDownload gctx src pkgHash)
-ready = (go.withModcache gctx mods)
+ready = (go.setModcache gctx mods)
 (go.build ready src "./cmd/server")
 ```
 
@@ -59,11 +59,11 @@ Include any directories referenced by `replace` or `go.work`. See the
 After tests have passed on the native platform:
 
 ```spore
-cross = (go.withTarget gctx {.os = go.GOOS_Linux .arch = go.GOARCH_Arm64})
+cross = (go.setTarget gctx {.os = go.GOOS_Linux .arch = go.GOARCH_Arm64})
 (go.build cross src "./cmd/server")
 ```
 
 Cross-built tests cannot run on the native platform. CGO is disabled.
-Use `go.withEnv` for command environment entries, `go.dist` for the toolchain
+Use `go.setEnv` for command environment entries, `go.dist` for the toolchain
 filesystem, and an exported [version](./dist.sp) instead of `go.LATEST` when
 you need a specific pin.

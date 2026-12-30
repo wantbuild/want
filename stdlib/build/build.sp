@@ -16,10 +16,10 @@ ns   = (#import "core:ns")
 	.metadata = ns.NS
 })
 
-/// withInput returns the context with its `input` field rebound to fs: the
+/// setInput returns the context with its `input` field rebound to fs: the
 /// build's captured output tree becomes the next build's input tree.
-.withInput = \(ctx: Ctx, fs: FS) Ctx {
-	{.jobs = ctx.jobs .input = fs .secrets = ctx.secrets .metadata = ctx.metadata}
+.setInput = \(ctx: Ctx, fs: FS) Ctx {
+	(#modify ctx {.input = fs})
 }
 
 /// GitInfo describes the Git revision a `build-git` build was sourced from,

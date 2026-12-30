@@ -73,11 +73,11 @@ smokeBudget = (build.Cost {
 		.builddate = "1700000000"
 		.files     = files
 	})
-	m     = (arch.withLicense m ["MIT"])
-	m     = (arch.withPackager m "Want <want@example.com>")
-	m     = (arch.withDepends m ["glibc"])
-	m     = (arch.withBackup m ["usr/share/doc/arch-smoke/README"])
-	m     = (arch.withInstall m installScript)
+	m     = (arch.setLicense m ["MIT"])
+	m     = (arch.setPackager m "Want <want@example.com>")
+	m     = (arch.setDepends m ["glibc"])
+	m     = (arch.setBackup m ["usr/share/doc/arch-smoke/README"])
+	m     = (arch.setInstall m installScript)
 	// Build the package, then validate it with pacman in a second Arch
 	// container.  A failure in either container faults the target.
 	pkg = (arch.packageWith jc smokeBudget m)

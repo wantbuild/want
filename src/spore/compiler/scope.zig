@@ -270,6 +270,8 @@ pub const Prim = enum {
     flatten,
     zip,
     pipe,
+    /// modify overrides fields of a #Struct value from a namespace.
+    modify,
 
     /// cast retypes a value to a type of the same width; the value's bits are
     /// unchanged. Refs cannot be retyped: a Ref keeps its bit offset and its
@@ -362,6 +364,7 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "flatten", Prim.flatten },
         .{ "zip", Prim.zip },
         .{ "=>", Prim.pipe },
+        .{ "modify", Prim.modify },
         .{ "cast", Prim.cast },
         .{ "listlen", Prim.listlen },
         .{ "base", Prim.base },

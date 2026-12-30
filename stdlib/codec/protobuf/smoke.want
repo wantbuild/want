@@ -63,7 +63,7 @@ smokeBudget = (build.Cost {
 	// Fetch the runtime module cache and compile the module; a failed build
 	// faults the target.
 	mods = (go.pkg gtx mod pkgHash)
-	gtx  = (go.withModcache gtx mods)
+	gtx  = (go.setModcache gtx mods)
 	exe  = (go.build gtx mod "./.")
 
 	(build.fileAt jc exe "app")

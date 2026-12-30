@@ -37,7 +37,7 @@ pluginBudget = (b.Cost {
 /// Ctx defines a protoc environment: the job port commands spawn through, the
 /// resource ceiling they run under, the platform and version of the protoc
 /// distribution to use, and a command-wide environment. Callers set it up
-/// once with new and hand it to every protobuf command; withEnv returns a
+/// once with new and hand it to every protobuf command; setEnv returns a
 /// copy with env rebound.
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
@@ -49,7 +49,7 @@ pluginBudget = (b.Cost {
 
 /// new creates a new Ctx. `platform` and `version` select the protoc
 /// distribution to fetch (see dist); `jc` and `budget` are the job resources
-/// commands run under. `env` starts empty; fill it with withEnv.
+/// commands run under. `env` starts empty; fill it with setEnv.
 .new = \(jc: b.JobCtx, budget: b.Cost, platform: Platform, version: Version) Ctx {
 	(Ctx {
 		.jc       = jc
@@ -60,17 +60,11 @@ pluginBudget = (b.Cost {
 	})
 }
 
-/// withEnv returns the context with its command-wide environment rebound to
+/// setEnv returns the context with its command-wide environment rebound to
 /// `env`. cmd prepends the entries to the fixed environment, and the first
 /// entry for a variable wins, so an entry here overrides the fixed value.
-.withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
-	(Ctx {
-		.jc       = ctx.jc
-		.budget   = ctx.budget
-		.platform = ctx.platform
-		.version  = ctx.version
-		.env      = env
-	})
+.setEnv = \(ctx: Ctx, env: (#List String)) Ctx {
+	(#modify ctx {.env = env})
 }
 
 /// Plugin is a protoc plugin: the binary name protoc invokes it under and the

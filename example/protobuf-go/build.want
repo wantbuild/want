@@ -64,7 +64,7 @@ pkgHash = (B256 @c46b1099e429918e2253521e9671cccb0d074838b15b87e643ce707c6245bb7
 	// the target.
 	gtx  = (go.new jc scriptBudget go.linux_amd64 go.LATEST)
 	mods = (go.pkg gtx mod pkgHash)
-	gtx  = (go.withModcache gtx mods)
+	gtx  = (go.setModcache gtx mods)
 	exe  = (go.build gtx mod "./.")
 
 	(build.fileAt jc exe "app")

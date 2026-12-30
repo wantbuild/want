@@ -28,7 +28,7 @@ b = (#import "build")
 
 /// Platform is an operating system and instruction set architecture pair. It
 /// selects the toolchain distribution a Ctx fetches (see dist), and it is also
-/// the natural spelling of a build target (see go.withTarget): Go names the
+/// the natural spelling of a build target (see go.setTarget): Go names the
 /// pair GOOS/GOARCH.
 .Platform = (#Struct {
 	.os   = String

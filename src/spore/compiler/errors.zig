@@ -112,6 +112,21 @@ pub const CompileError = ParseError || error{
     /// PipeArity is raised when `#=>` does not take a value followed by at
     /// least one proc.
     PipeArity,
+    /// ModifyArity is raised when `#modify` does not take an initial value
+    /// and a namespace of field overrides.
+    ModifyArity,
+    /// ModifyNonStruct is raised when `#modify`'s initial value is not a
+    /// statically-known #Struct.
+    ModifyNonStruct,
+    /// ModifyExpectedBody is raised when `#modify`'s second argument is not a
+    /// namespace body.
+    ModifyExpectedBody,
+    /// ModifyUnknownField is raised when a `#modify` namespace names a field
+    /// the struct does not declare.
+    ModifyUnknownField,
+    /// ModifyDuplicateField is raised when a `#modify` namespace names a
+    /// field more than once.
+    ModifyDuplicateField,
     /// CannotInfer is raised by compileAST when an expected mycelium type is
     /// supplied but the compiler cannot figure out how to compile an AST node
     /// into that type.
@@ -368,6 +383,11 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.CheckArity => "#check takes a value, or two values of the same type",
         error.CheckNotBit => "#check's value must be a Bit",
         error.PipeArity => "#=> takes a value and at least one proc",
+        error.ModifyArity => "#modify takes an initial value and a namespace of fields to override",
+        error.ModifyNonStruct => "#modify requires a #Struct value",
+        error.ModifyExpectedBody => "#modify requires a namespace of field overrides: {.field = value}",
+        error.ModifyUnknownField => "#modify names an undeclared field",
+        error.ModifyDuplicateField => "#modify names a field more than once",
         error.MacroArity => "macro called with the wrong number of arguments",
         error.FnrArity => "#fnr takes a parameter list and a template body",
         error.ExpectedMacroParams => "fnr parameters must be a list of symbols",

@@ -39,7 +39,7 @@ pkgHash = (B256 @a04bcbb5e4465241f791d62996cca3ec810d7de33501293d17149071ea10fdd
 	// with an empty module cache; pkg replaces it with the fetched one.
 	gctx = (go.new jc scriptBudget go.linux_amd64 go.LATEST)
 	mods = (go.pkg gctx src pkgHash)
-	gctx = (go.withModcache gctx mods)
+	gctx = (go.setModcache gctx mods)
 	// Tests first: the binary is only built when they pass.
 	res = (go.test gctx src)
 	_ = (#check (res 0) (B8 0))

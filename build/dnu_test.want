@@ -30,13 +30,13 @@ qemuHash = (B256 @0575ac086a27b4516c9b8250b7c62a0dbfec92abc43dd8b16d05dae0a7cede
 	jc     = ctx.jobs
 	zigctx = (zig.new jc (build.budget jc) zig.x86_64_linux zig.LATEST)
 	pkgfs  = (build.pickRoot jc input "build/zig-pkg")
-	zigctx = (zig.withPkgfs zigctx pkgfs)
+	zigctx = (zig.setPkgfs zigctx pkgfs)
 	// Mount the QEMU snapshot at /qemu and point the harness at the wrappers'
 	// directory: the build runner does not necessarily pass PATH through to
 	// the test process, and the wrappers name /qemu themselves.
 	qfs    = (qemu.snapshot jc qemuHash)
-	zigctx = (zig.withMounts zigctx [(linux.mount "/qemu" (linux.snapshot qfs))])
-	zigctx = (zig.withEnv zigctx [
+	zigctx = (zig.setMounts zigctx [(linux.mount "/qemu" (linux.snapshot qfs))])
+	zigctx = (zig.setEnv zigctx [
 		"PATH=/qemu/bin:/git:/usr/bin:/bin",
 		"WANT_QEMU=/qemu/bin",
 	])

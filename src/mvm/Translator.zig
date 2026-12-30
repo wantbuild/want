@@ -1383,11 +1383,22 @@ const Lowerer = struct {
         for (fields[0..idx]) |f| off += try self.sizeOfAny(f);
         const bits = try self.sizeOfAny(fields[idx]);
         const prod_bits = try self.sizeOfType(prod_ty);
+        var mt = myc.ManagedType.init(self.io, self.alloc, self.reads, fields[idx]) catch return error.NotImplemented;
+        defer mt.deinit();
+        var value_code = bc.codeFor(mt.x, bits);
         try self.node(p_abs);
         try self.node(x_abs);
+        if (value_code == .LIST) {
+            // SET_FIELD packs raw bytes, so flush the list to its canonical
+            // {ref, len} cell first; the cell needs the element descriptor for
+            // its store key.
+            const tidx = try self.internType(mt.x);
+            try self.emit(.{ .opcode = .list_cell, .data = @bitCast(bc.IX.ListType{ .typeidx = tidx }) });
+            value_code = .MISC;
+        }
         try self.emit(.{ .opcode = if (self.ownedFresh(p_abs)) .set_field_owned else .set_field, .data = @bitCast(bc.IX.SetField{
             .pool_code = bc.codeFor(prod_ty, prod_bits),
-            .value_code = try self.codeOfAny(fields[idx], bits),
+            .value_code = value_code,
             .off = std.math.cast(u24, off) orelse return error.NotImplemented,
             .bits = std.math.cast(u24, bits) orelse return error.NotImplemented,
         }) });

@@ -311,6 +311,7 @@ A Primitive always starts with `#`, followed by alphanumerics and symbols.
 - `(#anyType #Bit)` creates an AnyType wrapper containing `(#Bit)`
 - `(#unwrap Type x)` unboxes an `AnyValue` or `AnyType` and evaluates to the content it holds. Against an `AnyValue` it panics unless the wrapped value is exactly `Type`, and evaluates to that value. Against an `AnyType` it panics unless the wrapped descriptor's kind matches `Type`'s, and evaluates to that type descriptor.
 - `(#unwrap List anyValue)` recovers a `List` value; `(#unwrap List anyType)` recovers the `List` type descriptor.
+- `(#modify value {.field = expr, ...})` evaluates to a `#Struct` value with the named fields overridden and all other fields unchanged. The namespace may name any subset of the struct's fields.
 
 ### Macros
 - `X = (#fnr (params) body)` defines a find-and-replace macro: `(X a b)` substitutes the argument forms into `body`.
@@ -370,3 +371,13 @@ myTaggedUnionValue2 = (myTaggedUnionType {
   // also providing .fieldB is not allowed
 })
 ```
+
+A struct value can be updated without rebuilding it using `#modify`:
+
+```spore
+updatedStructValue = (#modify myStructValue {
+  .fieldB = "new value"
+})
+```
+
+The result has the same struct type, with only the named fields replaced.

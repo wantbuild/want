@@ -29,7 +29,7 @@ diskBudget = (b.Cost {
 /// to use, the module cache builds read dependencies from, and a command-wide
 /// environment. Callers set it up once with new and hand it to every go
 /// command. Platform and version select the distribution (dist); the modcache
-/// and env slots are rebound with withModcache and withEnv (or withTarget).
+/// and env slots are rebound with setModcache and setEnv (or setTarget).
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
 	.budget   = b.Cost
@@ -42,8 +42,8 @@ diskBudget = (b.Cost {
 /// new creates a new Ctx. `platform` and `version` select the toolchain to
 /// fetch (see dist); `jc` and `budget` are the job resources commands run
 /// under. The module cache starts empty, so a module with no dependencies
-/// builds as-is; point it at a fetched module cache with withModcache. `env`
-/// starts empty; fill it with withEnv.
+/// builds as-is; point it at a fetched module cache with setModcache. `env`
+/// starts empty; fill it with setEnv.
 .new = \(jc: b.JobCtx, budget: b.Cost, platform: Platform, version: Version) Ctx {
 	(Ctx {
 		.jc       = jc
@@ -55,50 +55,29 @@ diskBudget = (b.Cost {
 	})
 }
 
-/// withModcache returns the context with its module cache rebound to
+/// setModcache returns the context with its module cache rebound to
 /// `modcache`: the tree pkg returned. Commands mount it at the guest's
 /// GOMODCACHE, over a discarded writable upper.
-.withModcache = \(ctx: Ctx, modcache: b.FS) Ctx {
-	(Ctx {
-		.jc       = ctx.jc
-		.budget   = ctx.budget
-		.platform = ctx.platform
-		.version  = ctx.version
-		.modcache = modcache
-		.env      = ctx.env
-	})
+.setModcache = \(ctx: Ctx, modcache: b.FS) Ctx {
+	(#modify ctx {.modcache = modcache})
 }
 
-/// withEnv returns the context with its command-wide environment rebound to
+/// setEnv returns the context with its command-wide environment rebound to
 /// `env`. The entries override the command's fixed environment (the first
 /// entry for a variable in `env` wins, matching Go's os.Getenv): pass e.g.
 /// ["GOFLAGS=-mod=mod"] or ["CGO_ENABLED=1"].
-.withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
-	(Ctx {
-		.jc       = ctx.jc
-		.budget   = ctx.budget
-		.platform = ctx.platform
-		.version  = ctx.version
-		.modcache = ctx.modcache
-		.env      = env
-	})
+.setEnv = \(ctx: Ctx, env: (#List String)) Ctx {
+	(#modify ctx {.env = env})
 }
 
-/// withTarget returns the context with GOOS and GOARCH for `target`
+/// setTarget returns the context with GOOS and GOARCH for `target`
 /// prepended to its environment, so commands build for that platform instead
 /// of the toolchain's own. Because CGO is disabled, pure-Go builds
 /// cross-compile to any GOOS/GOARCH the toolchain supports; the toolchain
 /// itself still runs on ctx.platform. Cross-compiled test binaries cannot
 /// run: use compile or build, or test on a native context.
-.withTarget = \(ctx: Ctx, target: Platform) Ctx {
-	(Ctx {
-		.jc       = ctx.jc
-		.budget   = ctx.budget
-		.platform = ctx.platform
-		.version  = ctx.version
-		.modcache = ctx.modcache
-		.env      = (#concat ((#List String) [(#concat "GOOS=" target.os), (#concat "GOARCH=" target.arch)]) ctx.env)
-	})
+.setTarget = \(ctx: Ctx, target: Platform) Ctx {
+	(#modify ctx {.env = (#concat ((#List String) [(#concat "GOOS=" target.os), (#concat "GOARCH=" target.arch)]) ctx.env)})
 }
 
 // ---- shell script helpers ---------------------------------------------------
@@ -612,7 +591,7 @@ fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// overrides the caller set on the context. The result is audited by
 /// download.checked against `hash`: on a checksum mismatch the build faults
 /// with the actual checksum, which should be pasted back into the caller's
-/// pin. Mount the returned tree on the context with withModcache before
+/// pin. Mount the returned tree on the context with setModcache before
 /// building.
 .modDownload = \(ctx: Ctx, src: b.FS, hash: B256) b.FS {
 	jc     = ctx.jc
@@ -647,8 +626,8 @@ fetchMods = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// "." or "./lib") into /out/out and returns the captured output tree, so the
 /// artifact is at "out": an executable for a main package or an archive for a
 /// library package. The command runs on ctx.platform and targets it unless
-/// ctx.env overrides GOOS/GOARCH (see withTarget); CGO is disabled. Dependencies
-/// come from ctx.modcache (see withModcache); a vendor directory in modfs is
+/// ctx.env overrides GOOS/GOARCH (see setTarget); CGO is disabled. Dependencies
+/// come from ctx.modcache (see setModcache); a vendor directory in modfs is
 /// picked up automatically. A non-zero Go exit faults the build with the
 /// guest console as the failure text.
 .compile = \(ctx: Ctx, modfs: b.FS, pkg: String) b.FS {

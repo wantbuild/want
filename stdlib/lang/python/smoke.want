@@ -48,7 +48,7 @@ smokeBudget = (build.Cost {
 	// with an empty environment; pkg replaces it with the fetched venv.
 	pctx = (python.new jc smokeBudget python.x86_64_linux python.UV_LATEST python.PYTHON_LATEST)
 	venv = (python.pkg pctx src pkgHash)
-	pctx = (python.withVenv pctx venv)
+	pctx = (python.setVenv pctx venv)
 	// Run the fixture; a failure faults the target.
 	res = (python.sh pctx src smokeScript)
 	_ = (python.checkExit (res 0))

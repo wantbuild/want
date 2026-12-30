@@ -41,7 +41,7 @@ smokeBudget = (build.Cost {
 	// with an empty module cache; pkg replaces it with the fetched one.
 	gctx = (go.new jc smokeBudget go.linux_amd64 go.LATEST)
 	mods = (go.modDownload gctx src pkgHash)
-	gctx = (go.withModcache gctx mods)
+	gctx = (go.setModcache gctx mods)
 	// Run the fixture's tests; a failure faults the target.
 	res = (go.test gctx src)
 	_ = (go.checkExit (res 0))

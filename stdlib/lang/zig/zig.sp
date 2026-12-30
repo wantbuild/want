@@ -19,8 +19,8 @@ downloadBudget = (b.Cost {
 /// resource ceiling they run under, the platform and version of the toolchain
 /// to use, the zig-pkg directory commands read dependencies from, and a
 /// command-wide environment. Callers set it up once with new and hand it to
-/// every zig command; withPkgfs and withEnv return a copy with those slots
-/// rebound.
+/// every zig command; setPkgfs, setEnv, and setMounts return a copy with
+/// those slots rebound.
 .Ctx = (#Struct {
 	.jc       = b.JobCtx
 	.budget   = b.Cost
@@ -34,8 +34,8 @@ downloadBudget = (b.Cost {
 /// new creates a new Ctx. `platform` and `version` select the toolchain to
 /// fetch; `jc` and `budget` are the job resources commands run under. The
 /// package directory starts empty, so a module with no remote dependencies
-/// builds as-is; point it at a fetched package directory with withPkgfs. `env`
-/// starts empty; fill it with withEnv.
+/// builds as-is; point it at a fetched package directory with setPkgfs. `env`
+/// starts empty; fill it with setEnv.
 .new = \(jc: b.JobCtx, budget: b.Cost, platform: Platform, version: Version) Ctx {
 	(Ctx {
 		.jc       = jc
@@ -48,50 +48,26 @@ downloadBudget = (b.Cost {
 	})
 }
 
-/// withPkgfs returns the context with its package directory rebound to
+/// setPkgfs returns the context with its package directory rebound to
 /// `pkgfs`: the tree pkg returned. Commands mount it at /src/zig-pkg, the
 /// value ZIG_LOCAL_PKG_DIR names, so build steps read dependencies from there
 /// instead of the network.
-.withPkgfs = \(ctx: Ctx, pkgfs: b.FS) Ctx {
-	(Ctx {
-		.jc       = ctx.jc
-		.budget   = ctx.budget
-		.platform = ctx.platform
-		.version  = ctx.version
-		.pkgfs    = pkgfs
-		.env      = ctx.env
-		.mounts   = ctx.mounts
-	})
+.setPkgfs = \(ctx: Ctx, pkgfs: b.FS) Ctx {
+	(#modify ctx {.pkgfs = pkgfs})
 }
 
-/// withEnv returns the context with its command-wide environment rebound to
+/// setEnv returns the context with its command-wide environment rebound to
 /// `env`. cmd prepends the entries to its fixed environment, and the first
 /// entry for a variable wins, so an entry here overrides the fixed value.
-.withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
-	(Ctx {
-		.jc       = ctx.jc
-		.budget   = ctx.budget
-		.platform = ctx.platform
-		.version  = ctx.version
-		.pkgfs    = ctx.pkgfs
-		.env      = env
-		.mounts   = ctx.mounts
-	})
+.setEnv = \(ctx: Ctx, env: (#List String)) Ctx {
+	(#modify ctx {.env = env})
 }
 
-/// withMounts returns the context with extra mounts appended to every command
+/// setMounts returns the context with extra mounts appended to every command
 /// container. Use it to bind a fetched tree (e.g. the QEMU snapshot) into the
-/// container and name it on PATH through withEnv.
-.withMounts = \(ctx: Ctx, mounts: (#List linux.Mount)) Ctx {
-	(Ctx {
-		.jc       = ctx.jc
-		.budget   = ctx.budget
-		.platform = ctx.platform
-		.version  = ctx.version
-		.pkgfs    = ctx.pkgfs
-		.env      = ctx.env
-		.mounts   = mounts
-	})
+/// container and name it on PATH through setEnv.
+.setMounts = \(ctx: Ctx, mounts: (#List linux.Mount)) Ctx {
+	(#modify ctx {.mounts = mounts})
 }
 
 /// pkgFetchScript runs the dependency fetch. A Debian userland supplies `sh`
@@ -219,7 +195,7 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 /// The container root is the pinned Debian base: steps like `test` link and
 /// run executables against a libc userland, which the bare Zig distribution
 /// does not provide. The pinned Zig distribution is mounted at /zig, the
-/// context's package directory (see withPkgfs) at /src/zig-pkg (the value
+/// context's package directory (see setPkgfs) at /src/zig-pkg (the value
 /// ZIG_LOCAL_PKG_DIR names), and /out is an output-capture mount. /tmp is
 /// scratch (HOME, TMPDIR, git templates). The Zig local cache (--cache-dir)
 /// and global cache are named cache volumes that persist across runs, so a

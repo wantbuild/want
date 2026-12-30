@@ -24,7 +24,7 @@ reviewed `B256` virtual-environment fingerprint:
 pctx = (python.new ctx.jobs (build.budget ctx.jobs)
 	python.x86_64_linux python.UV_LATEST python.PYTHON_LATEST)
 venv = (python.pkg pctx src pkgHash)
-ready = (python.withVenv pctx venv)
+ready = (python.setVenv pctx venv)
 res = (python.sh ready src "set -e; python3 -m unittest discover > /out/report.txt 2>&1")
 _ = (python.checkExit (res 0))
 (build.fileAt ctx.jobs ((res 1) 1) "report.txt")
@@ -54,7 +54,7 @@ _ = (python.checkExit (res 0))
 
 `python.python` prefixes the interpreter; `python.uv` prefixes uv;
 `python.cmd` accepts a full argv on PATH, and `python.sh` runs a shell script.
-Always check their exit codes. Use `python.withEnv` for environment entries.
+Always check their exit codes. Use `python.setEnv` for environment entries.
 `PYTHON_3_13` selects that pinned interpreter series; explicit versions and
 `UV_LATEST`/`PYTHON_LATEST` are in [dist.sp](./dist.sp). `uvDist` and `pythonDist`
 return toolchain filesystems when constructing a custom environment.

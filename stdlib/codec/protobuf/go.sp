@@ -50,7 +50,7 @@ debian = (#import "os/linux/dist/debian")
 /// installs; its module cache is unused here (the plugin build fetches its
 /// own dependencies). The toolchain must target the platform its plugins run
 /// on (the container platform), so a retargeting env (GOOS/GOARCH via
-/// go.withTarget) is not allowed: it would build the wrong binaries, which
+/// go.setTarget) is not allowed: it would build the wrong binaries, which
 /// the pinned fingerprint rejects.
 .GoCtx = (#Struct {
 	.pb = Ctx
@@ -65,20 +65,14 @@ debian = (#import "os/linux/dist/debian")
 	})
 }
 
-/// withCtx returns the context with its protobuf.Ctx rebound to `pb`.
-.withCtx = \(ctx: GoCtx, pb: Ctx) GoCtx {
-	(GoCtx {
-		.pb = pb
-		.go = ctx.go
-	})
+/// setCtx returns the context with its protobuf.Ctx rebound to `pb`.
+.setCtx = \(ctx: GoCtx, pb: Ctx) GoCtx {
+	(#modify ctx {.pb = pb})
 }
 
-/// withGo returns the context with its Go toolchain context rebound to `gctx`.
-.withGo = \(ctx: GoCtx, gctx: go.Ctx) GoCtx {
-	(GoCtx {
-		.pb = ctx.pb
-		.go = gctx
-	})
+/// setGo returns the context with its Go toolchain context rebound to `gctx`.
+.setGo = \(ctx: GoCtx, gctx: go.Ctx) GoCtx {
+	(#modify ctx {.go = gctx})
 }
 
 /// InstallPin is the download.checked input behind installPlugin: every input

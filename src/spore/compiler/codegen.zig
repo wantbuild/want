@@ -2905,6 +2905,101 @@ pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
     return conform(io, wo, gen, scope, diags, .{ .node = cast, .ty = .{ .product = fields } }, expected, node);
 }
 
+/// compileModify compiles `(#modify value {.field = override, ...})`: the
+/// initial value must be a #Struct, and the namespace's exported fields are
+/// replaced. The value is cast to its base Product, each override is compiled
+/// against the field's declared type and applied with SET_FIELD, and the
+/// result is cast back to the Struct's Distinct type. The namespace's locals
+/// are ordinary temporaries the override expressions may use.
+pub fn compileModify(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
+    if (children.len != 3) return error.ModifyArity;
+    const initial = try compileAST(io, wo, gen, scope, diags, children[1], expected);
+    const init_ty = initial.ty orelse return error.ModifyNonStruct;
+    const view = try shapeView(io, wo, gen, init_ty);
+    const dt = view.distinct orelse return error.ModifyNonStruct;
+    if (!try myccanon.isStruct(dt)) return error.ModifyNonStruct;
+    const base_fields = switch (view.ty) {
+        .product => |fs| fs,
+        else => return error.ModifyNonStruct,
+    };
+
+    const body = switch (gen.ab.tree().asUnion(children[2])) {
+        .Spore => |b| b,
+        else => return error.ModifyExpectedBody,
+    };
+
+    const Override = struct { index: u32, value: ast_mod.Node };
+    var overrides: std.ArrayList(Override) = .empty;
+    defer overrides.deinit(gen.alloc);
+    var locals: std.ArrayList(ast_mod.Bind) = .empty;
+    defer locals.deinit(gen.alloc);
+    const filled = try gen.alloc.alloc(bool, base_fields.len);
+    defer gen.alloc.free(filled);
+    @memset(filled, false);
+
+    var it = astx.ElementIterator{ .tree = gen.ab.tree(), .spore = body };
+    while (it.next()) |elem| switch (elem) {
+        .bind => |b| {
+            switch (classifyLabel(gen.ab.tree(), b.label)) {
+                .discard, .local => try locals.append(gen.alloc, b),
+                .qualifier_error => return error.ExportQualifier,
+                .@"export" => {
+                    const nm = gen.ab.tree().labelName(b.label);
+                    if (std.mem.eql(u8, nm, "_")) return error.ExportQualifier;
+                    const si = try resolveMemberIndex(io, gen, dt, nm, error.ModifyUnknownField);
+                    if (si >= base_fields.len) return error.ModifyUnknownField;
+                    if (filled[si]) return error.ModifyDuplicateField;
+                    filled[si] = true;
+                    try overrides.append(gen.alloc, .{ .index = si, .value = b.value });
+                },
+            }
+        },
+        .loose => |n| if (!ast_mod.isLayout(n)) return error.StructBodyStatement,
+    };
+
+    var body_scope = Scope.init(gen.alloc, scope);
+    defer body_scope.deinit();
+    var stmts: std.ArrayList(Code) = .empty;
+    defer stmts.deinit(gen.alloc);
+    for (locals.items) |b| switch (classifyLabel(gen.ab.tree(), b.label)) {
+        .discard => {
+            const res = compileAST(io, wo, gen, &body_scope, diags, b.value, null) catch |e| {
+                try recordNodeErr(diags, gen, e, b.value);
+                return error.CompileFailed;
+            };
+            try stmts.append(gen.alloc, res);
+        },
+        else => {
+            const res = compileAST(io, wo, gen, &body_scope, diags, b.value, null) catch |e| {
+                try recordNodeErr(diags, gen, e, b.value);
+                return error.CompileFailed;
+            };
+            const tree = gen.ab.tree();
+            const sp = tree.diagBindSpan(b.label, b.value);
+            try body_scope.put(tree.labelName(b.label), res, true, sp[0], sp[1]);
+        },
+    };
+
+    const base_exemplar = try gen.typeNode(io, wo, dt.base);
+    var prod = try gen.pb.cast(base_exemplar, initial.node);
+    for (overrides.items) |ov| {
+        const field_at = base_fields[ov.index];
+        const field_ty = try gen.loadDynTypeCtx(io, wo, field_at, view.binder);
+        const value = compileAST(io, wo, gen, &body_scope, diags, ov.value, field_ty) catch |e| {
+            try recordNodeErr(diags, gen, e, ov.value);
+            return error.CompileFailed;
+        };
+        prod = try gen.pb.setField(prod, try gen.pb.indexConst(ov.index), value.node);
+    }
+    try reportUnusedLocals(&body_scope, diags, gen.alloc);
+    const init_at = try anyTypeFor(io, wo, init_ty);
+    const type_node = try gen.typeNode(io, wo, init_at);
+    const cast = try gen.pb.cast(type_node, prod);
+    var result: Code = .{ .node = cast, .bits = initial.bits, .ty = init_ty };
+    if (stmts.items.len > 0) result = try sequenceStatements(io, wo, gen, stmts.items, result);
+    return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
 /// compileStructLiteral compiles a Struct typed value: `((#Struct
 /// {.a = T, ...}) {.a = value, ...})`. The value is a Body whose exported
 /// symbols name the fields, matched order-independently against the struct's
@@ -3358,6 +3453,9 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             // loop(init, shouldRun, transition) runs a finite state machine
             // from init and evaluates to the final state T.
             .loop => return compileLoop(io, wo, gen, scope, diags, node, kids, expected),
+            // modify(value, namespace) overrides #Struct fields with
+            // SET_FIELD instructions.
+            .modify => return compileModify(io, wo, gen, scope, diags, node, kids, expected),
             // map(container, fn) applies fn to every element of a known-size
             // Array (an inline loop scope) or a List (a recursive loop).
             .map => return compileMap(io, wo, gen, scope, diags, node, kids, expected),

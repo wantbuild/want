@@ -67,6 +67,6 @@ With `pb` configured as above:
 
 For built-in generators use `protobuf.run pb src args`; for arbitrary plugins
 use `protobuf.cmd pb src plugins args`. Both return a command result: call
-`protobuf.checkExit (res 0)` before returning `((res 1) 1)`. Use `withEnv` to
-configure protoc, `withCtx`/`withGo` to change a Go generator context, and
+`protobuf.checkExit (res 0)` before returning `((res 1) 1)`. Use `setEnv` to
+configure protoc, `setCtx`/`setGo` to change a Go generator context, and
 [dist.sp](./dist.sp) for explicit protoc versions.

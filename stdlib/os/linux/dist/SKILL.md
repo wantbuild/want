@@ -44,7 +44,7 @@ meta = (arch.meta {
 	.builddate = "1700000000"
 	.files = payload
 })
-meta = (arch.withLicense meta ["MIT"])
+meta = (arch.setLicense meta ["MIT"])
 package = (arch.package ctx.jobs meta)
 (build.fileAt ctx.jobs package (arch.filename meta))
 ```
@@ -52,7 +52,7 @@ package = (arch.package ctx.jobs meta)
 Use a fixed build date and include the package release in `.version` for
 repeatability. The payload is rooted at the installed filesystem root; it
 must already contain the compiled files and correct modes. Add metadata with
-`withDepends`, `withUrl`, `withPackager`, and other `with*` helpers.
+`setDepends`, `setUrl`, `setPackager`, and other `set*` helpers.
 `arch.pkginfo meta` renders metadata; `arch.filename meta` gives the archive
 name. `package` checks its command's exit status; use `arch.checkExit` for
 custom commands over the Arch root.

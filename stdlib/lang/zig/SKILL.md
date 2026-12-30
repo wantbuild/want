@@ -46,7 +46,7 @@ After creating `zctx`, with `src` the project tree and `pkgHash` a reviewed
 
 ```spore
 pkgs = (zig.pkg zctx src pkgHash)
-ready = (zig.withPkgfs zctx pkgs)
+ready = (zig.setPkgfs zctx pkgs)
 res = (zig.buildArgs ready src ["test", "install"])
 _ = (zig.checkExit (res 0))
 ((res 1) 1)
@@ -57,7 +57,7 @@ checksum for review. Builds have no network. `zig.LATEST` selects the version
 pinned in this Want distribution; use an exported version from
 [versions.sp](./versions.sp) to select an explicit toolchain.
 
-For custom invocations use `zig.cmd ctx src ["/zig/zig", ...]`, `zig.withEnv`
+For custom invocations use `zig.cmd ctx src ["/zig/zig", ...]`, `zig.setEnv`
 for environment entries, and `zig.dist` for the toolchain filesystem.
 Interactive `zig.run`/`zig.watch` require a host context; see
 [host programs](./../../host/SKILL.md) and [zig-watch.sp](./../../../tool/zig-watch.sp).
