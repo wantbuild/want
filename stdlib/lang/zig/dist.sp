@@ -1,10 +1,10 @@
 b = (#import "build")
 
 /// LATEST is the latest version of zig
-.LATEST = v0_17_0
+.LATEST = v0_17_1
 
 /// STABLE is the latest stable version of zig
-.STABLE = v0_17_0
+.STABLE = v0_17_1
 
 /// Version is a tagged version of zig and it's checksum
 .Version = (#Struct {
@@ -48,7 +48,7 @@ downloadUrl = \(platform: Platform, ver: Version) String {
 /// dist downloads the Zig distribution pinned by `ctx` (ctx.platform and
 /// ctx.version) through the download executor, expands it into a wantfs tree,
 /// then re-roots it so its top-level directory (e.g.
-/// "zig-x86_64-linux-0.17.0") becomes the container root.
+/// "zig-x86_64-linux-0.17.1") becomes the container root.
 /// The archive is xz-compressed, so `download.tree` is told to decompress it
 /// before unpacking the tar. The tarball's sha256 is verified against the
 /// pinned hash. The zig toolchain is fully
