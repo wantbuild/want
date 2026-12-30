@@ -372,20 +372,38 @@ fn computedBy(state: JobState) ?sys.FQJobID {
     }
 }
 
-/// specsText renders a spec list the same way the build's plan logging does:
-/// `unit "x"`, `prefix "x"`, `suffix "x"`, joined by commas.
+/// writeSpec renders one PathSet expression the same way the build's plan
+/// logging does.
+fn writeSpec(w: *std.Io.Writer, spec: want.PathSet) !void {
+    switch (spec) {
+        .empty => try w.writeAll("empty"),
+        .all => try w.writeAll("all"),
+        .unit => |p| try w.print("unit \"{s}\"", .{p}),
+        .prefix => |p| try w.print("prefix \"{s}\"", .{p}),
+        .suffix => |p| try w.print("suffix \"{s}\"", .{p}),
+        .NOT => |child| {
+            try w.writeAll("not ");
+            try writeSpec(w, child.*);
+        },
+        .AND => |children| {
+            try w.writeAll("and [");
+            for (children, 0..) |child, i| {
+                if (i > 0) try w.writeAll(", ");
+                try writeSpec(w, child);
+            }
+            try w.writeAll("]");
+        },
+    }
+}
+
+/// specsText renders a spec list the same way the build's plan logging does,
+/// joined by commas.
 fn specsText(alloc: std.mem.Allocator, specs: []const want.PathSet) ![]const u8 {
     var buf = std.Io.Writer.Allocating.init(alloc);
     errdefer buf.deinit();
     for (specs, 0..) |spec, i| {
         if (i > 0) try buf.writer.writeAll(", ");
-        switch (spec) {
-            .empty => try buf.writer.writeAll("empty"),
-            .all => try buf.writer.writeAll("all"),
-            .unit => |p| try buf.writer.print("unit \"{s}\"", .{p}),
-            .prefix => |p| try buf.writer.print("prefix \"{s}\"", .{p}),
-            .suffix => |p| try buf.writer.print("suffix \"{s}\"", .{p}),
-        }
+        try writeSpec(&buf.writer, spec);
     }
     return buf.toOwnedSlice();
 }

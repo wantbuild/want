@@ -864,9 +864,9 @@ fn topologize(self: *Self, alloc: std.mem.Allocator, targets: []models.Target, s
 
 /// Region is the set of module-frame paths one path spec covers once resolved
 /// against the frame it was written in: a single file, a directory subtree,
-/// a raw path prefix, or the paths under a root that end in a suffix. Needs
-/// are computed by intersecting one target's input regions with another's
-/// output regions.
+/// a raw path prefix, the paths under a root that end in a suffix, or a
+/// general PathSet expression (for AND/NOT). Needs are computed by intersecting
+/// one target's input regions with another's output regions.
 const Region = union(enum) {
     none,
     file: []const u8,
@@ -875,6 +875,8 @@ const Region = union(enum) {
     /// slash (e.g. "build/" or "build"): membership is startsWith.
     prefix: []const u8,
     suffix: Suffix,
+    /// expr is a frame-resolved PathSet expression for AND/NOT.
+    expr: pathset.PathSet,
 
     const Suffix = struct {
         root: []const u8,
@@ -889,9 +891,91 @@ const Region = union(enum) {
                 alloc.free(s.root);
                 alloc.free(s.suf);
             },
+            .expr => |ps| {
+                var p = ps;
+                p.destroy(alloc);
+            },
         }
     }
 };
+
+/// frameUniverse is the set of all module-frame paths within a target frame.
+fn frameUniverse(alloc: std.mem.Allocator, frame: []const u8) !pathset.PathSet {
+    if (frame.len == 0) return .all;
+    return .{ .prefix = try alloc.dupe(u8, frame) };
+}
+
+/// specToModule resolves a frame-relative PathSet into an owned module-frame
+/// expression. A unit target's single output covers the subtree beneath it.
+fn specToModule(alloc: std.mem.Allocator, frame: []const u8, unit_target: bool, spec: pathset.PathSet) !pathset.PathSet {
+    return switch (spec) {
+        .empty => .empty,
+        .all => frameUniverse(alloc, frame),
+        .unit => |p| blk: {
+            const full = try joinedPath(alloc, frame, p);
+            if (unit_target) return .{ .prefix = full };
+            break :blk .{ .unit = full };
+        },
+        .prefix => |p| .{ .prefix = try joinedPath(alloc, frame, p) },
+        .suffix => |suf| blk: {
+            const s = try alloc.dupe(u8, suf);
+            errdefer alloc.free(s);
+            if (frame.len == 0) break :blk .{ .suffix = s };
+            const children = try alloc.alloc(pathset.PathSet, 2);
+            errdefer alloc.free(children);
+            children[0] = try frameUniverse(alloc, frame);
+            children[1] = .{ .suffix = s };
+            break :blk .{ .AND = children };
+        },
+        .NOT => |child| blk: {
+            const inner = try specToModule(alloc, frame, unit_target, child.*);
+            if (inner.isEmpty()) {
+                var tmp = inner;
+                tmp.destroy(alloc);
+                return .all;
+            }
+            if (inner.isAll()) {
+                var tmp = inner;
+                tmp.destroy(alloc);
+                return .empty;
+            }
+            const ptr = alloc.create(pathset.PathSet) catch |err| {
+                var tmp = inner;
+                tmp.destroy(alloc);
+                return err;
+            };
+            ptr.* = inner;
+            errdefer {
+                var tmp = ptr.*;
+                tmp.destroy(alloc);
+                alloc.destroy(ptr);
+            }
+            if (frame.len == 0) break :blk .{ .NOT = ptr };
+            const children = try alloc.alloc(pathset.PathSet, 2);
+            errdefer alloc.free(children);
+            children[0] = try frameUniverse(alloc, frame);
+            children[1] = .{ .NOT = ptr };
+            break :blk .{ .AND = children };
+        },
+        .AND => |children| blk: {
+            for (children) |child| {
+                if (child.isEmpty()) return .empty;
+            }
+            if (children.len == 0) return .all;
+            const out = try alloc.alloc(pathset.PathSet, children.len);
+            var done: usize = 0;
+            errdefer {
+                for (out[0..done]) |*c| c.destroy(alloc);
+                alloc.free(out);
+            }
+            for (children, 0..) |child, i| {
+                out[i] = try specToModule(alloc, frame, unit_target, child);
+                done = i + 1;
+            }
+            break :blk .{ .AND = out };
+        },
+    };
+}
 
 /// specRegion resolves one spec into the module-frame paths it covers:
 /// `frame` is the directory the spec was written in (empty for a spec that
@@ -912,6 +996,7 @@ fn specRegion(alloc: std.mem.Allocator, frame: []const u8, unit_target: bool, sp
             errdefer alloc.free(root);
             break :blk .{ .suffix = .{ .root = root, .suf = try alloc.dupe(u8, s) } };
         },
+        .NOT, .AND => .{ .expr = try specToModule(alloc, frame, unit_target, spec) },
     };
 }
 
@@ -923,10 +1008,34 @@ fn joinedPath(alloc: std.mem.Allocator, frame: []const u8, p: []const u8) ![]u8 
     return std.fmt.allocPrint(alloc, "{s}/{s}", .{ frame, p });
 }
 
+/// regionPathSet returns a borrowed PathSet view of a basic Region. `buf`
+/// supplies backing storage for the suffix case (which becomes an AND); the
+/// returned value must not outlive `buf`.
+fn regionPathSet(r: Region, buf: *[2]pathset.PathSet) pathset.PathSet {
+    return switch (r) {
+        .none => .empty,
+        .file => |p| .{ .unit = p },
+        .subtree => |p| if (p.len == 0) .all else .{ .prefix = p },
+        .prefix => |p| .{ .prefix = p },
+        .suffix => |s| blk: {
+            if (s.root.len == 0) break :blk .{ .suffix = s.suf };
+            buf[0] = .{ .prefix = s.root };
+            buf[1] = .{ .suffix = s.suf };
+            break :blk .{ .AND = buf[0..2] };
+        },
+        .expr => |ps| ps,
+    };
+}
+
 /// regionsMeet reports whether two regions can name a common path. It is
 /// conservative in the same way as the plan's other spec checks: a true may
 /// over-approximate, a false is exact.
 fn regionsMeet(a: Region, b: Region) bool {
+    if (a == .expr or b == .expr) {
+        var ba: [2]pathset.PathSet = undefined;
+        var bb: [2]pathset.PathSet = undefined;
+        return regionPathSet(a, &ba).intersects(regionPathSet(b, &bb));
+    }
     return switch (a) {
         .none => false,
         .file => |q| switch (b) {
@@ -935,6 +1044,7 @@ fn regionsMeet(a: Region, b: Region) bool {
             .subtree => |r| within(r, q),
             .prefix => |p| std.mem.startsWith(u8, q, p),
             .suffix => |s| unitUnderSuffix(s.root, s.suf, q),
+            .expr => unreachable,
         },
         .subtree => |q| switch (b) {
             .none => false,
@@ -942,6 +1052,7 @@ fn regionsMeet(a: Region, b: Region) bool {
             .subtree => |r| prefixRelated(q, r),
             .prefix => |p| prefixRelated(q, p),
             .suffix => |s| subtreeMeetsSuffix(q, s.root),
+            .expr => unreachable,
         },
         .prefix => |q| switch (b) {
             .none => false,
@@ -949,6 +1060,7 @@ fn regionsMeet(a: Region, b: Region) bool {
             .subtree => |r| prefixRelated(q, r),
             .prefix => |p| prefixRelated(q, p),
             .suffix => |s| subtreeMeetsSuffix(q, s.root),
+            .expr => unreachable,
         },
         .suffix => |s| switch (b) {
             .none => false,
@@ -959,7 +1071,9 @@ fn regionsMeet(a: Region, b: Region) bool {
             // the same directory and one suffix ends in the other.
             .suffix => |t| prefixRelated(s.root, t.root) and
                 (std.mem.endsWith(u8, s.suf, t.suf) or std.mem.endsWith(u8, t.suf, s.suf)),
+            .expr => unreachable,
         },
+        .expr => unreachable,
     };
 }
 
@@ -1076,13 +1190,12 @@ pub fn selectDirect(alloc: std.mem.Allocator, targets: []const models.Target, qu
         @memset(selected, true);
         return selected;
     }
-    for (query) |q| switch (q) {
-        .all => {
+    for (query) |q| {
+        if (q.isAll()) {
             @memset(selected, true);
             return selected;
-        },
-        else => {},
-    };
+        }
+    }
 
     for (targets, 0..) |t, i| {
         for (query) |q| {
@@ -1099,23 +1212,85 @@ pub fn selectDirect(alloc: std.mem.Allocator, targets: []const models.Target, qu
 /// one containing `all`.
 pub fn queryIsAll(query: []const pathset.PathSet) bool {
     if (query.len == 0) return true;
-    for (query) |q| switch (q) {
-        .all => return true,
-        else => {},
-    };
+    for (query) |q| {
+        if (q.isAll()) return true;
+    }
     return false;
 }
 
+/// submoduleQueryExpr transforms one module-frame PathSet into the equivalent
+/// PathSet over paths relative to the submodule `root`. Specs that can name
+/// nothing inside the submodule become `.empty`.
+fn submoduleQueryExpr(alloc: std.mem.Allocator, spec: pathset.PathSet, root: []const u8) !pathset.PathSet {
+    return switch (spec) {
+        .empty => .empty,
+        .all => .all,
+        .suffix => |s| .{ .suffix = try alloc.dupe(u8, s) },
+        .unit => |p| blk: {
+            const rel = stripRoot(root, p) orelse break :blk .empty;
+            // A unit spec naming the submodule's own root has no file target
+            // inside the submodule to name.
+            if (rel.len == 0) break :blk .empty;
+            break :blk .{ .unit = try alloc.dupe(u8, rel) };
+        },
+        .prefix => |p| blk: {
+            if (std.mem.startsWith(u8, root, p)) {
+                // Every path under the root starts with the prefix.
+                break :blk .all;
+            }
+            if (stripRoot(root, p)) |rel| {
+                break :blk if (rel.len == 0) .all else .{ .prefix = try alloc.dupe(u8, rel) };
+            }
+            break :blk .empty;
+        },
+        .NOT => |child| blk: {
+            const inner = try submoduleQueryExpr(alloc, child.*, root);
+            errdefer {
+                var tmp = inner;
+                tmp.destroy(alloc);
+            }
+            if (inner.isEmpty()) {
+                var tmp = inner;
+                tmp.destroy(alloc);
+                break :blk .all;
+            }
+            if (inner.isAll()) {
+                var tmp = inner;
+                tmp.destroy(alloc);
+                break :blk .empty;
+            }
+            const out = try alloc.create(pathset.PathSet);
+            out.* = inner;
+            break :blk .{ .NOT = out };
+        },
+        .AND => |children| blk: {
+            if (children.len == 0) break :blk .all;
+            const out = try alloc.alloc(pathset.PathSet, children.len);
+            var done: usize = 0;
+            errdefer {
+                for (out[0..done]) |*c| c.destroy(alloc);
+                alloc.free(out);
+            }
+            for (children, 0..) |child, i| {
+                out[i] = try submoduleQueryExpr(alloc, child, root);
+                done = i + 1;
+                if (out[i].isEmpty()) {
+                    for (out[0..done]) |*c| c.destroy(alloc);
+                    alloc.free(out);
+                    break :blk .empty;
+                }
+            }
+            break :blk .{ .AND = out };
+        },
+    };
+}
+
 /// submoduleQuery transforms a module-frame build query into the query the
-/// submodule rooted at `root` runs with: each spec is restricted to the
-/// submodule's subtree and the root is stripped from its paths. A unit spec
-/// names a file under the root; a prefix spec either covers the whole
-/// submodule (its paths all lie under the prefix) or narrows to its remainder
-/// under the root; a suffix spec is unchanged, since stripping a leading path
-/// never changes what a path ends with. Specs that cannot name anything inside
-/// the submodule are dropped, so an empty result means the submodule has
-/// nothing the query asks for. An empty `query` (the whole-module build)
-/// selects everything. The result is owned by `alloc`.
+/// submodule rooted at `root` runs with: each spec is restricted and re-rooted
+/// to the submodule's subtree (see submoduleQueryExpr). Specs that cannot name
+/// anything inside the submodule are dropped, so an empty result means the
+/// submodule has nothing the query asks for. An empty `query` (the whole-module
+/// build) selects everything. The result is owned by `alloc`.
 pub fn submoduleQuery(alloc: std.mem.Allocator, query: []const pathset.PathSet, root: []const u8) ![]pathset.PathSet {
     if (query.len == 0) {
         const out = try alloc.alloc(pathset.PathSet, 1);
@@ -1127,26 +1302,19 @@ pub fn submoduleQuery(alloc: std.mem.Allocator, query: []const pathset.PathSet, 
         for (out.items) |*spec| spec.destroy(alloc);
         out.deinit();
     }
-    for (query) |spec| switch (spec) {
-        .empty => {},
-        .all => try out.append(.all),
-        .suffix => |s| try out.append(.{ .suffix = try alloc.dupe(u8, s) }),
-        .unit => |p| {
-            const rel = stripRoot(root, p) orelse continue;
-            // A unit spec naming the submodule's own root has no file target
-            // inside the submodule to name.
-            if (rel.len == 0) continue;
-            try out.append(.{ .unit = try alloc.dupe(u8, rel) });
-        },
-        .prefix => |p| {
-            if (std.mem.startsWith(u8, root, p)) {
-                // Every path under the root starts with the prefix.
-                try out.append(.all);
-            } else if (stripRoot(root, p)) |rel| {
-                try out.append(if (rel.len == 0) .all else .{ .prefix = try alloc.dupe(u8, rel) });
-            }
-        },
-    };
+    for (query) |spec| {
+        const transformed = try submoduleQueryExpr(alloc, spec, root);
+        if (transformed.isEmpty()) {
+            var tmp = transformed;
+            tmp.destroy(alloc);
+            continue;
+        }
+        out.append(transformed) catch |err| {
+            var tmp = transformed;
+            tmp.destroy(alloc);
+            return err;
+        };
+    }
     return out.toOwnedSlice();
 }
 
@@ -1231,19 +1399,36 @@ fn checkSubmoduleWrites(self: *Self, alloc: std.mem.Allocator, t: models.Target)
     return invalid;
 }
 
+/// writeSpec renders one PathSet expression for diagnostics.
+fn writeSpec(w: *std.Io.Writer, spec: pathset.PathSet) !void {
+    switch (spec) {
+        .unit => |p| try w.print("unit \"{s}\"", .{p}),
+        .prefix => |p| try w.print("prefix \"{s}\"", .{p}),
+        .suffix => |p| try w.print("suffix \"{s}\"", .{p}),
+        .empty => try w.writeAll("empty"),
+        .all => try w.writeAll("all"),
+        .NOT => |child| {
+            try w.writeAll("not ");
+            try writeSpec(w, child.*);
+        },
+        .AND => |children| {
+            try w.writeAll("and [");
+            for (children, 0..) |child, i| {
+                if (i > 0) try w.writeAll(", ");
+                try writeSpec(w, child);
+            }
+            try w.writeAll("]");
+        },
+    }
+}
+
 /// describeSpec renders one output spec for diagnostics, framed by its
 /// target's root: e.g. `build/unit "app"`. The result is owned by `alloc`.
 fn describeSpec(alloc: std.mem.Allocator, frame: []const u8, spec: pathset.PathSet) ![]u8 {
     var buf: std.Io.Writer.Allocating = .init(alloc);
     defer buf.deinit();
-    if (frame.len > 0) try buf.writer.print("{s}/", .{frame});
-    switch (spec) {
-        .unit => |p| try buf.writer.print("unit \"{s}\"", .{p}),
-        .prefix => |p| try buf.writer.print("prefix \"{s}\"", .{p}),
-        .suffix => |p| try buf.writer.print("suffix \"{s}\"", .{p}),
-        .empty => try buf.writer.writeAll("empty"),
-        .all => try buf.writer.writeAll("all"),
-    }
+    if (frame.len > 0 and spec != .AND and spec != .NOT) try buf.writer.print("{s}/", .{frame});
+    try writeSpec(&buf.writer, spec);
     return buf.toOwnedSlice();
 }
 
@@ -1340,8 +1525,39 @@ fn normalizedSpecs(self: *Self, path: []const u8, specs: []const pathset.PathSet
 /// frames (DESIGN: paths may not start with a /), as are empty paths, bare
 /// ".", and any path containing a ".." segment (a ".." input could escape
 /// the module root; a ".." output would write outside the planning file's
-/// directory, which DESIGN forbids).
+/// directory, which DESIGN forbids). AND/NOT normalize their children
+/// recursively.
 fn normalizeSpec(alloc: std.mem.Allocator, dir: []const u8, spec: pathset.PathSet, input_frame: bool) !pathset.PathSet {
+    return switch (spec) {
+        .empty, .all => spec,
+        .unit, .prefix, .suffix => try normalizeLeafSpec(alloc, dir, spec, input_frame),
+        .NOT => |child| blk: {
+            const inner = try normalizeSpec(alloc, dir, child.*, input_frame);
+            errdefer {
+                var tmp = inner;
+                tmp.destroy(alloc);
+            }
+            const out = try alloc.create(pathset.PathSet);
+            out.* = inner;
+            break :blk .{ .NOT = out };
+        },
+        .AND => |children| blk: {
+            const out = try alloc.alloc(pathset.PathSet, children.len);
+            var done: usize = 0;
+            errdefer {
+                for (out[0..done]) |*c| c.destroy(alloc);
+                alloc.free(out);
+            }
+            for (children, 0..) |child, i| {
+                out[i] = try normalizeSpec(alloc, dir, child, input_frame);
+                done = i + 1;
+            }
+            break :blk .{ .AND = out };
+        },
+    };
+}
+
+fn normalizeLeafSpec(alloc: std.mem.Allocator, dir: []const u8, spec: pathset.PathSet, input_frame: bool) !pathset.PathSet {
     const p = specPath(spec) orelse return spec;
     if (p.len == 0 or (p.len == 1 and p[0] == '.')) return error.EmptyPath;
     if (p[0] == '/') return error.AbsolutePath;
@@ -1379,6 +1595,13 @@ fn specPath(spec: pathset.PathSet) ?[]const u8 {
     return switch (spec) {
         .unit, .prefix, .suffix => |p| p,
         .empty, .all => null,
+        .NOT => |child| specPath(child.*),
+        .AND => |children| blk: {
+            for (children) |child| {
+                if (specPath(child)) |p| break :blk p;
+            }
+            break :blk null;
+        },
     };
 }
 
@@ -1390,6 +1613,7 @@ fn taggedSpec(spec: pathset.PathSet, p: []const u8) pathset.PathSet {
         .suffix => .{ .suffix = p },
         .empty => .empty,
         .all => .all,
+        .NOT, .AND => spec,
     };
 }
 
@@ -1420,12 +1644,10 @@ fn freeTarget(alloc: std.mem.Allocator, t: models.Target) void {
     alloc.free(t.need_submodules);
 }
 
-/// freeSpec frees one PathSet's string, if it carries one.
+/// freeSpec frees one PathSet's owned parts.
 fn freeSpec(alloc: std.mem.Allocator, spec: pathset.PathSet) void {
-    switch (spec) {
-        .empty, .all => {},
-        .unit, .prefix, .suffix => |p| alloc.free(p),
-    }
+    var s = spec;
+    s.destroy(alloc);
 }
 
 /// freeSpecs frees a PathSet slice's strings and the slice itself.

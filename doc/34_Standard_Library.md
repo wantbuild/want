@@ -108,12 +108,13 @@ exported functions, since a package is compiled from every immediate child
 ## `build/paths`
 The PathSet constructors used in `.input` and `.output`:
 
-- `Set`: the PathSet tagged union itself
-  (`(#TaggedUnion {.unit = String .prefix = String .suffix = String})`), the
-  parameter type of `build.filterPaths`.
+- `Set`: the recursive PathSet type itself, the parameter type of
+  `build.filterPaths`.
 - `unit p -> Set`: the single path `p`.
 - `prefix p -> Set`: every path beginning with `p`.
 - `suffix s -> Set`: every path ending in `s`.
+- `and sets -> Set`: the intersection of a list of PathSets.
+- `not set -> Set`: the complement of a PathSet.
 
 ## Standard library packages
 

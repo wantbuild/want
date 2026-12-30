@@ -772,7 +772,7 @@ fn deriveValueType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.Any
     else if (@typeInfo(@TypeOf(T.mtype)) == .@"fn")
         try T.mtype()
     else
-        @as(myc.dyn.Type, T.mtype);
+        @as(myc.DynType, T.mtype);
     return myc.AnyType.initDyn(io, wo, dt);
 }
 

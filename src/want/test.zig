@@ -1135,7 +1135,7 @@ test "PathSet parse interprets patterns as specs" {
         try std.testing.expectEqual(case.tag, std.meta.activeTag(spec));
         const got = switch (spec) {
             .unit, .prefix, .suffix => |p| p,
-            .empty, .all => "",
+            .empty, .all, .NOT, .AND => "",
         };
         try std.testing.expectEqualStrings(case.path, got);
     }
@@ -1145,6 +1145,74 @@ test "PathSet parse interprets patterns as specs" {
     try std.testing.expectError(error.EmptyPattern, want.PathSet.parse(alloc, ""));
     try std.testing.expectError(error.UnsupportedPattern, want.PathSet.parse(alloc, "a*b"));
     try std.testing.expectError(error.TooManyWildcards, want.PathSet.parse(alloc, "a**"));
+}
+
+test "PathSet AND/NOT semantics and recursive wire" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+    const rw = mem.rw();
+
+    const skip = want.PathSet{ .unit = "src/skip.go" };
+    var and_children = [_]want.PathSet{
+        .{ .prefix = "src/" },
+        .{ .suffix = ".go" },
+        .{ .NOT = &skip },
+    };
+    const set = want.PathSet{ .AND = &and_children };
+
+    try std.testing.expect(set.contains("src/main.go"));
+    try std.testing.expect(!set.contains("src/skip.go"));
+    try std.testing.expect(!set.contains("src/main.rs"));
+    try std.testing.expect(!set.contains("lib/main.go"));
+
+    const all = want.PathSet{ .all = {} };
+    const not_all = want.PathSet{ .NOT = &all };
+    try std.testing.expect(not_all.isEmpty());
+    try std.testing.expect(!not_all.intersects(.all));
+    try std.testing.expect(set.intersects(.{ .prefix = "src/" }));
+    try std.testing.expect(!set.intersects(.{ .prefix = "docs/" }));
+
+    // Recursive wire round-trip, including value check/sync through the Tree.
+    const av = try exec.task_marshaller.makeAnyValue(want.PathSet, io, rw.wo(), set);
+    var got = try exec.task_marshaller.unwrapAnyValue(want.PathSet, io, alloc, rw.ro(), av);
+    defer got.destroy(alloc);
+    try std.testing.expect(got.contains("src/main.go"));
+    try std.testing.expect(!got.contains("src/skip.go"));
+
+    var dst = stores.Mem.init(alloc);
+    defer dst.deinit();
+    try exec.task_marshaller.sync(want.PathSet, io, alloc, rw.ro(), dst.wo(), set);
+
+    // The recursive Spore paths package constructs the same Shape; a WANT
+    // using paths.and/paths.not unwraps into the host PathSet.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+    var f = try PlanFixture.init(aalloc, &.{
+        .{ .path = "WANT", .data =
+        \\paths = (#import "want:build/paths")
+        \\.deps = []
+        \\.allow = [
+        \\  {(paths.and [(paths.prefix "src/") (paths.suffix ".go") (paths.not (paths.unit "src/skip.go"))]), ["X"]},
+        \\]
+        \\
+        },
+    });
+    defer f.deinit();
+    const plan = try f.plan(aalloc);
+    try std.testing.expectEqual(@as(usize, 1), plan.allow_grants.len);
+    try std.testing.expect(plan.allow_grants[0].paths.contains("src/main.go"));
+    try std.testing.expect(!plan.allow_grants[0].paths.contains("src/skip.go"));
+    try std.testing.expect(!plan.allow_grants[0].paths.contains("src/main.rs"));
+    try std.testing.expect(!plan.allow_grants[0].paths.contains("docs/a.go"));
+
+    // A Spore-built value also syncs cleanly to another store (matching the
+    // recursive List[Ref[Self]] store keys).
+    var dst2 = stores.Mem.init(alloc);
+    defer dst2.deinit();
+    try exec.task_marshaller.sync(want.PathSet, io, alloc, f.system.store.rw().ro(), dst2.wo(), plan.allow_grants[0].paths);
 }
 
 fn checkPlanValidatesModule() anyerror!void {

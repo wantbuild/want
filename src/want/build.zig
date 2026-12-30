@@ -68,7 +68,7 @@ pub fn validatePlan(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, srcfs: 
         const frame = fileDir(t.defined_at.path);
         for (t.output) |o| switch (o) {
             .unit => |out| try unit_outs.append(alloc, .{ .path = try joinPath(alloc, frame, out) }),
-            .prefix, .suffix, .empty, .all => {},
+            .prefix, .suffix, .empty, .all, .NOT, .AND => {},
         };
     }
     if (unit_outs.items.len > 0) {
@@ -95,7 +95,7 @@ pub fn validatePlan(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, srcfs: 
                     wrote = true;
                 }
             },
-            .prefix, .suffix, .empty, .all => {},
+            .prefix, .suffix, .empty, .all, .NOT, .AND => {},
         };
     }
 
@@ -107,7 +107,7 @@ pub fn validatePlan(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, srcfs: 
             const frame_b = fileDir(tb.defined_at.path);
             for (ta.output) |oa| {
                 for (tb.output) |ob| {
-                    if (try outputsCollide(alloc, frame_a, oa, frame_b, ob)) {
+                    if (try outputsCollide(alloc, frame_a, oa, ta.unit == 1, frame_b, ob, tb.unit == 1)) {
                         const da = try describeSpec(alloc, frame_a, oa);
                         defer alloc.free(da);
                         const db = try describeSpec(alloc, frame_b, ob);
@@ -129,45 +129,12 @@ pub fn validatePlan(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, srcfs: 
     return issues;
 }
 
-/// SpecKind classifies an output spec for the collision check: unit and
-/// prefix specs resolve to a module-frame path (by joining their target's
-/// root); a suffix spec matches any depth under its root and does not
-/// resolve to a single path.
-const SpecKind = enum { unit, prefix, suffix };
-
-fn specKind(spec: pathset.PathSet) SpecKind {
-    return switch (spec) {
-        .unit => .unit,
-        .prefix => .prefix,
-        .suffix => .suffix,
-        // `empty` matches nothing and `all` matches everything; neither
-        // resolves to a single path, so both read as the path-agnostic suffix
-        // kind here. `all` is short-circuited in outputsCollide.
-        .empty, .all => .suffix,
-    };
-}
-
-/// specStr returns the string a spec carries (an empty or all spec reads as "").
+/// specStr returns the string a spec carries (an empty/all/not/and spec reads
+/// as "").
 fn specStr(spec: pathset.PathSet) []const u8 {
     return switch (spec) {
         .unit, .prefix, .suffix => |p| p,
-        .empty, .all => "",
-    };
-}
-
-/// specIsAll reports whether `spec` claims every path.
-fn specIsAll(spec: pathset.PathSet) bool {
-    return switch (spec) {
-        .all => true,
-        else => false,
-    };
-}
-
-/// specIsEmpty reports whether `spec` claims no paths.
-fn specIsEmpty(spec: pathset.PathSet) bool {
-    return switch (spec) {
-        .empty => true,
-        else => false,
+        .empty, .all, .NOT, .AND => "",
     };
 }
 
@@ -179,78 +146,146 @@ fn joinPath(alloc: std.mem.Allocator, root: []const u8, p: []const u8) ![]u8 {
     return std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, p });
 }
 
-/// related reports whether `path` is `dir` itself or lies beneath it,
-/// respecting path boundaries ("a/bc" is not under "a/b").
-fn related(path: []const u8, dir: []const u8) bool {
-    if (std.mem.eql(u8, path, dir)) return true;
-    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
+/// frameUniverse is the set of all module-frame paths within a target frame.
+fn frameUniverse(alloc: std.mem.Allocator, frame: []const u8) !pathset.PathSet {
+    if (frame.len == 0) return .all;
+    return .{ .prefix = try alloc.dupe(u8, frame) };
+}
+
+/// specToModule resolves a frame-relative PathSet into an owned module-frame
+/// expression. A unit target's single output covers the subtree beneath it.
+fn specToModule(alloc: std.mem.Allocator, frame: []const u8, unit_target: bool, spec: pathset.PathSet) !pathset.PathSet {
+    return switch (spec) {
+        .empty => .empty,
+        .all => frameUniverse(alloc, frame),
+        .unit => |p| blk: {
+            const full = try joinPath(alloc, frame, p);
+            if (unit_target) return .{ .prefix = full };
+            break :blk .{ .unit = full };
+        },
+        .prefix => |p| .{ .prefix = try joinPath(alloc, frame, p) },
+        .suffix => |suf| blk: {
+            const s = try alloc.dupe(u8, suf);
+            errdefer alloc.free(s);
+            if (frame.len == 0) break :blk .{ .suffix = s };
+            const children = try alloc.alloc(pathset.PathSet, 2);
+            errdefer alloc.free(children);
+            children[0] = try frameUniverse(alloc, frame);
+            children[1] = .{ .suffix = s };
+            break :blk .{ .AND = children };
+        },
+        .NOT => |child| blk: {
+            const inner = try specToModule(alloc, frame, unit_target, child.*);
+            if (inner.isEmpty()) {
+                var tmp = inner;
+                tmp.destroy(alloc);
+                return .all;
+            }
+            if (inner.isAll()) {
+                var tmp = inner;
+                tmp.destroy(alloc);
+                return .empty;
+            }
+            const ptr = alloc.create(pathset.PathSet) catch |err| {
+                var tmp = inner;
+                tmp.destroy(alloc);
+                return err;
+            };
+            ptr.* = inner;
+            errdefer {
+                var tmp = ptr.*;
+                tmp.destroy(alloc);
+                alloc.destroy(ptr);
+            }
+            if (frame.len == 0) break :blk .{ .NOT = ptr };
+            const children = try alloc.alloc(pathset.PathSet, 2);
+            errdefer alloc.free(children);
+            children[0] = try frameUniverse(alloc, frame);
+            children[1] = .{ .NOT = ptr };
+            break :blk .{ .AND = children };
+        },
+        .AND => |children| blk: {
+            var any_empty = false;
+            for (children) |child| {
+                if (child.isEmpty()) any_empty = true;
+            }
+            if (any_empty) return .empty;
+            if (children.len == 0) return .all;
+            const out = try alloc.alloc(pathset.PathSet, children.len);
+            var done: usize = 0;
+            errdefer {
+                for (out[0..done]) |*c| c.destroy(alloc);
+                alloc.free(out);
+            }
+            for (children, 0..) |child, i| {
+                out[i] = try specToModule(alloc, frame, unit_target, child);
+                done = i + 1;
+            }
+            break :blk .{ .AND = out };
+        },
+    };
 }
 
 /// fileDir returns the directory component of `path` (everything up to the
-/// last slash), or "" when the path has none. A target's frame — the
-/// directory its output specs live in — is the fileDir of its planning file
-/// (defined_at.path).
+/// last slash), or "" when the path has none.
 fn fileDir(path: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[0..i] else "";
 }
 
-/// resolveSpec resolves a unit/prefix output spec to its module-frame path
-/// (its target's root joined with the spec); a suffix spec matches any
-/// depth under its root and resolves to null. The result is owned by
-/// `alloc`.
-fn resolveSpec(alloc: std.mem.Allocator, root: []const u8, spec: pathset.PathSet) !?[]u8 {
-    return switch (specKind(spec)) {
-        .unit, .prefix => try joinPath(alloc, root, specStr(spec)),
-        .suffix => null,
-    };
+/// relativeInFrame returns `path` relative to the module-frame directory
+/// `frame`, or null when `path` is outside it. An empty frame is the module
+/// root, so every path is within it.
+fn relativeInFrame(frame: []const u8, path: []const u8) ?[]const u8 {
+    if (frame.len == 0) return path;
+    if (std.mem.eql(u8, path, frame)) return "";
+    if (path.len > frame.len and std.mem.startsWith(u8, path, frame) and path[frame.len] == '/') {
+        return path[frame.len + 1 ..];
+    }
+    return null;
 }
 
-/// unitUnderSuffix reports whether the module-frame file `full` lies in a
-/// suffix spec's extent: beneath the spec's root, with a frame-relative
-/// path ending in the suffix.
-fn unitUnderSuffix(root: []const u8, suffix: []const u8, full: []const u8) bool {
-    if (!related(full, root)) return false;
-    // Strip the root (and its separator) to get the frame-relative path.
-    const rel = if (full.len > root.len) full[root.len + 1 ..] else "";
-    return std.mem.endsWith(u8, rel, suffix);
+/// within reports whether `path` is `dir` itself or lies beneath it,
+/// respecting path boundaries ("a/bc" is not within "a/b"). An empty dir is
+/// the module root, so every path is within it.
+fn within(dir: []const u8, path: []const u8) bool {
+    if (dir.len == 0) return true;
+    if (std.mem.eql(u8, path, dir)) return true;
+    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
 }
 
 /// outputsCollide conservatively reports whether two targets' output specs
-/// could produce the same module-frame path. The unit/prefix checks mirror
-/// PathSet's contains/intersects semantics on the joined paths; suffix
-/// extents are checked by root relatedness (a suffix matches any depth
-/// under its root, so related roots with compatible suffixes overlap).
-/// A conservative yes may over-approximate a disjoint pair; a no is exact.
-fn outputsCollide(alloc: std.mem.Allocator, root_a: []const u8, oa: pathset.PathSet, root_b: []const u8, ob: pathset.PathSet) !bool {
-    // `all` claims every path, so it collides with any non-empty spec; `empty`
-    // claims nothing and collides with nothing.
-    if (specIsAll(oa)) return !specIsEmpty(ob);
-    if (specIsAll(ob)) return !specIsEmpty(oa);
+/// could produce the same module-frame path. The specs are resolved into the
+/// module frame and intersected with PathSet's semantics; a conservative yes
+/// may over-approximate a disjoint pair, a no is exact.
+fn outputsCollide(alloc: std.mem.Allocator, root_a: []const u8, oa: pathset.PathSet, unit_a: bool, root_b: []const u8, ob: pathset.PathSet, unit_b: bool) !bool {
+    var ra = try specToModule(alloc, root_a, unit_a, oa);
+    defer ra.destroy(alloc);
+    var rb = try specToModule(alloc, root_b, unit_b, ob);
+    defer rb.destroy(alloc);
+    return ra.intersects(rb);
+}
 
-    const ra = try resolveSpec(alloc, root_a, oa);
-    defer if (ra) |r| alloc.free(r);
-    const rb = try resolveSpec(alloc, root_b, ob);
-    defer if (rb) |r| alloc.free(r);
-    const sa = specStr(oa);
-    const sb = specStr(ob);
-    return switch (specKind(oa)) {
-        .unit => switch (specKind(ob)) {
-            .unit => std.mem.eql(u8, ra.?, rb.?),
-            .prefix => std.mem.startsWith(u8, ra.?, rb.?),
-            .suffix => unitUnderSuffix(root_b, sb, ra.?),
+/// writeSpec renders one PathSet expression for logging.
+fn writeSpec(w: *std.Io.Writer, spec: pathset.PathSet) !void {
+    switch (spec) {
+        .unit => |p| try w.print("unit \"{s}\"", .{p}),
+        .prefix => |p| try w.print("prefix \"{s}\"", .{p}),
+        .suffix => |p| try w.print("suffix \"{s}\"", .{p}),
+        .empty => try w.writeAll("empty"),
+        .all => try w.writeAll("all"),
+        .NOT => |child| {
+            try w.writeAll("not ");
+            try writeSpec(w, child.*);
         },
-        .prefix => switch (specKind(ob)) {
-            .unit => std.mem.startsWith(u8, rb.?, ra.?),
-            .prefix => std.mem.startsWith(u8, ra.?, rb.?) or std.mem.startsWith(u8, rb.?, ra.?),
-            .suffix => related(ra.?, root_b),
+        .AND => |children| {
+            try w.writeAll("and [");
+            for (children, 0..) |child, i| {
+                if (i > 0) try w.writeAll(", ");
+                try writeSpec(w, child);
+            }
+            try w.writeAll("]");
         },
-        .suffix => switch (specKind(ob)) {
-            .unit => unitUnderSuffix(root_a, sa, rb.?),
-            .prefix => related(rb.?, root_a),
-            .suffix => (related(root_a, root_b) or related(root_b, root_a)) and
-                (std.mem.endsWith(u8, sa, sb) or std.mem.endsWith(u8, sb, sa)),
-        },
-    };
+    }
 }
 
 /// describeSpec renders one output spec for logging, framed by its target's
@@ -259,33 +294,20 @@ fn outputsCollide(alloc: std.mem.Allocator, root_a: []const u8, oa: pathset.Path
 fn describeSpec(alloc: std.mem.Allocator, root: []const u8, spec: pathset.PathSet) ![]u8 {
     var buf: std.Io.Writer.Allocating = .init(alloc);
     defer buf.deinit();
-    if (root.len > 0) try buf.writer.print("{s}/", .{root});
-    switch (spec) {
-        .unit => |p| try buf.writer.print("unit \"{s}\"", .{p}),
-        .prefix => |p| try buf.writer.print("prefix \"{s}\"", .{p}),
-        .suffix => |p| try buf.writer.print("suffix \"{s}\"", .{p}),
-        .empty => try buf.writer.writeAll("empty"),
-        .all => try buf.writer.writeAll("all"),
-    }
+    if (root.len > 0 and spec != .AND and spec != .NOT) try buf.writer.print("{s}/", .{root});
+    try writeSpec(&buf.writer, spec);
     return buf.toOwnedSlice();
 }
 
 /// describeSpecs renders a spec list for logging: `none`, or
-/// comma-separated `unit "x"` / `prefix "x"` / `suffix "x"` entries. The
-/// result is owned by `alloc`.
+/// comma-separated spec entries. The result is owned by `alloc`.
 fn describeSpecs(alloc: std.mem.Allocator, specs: []const pathset.PathSet) ![]u8 {
     if (specs.len == 0) return alloc.dupe(u8, "none");
     var buf: std.Io.Writer.Allocating = .init(alloc);
     defer buf.deinit();
     for (specs, 0..) |spec, i| {
         if (i > 0) try buf.writer.writeAll(", ");
-        switch (spec) {
-            .unit => |p| try buf.writer.print("unit \"{s}\"", .{p}),
-            .prefix => |p| try buf.writer.print("prefix \"{s}\"", .{p}),
-            .suffix => |p| try buf.writer.print("suffix \"{s}\"", .{p}),
-            .empty => try buf.writer.writeAll("empty"),
-            .all => try buf.writer.writeAll("all"),
-        }
+        try writeSpec(&buf.writer, spec);
     }
     return buf.toOwnedSlice();
 }
@@ -360,7 +382,7 @@ fn inputCoversSpan(t: Target, beg: []const u8, end: []const u8) bool {
         .unit => |p| {
             if (std.mem.eql(u8, beg, p) and std.mem.eql(u8, end, p)) return true;
         },
-        else => {},
+        .NOT, .AND, .empty, .suffix => {},
     };
     return false;
 }
@@ -376,7 +398,7 @@ fn outputsReach(alloc: std.mem.Allocator, t: Target, beg: []const u8, end: []con
     const frame = fileDir(t.defined_at.path);
     for (t.output) |o| switch (o) {
         .empty => {},
-        .all, .suffix => return true,
+        .all, .suffix, .NOT, .AND => return true,
         .unit, .prefix => |p| {
             const full = try joinPath(alloc, frame, p);
             defer alloc.free(full);
@@ -396,29 +418,15 @@ fn inputContains(t: Target, path: []const u8) bool {
 }
 
 /// outputContains reports whether `path` lies in the target's output extent
-/// (module frame): unit and prefix specs match from the target's frame; a
-/// suffix spec matches any depth under the frame ending in the suffix.
+/// (module frame). Specs are frame-relative, so the path is made relative to
+/// the target's frame before testing membership.
 fn outputContains(alloc: std.mem.Allocator, t: Target, path: []const u8) !bool {
+    _ = alloc;
     const frame = fileDir(t.defined_at.path);
-    for (t.output) |o| switch (o) {
-        .empty => {},
-        .all => return true,
-        .unit => |p| {
-            const full = try joinPath(alloc, frame, p);
-            defer alloc.free(full);
-            if (std.mem.eql(u8, path, full)) return true;
-        },
-        .prefix => |p| {
-            const full = try joinPath(alloc, frame, p);
-            defer alloc.free(full);
-            if (std.mem.startsWith(u8, path, full)) return true;
-        },
-        .suffix => |suf| {
-            if (!related(path, frame)) continue;
-            const rel = if (path.len > frame.len) path[frame.len + 1 ..] else "";
-            if (std.mem.endsWith(u8, rel, suf)) return true;
-        },
-    };
+    const rel = relativeInFrame(frame, path) orelse return false;
+    for (t.output) |o| {
+        if (frameContains(o, rel)) return true;
+    }
     return false;
 }
 
@@ -444,13 +452,7 @@ pub fn freeBuiltFiles(alloc: std.mem.Allocator, files: []BuiltFile) void {
 /// frameContains reports whether a frame-relative file path is contained by
 /// a target output spec (specs are frame-relative; no root join here).
 fn frameContains(spec: pathset.PathSet, rel: []const u8) bool {
-    return switch (spec) {
-        .empty => false,
-        .all => true,
-        .unit => |p| std.mem.eql(u8, p, rel),
-        .prefix => |p| std.mem.startsWith(u8, rel, p),
-        .suffix => |p| std.mem.endsWith(u8, rel, p),
-    };
+    return spec.contains(rel);
 }
 
 /// InputPart is one derived tree a target's input is drawn from: the
@@ -698,15 +700,6 @@ fn isModuleConfig(path: []const u8) bool {
     return path.len > MODULE_CONFIG_PATH.len and
         path[path.len - MODULE_CONFIG_PATH.len - 1] == '/' and
         std.mem.eql(u8, path[path.len - MODULE_CONFIG_PATH.len ..], MODULE_CONFIG_PATH);
-}
-
-/// within reports whether `path` is `dir` itself or lies beneath it,
-/// respecting path boundaries ("a/bc" is not within "a/b"). An empty `dir` is
-/// the root, so every path is within it.
-fn within(dir: []const u8, path: []const u8) bool {
-    if (dir.len == 0) return true;
-    if (std.mem.eql(u8, path, dir)) return true;
-    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
 }
 
 /// nestedRoot returns the root among `nested` that `path` lies at or under,
@@ -1673,10 +1666,10 @@ pub const Build = struct {
         const io = self.jc.io;
         const alloc = self.jc.allocator;
 
-        // Every target output spec, with its frame-joined path resolved once
-        // (suffix specs have no joined path). The source tree is scanned once,
-        // testing each source path against the specs, instead of indexing
-        // every source path and then scanning that index per spec.
+        // Every target output spec, with its frame-joined unit path resolved
+        // once where needed. The source tree is scanned once, testing each
+        // source path against the specs, instead of indexing every source
+        // path and then scanning that index per spec.
         const OutSpec = struct {
             t: *const Target,
             frame: []const u8,
@@ -1692,7 +1685,7 @@ pub const Build = struct {
                     .frame = frame,
                     .spec = spec,
                     .joined = switch (spec) {
-                        .unit, .prefix => try joinPath(a, frame, specStr(spec)),
+                        .unit => |p| try joinPath(a, frame, p),
                         else => null,
                     },
                 };
@@ -1704,22 +1697,14 @@ pub const Build = struct {
             }
 
             /// covers reports whether this spec could write the module-frame
-            /// path `path`: `all` within its frame, `unit` at its joined path
-            /// (and, for a unit target, the subtree beneath it), `prefix`
-            /// under its joined path, `suffix` at any depth under the frame.
+            /// path `path`. A unit target's derived output covers the subtree
+            /// beneath it; every other spec is tested in the target's frame.
             fn covers(s: @This(), path: []const u8) bool {
-                return switch (s.spec) {
-                    .empty => false,
-                    .all => within(s.frame, path),
-                    .unit => std.mem.eql(u8, s.joined.?, path) or
-                        (s.t.unit == 1 and within(s.joined.?, path)),
-                    .prefix => within(s.joined.?, path),
-                    .suffix => |suf| blk: {
-                        if (!within(s.frame, path)) break :blk false;
-                        const rel = if (path.len > s.frame.len) path[s.frame.len + 1 ..] else "";
-                        break :blk std.mem.endsWith(u8, rel, suf);
-                    },
-                };
+                if (s.t.unit == 1 and s.spec == .unit) {
+                    return within(s.joined.?, path);
+                }
+                const rel = relativeInFrame(s.frame, path) orelse return false;
+                return s.spec.contains(rel);
             }
         };
 

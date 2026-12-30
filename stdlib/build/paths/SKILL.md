@@ -22,9 +22,11 @@ paths = (#import "want:build/paths")
 ```
 
 The list is OR'd. `unit` selects one path, `prefix` all paths with a prefix,
-and `suffix` all paths with a suffix. An empty list means no inputs.
-`{.all = {}}` selects everything when a `paths.Set` is expected; use it only
-when the target genuinely needs the whole tree.
+and `suffix` all paths with a suffix. `(paths.and [set ...])` selects the
+intersection of its sets, and `(paths.not set)` selects the complement.
+An empty list means no inputs. `{.all = {}}` selects everything when a
+`paths.Set` is expected; use it only when the target genuinely needs the whole
+tree.
 
 Input paths are module-root-relative unless prefixed with `./`, which means
 the planning file's directory. In `app/build.want`, `./src/` selects

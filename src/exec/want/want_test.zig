@@ -524,15 +524,21 @@ test "want.plan parses a target's needs specs" {
     var sw = try wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
     try sw.putFile(std.testing.io, "build/paths/paths.sp", 0o100644,
-        \\.Set = (#TaggedUnion {.empty = Unit .all = Unit .unit = String .prefix = String .suffix = String})
+        \\.Set = (#TaggedUnion {.empty = Unit .all = Unit .unit = String .prefix = String .suffix = String .not = (#Ref Set) .and = (#List (#Ref Set))})
         \\.unit = \(x: String) Set {
-        \\.unit = x
+        \\{.unit = x}
         \\}
         \\.prefix = \(x: String) Set {
-        \\.prefix = x
+        \\{.prefix = x}
         \\}
         \\.suffix = \(x: String) Set {
-        \\.suffix = x
+        \\{.suffix = x}
+        \\}
+        \\.not = \(x: Set) Set {
+        \\{.not = (#post x)}
+        \\}
+        \\.and = \(xs: (#List Set)) Set {
+        \\{.and = (#map xs \(x: Set) (#Ref Set) { (#post x) })}
         \\}
         \\
     );
@@ -602,15 +608,21 @@ test "want.plan derives a .wants file's targets" {
         \\
     );
     try w.putFile(std.testing.io, "proto/paths/paths.sp", 0o100644,
-        \\.Set = (#TaggedUnion {.empty = Unit .all = Unit .unit = String .prefix = String .suffix = String})
+        \\.Set = (#TaggedUnion {.empty = Unit .all = Unit .unit = String .prefix = String .suffix = String .not = (#Ref Set) .and = (#List (#Ref Set))})
         \\.unit = \(x: String) Set {
-        \\.unit = x
+        \\{.unit = x}
         \\}
         \\.prefix = \(x: String) Set {
-        \\.prefix = x
+        \\{.prefix = x}
         \\}
         \\.suffix = \(x: String) Set {
-        \\.suffix = x
+        \\{.suffix = x}
+        \\}
+        \\.not = \(x: Set) Set {
+        \\{.not = (#post x)}
+        \\}
+        \\.and = \(xs: (#List Set)) Set {
+        \\{.and = (#map xs \(x: Set) (#Ref Set) { (#post x) })}
         \\}
         \\
     );
