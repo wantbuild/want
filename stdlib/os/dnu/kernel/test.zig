@@ -69,7 +69,7 @@ fn testCreate(k: *Kernel, parent: kernel.ID, config: ?svc.kernel.ECallConfig) !k
 /// serviceOnce schedules `id` on core 0 and services one slot, which is where
 /// a blocked environment claims PubSub updates.
 fn serviceOnce(k: *Kernel, id: kernel.ID) !void {
-    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } }, id);
+    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 32 } }, id);
     try k.runOnce(0, testEcallRunner);
 }
 
@@ -126,14 +126,14 @@ test "create, schedule, read back, and unschedule an identity" {
     const id = try testCreate(&k, ctx(), null);
     try testing.expect(id != 0);
 
-    const slice: svc.cap.ComputeSlice = .{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } };
+    const slice: svc.cap.ComputeSlice = .{ .core = 0, .slice = .{ .phase = 0, .len = 32 } };
     try k.schedSet(slice, id);
     try testing.expectEqual(@as(?kernel.ID, id), try k.schedGet(slice));
 
     const current = try k.currentSlice(id);
     try testing.expectEqual(@as(u32, 0), current.core);
-    try testing.expectEqual(@as(u32, 0), current.slice.phase);
-    try testing.expectEqual(@as(u32, 1 << 29), current.slice.len);
+    try testing.expectEqual(@as(u8, 0), current.slice.phase);
+    try testing.expectEqual(@as(u8, 32), current.slice.len);
 
     try k.schedUnset(slice, id);
     try testing.expectEqual(@as(?kernel.ID, null), try k.schedGet(slice));
@@ -145,37 +145,37 @@ test "computeIn returns only the identity's owned spans inside the window" {
 
     const a = try testCreate(&k, ctx(), null);
     const b = try testCreate(&k, ctx(), null);
-    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } }, a);
-    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 1 << 29, .len = 1 << 29 } }, b);
+    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 32 } }, a);
+    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 32, .len = 32 } }, b);
 
     // b's compute is found only when b is the identity named.
     const b_slice = try k.computeIn(b, 0, 0, std.math.maxInt(u32));
     try testing.expectEqual(@as(u32, 0), b_slice.core);
-    try testing.expectEqual(@as(u32, 1 << 29), b_slice.slice.phase);
-    try testing.expectEqual(@as(u32, 1 << 29), b_slice.slice.len);
+    try testing.expectEqual(@as(u8, 32), b_slice.slice.phase);
+    try testing.expectEqual(@as(u8, 32), b_slice.slice.len);
 
     // a does not own b's span: a query for a inside b's window finds nothing.
-    try testing.expectError(error.NoComputeFound, k.computeIn(a, 0, 1 << 29, 1 << 20));
+    try testing.expectError(error.NoComputeFound, k.computeIn(a, 0, 32, 16));
 
-    // a owns [0, 2^29): enumerating from 0 returns exactly that span, and
+    // a owns [0, 32): enumerating from 0 returns exactly that span, and
     // advancing past it finds nothing more.
     const a_slice = try k.computeIn(a, 0, 0, std.math.maxInt(u32));
-    try testing.expectEqual(@as(u32, 0), a_slice.slice.phase);
-    try testing.expectEqual(@as(u32, 1 << 29), a_slice.slice.len);
+    try testing.expectEqual(@as(u8, 0), a_slice.slice.phase);
+    try testing.expectEqual(@as(u8, 32), a_slice.slice.len);
     try testing.expectError(error.NoComputeFound, k.computeIn(a, 0, a_slice.slice.len, std.math.maxInt(u32)));
 
     // A window that only clips the owned span returns just the clip.
-    const clip = try k.computeIn(a, 0, 1 << 20, 1 << 20);
-    try testing.expectEqual(@as(u32, 1 << 20), clip.slice.phase);
-    try testing.expectEqual(@as(u32, 1 << 20), clip.slice.len);
+    const clip = try k.computeIn(a, 0, 16, 16);
+    try testing.expectEqual(@as(u8, 16), clip.slice.phase);
+    try testing.expectEqual(@as(u8, 16), clip.slice.len);
 }
 
 test "a slice shorter than slot_min_cycles is refused" {
     var k = try testKernel(testing.allocator);
     defer k.deinit();
     const id = try testCreate(&k, ctx(), null);
-    // round_cycles * 2^24 / 2^32 = 390 < 1000.
-    try testing.expectError(error.SliceTooShort, k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 24 } }, id));
+    // round_cycles * 1 / 2^8 = 390 < 1000.
+    try testing.expectError(error.SliceTooShort, k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 1 } }, id));
 }
 
 test "mount maps a page and mintSpace resolves it" {
@@ -469,7 +469,7 @@ test "await re-parks on the same word after a notify" {
     const base: u64 = 0x1_0000_5000;
     try k.mount(id, base, @intFromPtr(&page), Space.PAGE_BYTES);
 
-    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } }, id);
+    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 32 } }, id);
     var i: u32 = 1;
     while (i <= 4) : (i += 1) {
         const belief: u32 = i - 1;
@@ -671,7 +671,7 @@ test "a forwarded ecall is answered by the parent and resumes the child" {
 
     // Only the child is scheduled. The parent is not: the scheduler reaches it
     // transitively because it is what blocks the child, which is the point.
-    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } }, child);
+    try k.schedSet(.{ .core = 0, .slice = .{ .phase = 0, .len = 32 } }, child);
     try k.runOnce(0, testEcallRunner);
 
     // The reply was `op + a0`, and the kernel advanced the guest past the ecall.
@@ -718,7 +718,7 @@ test "many threads create and schedule environments" {
                 const c = (first + @as(u32, @intCast(i))) % cores;
                 kern.schedSet(.{
                     .core = c,
-                    .slice = .{ .phase = c * (1 << 29), .len = 1 << 28 },
+                    .slice = .{ .phase = @intCast(c * 32), .len = 16 },
                 }, id) catch {};
             }
         }
@@ -965,7 +965,7 @@ test "a blocked slot round-robins across child causes and spends the slice there
 
     // Only the parent is scheduled. Its slot must be handed to one of the
     // children that can make its I/O watch change.
-    const slice: svc.cap.ComputeSlice = .{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } };
+    const slice: svc.cap.ComputeSlice = .{ .core = 0, .slice = .{ .phase = 0, .len = 32 } };
     try k.schedSet(slice, parent);
 
     var a_runs: u32 = 0;
@@ -996,7 +996,7 @@ test "blocked cause recursion carries the remaining slice to a runnable descenda
     try parkEnvOnWord(&k, parent, 0x1_0000_8000, &page_p);
     try parkEnvOnWord(&k, child, 0x1_0000_9000, &page_c);
 
-    const slice: svc.cap.ComputeSlice = .{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } };
+    const slice: svc.cap.ComputeSlice = .{ .core = 0, .slice = .{ .phase = 0, .len = 32 } };
     try k.schedSet(slice, parent);
 
     cause_runner_counts = @splat(0);
@@ -1007,7 +1007,7 @@ test "blocked cause recursion carries the remaining slice to a runnable descenda
     try testing.expectEqual(@as(u32, 0), cause_runner_counts[child]);
     try testing.expectEqual(@as(u32, 1), cause_runner_counts[grandchild]);
     // The full remaining slot reaches the runnable descendant.
-    try testing.expectEqual(@as(u64, 100_000 * (@as(u64, 1) << 29) / (1 << 32)), cause_runner_budget);
+    try testing.expectEqual(@as(u64, 100_000 * 32 / 256), cause_runner_budget);
 }
 
 test "a blocked cause cycle terminates without running either VM" {
@@ -1022,7 +1022,7 @@ test "a blocked cause cycle terminates without running either VM" {
     try parkEnvOnWord(&k, parent, 0x1_0000_a000, &page_p);
     try parkEnvOnWord(&k, child, 0x1_0000_b000, &page_c);
 
-    const slice: svc.cap.ComputeSlice = .{ .core = 0, .slice = .{ .phase = 0, .len = 1 << 29 } };
+    const slice: svc.cap.ComputeSlice = .{ .core = 0, .slice = .{ .phase = 0, .len = 32 } };
     try k.schedSet(slice, parent);
 
     cause_runner_counts = @splat(0);

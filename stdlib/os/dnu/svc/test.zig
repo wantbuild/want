@@ -201,10 +201,10 @@ fn computeInStub(ctx: ?*anyopaque, _: cap.Identity, target: cap.Identity, core: 
     // Only the identity that currently owns the scheduled span may be read.
     if (!self.scheduled or self.scheduled_id != target or self.scheduled_slice.core != core) return error.NoComputeFound;
     const s = self.scheduled_slice.slice;
-    const lo = @max(s.phase, offset);
-    const hi = @min(s.phase +% s.len, offset +% len);
+    const lo: u64 = @max(@as(u64, s.phase), @as(u64, offset));
+    const hi: u64 = @min(@as(u64, s.phase) + s.len, @as(u64, offset) + len);
     if (lo >= hi) return error.NoComputeFound;
-    return .{ .core = core, .slice = .{ .phase = lo, .len = hi - lo } };
+    return .{ .core = core, .slice = .{ .phase = @intCast(lo), .len = @intCast(hi - lo) } };
 }
 
 fn waitForStub(ctx: ?*anyopaque, _: cap.Identity, target: cap.Identity) cap.Error!?svc.kernel.Stop {
@@ -405,13 +405,13 @@ const TestSpace = struct {
     fn schedGet(ctx: ?*anyopaque, _: cap.Identity, slice: cap.ComputeSlice) cap.Error!?cap.Identity {
             const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         if (!self.scheduled) return null;
-        if (@as(u96, @bitCast(self.scheduled_slice)) != @as(u96, @bitCast(slice))) return null;
+        if (@as(u48, @bitCast(self.scheduled_slice)) != @as(u48, @bitCast(slice))) return null;
         return self.scheduled_id;
     }
     fn schedUnset(ctx: ?*anyopaque, _: cap.Identity, target: cap.Identity, slice: cap.ComputeSlice) cap.Error!void {
             const self: *TestSpace = @ptrCast(@alignCast(ctx.?));
         if (!self.scheduled or self.scheduled_id != target or
-            @as(u96, @bitCast(self.scheduled_slice)) != @as(u96, @bitCast(slice)))
+            @as(u48, @bitCast(self.scheduled_slice)) != @as(u48, @bitCast(slice)))
             return error.NotScheduled;
         self.scheduled = false;
     }
@@ -1883,7 +1883,7 @@ test "cap server schedules and unschedules an identity at a timeslice" {
     const got_tok = try tk.caps.schedUnset(io, local.cap, slice_tok);
     const got = try cap.Cap.decrypt(&cap.deriveKey(&h.secret, 5), got_tok);
     try testing.expectEqual(cap.Cap.Type.time, got.tag);
-    try testing.expectEqual(@as(u96, @bitCast(slice)), @as(u96, @bitCast(got.target.time.slice)));
+    try testing.expectEqual(@as(u48, @bitCast(slice)), @as(u48, @bitCast(got.target.time.slice)));
 
     // It is no longer scheduled there.
     try testing.expectError(error.NotScheduled, tk.caps.schedUnset(io, local.cap, slice_tok));

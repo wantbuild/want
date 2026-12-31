@@ -1020,9 +1020,10 @@ pub const AsyncServer = struct {
                 if (parent.tag != .time) return error.CapDecryptFailed;
                 if (!parent.target.time.write) return error.PermissionDenied;
                 const cs = parent.target.time.slice;
-                if (m.offset == 0 or m.offset >= cs.slice.len) return error.BadSlice;
-                const first: cap.ComputeSlice = .{ .core = cs.core, .slice = .{ .phase = cs.slice.phase, .len = m.offset } };
-                const second: cap.ComputeSlice = .{ .core = cs.core, .slice = .{ .phase = cs.slice.phase +% m.offset, .len = cs.slice.len - m.offset } };
+                if (m.offset == 0 or m.offset >= @as(u32, cs.slice.len)) return error.BadSlice;
+                const offset: u8 = @intCast(m.offset);
+                const first: cap.ComputeSlice = .{ .core = cs.core, .slice = .{ .phase = cs.slice.phase, .len = offset } };
+                const second: cap.ComputeSlice = .{ .core = cs.core, .slice = .{ .phase = cs.slice.phase +% offset, .len = cs.slice.len - offset } };
                 const cap_a: cap.Cap = .{ .target = .{ .time = .{ .slice = first, .read = parent.target.time.read, .write = parent.target.time.write } }, .tag = .time };
                 const cap_b: cap.Cap = .{ .target = .{ .time = .{ .slice = second, .read = parent.target.time.read, .write = parent.target.time.write } }, .tag = .time };
                 return .{ .split_compute = .{ .payload = .{

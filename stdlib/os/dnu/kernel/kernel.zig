@@ -540,12 +540,13 @@ pub const Kernel = struct {
     /// end and call again.
     pub fn computeIn(self: *Kernel, id: ID, core: u32, offset: u32, length: u32) !ComputeSlice {
         if (core >= self.cores.len or length == 0) return error.NoComputeFound;
+        if (offset > std.math.maxInt(u8)) return error.NoComputeFound;
         const c = &self.cores[core];
         c.lock();
-        const owned = c.shared.sched.ownedSlice(id, offset);
+        const owned = c.shared.sched.ownedSlice(id, @intCast(offset));
         c.unlock();
         const s = owned orelse return error.NoComputeFound;
-        const win_hi = @min(@as(u64, offset) + length, @as(u64, 1) << 32);
+        const win_hi = @min(@as(u64, offset) + length, Schedule.round_units);
         const lo = @max(@as(u64, s.phase), @as(u64, offset));
         const hi = @min(@as(u64, s.phase) + s.len, win_hi);
         if (lo >= hi) return error.NoComputeFound;

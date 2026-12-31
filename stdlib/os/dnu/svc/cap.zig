@@ -42,15 +42,10 @@ pub const MemPrefix = packed struct(u64) {
     }
 };
 
-/// ComputeSlice is a fraction of the total compute available
+/// ComputeSlice is a fraction of the total compute available.
 /// core is the id of the CPU core.
-/// slot is the offset in a round-robin scheduling loop.
-/// slot: 0, bits: 0 is the whole slice.
-/// There is 1 0 bit slot
-/// There are 2 1 bit slots.
-/// There are 4 2 bit slots, etc.
-/// Time can only be divided from the current slot, and TimeSlices form a tree.
-pub const ComputeSlice = packed struct(u96) {
+/// slice is the phase and length in a 256-slot round-robin loop.
+pub const ComputeSlice = packed struct(u48) {
     core: u32 = 0,
     slice: ThreadSlice = .{},
 
@@ -60,21 +55,21 @@ pub const ComputeSlice = packed struct(u96) {
 };
 
 /// ThreadSlice is a timeslice from a single hardware thread.
-/// The HART's total capacity is MAX_UINT32 units.
+/// The HART's total capacity is 256 units.
 /// Phase controls where in the loop, len is how many units.
-pub const ThreadSlice = packed struct(u64) {
-    phase: u32 = 0,
-    len: u32 = 0,
+pub const ThreadSlice = packed struct(u16) {
+    phase: u8 = 0,
+    len: u8 = 0,
 
     pub fn all() ThreadSlice {
-        return .{ .phase = 0, .len = std.math.maxInt(u32) };
+        return .{ .phase = 0, .len = std.math.maxInt(u8) };
     }
 
-    pub fn start(self: ThreadSlice) u32 {
+    pub fn start(self: ThreadSlice) u8 {
         return self.phase;
     }
 
-    pub fn end(self: ThreadSlice) u32 {
+    pub fn end(self: ThreadSlice) u8 {
         return self.phase +% self.len;
     }
 };
@@ -146,7 +141,7 @@ pub const Cap = packed struct(u128) {
             read: bool,
             /// allows writing to the scheduler
             write: bool,
-            _pad: u27 = 0,
+            _pad: u75 = 0,
         },
         /// irq names a device interrupt line. A holder may bind it to a futex
         /// word, turning an interrupt on the line into a wake without ever

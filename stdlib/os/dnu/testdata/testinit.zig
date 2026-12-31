@@ -441,7 +441,7 @@ fn main(init: user.Init) !void {
     // off a core's end, leaving us the front, so children keep a later phase
     // and are assigned to cores in turn.
     const slot_bits: u5 = if (n <= 7) 3 else 4;
-    const part_shift: u5 = @intCast(32 - @as(u6, slot_bits));
+    const part_shift: u5 = @intCast(8 - @as(u6, slot_bits));
     const part_len: u32 = @as(u32, 1) << part_shift;
     // The compute run holds one capability per core. Core 0 is the one the
     // boot scheduled us on, so `mint_compute` hands back its slice; the rest
@@ -459,7 +459,7 @@ fn main(init: user.Init) !void {
             (caps.getComputeByCore(init.io, me.cap, 0, 0, std.math.maxInt(u32)) catch user.exit(0xa5)).cap
         else
             comp_tokens[c];
-        rest_len[c] = std.math.maxInt(u32);
+        rest_len[c] = cap.ThreadSlice.all().len;
     }
     for (0..n) |i| {
         // A forwarded-ecall queue lives in our own space and the kernel reaches

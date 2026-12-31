@@ -259,9 +259,9 @@ pub const Linux = struct {
     fn ensureComputeSlots(self: *Linux) bool {
         if (self.compute_ready) return true;
         // Each slice must carry enough units for the kernel's minimum slot
-        // budget (1% of a full round at the default config); 2^26 units is
-        // ~1.5% of a round, so split no further than that.
-        const min_slice_units: u64 = 1 << 26;
+        // budget (1% of a full round at the default config); 4 of the 256
+        // slots is ~1.5% of a round, so split no further than that.
+        const min_slice_units: u64 = 4;
         const total: u64 = @intCast(cap.ThreadSlice.all().len);
         if (self.compute_tokens.len == 0) {
             // The boot scheduled the emulator on core 0, so its own slice is
