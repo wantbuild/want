@@ -90,6 +90,23 @@ fn testExec(userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerr
         std.Io.sleep(ctx.io, std.Io.Duration.fromSeconds(60), .awake) catch {};
         return error.Canceled;
     }
+    if (std.mem.eql(u8, op, "test.claim_alloc")) {
+        // Claim the whole ceiling, then allocate it from Ctx.allocator: the
+        // claim must credit the allocator rather than being charged twice.
+        ctx.claim(ctx.budget) catch return error.ClaimFailed;
+        defer ctx.release(ctx.budget);
+        const buf = try ctx.allocator.alloc(u8, @intCast(ctx.budget.memory));
+        defer ctx.allocator.free(buf);
+        @memset(buf, 1);
+        return .{ .ok = .{ .value = task.input } };
+    }
+    if (std.mem.eql(u8, op, "test.alloc_one")) {
+        // Allocate one byte from the job allocator; OOM propagates as a job
+        // error, exercising the allocator's non-blocking failure path.
+        const buf = try ctx.allocator.alloc(u8, 1);
+        defer ctx.allocator.free(buf);
+        return .{ .ok = .{ .value = task.input } };
+    }
     if (std.mem.eql(u8, op, "test.log")) {
         // Write a log while the body runs, so a test can read it back after
         // the job finishes and its scratch-dir handle is released.
@@ -1476,4 +1493,68 @@ test "gc keeps reachable filesystem-tier blobs" {
 
     var cids = [_]stores.CID{av.ref.cid};
     try std.testing.expect(try system.store.exists(io, &cids));
+}
+
+
+test "claim credits the allocator so it can use the reserved budget" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const io = system.io;
+    const rw = system.store.rw();
+    const op = try myccanon.SmallString.init("test.claim_alloc");
+    const task = Task{ .op_name = op, .input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "ok")) };
+    const budget = Cost{ .memory = 1 << 20, .cpu = resource.cpu_per_core };
+    const spawned = try system.spawnWithBudget(rw.ro(), task, budget);
+    const res = try spawned[1].await();
+    switch (res) {
+        .ok => {},
+        .err => return error.Unexpected,
+    }
+}
+
+test "allocator returns OutOfMemory immediately when the parent queue is full" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const io = system.io;
+    const rw = system.store.rw();
+    const budget = Cost{ .memory = 1 << 20, .cpu = resource.cpu_per_core };
+    const started = try startParentJobWithBudget(&system, "test.sleep", budget);
+    const parent = started[0];
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
+    try parent.start();
+
+    const hold_op = try myccanon.SmallString.init("test.hold");
+    const hold_task = Task{ .op_name = hold_op, .input = started[1].input };
+    const holder_id = try parent.spawn(hold_task, budget);
+    const holder = try parent.getChild(holder_id);
+    try holder.start();
+    var spins: usize = 0;
+    while (parent.children.?.queue.resources.memory.used < budget.memory and spins < 2000) : (spins += 1) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expectEqual(budget.memory, parent.children.?.queue.resources.memory.used);
+
+    const alloc_op = try myccanon.SmallString.init("test.alloc_one");
+    const alloc_task = Task{
+        .op_name = alloc_op,
+        .input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "victim")),
+    };
+    const victim_id = try parent.spawn(alloc_task, budget);
+    const victim = try parent.getChild(victim_id);
+    try victim.start();
+    try std.testing.expectError(error.OutOfMemory, victim.await());
+
+    parent.cancel();
+    try std.testing.expectError(error.Canceled, parent.await());
 }

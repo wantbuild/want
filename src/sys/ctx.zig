@@ -196,15 +196,18 @@ pub fn future(self: Ctx, child_id: JobHandle) !Future {
 }
 
 /// claim reserves `resources` on this job, pulling from its parent queue and
-/// every ancestor queue. The executor calls this around the work that needs
-/// the resources. It fails with ResourceLimitExceeded when the addition would
-/// pass this job's budget and ResourceDeadlock when an ancestor could never
-/// grant it; otherwise it blocks until the resources are available.
+/// every ancestor queue. The reserved memory is available to the job's
+/// allocator (Ctx.allocator) without blocking or acquiring queue capacity
+/// again. It fails with ResourceLimitExceeded when the addition would pass this
+/// job's budget and ResourceDeadlock when an ancestor could never grant it;
+/// otherwise it blocks until the resources are available. The allocator never
+/// blocks: if capacity is unavailable it immediately reports OutOfMemory, so
+/// call claim first to wait for capacity.
 pub fn claim(self: Ctx, resources: Cost) ClaimError!void {
     return self.vtable.claim(self.userdata, resources);
 }
 
-/// release returns up to `resources` from this job's claim.
+/// release returns up to `resources` from this job's claimed resources.
 pub fn release(self: Ctx, resources: Cost) void {
     return self.vtable.release(self.userdata, resources);
 }
