@@ -1,0 +1,38 @@
+// Exercises stdlib/lang/odin in a real build, so CI gates on the whole
+// toolchain path: odin.test builds and runs the fixture's @(test) procedure,
+// and odin.build produces the hello binary. The unit output is the binary
+// itself (the derived output name "smoke"), so
+// `want cat stdlib/lang/odin/test` materializes it.
+build = (#import "want:build")
+paths = (#import "want:build/paths")
+odin  = (#import "want:lang/odin")
+
+// testBudget is this test's container ceiling: one core and 2 GiB of memory.
+// The Odin compiler reserves a 1 GiB memory arena, so smaller limits fail its
+// mmap with "Out of Virtual memory". The wantfile's VM session runs under the
+// build's full budget; only the containers it spawns get less.
+testBudget = (build.Cost {
+	.memory  = 2147483648
+	.cpu     = 1000000
+	.timeout = 0
+})
+
+.input = [
+	(paths.unit "./testdata/hello/main.odin"),
+]
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc = ctx.jobs
+	// ctx.input keeps module-root-relative paths (this file lives in the
+	// stdlib submodule, so that is lang/odin/testdata/hello), so re-root the
+	// fixture before handing it to the odin commands (it becomes /src in the
+	// container).
+	src  = (build.pickRoot jc ctx.input "lang/odin/testdata/hello")
+	octx = (odin.new jc testBudget odin.x86_64_linux odin.LATEST)
+	// Run the fixture's tests; a failure faults the target.
+	res = (odin.test octx src ".")
+	_ = (odin.checkExit (res 0))
+	exe = (odin.build octx src ".")
+
+	(build.fileAt jc exe "app")
+}

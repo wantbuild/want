@@ -142,6 +142,7 @@ The remaining packages are summarized below. Each package directory has a
 | `lang/go` | Pinned Go toolchain and build/test commands, including release pins. |
 | `lang/python` | Pinned CPython and uv toolchains and commands, including release pins. |
 | `lang/rust` | Pinned Rust toolchain and commands, including release pins. |
+| `lang/odin` | Pinned Odin toolchain and build/test commands, including release pins. |
 | `lang/wasm` | WASI runtime for running WebAssembly modules in a dnu usermode guest. |
 | `lang/zig` | Pinned Zig toolchain and build commands, including release pins. |
 | `vm` | Machine-mode and usermode VM task APIs. |
