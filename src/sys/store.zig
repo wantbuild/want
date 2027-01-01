@@ -359,9 +359,12 @@ pub const Store = struct {
         return self.postv(io, key, data);
     }
 
-    fn existsFn(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
+    fn existsFn(ptr: *anyopaque, io: std.Io, cids: []const stores.CID, dst: *stores.BitSet) anyerror!void {
         const self: *Store = @ptrCast(@alignCast(ptr));
-        return self.exists(io, cids);
+        for (cids, 0..) |cid, i| {
+            const one = [_]stores.CID{cid};
+            dst.setValue(i, try self.exists(io, &one));
+        }
     }
 };
 

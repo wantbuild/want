@@ -176,7 +176,7 @@ pub fn Ref(comptime T: type) type {
                 // owner is responsible for having put it (and its
                 // dependencies) there.
                 const cids = [_]stores.CID{self.cid};
-                if (!try dst.exists(io, &cids)) return error.OpaqueNotSynced;
+                if (!try dst.existsAll(io, &cids)) return error.OpaqueNotSynced;
                 return;
             }
             const val = try load(elem, io, src, self);
@@ -193,7 +193,7 @@ pub fn Ref(comptime T: type) type {
                 // An opaque blob has no element type to re-post under; the
                 // only verifiable property is presence in the store.
                 const cids = [_]stores.CID{self.cid};
-                if (!try src.exists(io, &cids)) return error.RefMissing;
+                if (!try src.existsAll(io, &cids)) return error.RefMissing;
                 return;
             }
             if (comptime isRunType(elem)) {
@@ -953,7 +953,7 @@ pub const AnyValue = packed struct {
         try self._type.sync(io, alloc, src, dst);
 
         var cids = [_]stores.CID{self.ref.cid};
-        if (try dst.exists(io, &cids)) return;
+        if (try dst.existsAll(io, &cids)) return;
         var val = try dyn.ManValue.init(io, alloc, src, self);
         defer val.deinit();
         try val.sync(io, alloc, src, dst);

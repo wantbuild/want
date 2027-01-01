@@ -425,7 +425,7 @@ pub const Value = struct {
         if (elem_at.type2.code == .RUN) return;
         if (elem_at.type2.code == .OPAQUE) {
             const cids = [_]stores.CID{cid};
-            if (!try src.exists(io, &cids)) return error.RefMissing;
+            if (!try src.existsAll(io, &cids)) return error.RefMissing;
             return;
         }
         var elem_ty = try ManType.initCtx(io, alloc, src, elem_at, binder);
@@ -603,7 +603,7 @@ pub const Value = struct {
         // for having put it (and its dependencies) there.
         if (elem_at.type2.code == .OPAQUE) {
             const cids = [_]stores.CID{cid};
-            if (!try dst.exists(io, &cids)) return error.OpaqueNotSynced;
+            if (!try dst.existsAll(io, &cids)) return error.OpaqueNotSynced;
             return;
         }
         const pointee = values.AnyValue{ .ref = .{ .cid = cid }, ._type = elem_at };
@@ -612,7 +612,7 @@ pub const Value = struct {
 
     fn syncList(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, lt: types.List, list: List, binder: ?values.AnyType) anyerror!void {
         var cids = [_]stores.CID{list.ref.cid};
-        if (try dst.exists(io, &cids)) return;
+        if (try dst.existsAll(io, &cids)) return;
         const arrType = Type{ .array = .{ .elem = lt.elem, .len = list.len } };
         const n_bits = try arrType.sizeOfCtx(io, alloc, src, binder, 0);
         const buf = try alloc.alloc(u8, (n_bits + 7) / 8);
@@ -1086,7 +1086,7 @@ fn checkBlobCtx(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, ty: Type, 
     switch (ty) {
         .opaque_ => {
             const cids = [_]stores.CID{cid};
-            if (!try src.exists(io, &cids)) return error.RefMissing;
+            if (!try src.existsAll(io, &cids)) return error.RefMissing;
             return;
         },
         .run => return,

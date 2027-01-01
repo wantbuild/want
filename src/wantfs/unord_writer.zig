@@ -31,6 +31,15 @@ pub fn deinit(self: *This) void {
     self.* = undefined;
 }
 
+/// pathExists reports whether a file path is already buffered. Every file
+/// starts with an info entry at end_at 0, so that key answers whether the path
+/// has been started, without exposing the backing map.
+pub fn pathExists(self: *This, io: std.Io, path: []const u8) bool {
+    self.lock.lockUncancelable(io);
+    defer self.lock.unlock(io);
+    return self.map.contains(.{ .path = path, .end_at = 0 });
+}
+
 /// push buffers an entry. Extent data must already be posted to the store, and
 /// keys must be unique (put replaces instead).
 ///

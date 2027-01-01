@@ -22,6 +22,7 @@ const purge_cmd = @import("purge.zig");
 const prune_cmd = @import("prune.zig");
 const version_cmd = @import("version.zig");
 const cache_ports = @import("cache_ports.zig");
+const publish = @import("publish");
 
 /// interrupted tracks whether the user has signalled the process while a
 /// command was running (the watcher cancelled its root jobs; the command
@@ -368,6 +369,20 @@ const Cmds = [_]Cmd{
         .run = cmdRun,
     },
     .{
+        .name = "run",
+        .usage = "run <url>",
+        .examples = &.{"run ./volume"},
+        .help = "Pull a spore procedure volume (a local ./dir or http(s) URL) and run it with stdin/stdout/stderr",
+        .run = cmdRunUrl,
+    },
+    .{
+        .name = "pull",
+        .usage = "pull <url>",
+        .examples = &.{"pull http://127.0.0.1:8080/"},
+        .help = "Pull a volume's root cell and blobs into the local store",
+        .run = cmdPull,
+    },
+    .{
         .name = "sp",
         .usage = "sp <build|run|test|fmt> ...",
         .help = "Compile and run a spore package",
@@ -568,6 +583,58 @@ fn cmdRun(ctx: *const CmdContext) !void {
     // A ^C while the container ran kills it and unwinds here; report the
     // interrupted status instead of success.
     if (interrupted.load(.seq_cst)) std.process.exit(130);
+}
+
+fn cmdRunUrl(ctx: *const CmdContext) !void {
+    if (ctx.args.len != 1) {
+        var eb: [256]u8 = undefined;
+        var ew = std.Io.File.Writer.init(.stderr(), ctx.io, &eb);
+        ew.interface.print("usage: {s} run <url>\n", .{ctx.program_name}) catch {};
+        ew.interface.flush() catch {};
+        std.process.exit(2);
+    }
+    const io = ctx.io;
+    var stdin_buf: [4096]u8 = undefined;
+    var stdin_reader = std.Io.File.Reader.init(.stdin(), io, &stdin_buf);
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout_writer = std.Io.File.Writer.init(.stdout(), io, &stdout_buf);
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.Io.File.Writer.init(.stderr(), io, &stderr_buf);
+    const stdio = run_cmd.Stdio{
+        .stdin = &stdin_reader.interface,
+        .stdout = &stdout_writer.interface,
+        .stderr = &stderr_writer.interface,
+    };
+    const result = run_cmd.runUrl(ctx.system.?, ctx.args[0], stdio) catch |err| {
+        stderr_writer.interface.print("want run: {s}\n", .{@errorName(err)}) catch {};
+        stderr_writer.interface.flush() catch {};
+        std.process.exit(1);
+    };
+    const store = ctx.system.?.store.rw().ro();
+    run_cmd.reportResult(io, ctx.alloc, store, &stderr_writer.interface, result) catch {};
+    stdout_writer.interface.flush() catch {};
+    stderr_writer.interface.flush() catch {};
+    switch (result) {
+        .ok => {},
+        .err => std.process.exit(1),
+    }
+}
+
+fn cmdPull(ctx: *const CmdContext) !void {
+    if (ctx.args.len != 1) {
+        var eb: [256]u8 = undefined;
+        var ew = std.Io.File.Writer.init(.stderr(), ctx.io, &eb);
+        ew.interface.print("usage: {s} pull <url>\n", .{ctx.program_name}) catch {};
+        ew.interface.flush() catch {};
+        std.process.exit(2);
+    }
+    _ = publish.pull(ctx.io, ctx.alloc, ctx.system.?.store.rw().wo(), ctx.args[0]) catch |err| {
+        var eb: [512]u8 = undefined;
+        var ew = std.Io.File.Writer.init(.stderr(), ctx.io, &eb);
+        ew.interface.print("want pull: {s}\n", .{@errorName(err)}) catch {};
+        ew.interface.flush() catch {};
+        std.process.exit(1);
+    };
 }
 
 fn cmdSp(ctx: *const CmdContext) !void {

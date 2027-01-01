@@ -145,6 +145,24 @@ mkMergeTask = \(roots: (#List FS)) MergeTask {
 		(#anyValue (mkMergeTask roots)))))
 }
 
+/// AsFSTask is the input to the want.as_fs operator: the AnyValue to turn into
+/// a filesystem. The field order mirrors the host want_exec.AsFSTask.
+.AsFSTask = (#Struct {.value = AnyValue})
+
+/// mkAsFSTask builds an as_fs task from its value.
+mkAsFSTask = \(value: AnyValue) AsFSTask {
+	{.value = value}
+}
+
+/// as_fs turns an arbitrary AnyValue into an FS through the host want.as_fs
+/// op. The value is never interpreted: its canonical bytes become the file
+/// "0" and every blob it references becomes a "b/<hex-cid>" file, so the
+/// result mirrors a volume's /0 and /b/<hex-cid> routes.
+.as_fs = \(jc: JobCtx, value: AnyValue) FS {
+	(#unwrap FS (await jc (spawn jc (budget jc) (SmallString "want.as_fs")
+		(#anyValue (mkAsFSTask value)))))
+}
+
 /// input recovers the target's input tree from the build context: the
 /// filtered view of the module source the target may read, bound at
 /// `input` by the build's context assembly.

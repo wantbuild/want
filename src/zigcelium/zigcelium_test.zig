@@ -443,7 +443,7 @@ test "sync copies a Proc across stores" {
 
 fn expectExists(ro: stores.RO, cid: stores.CID) !void {
     var cids = [_]stores.CID{cid};
-    try std.testing.expect(try ro.exists(std.testing.io, &cids));
+    try std.testing.expect(try ro.existsAll(std.testing.io, &cids));
 }
 
 test "Marshaller marshalRefOpaque maps listed types to Ref(Opaque)" {

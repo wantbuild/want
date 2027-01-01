@@ -271,7 +271,7 @@ test "Ref(Opaque) sync checks presence and never copies" {
     try std.testing.expectError(error.OpaqueNotSynced, mycelium.sync(values.Ref(values.Opaque), std.testing.io, allocator, src.ro(), dst.wo(), ref));
     // ...and nothing was copied.
     var cids = [_]stores.CID{cid};
-    try std.testing.expect(!try dst.ro().exists(std.testing.io, &cids));
+    try std.testing.expect(!try dst.ro().existsAll(std.testing.io, &cids));
 
     // Present in the destination: sync succeeds without copying.
     _ = try dst.wo().post(std.testing.io, 0, bytes);
@@ -366,7 +366,7 @@ test "sync chains from src through dst1 to dst2" {
 
 fn expectExists(ro: stores.RO, cid: stores.CID) !void {
     var cids = [_]stores.CID{cid};
-    try std.testing.expect(try ro.exists(std.testing.io, &cids));
+    try std.testing.expect(try ro.existsAll(std.testing.io, &cids));
 }
 
 test "sync copies a prog's data dependencies" {
@@ -1497,9 +1497,12 @@ const CorruptRO = struct {
         return n;
     }
 
-    fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
+    fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID, dst: *stores.BitSet) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        return self.inner.exists(io, cids);
+        for (cids, 0..) |cid, i| {
+            const one = [_]stores.CID{cid};
+            dst.setValue(i, try self.inner.existsAll(io, &one));
+        }
     }
 
     fn ro(self: *@This()) stores.RO {

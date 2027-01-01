@@ -7,6 +7,8 @@ const myc = @import("mycelium");
 const myccanon = @import("myccanon");
 const wantfs = @import("wantfs");
 const want = @import("want");
+const zigcelium = @import("zigcelium");
+const publish = @import("publish");
 
 const spore_exec = exec.spore;
 
@@ -175,4 +177,176 @@ pub fn run(io: std.Io, bsys: *sys.System, source: Source, path: []const u8, net:
     }
     try w.writeAll("\n");
     try stdout_writer.flush();
+}
+
+/// RunCtx is the state a `want run` native job carries: the volume to pull and
+/// the host streams behind the procedure's stdin/stdout/stderr.
+const RunCtx = struct {
+    url: []const u8,
+    stdio: Stdio,
+};
+
+/// nativeRun is the body of `want run`'s root job: it pulls the procedure,
+/// builds the three-entry context namespace, and applies the procedure to it
+/// through an mvm.apply child, forwarding that child's result.
+fn nativeRun(userdata: *anyopaque, jc: *sys.Ctx) anyerror!sys.Result {
+    const rc: *RunCtx = @ptrCast(@alignCast(userdata));
+    const io = jc.io;
+    const bsys = jc.system();
+    const wo = jc.store.wo();
+
+    const proc = try publish.pull(io, jc.allocator, wo, rc.url);
+
+    // The volume contract is an AnyValue cell. `want run` expects that cell to
+    // unwrap to a Proc[ns.NS, Unit]; reject anything else before running it.
+    const ProcT = myc.Proc(myccanon.NS, myc.Unit);
+    _ = proc.unwrap(ProcT, io, jc.store.ro()) catch |err| switch (err) {
+        error.AnyValueUnwrapFail => return error.ExpectedProcType,
+        else => return err,
+    };
+
+    const stdin_token = try bsys.add_port(.{ .bytes_in = rc.stdio.stdin });
+    defer bsys.drop_port(stdin_token);
+    const stdout_token = try bsys.add_port(.{ .bytes_out = rc.stdio.stdout });
+    defer bsys.drop_port(stdout_token);
+    const stderr_token = try bsys.add_port(.{ .bytes_out = rc.stdio.stderr });
+    defer bsys.drop_port(stderr_token);
+
+    // stdout/stderr are Port(String, Unit), so the procedure writes bytes
+    // directly to the host streams. stdin is an inert Port(Unit, Unit) until
+    // the VM's bytes_in capability is wired.
+    const entries = [_]myccanon.NSEntry{
+        .{
+            .key = try myc.String.init(io, wo, "stdin"),
+            .value = try portAnyValue(io, wo, myc.Unit, myc.Unit, stdin_token),
+        },
+        .{
+            .key = try myc.String.init(io, wo, "stdout"),
+            .value = try portAnyValue(io, wo, myc.String, myc.Unit, stdout_token),
+        },
+        .{
+            .key = try myc.String.init(io, wo, "stderr"),
+            .value = try portAnyValue(io, wo, myc.String, myc.Unit, stderr_token),
+        },
+    };
+    const ns = try myccanon.makeNS(io, wo, entries[0..]);
+    const input = try bsys.makeAnyValue(myccanon.NS, io, ns);
+
+    const apply = exec.mvm.ApplyTask{ .main = proc, .input = input };
+    const task = sys.Task{
+        .op_name = try myccanon.SmallString.init(exec.mvm.OP_APPLY),
+        .input = try exec.task_marshaller.makeAnyValue(exec.mvm.ApplyTask, io, wo, apply),
+    };
+    const id = try jc.spawn(task, jc.budget);
+    try jc.start(id);
+    const fut = try jc.future(id);
+    return fut.await(io);
+}
+
+/// portAnyValue wraps a port token under an arbitrary `Port(Motor, Sensor)`
+/// descriptor. The token from System.add_port is typed `Port(void, void)`; the
+/// AnyValue's descriptor is what a spore program unwraps, so it must name the
+/// motor/sensor types the port is used with (String/Unit for a stream).
+fn portAnyValue(io: std.Io, wo: stores.WO, comptime Motor: type, comptime Sensor: type, token: sys.System.MycPort) !myc.AnyValue {
+    const at = try zigcelium.deriveAnyType(myc.Port(Motor, Sensor), io, wo);
+    const bytes = std.mem.asBytes(&token);
+    const cid = try wo.post(io, at.ref.cid, bytes[0 .. myc.PORT_BITS / 8]);
+    return .{ .ref = .{ .cid = cid }, ._type = at };
+}
+
+/// runUrl pulls and runs the procedure volume at `url` with `stdio` as its
+/// stdin/stdout/stderr. The work runs as a native root job (System.runNative),
+/// so the procedure's mvm.apply is an ordinary child job.
+pub fn runUrl(bsys: *sys.System, url: []const u8, stdio: Stdio) !sys.Result {
+    var rc = RunCtx{ .url = url, .stdio = stdio };
+    const spawned = try bsys.runNative(.{ .userdata = &rc, .run = nativeRun });
+    return spawned[1].await();
+}
+
+/// reportResult writes a failed run's Failure to `w`; a successful run has
+/// nothing to print (the procedure's output already went through its stdout
+/// port).
+pub fn reportResult(io: std.Io, a: std.mem.Allocator, store: stores.RO, w: *std.Io.Writer, result: sys.Result) !void {
+    switch (result) {
+        .ok => {},
+        .err => |value| {
+            try w.writeAll("error: ");
+            if (!try spore.renderTaskFailure(io, a, store, value, w, .{})) try w.writeAll("job failed");
+            try w.writeAll("\n");
+        },
+    }
+}
+
+test "want run pulls a proc volume over HTTP and executes it" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // Compile a Proc[ns.NS, Unit] that writes through its stdout port into a
+    // separate store, so the run has to pull its blobs over HTTP.
+    var server = stores.Mem.init(alloc);
+    defer server.deinit();
+
+    const src =
+        \\ns = (#import "core:ns")
+        \\\(ctx: ns.NS) Unit {
+        \\    out = (#unwrap (#Port String Unit) ((ns.get ctx "stdout") 1))
+        \\    (#interact out "hello from want run")
+        \\}
+    ;
+    var session = try spore.Session.init(alloc, &.{}, .{ .store = server.rw() });
+    defer session.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+    defer diags.deinit();
+    const ProcT = myc.Proc(myccanon.NS, myc.Unit);
+    const pkg = try session.buildScript(ProcT, &diags, io, alloc, src);
+    const proc = try spore.packageMain(ProcT, &diags, io, alloc, alloc, server.ro(), server.wo(), pkg);
+    const av = try zigcelium.makeAnyValue(ProcT, io, server.wo(), proc);
+    var cell_root = av;
+    const cell: []const u8 = myc.asBytes(myc.AnyValue, &cell_root);
+
+    const volume = publish.HTTPVolumeServer.init(server.ro(), cell);
+    var listener = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    var fut = try io.concurrent(publish.HTTPVolumeServer.serveListener, .{ volume, io, alloc, &listener });
+    defer _ = fut.cancel(io) catch {};
+
+    // Capture the procedure's stdout; keep stderr off the test runner's.
+    var out_file = try tmp.dir.createFile(io, "run-out.txt", .{});
+    defer out_file.close(io);
+    var out_buf: [4096]u8 = undefined;
+    var out_writer = std.Io.File.Writer.init(out_file, io, &out_buf);
+    var err_file = try tmp.dir.createFile(io, "run-err.txt", .{});
+    defer err_file.close(io);
+    var err_buf: [1024]u8 = undefined;
+    var err_writer = std.Io.File.Writer.init(err_file, io, &err_buf);
+    var stdin = std.Io.Reader.fixed("");
+    const stdio = Stdio{
+        .stdin = &stdin,
+        .stdout = &out_writer.interface,
+        .stderr = &err_writer.interface,
+    };
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{port});
+    const result = try runUrl(&system, url, stdio);
+    switch (result) {
+        .ok => {},
+        .err => |value| {
+            try reportResult(io, alloc, system.store.rw().ro(), &err_writer.interface, .{ .err = value });
+            try err_writer.interface.flush();
+            return error.RunFailed;
+        },
+    }
+    try out_writer.interface.flush();
+
+    var read_buf: [128]u8 = undefined;
+    const got = try tmp.dir.readFile(io, "run-out.txt", &read_buf);
+    try std.testing.expectEqualStrings("hello from want run", got);
 }

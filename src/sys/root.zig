@@ -2,6 +2,7 @@ pub const Ctx = @import("ctx.zig");
 
 const sys = @import("sys.zig");
 pub const System = sys.System;
+pub const NATIVE_RUN_OP = sys.NATIVE_RUN_OP;
 pub const Config = sys.Config;
 pub const Executor = sys.Executor;
 pub const Capability = sys.Capability;

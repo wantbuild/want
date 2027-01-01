@@ -4,6 +4,7 @@ const zio = @import("zio");
 const System = @import("sys.zig").System;
 const FQJobID = @import("sys.zig").FQJobID;
 const Capability = @import("sys.zig").Capability;
+const NativeRun = @import("sys.zig").NativeRun;
 const resource = @import("resource.zig");
 const Cost = resource.Cost;
 const JobQueue = @import("jobqueue.zig").JobQueue;
@@ -116,6 +117,9 @@ pub const Job = struct {
     /// hold more than this.
     budget: Cost,
     task: Task,
+    /// native, when set, replaces the executor for this job's body (see
+    /// System.runNative). Null for ordinary executor jobs.
+    native: ?NativeRun = null,
     input_store: stores.RO,
     dir: Lazy(std.Io.Dir),
     fqid: FQJobID,
@@ -586,7 +590,13 @@ pub const Job = struct {
     fn run(self: *Job) !Result {
         self.logStart();
         var jc = self.ctx();
-        const result = self.system.execs.exec(self.system, &jc, self.task);
+        const result = if (self.native) |native| blk: {
+            var res = try native.run(native.userdata, &jc);
+            // Native bodies are never cacheable. Marking the success keeps any
+            // result that flows back into a composite from being cached too.
+            if (res == .ok) res.ok.do_not_cache = true;
+            break :blk res;
+        } else self.system.execs.exec(self.system, &jc, self.task);
         self.logEnd(result);
         return result;
     }
@@ -1171,7 +1181,7 @@ pub const Job = struct {
             if (self.spawn_closed) return error.JobDone;
         }
 
-        const child = (try self.system._spawn(self, self.input_store, task, budget))[1];
+        const child = (try self.system._spawn(self, self.input_store, task, budget, null))[1];
         errdefer {
             child.deinit();
             self.system.alloc.destroy(child);

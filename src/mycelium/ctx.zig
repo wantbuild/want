@@ -36,9 +36,9 @@ pub const Ctx = struct {
 
         pub fn exists(self: Store, io: std.Io, cids: []const stores.CID) !bool {
             return switch (self) {
-                .ro => |s| s.exists(io, cids),
-                .rw => |s| s.exists(io, cids),
-                .wo => |s| s.exists(io, cids),
+                .ro => |s| s.existsAll(io, cids),
+                .rw => |s| s.existsAll(io, cids),
+                .wo => |s| s.existsAll(io, cids),
             };
         }
     };
@@ -170,9 +170,12 @@ pub const Ctx = struct {
         return (try self.trusted.getro()).get(io, cid, buf);
     }
 
-    fn existsImpl(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
+    fn existsImpl(ptr: *anyopaque, io: std.Io, cids: []const stores.CID, dst: *stores.BitSet) anyerror!void {
         const self: *Ctx = @ptrCast(@alignCast(ptr));
-        return self.trusted.exists(io, cids);
+        for (cids, 0..) |cid, i| {
+            const one = [_]stores.CID{cid};
+            dst.setValue(i, try self.trusted.exists(io, &one));
+        }
     }
 
     /// fingerprint selects a candidate cache entry; it is never trusted for

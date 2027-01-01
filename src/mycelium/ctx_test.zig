@@ -19,9 +19,12 @@ const Counting = struct {
         return self.inner.postv(io, key, data);
     }
 
-    fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
+    fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID, dst: *stores.BitSet) anyerror!void {
         const self: *Counting = @ptrCast(@alignCast(ptr));
-        return self.inner.exists(io, cids);
+        for (cids, 0..) |cid, i| {
+            const one = [_]stores.CID{cid};
+            dst.setValue(i, try self.inner.existsAll(io, &one));
+        }
     }
 };
 
@@ -64,5 +67,5 @@ test "Ctx.pull syncs a referenced value into the trusted store" {
     const s = try values.String.init(std.testing.io, src.wo(), "sync me");
     try ctx.pull(std.testing.io, src.ro(), values.String, s);
     var cids = [_]stores.CID{s.ref.cid};
-    try std.testing.expect(try dst.ro().exists(std.testing.io, &cids));
+    try std.testing.expect(try dst.ro().existsAll(std.testing.io, &cids));
 }

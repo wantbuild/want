@@ -372,6 +372,11 @@ pub const ALLOW_NON_HERMETIC = true;
 // reusing a prior result (or storing this one for later) is unsound. The
 // host.cspawn and vm.amd64 tasks carry mounts; every other op returns false.
 fn taskUsesCache(jc: *sys.Ctx, op: []const u8, task: sys.Task) bool {
+    // Native jobs bypass the cache wrapper entirely (Job.run calls their
+    // callback directly), but reject the op here too so a native task can
+    // never be served from cache if it ever reaches the executor: every run
+    // shares the same synthetic Unit task.
+    if (std.mem.eql(u8, op, sys.NATIVE_RUN_OP)) return true;
     if (comptime host_enabled) {
         if (std.mem.eql(u8, op, Host.Executor.OP_CSPAWN)) {
             return Host.taskUsesCache(jc.io, jc.allocator, jc.store.ro(), task);

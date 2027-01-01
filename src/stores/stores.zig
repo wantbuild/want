@@ -5,6 +5,11 @@ pub const CID = u256;
 
 pub const MAX_BLOB_SIZE = 1 << 22;
 
+/// BitSet is the per-cid existence result a store's `exists` fills: bit i is
+/// set iff cids[i] is present. It is the caller's bitset, so the store never
+/// allocates; the caller must size it to at least cids.len bits.
+pub const BitSet = std.bit_set.Dynamic;
+
 /// BlobNotFound is the error a store's `get` returns when the blob is
 /// absent. Multi-store views (unionRO, OverlayRO) fall through to the next
 /// store on this error only; any other error is surfaced to the caller.
@@ -42,9 +47,42 @@ pub fn join(a: std.mem.Allocator, data: []const []const u8) ![]u8 {
     return buf;
 }
 
+/// cidToHex writes `cid` as 64 lowercase hex digits into `buf` (the digest
+/// bytes in the order `hash` produced them) and returns the slice.
+pub fn cidToHex(cid: CID, buf: *[64]u8) []const u8 {
+    const bytes: [32]u8 = std.mem.asBytes(&cid).*;
+    const hex = "0123456789abcdef";
+    for (bytes, 0..) |byte, i| {
+        buf[i * 2] = hex[byte >> 4];
+        buf[i * 2 + 1] = hex[byte & 0xf];
+    }
+    return buf[0..];
+}
+
+/// cidFromHex decodes the 64 hex digits cidToHex writes back into a CID.
+pub fn cidFromHex(hex: []const u8) !CID {
+    if (hex.len != 64) return error.InvalidCid;
+    var bytes: [32]u8 = undefined;
+    for (0..32) |i| {
+        const hi = try std.fmt.charToDigit(hex[i * 2], 16);
+        const lo = try std.fmt.charToDigit(hex[i * 2 + 1], 16);
+        bytes[i] = (hi << 4) | lo;
+    }
+    return @bitCast(bytes);
+}
+
+test "cid hex round-trips" {
+    var hex_buf: [64]u8 = undefined;
+    const cid = hash(0, "some blob payload");
+    const hex = cidToHex(cid, &hex_buf);
+    try std.testing.expectEqual(@as(usize, 64), hex.len);
+    try std.testing.expectEqual(cid, try cidFromHex(hex));
+    try std.testing.expectError(error.InvalidCid, cidFromHex(hex[0..62]));
+}
+
 pub const HashFn = *const fn (salt: CID, data: []const u8) CID;
 pub const GetFn = *const fn (ptr: *anyopaque, io: std.Io, cid: CID, buf: []u8) anyerror!u32;
-pub const ExistsFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool;
+pub const ExistsFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []const CID, dst: *BitSet) anyerror!void;
 pub const PostFn = *const fn (ptr: *anyopaque, io: std.Io, key: CID, data: []const []const u8) anyerror!CID;
 pub const DeleteFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!void;
 
@@ -67,8 +105,18 @@ pub const RO = struct {
         return self.hashFn(key, data);
     }
 
-    pub fn exists(self: RO, io: std.Io, cids: []const CID) !bool {
-        return self.existsFn(self.ptr, io, cids);
+    /// exists fills `dst` so dst.isSet(i) is true iff cids[i] is present.
+    pub fn exists(self: RO, io: std.Io, cids: []const CID, dst: *BitSet) !void {
+        return self.existsFn(self.ptr, io, cids, dst);
+    }
+
+    /// existsAll reports whether every cid is present.
+    pub fn existsAll(self: RO, io: std.Io, cids: []const CID) !bool {
+        return runExistsAll(self.ptr, self.existsFn, io, cids);
+    }
+
+    pub fn existsUnit(self: RO, io: std.Io, cid: CID) !bool {
+        return runExistsOne(self.ptr, self.existsFn, io, cid);
     }
 };
 
@@ -95,8 +143,18 @@ pub const RW = struct {
         return self.hashFn(key, data);
     }
 
-    pub fn exists(self: RW, io: std.Io, cids: []const CID) !bool {
-        return self.existsFn(self.ptr, io, cids);
+    /// exists fills `dst` so dst.isSet(i) is true iff cids[i] is present.
+    pub fn exists(self: RW, io: std.Io, cids: []const CID, dst: *BitSet) !void {
+        return self.existsFn(self.ptr, io, cids, dst);
+    }
+
+    /// existsAll reports whether every cid is present.
+    pub fn existsAll(self: RW, io: std.Io, cids: []const CID) !bool {
+        return runExistsAll(self.ptr, self.existsFn, io, cids);
+    }
+
+    pub fn existsUnit(self: RW, io: std.Io, cid: CID) !bool {
+        return runExistsOne(self.ptr, self.existsFn, io, cid);
     }
 
     pub fn ro(self: RW) RO {
@@ -138,13 +196,18 @@ pub const WO = struct {
         return self.hashFn(key, data);
     }
 
-    pub fn exists(self: WO, io: std.Io, cids: []const CID) anyerror!bool {
-        return self.existsFn(self.ptr, io, cids);
+    /// exists fills `dst` so dst.isSet(i) is true iff cids[i] is present.
+    pub fn exists(self: WO, io: std.Io, cids: []const CID, dst: *BitSet) anyerror!void {
+        return self.existsFn(self.ptr, io, cids, dst);
+    }
+
+    /// existsAll reports whether every cid is present.
+    pub fn existsAll(self: WO, io: std.Io, cids: []const CID) anyerror!bool {
+        return runExistsAll(self.ptr, self.existsFn, io, cids);
     }
 
     pub fn existsUnit(self: WO, io: std.Io, cid: CID) anyerror!bool {
-        const cids = [_]CID{cid};
-        return self.existsFn(self.ptr, io, &cids);
+        return runExistsOne(self.ptr, self.existsFn, io, cid);
     }
 };
 
@@ -181,8 +244,18 @@ pub const RWD = struct {
         return self.hashFn(key, data);
     }
 
-    pub fn exists(self: RWD, io: std.Io, cids: []const CID) !bool {
-        return self.existsFn(self.ptr, io, cids);
+    /// exists fills `dst` so dst.isSet(i) is true iff cids[i] is present.
+    pub fn exists(self: RWD, io: std.Io, cids: []const CID, dst: *BitSet) !void {
+        return self.existsFn(self.ptr, io, cids, dst);
+    }
+
+    /// existsAll reports whether every cid is present.
+    pub fn existsAll(self: RWD, io: std.Io, cids: []const CID) !bool {
+        return runExistsAll(self.ptr, self.existsFn, io, cids);
+    }
+
+    pub fn existsUnit(self: RWD, io: std.Io, cid: CID) !bool {
+        return runExistsOne(self.ptr, self.existsFn, io, cid);
     }
 
     pub fn delete(self: RWD, io: std.Io, cids: []const CID) !void {
@@ -211,8 +284,7 @@ pub const RWD = struct {
 // copy copies a single blob from ro to wo.
 // copy uses a for scratch memory during the call
 pub fn copy(io: std.Io, a: std.mem.Allocator, src: RO, dst: WO, cid: CID, key: CID) anyerror!void {
-    var cids = [_]CID{cid};
-    if (!try dst.exists(io, &cids)) {
+    if (!try dst.existsUnit(io, cid)) {
         // Heap-allocated so recursive sync descents do not stack-overflow on
         // MAX_BLOB_SIZE frames.
         const buf = try a.alloc(u8, MAX_BLOB_SIZE);
@@ -223,6 +295,34 @@ pub fn copy(io: std.Io, a: std.mem.Allocator, src: RO, dst: WO, cid: CID, key: C
             return error.CIDChanged;
         }
     }
+}
+
+/// runExistsAll runs `existsFn` over `cids` in chunks backed by a stack bit set
+/// and returns whether every cid was present. It is the allocator-free
+/// convenience behind the bool `existsAll` methods; a caller that wants the
+/// per-cid answer uses `exists` directly.
+fn runExistsAll(ptr: *anyopaque, existsFn: ExistsFn, io: std.Io, cids: []const CID) anyerror!bool {
+    const chunk_bits = @bitSizeOf(BitSet.MaskInt);
+    var start: usize = 0;
+    while (start < cids.len) : (start += chunk_bits) {
+        const chunk = cids[start..@min(start + chunk_bits, cids.len)];
+        var masks: [1]BitSet.MaskInt = .{0};
+        var bits = BitSet{ .bit_length = chunk.len, .masks = &masks };
+        try existsFn(ptr, io, chunk, &bits);
+        for (0..chunk.len) |i| {
+            if (!bits.isSet(i)) return false;
+        }
+    }
+    return true;
+}
+
+/// runExistsOne is the single-cid form of `runExistsAll`.
+fn runExistsOne(ptr: *anyopaque, existsFn: ExistsFn, io: std.Io, cid: CID) anyerror!bool {
+    var masks: [1]BitSet.MaskInt = .{0};
+    var bits = BitSet{ .bit_length = 1, .masks = &masks };
+    const one = [_]CID{cid};
+    try existsFn(ptr, io, &one, &bits);
+    return bits.isSet(0);
 }
 
 pub const Mem = @import("mem.zig").Mem;
@@ -247,23 +347,28 @@ pub const Null = struct {
         return hashv(key, data);
     }
 
-    fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool {
+    fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID, dst: *BitSet) anyerror!void {
         _ = ptr;
         _ = io;
-        _ = cids;
-        return true;
+        for (0..cids.len) |i| dst.set(i);
     }
 };
 
 pub fn unionRO(chain: *const []const RO) RO {
     const Union = struct {
-        fn exists(self: *anyopaque, io: std.Io, cids: []const CID) !bool {
+        fn exists(self: *anyopaque, io: std.Io, cids: []const CID, dst: *BitSet) !void {
             const ros: *const []const RO = @ptrCast(@alignCast(self));
-            for (ros.*) |ro| {
-                const yes = try ro.exists(io, cids);
-                if (yes) return true;
+            for (cids, 0..) |cid, i| {
+                const one = [_]CID{cid};
+                var found = false;
+                for (ros.*) |ro| {
+                    if (try ro.existsAll(io, &one)) {
+                        found = true;
+                        break;
+                    }
+                }
+                dst.setValue(i, found);
             }
-            return false;
         }
 
         fn get(self: *anyopaque, io: std.Io, cid: CID, buf: []u8) !u32 {
@@ -308,7 +413,7 @@ test "Null wo is comptime-usable: post computes hash, exists is always true" {
 
     const cid = try wo.post(std.testing.io, 0, "world");
     var cids = [_]CID{ cid, 0, std.math.maxInt(CID) };
-    try std.testing.expect(try wo.exists(std.testing.io, &cids));
+    try std.testing.expect(try wo.existsAll(std.testing.io, &cids));
 
     try std.testing.expectEqual(expected, wo.hash(0, "hello"));
 
@@ -316,7 +421,7 @@ test "Null wo is comptime-usable: post computes hash, exists is always true" {
         const n = Null.wo();
         const c = try n.post(std.testing.io, 0, "hello");
         var cs = [_]CID{ c, 0 };
-        break :blk .{ c, try n.exists(std.testing.io, &cs) };
+        break :blk .{ c, try n.existsAll(std.testing.io, &cs) };
     };
     try std.testing.expectEqual(expected, ct[0]);
     try std.testing.expect(ct[1]);
@@ -327,8 +432,8 @@ const MissStore = struct {
     fn get(_: *anyopaque, _: std.Io, _: CID, _: []u8) anyerror!u32 {
         return error.BlobNotFound;
     }
-    fn exists(_: *anyopaque, _: std.Io, _: []const CID) anyerror!bool {
-        return false;
+    fn exists(_: *anyopaque, _: std.Io, cids: []const CID, dst: *BitSet) anyerror!void {
+        for (0..cids.len) |i| dst.setValue(i, false);
     }
     fn ro() RO {
         return .{ .ptr = undefined, .getFn = get, .hashFn = hash, .existsFn = exists };
@@ -339,8 +444,8 @@ const BoomStore = struct {
     fn get(_: *anyopaque, _: std.Io, _: CID, _: []u8) anyerror!u32 {
         return error.Boom;
     }
-    fn exists(_: *anyopaque, _: std.Io, _: []const CID) anyerror!bool {
-        return false;
+    fn exists(_: *anyopaque, _: std.Io, cids: []const CID, dst: *BitSet) anyerror!void {
+        for (0..cids.len) |i| dst.setValue(i, false);
     }
     fn ro() RO {
         return .{ .ptr = undefined, .getFn = get, .hashFn = hash, .existsFn = exists };
@@ -392,8 +497,8 @@ test "OverlayRW writes to a, reads fall through to b" {
     const in_b = try b.rw().post(io, 0, "fallback");
     var ov = OverlayRW{ .a = a.rw(), .b = b.ro() };
     var cids = [_]CID{in_b};
-    try std.testing.expect(try ov.rw().exists(io, &cids));
-    try std.testing.expect(!try a.ro().exists(io, &cids));
+    try std.testing.expect(try ov.rw().existsAll(io, &cids));
+    try std.testing.expect(!try a.ro().existsAll(io, &cids));
     var buf: [16]u8 = undefined;
     const n = try ov.ro().get(io, in_b, &buf);
     try std.testing.expectEqualStrings("fallback", buf[0..n]);
@@ -401,8 +506,8 @@ test "OverlayRW writes to a, reads fall through to b" {
     // Posts land in a, not b.
     const posted = try ov.rw().post(io, 0, "local");
     var pcids = [_]CID{posted};
-    try std.testing.expect(try a.ro().exists(io, &pcids));
-    try std.testing.expect(!try b.ro().exists(io, &pcids));
+    try std.testing.expect(try a.ro().existsAll(io, &pcids));
+    try std.testing.expect(!try b.ro().existsAll(io, &pcids));
 
     // A miss in both stores is still BlobNotFound.
     try std.testing.expectError(BlobNotFound, ov.ro().get(io, 0xDEAD, &buf));

@@ -24,6 +24,7 @@ test "want executor advertises its ops" {
     try std.testing.expectEqualStrings(want_exec.OP_CPIO, want_exec.Executor.op_names[10]);
     try std.testing.expectEqualStrings(want_exec.OP_UNCPIO, want_exec.Executor.op_names[11]);
     try std.testing.expectEqualStrings(want_exec.OP_MERGE, want_exec.Executor.op_names[12]);
+    try std.testing.expectEqualStrings(want_exec.OP_AS_FS, want_exec.Executor.op_names[13]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -33,7 +34,7 @@ test "want executor advertises its ops" {
     var ops = std.array_list.Managed(myccanon.SmallString).init(alloc);
     defer ops.deinit();
     try want_exec.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 13), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 14), ops.items.len);
 }
 
 test "pick task round-trips" {
@@ -1223,6 +1224,55 @@ test "want.merge overlays trees, later roots winning whole files" {
     const sh = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "bin/sh");
     defer alloc.free(sh);
     try std.testing.expectEqualStrings("busybox", sh);
+}
+
+test "want.as_fs turns an AnyValue into a filesystem manifest" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rw = system.store.rw();
+    const wo = rw.wo();
+
+    // An AnyValue wrapping a string, the shape a volume's root cell carries.
+    const text = "as_fs payload\n";
+    const str = try myc.String.init(io, wo, text);
+    const av = try myc.AnyValue.init(myc.String, io, wo, str);
+
+    const task = want_exec.AsFSTask{ .value = av };
+    const op_list = try myccanon.SmallString.init(want_exec.OP_AS_FS);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.AsFSTask, io, wo, task);
+    const spawned = try system.spawn(rw.ro(), sys.Task{ .op_name = op_list, .input = input });
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.Unexpected,
+    };
+    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, std.testing.allocator, rw.ro(), got);
+    defer seg.deinit(std.testing.allocator);
+
+    // "0" is the AnyValue's canonical byte image.
+    var x = av;
+    const cell_bytes = myc.asBytes(myc.AnyValue, &x);
+    const cell = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "0");
+    defer alloc.free(cell);
+    try std.testing.expectEqualSlices(u8, cell_bytes, cell);
+
+    // The string's data blob is listed as a b/<hex> file and reads back.
+    var found = false;
+    var it = try wantfs.Iter.init(io, alloc, rw.ro(), seg, .{});
+    defer it.deinit();
+    while (try it.next(io)) |ent| {
+        if (ent.key.end_at != 0) continue;
+        if (!std.mem.startsWith(u8, ent.key.path, "b/")) continue;
+        const data = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, ent.key.path);
+        defer alloc.free(data);
+        if (std.mem.eql(u8, data, text)) found = true;
+    }
+    try std.testing.expect(found);
 }
 
 // runFilterPaths spawns a want.filterPaths job through the System's combined

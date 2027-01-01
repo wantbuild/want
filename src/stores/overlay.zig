@@ -31,10 +31,16 @@ pub const OverlayRO = struct {
         return self.b.get(io, cid, buf);
     }
 
-    pub fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool {
+    pub fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID, dst: *stores.BitSet) anyerror!void {
         const self: *OverlayRO = @ptrCast(@alignCast(ptr));
-        if (try self.a.exists(io, cids)) return true;
-        return self.b.exists(io, cids);
+        for (cids, 0..) |cid, i| {
+            const one = [_]CID{cid};
+            if (try self.a.existsAll(io, &one)) {
+                dst.setValue(i, true);
+            } else {
+                dst.setValue(i, try self.b.existsAll(io, &one));
+            }
+        }
     }
 };
 
@@ -92,10 +98,16 @@ pub const OverlayRW = struct {
         return self.a.postv(io, key, data);
     }
 
-    pub fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool {
+    pub fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID, dst: *stores.BitSet) anyerror!void {
         const self: *OverlayRW = @ptrCast(@alignCast(ptr));
-        if (try self.a.exists(io, cids)) return true;
-        return self.b.exists(io, cids);
+        for (cids, 0..) |cid, i| {
+            const one = [_]CID{cid};
+            if (try self.a.existsAll(io, &one)) {
+                dst.setValue(i, true);
+            } else {
+                dst.setValue(i, try self.b.existsAll(io, &one));
+            }
+        }
     }
 };
 
@@ -127,8 +139,11 @@ pub const OverlayROWO = struct {
         return self.dst.postv(io, key, data);
     }
 
-    fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
+    fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID, dst: *stores.BitSet) anyerror!void {
         const self: *OverlayROWO = @ptrCast(@alignCast(ptr));
-        return self.src.exists(io, cids);
+        for (cids, 0..) |cid, i| {
+            const one = [_]stores.CID{cid};
+            dst.setValue(i, try self.src.existsAll(io, &one));
+        }
     }
 };

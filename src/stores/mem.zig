@@ -135,9 +135,13 @@ pub const Mem = struct {
         return cid;
     }
 
-    fn existsFn(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
+    fn existsFn(ptr: *anyopaque, io: std.Io, cids: []const stores.CID, dst: *stores.BitSet) anyerror!void {
         const self: *Mem = @ptrCast(@alignCast(ptr));
-        return self.exists(io, cids);
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        for (cids, 0..) |cid, i| {
+            dst.setValue(i, self.blobs.contains(cid));
+        }
     }
 
     fn deleteFn(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!void {

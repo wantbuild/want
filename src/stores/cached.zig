@@ -60,7 +60,7 @@ pub fn Cached(comptime Slow: type, comptime Fast: type) type {
                 defer self.lock.unlock(io);
                 if (try self.fast.exists(io, cids)) return true;
             }
-            return self.slow.exists(io, cids);
+            return self.slow.existsAll(io, cids);
         }
 
         pub fn post(self: *Self, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
@@ -86,9 +86,12 @@ pub fn Cached(comptime Slow: type, comptime Fast: type) type {
             return self.slow.postv(io, key, data);
         }
 
-        fn existsImpl(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
+        fn existsImpl(ptr: *anyopaque, io: std.Io, cids: []const stores.CID, dst: *stores.BitSet) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.exists(io, cids);
+            for (cids, 0..) |cid, i| {
+                const one = [_]stores.CID{cid};
+                dst.setValue(i, try self.exists(io, &one));
+            }
         }
 
         fn deleteImpl(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!void {
@@ -151,14 +154,14 @@ test "CachedRW post writes only to slow; read warms fast" {
 
     const cid = try cached.post(std.testing.io, 0, "hello");
     var cids = [_]stores.CID{cid};
-    try std.testing.expect(try fast.rwd().exists(std.testing.io, &cids) == false);
-    try std.testing.expect(try slow.rw().exists(std.testing.io, &cids));
+    try std.testing.expect(try fast.rwd().existsAll(std.testing.io, &cids) == false);
+    try std.testing.expect(try slow.rw().existsAll(std.testing.io, &cids));
 
     var buf: [16]u8 = undefined;
     const n = try cached.ro().get(std.testing.io, cid, &buf);
     try std.testing.expectEqual(@as(u32, 5), n);
     try std.testing.expectEqualStrings("hello", buf[0..n]);
-    try std.testing.expect(try fast.rwd().exists(std.testing.io, &cids));
+    try std.testing.expect(try fast.rwd().existsAll(std.testing.io, &cids));
 }
 
 test "CachedRW delete evicts fast only" {
@@ -174,11 +177,11 @@ test "CachedRW delete evicts fast only" {
     var cids = [_]stores.CID{cid};
     var buf: [16]u8 = undefined;
     _ = try cached.ro().get(std.testing.io, cid, &buf);
-    try std.testing.expect(try fast.rwd().exists(std.testing.io, &cids));
+    try std.testing.expect(try fast.rwd().existsAll(std.testing.io, &cids));
 
     try cached.rwd().delete(std.testing.io, &cids);
-    try std.testing.expect(try fast.rwd().exists(std.testing.io, &cids) == false);
-    try std.testing.expect(try slow.rw().exists(std.testing.io, &cids));
+    try std.testing.expect(try fast.rwd().existsAll(std.testing.io, &cids) == false);
+    try std.testing.expect(try slow.rw().existsAll(std.testing.io, &cids));
 }
 
 test "CachedRO reads through and warms" {
@@ -192,11 +195,11 @@ test "CachedRO reads through and warms" {
     var cached = stores.Cached(stores.RO, *stores.Mem).init(slow.ro(), &fast);
 
     var cids = [_]stores.CID{cid};
-    try std.testing.expect(try fast.rwd().exists(std.testing.io, &cids) == false);
+    try std.testing.expect(try fast.rwd().existsAll(std.testing.io, &cids) == false);
     var buf: [16]u8 = undefined;
     const n = try cached.ro().get(std.testing.io, cid, &buf);
     try std.testing.expectEqual(@as(u32, 4), n);
-    try std.testing.expect(try fast.rwd().exists(std.testing.io, &cids));
+    try std.testing.expect(try fast.rwd().existsAll(std.testing.io, &cids));
 }
 
 test "fast put stores a blob at an arbitrary CID without hash validation" {

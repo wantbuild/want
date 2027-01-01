@@ -328,6 +328,19 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // `publish` is the HTTP volume: a server exposing a root cell and a
+    // content-addressed store, and a client that pulls a volume's root and
+    // every blob it references into a local store.
+    const publish_mod = b.addModule("publish", .{
+        .root_source_file = b.path("src/publish/publish.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+        },
+    });
+
     // `usnet` is the userspace IPv4 stack shared by the host and vm
     // executors. It is standalone (std only), so neither executor depends on
     // the other to give a guest networking.
@@ -359,6 +372,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "want", .module = want_mod },
+            .{ .name = "publish", .module = publish_mod },
             .{ .name = "embedded", .module = embedded_mod },
             .{ .name = "nnc", .module = nnc_mod },
             .{ .name = "oci", .module = oci_mod },
@@ -483,6 +497,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zio", .module = zio_module },
             .{ .name = "sqlite", .module = sqlite_module },
             .{ .name = "worktree", .module = worktree_mod },
+            .{ .name = "publish", .module = publish_mod },
         },
         .error_tracing = is_native,
     });
@@ -625,6 +640,9 @@ pub fn build(b: *std.Build) void {
     tui_tests.step.dependOn(&embedded_bins.step);
     const oci_tests = b.addTest(.{
         .root_module = oci_mod,
+    });
+    const publish_tests = b.addTest(.{
+        .root_module = publish_mod,
     });
     const cpio_tests = b.addTest(.{
         .root_module = cpio_mod,
@@ -810,6 +828,9 @@ pub fn build(b: *std.Build) void {
 
     const oci_step = b.step("oci", "build and test the oci module");
     oci_step.dependOn(&b.addRunArtifact(oci_tests).step);
+
+    const publish_step = b.step("publish", "Build and test the publish HTTP volume module");
+    publish_step.dependOn(&b.addRunArtifact(publish_tests).step);
     const cpio_step = b.step("cpio", "build and test the cpio module");
     cpio_step.dependOn(&b.addRunArtifact(cpio_tests).step);
 
@@ -906,6 +927,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(want_step);
     test_step.dependOn(zio_step);
     test_step.dependOn(sqlite_step);
+    test_step.dependOn(publish_step);
 
     // The suites exercise the embedded standard libraries: `spore`/`mvm` embed
     // the spore stdlib (src/spore/stdlib) and `want`/`cmd` embed the want stdlib
@@ -933,6 +955,7 @@ pub fn build(b: *std.Build) void {
     test_fast_step.dependOn(tui_step);
     test_fast_step.dependOn(mach_step);
     test_fast_step.dependOn(oci_step);
+    test_fast_step.dependOn(publish_step);
     test_fast_step.dependOn(zio_step);
     test_fast_step.dependOn(kvm_step);
 
@@ -1021,6 +1044,7 @@ pub fn build(b: *std.Build) void {
         mach_tests.root_module,
         nnc_tests.root_module,
         exec_tests.root_module,
+        publish_tests.root_module,
         want_test_mod,
         exe_tests.root_module,
     };

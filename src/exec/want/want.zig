@@ -8,6 +8,7 @@ const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 const want = @import("want");
+const publish_lib = @import("publish");
 const cpio = @import("cpio");
 const Arena = @import("arena.zig").Arena;
 
@@ -25,6 +26,7 @@ pub const OP_CPIO = "want.cpio";
 pub const OP_UNCPIO = "want.uncpio";
 pub const OP_MERGE = "want.merge";
 pub const OP_SINK = "want.sink";
+pub const OP_AS_FS = "want.as_fs";
 
 /// build_epoch is bumped by hand whenever executor or build semantics change
 /// in a way that could change a build's result without changing the embedded
@@ -256,6 +258,15 @@ pub const MergeTask = struct {
     roots: []const wantfs.Segment,
 };
 
+/// AsFSTask is the input to the want.as_fs operator: an arbitrary AnyValue to
+/// interpret as a filesystem. The op yields the FS manifest FSWriter builds:
+/// the value's canonical bytes at "0" and every blob it references at
+/// "b/<hex-cid>". It mirrors the wire AsFSTask in the build stdlib, whose field
+/// order is `(#Struct {.value = AnyValue})`.
+pub const AsFSTask = struct {
+    value: myc.AnyValue,
+};
+
 /// SinkTask is the input to the want.sink operator: a unit wantfile's .sink
 /// proc, the FS its target's do proc produced, and the named parameters
 /// granted to the unit file in an `env` namespace. Each env entry is keyed by
@@ -313,6 +324,7 @@ pub const Executor = struct {
         OP_CPIO,
         OP_UNCPIO,
         OP_MERGE,
+        OP_AS_FS,
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
@@ -343,6 +355,7 @@ pub const Executor = struct {
                 .{ "cpio", OP_CPIO, CpioTask },
                 .{ "uncpio", OP_UNCPIO, UncpioTask },
                 .{ "merge", OP_MERGE, MergeTask },
+                .{ "as_fs", OP_AS_FS, AsFSTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -364,6 +377,7 @@ pub const Executor = struct {
             .cpio => |t| try execCpio(system, jc, alloc, t),
             .uncpio => |t| try execUncpio(system, jc, alloc, t),
             .merge => |t| try execMerge(system, jc, alloc, t),
+            .as_fs => |t| try execAsFS(system, jc, alloc, t),
         };
     }
 
@@ -832,6 +846,20 @@ pub const Executor = struct {
         }
         const seg = try uw.flush(io);
         return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, io, seg) } };
+    }
+
+    /// execAsFS turns an arbitrary AnyValue into a filesystem manifest through
+    /// publish.FSWriter: the value's closure is pulled into this store, its
+    /// canonical bytes become the file "0", and every blob it references
+    /// becomes a "b/<hex-cid>" file. The result is the manifest's Segment.
+    pub fn execAsFS(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: AsFSTask) !sys.Result {
+        const io = jc.io;
+        var fsw = try publish_lib.FSWriter.init(alloc, jc.store.wo());
+        defer fsw.deinit();
+        const root = try fsw.pull(io, jc.store.ro(), task.value);
+        // The Root's Segment paths are already owned by `alloc` (the job
+        // arena), so no clone is needed here.
+        return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, io, root.segment()) } };
     }
 };
 

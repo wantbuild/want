@@ -1051,9 +1051,12 @@ const AnalysisStore = struct {
     fn hash(salt: stores.CID, data: []const u8) stores.CID {
         return stores.hash(salt, data);
     }
-    fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
+    fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID, dst: *stores.BitSet) anyerror!void {
         const self: *AnalysisStore = @ptrCast(@alignCast(ptr));
-        return self.ro.exists(io, cids);
+        for (cids, 0..) |cid, i| {
+            const one = [_]stores.CID{cid};
+            dst.setValue(i, try self.ro.existsAll(io, &one));
+        }
     }
 };
 

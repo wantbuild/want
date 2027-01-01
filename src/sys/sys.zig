@@ -4,6 +4,7 @@ const ordered = @import("ordered");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const zigcelium = @import("zigcelium");
 const lmdb = @import("lmdb");
 const git = @import("git");
@@ -14,6 +15,20 @@ const JobDB = @import("jobdb.zig").JobDB;
 const JobRecord = @import("jobdb.zig").JobRecord;
 const Task = jobm.Task;
 const Result = jobm.Result;
+
+/// NATIVE_RUN_OP is the synthetic op name System.runNative gives its job.
+/// Native bodies are never cacheable: every one shares the same Unit task, so
+/// a cache hit would replay the first run's result. The executor's cache
+/// predicate rejects this op as well (see exec_root.taskUsesCache).
+pub const NATIVE_RUN_OP = "native";
+
+/// NativeRun is a Zig body run as a root job instead of through an executor:
+/// `run` receives the job's Ctx, so it can spawn and await child jobs, and
+/// returns the job's Result exactly as an executor would.
+pub const NativeRun = struct {
+    userdata: *anyopaque,
+    run: *const fn (userdata: *anyopaque, jc: *Ctx) anyerror!Result,
+};
 
 const JobQueue = @import("jobqueue.zig").JobQueue;
 
@@ -403,7 +418,20 @@ pub const System = struct {
     // and returns it.
     pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
         try self.store.mycelium().pull(self.io, ro, myc.AnyValue, task.input);
-        return _spawn(self, null, self.store.rw().ro(), task, self.budget);
+        return _spawn(self, null, self.store.rw().ro(), task, self.budget, null);
+    }
+
+    /// runNative spawns a root job whose body is `native` instead of an
+    /// executor op. It is the convenience for running Zig code in the job
+    /// system: the callback gets the job's Ctx (budget, store, child spawning)
+    /// and returns the job's Result. The caller awaits the returned job.
+    pub fn runNative(self: *System, native: NativeRun) !struct { FQJobID, *Job } {
+        // A synthetic Unit task keeps the job record and logs well-formed.
+        const task = Task{
+            .op_name = try myccanon.SmallString.init(NATIVE_RUN_OP),
+            .input = try self.makeAnyValue(myc.Unit, self.io, myc.Unit{ .data = .{} }),
+        };
+        return _spawn(self, null, self.store.rw().ro(), task, self.budget, native);
     }
 
     // spawnWithBudget spawns a root job with an explicit resource ceiling,
@@ -411,10 +439,10 @@ pub const System = struct {
     // the host's use it; production callers should spawn under System.budget.
     pub fn spawnWithBudget(self: *System, ro: stores.RO, task: Task, budget: Cost) !struct { FQJobID, *Job } {
         try self.store.mycelium().pull(self.io, ro, myc.AnyValue, task.input);
-        return _spawn(self, null, self.store.rw().ro(), task, budget);
+        return _spawn(self, null, self.store.rw().ro(), task, budget, null);
     }
 
-    pub fn _spawn(self: *System, parent: ?*Job, ro: stores.RO, task: Task, limit_in: Cost) !struct { FQJobID, *Job } {
+    pub fn _spawn(self: *System, parent: ?*Job, ro: stores.RO, task: Task, limit_in: Cost, native: ?NativeRun) !struct { FQJobID, *Job } {
         var budget = limit_in;
         // A child may not exceed its parent's ceiling, and it must have a
         // positive allowance on each claimable resource: a zero memory or cpu
@@ -445,6 +473,7 @@ pub const System = struct {
         // The scratch dir is set up lazily: Job.setupDir runs on the first
         // unwrap, not here (see Job.setupDir).
         root_job.* = try Job.init(self, parent, .init(root_job, Job.setupDir), ro, task, fqid, budget);
+        root_job.native = native;
         errdefer root_job.deinit();
 
         // Persist the job before it can run anywhere. For a root job this

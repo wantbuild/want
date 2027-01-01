@@ -134,16 +134,13 @@ const MarkStore = struct {
         return cid;
     }
 
-    fn existsFn(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
+    fn existsFn(ptr: *anyopaque, io: std.Io, cids: []const stores.CID, dst: *stores.BitSet) anyerror!void {
         const self: *MarkStore = @ptrCast(@alignCast(ptr));
-        var all = true;
-        for (cids) |cid| {
-            if (!self.marker.contains(io, cid)) {
-                self.last_missing = cid;
-                all = false;
-            }
+        for (cids, 0..) |cid, i| {
+            const present = self.marker.contains(io, cid);
+            if (!present) self.last_missing = cid;
+            dst.setValue(i, present);
         }
-        return all;
     }
 };
 

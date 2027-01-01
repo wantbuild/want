@@ -774,7 +774,7 @@ test "spore.build Task syncs across stores" {
     try zigcelium.sync(sys.Task, std.testing.io, alloc, src.ro(), dst.wo(), stask);
 
     var cids = [_]stores.CID{root.index.ref};
-    try std.testing.expect(try dst.ro().exists(std.testing.io, &cids));
+    try std.testing.expect(try dst.ro().existsAll(std.testing.io, &cids));
 }
 
 test "spore.run Task marshals and unmarshals a namespace" {
@@ -1013,7 +1013,7 @@ test "spore.eval Task syncs a directory tree across stores" {
         switch (ent.value) {
             .extent => |ext| {
                 var cids = [_]stores.CID{ext.ref};
-                try std.testing.expect(try dst.ro().exists(std.testing.io, &cids));
+                try std.testing.expect(try dst.ro().existsAll(std.testing.io, &cids));
             },
             .info => {},
         }
