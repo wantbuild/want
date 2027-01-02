@@ -218,6 +218,12 @@ pub fn declaredInputAt(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: 
 /// comptime dispatch below is bounded by it.
 pub const MaxParams = 32;
 
+/// MaxFields bounds the number of members one value may have — struct fields,
+/// union cases, and product/list elements. A value's shape is data, not
+/// dispatch arity, so this is deliberately larger than `MaxParams`; 255 matches
+/// the field index's width and the `StructTooManyFields` diagnostic.
+pub const MaxFields = 2048;
+
 /// proc_input_flag is recorded in a Proc value's type2.data to mark a proc
 /// whose input is In-only, i.e. compiled without the closure-context first
 /// parameter (a plain lambda). Closures keep data at 0: their input is
@@ -1866,7 +1872,7 @@ fn compileInferredStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Sc
     for (elems.items) |elem| switch (elem) {
         .bind => |b| switch (classifyLabel(tree, b.label)) {
             .@"export" => {
-                if (fields.items.len == MaxParams) return error.StructTooManyFields;
+                if (fields.items.len == MaxFields) return error.StructTooManyFields;
                 const nm = tree.labelName(b.label);
                 if (std.mem.eql(u8, nm, "_")) return error.ExportQualifier;
                 for (fields.items) |f| {
@@ -2599,8 +2605,8 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
 fn compileNaturalList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, items: []const ast_mod.Node) anyerror!Code {
     _ = node;
     if (items.len == 0) return error.CannotInfer;
-    var codes: [MaxParams]Code = undefined;
-    var fields: [MaxParams]myc.AnyType = undefined;
+    var codes: [MaxFields]Code = undefined;
+    var fields: [MaxFields]myc.AnyType = undefined;
     for (items, 0..) |item, i| {
         const c = try compileAST(io, wo, gen, scope, diags, item, null);
         const ty = c.ty orelse return error.CannotInfer;
@@ -2818,8 +2824,8 @@ pub fn compileProductLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope
 /// have a statically-known natural type.
 fn compileNaturalProduct(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, items: []const ast_mod.Node) anyerror!Code {
     _ = node;
-    var field_at: [MaxParams]myc.AnyType = undefined;
-    var codes: [MaxParams]Code = undefined;
+    var field_at: [MaxFields]myc.AnyType = undefined;
+    var codes: [MaxFields]Code = undefined;
     for (items, 0..) |item, i| {
         const c = try compileAST(io, wo, gen, scope, diags, item, null);
         const ty = c.ty orelse return error.CannotInfer;
@@ -3015,15 +3021,15 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
         .Spore => |b| b,
         else => return error.StructExpectedBody,
     };
-    if (layout.fields.len > MaxParams) return error.StructTooManyFields;
+    if (layout.fields.len > MaxFields) return error.StructTooManyFields;
     // A struct must have at least one field to lower a literal.
     if (layout.fields.len == 0) return error.StructArityMismatch;
 
     // Match each field name to its index in the layout, order-independently.
     // The body's locals are collected in source order; each field's value
     // AST is compiled below, in declaration order, against the body scope.
-    var slots: [MaxParams]ast_mod.Node = undefined;
-    var filled: [MaxParams]bool = undefined;
+    var slots: [MaxFields]ast_mod.Node = undefined;
+    var filled: [MaxFields]bool = undefined;
     @memset(&filled, false);
     var locals: std.ArrayList(ast_mod.Bind) = .empty;
     defer locals.deinit(gen.alloc);
@@ -3124,7 +3130,7 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
         .Spore => |b| b,
         else => return error.UnionExpectedBody,
     };
-    if (layout.fields.len > MaxParams) return error.UnionTooManyCases;
+    if (layout.fields.len > MaxFields) return error.UnionTooManyCases;
 
     // The single export names the active case; the body's locals are
     // collected in source order. A bare expression has no case to fill.
